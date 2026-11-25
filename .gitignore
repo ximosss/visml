@@ -19,3 +19,15 @@ screenshots/
 examples/mock_logbook_session/
 examples/files/object3d/
 .worktrees/
+# Vis-ML local data and administrator-only configuration
+*.db
+*.db-wal
+*.db-shm
+/service.token
+/service.lock
+/agent-profiles.local.json
+/.env
+/import-sources/
+/visml-data/
+.pytest_cache/
+.ruff_cache/

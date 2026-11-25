@@ -26,7 +26,10 @@ def _emit_nonfatal_warning(message: str, *args, **kwargs) -> None:
     try:
         warnings.warn(message, *args, **kwargs)
     except Exception:
-        print(f"* Trackio warning: {message}")
+        try:
+            print(f"* Trackio warning: {message}")
+        except Exception:
+            pass  # A broken diagnostic sink must not turn a logging failure into a training failure.
 
 
 DATASET_PERSISTENCE_DEPRECATION_MESSAGE = (
@@ -197,8 +200,8 @@ def parse_trackio_server_url(url: str) -> tuple[str, str | None]:
 
 def _get_trackio_dir() -> Path:
     if os.environ.get("TRACKIO_DIR"):
-        return Path(os.environ.get("TRACKIO_DIR"))
-    return Path(HF_HOME) / "trackio"
+        return Path(os.environ.get("TRACKIO_DIR")).expanduser()
+    return Path(os.environ.get('VISML_DIR', '~/.vis-ml')).expanduser()
 
 
 TRACKIO_DIR = _get_trackio_dir()

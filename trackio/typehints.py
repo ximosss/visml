@@ -36,6 +36,7 @@ class LogEntry(TypedDict, total=False):
     step: int | None
     config: dict[str, Any] | None
     log_id: str | None
+    vis_producer_id: str | None
 
 
 class SystemLogEntry(TypedDict, total=False):

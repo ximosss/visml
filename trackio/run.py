@@ -66,6 +66,8 @@ class Run:
         webhook_url: str | None = None,
         webhook_min_level: AlertLevel | str | None = None,
         capture_console: bool = False,
+        capture_git: bool = True,
+        vis_shared: dict | None = None,
     ):
         """
         Initialize a Run for logging metrics to Trackio.
@@ -175,6 +177,26 @@ class Run:
         if command is not None:
             self.config["_Command"] = command
 
+        from visml.sdk import Config
+        self.config = Config(self.config)
+        self.summary = Config()
+        self.tags = []
+        self.notes = ''
+        self._vis_metric_defs = {}
+        self._vis_summary_stats = {}
+        self._vis_summary_versions = {}
+        self._vis_origins = {}
+        self._vis_pending = {}
+        self._vis_finished = False
+        self._vis_registered = False
+        self._vis_shared = vis_shared
+        self._vis_owner_pid = os.getpid()
+        self._vis_data_dir = utils.TRACKIO_DIR.resolve()
+        self._vis_capture_git = capture_git
+        self.write_failures = 0
+        self.last_persisted_step = None
+        self._vis_log_lock = threading.RLock()
+        self._vis_persist_lock = threading.RLock()
         self._queued_logs: list[LogEntry] = []
         self._queued_system_logs: list[SystemLogEntry] = []
         self._queued_uploads: list[UploadEntry] = []
@@ -191,6 +213,12 @@ class Run:
         self._webhook_min_level = resolve_webhook_min_level(
             webhook_min_level or os.environ.get("TRACKIO_WEBHOOK_MIN_LEVEL")
         )
+
+        from visml.sdk import register_run, safe
+        if self._vis_shared:
+            register_run(self)  # Claim the producer before starting any logging/monitor threads.
+        else:
+            safe(register_run, self)
 
         if self._is_local:
             self._start_background_thread(
@@ -249,6 +277,28 @@ class Run:
                     f"trackio.init() failed to start console capture: {e}. Continuing without capturing console output.",
                 )
 
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        self.finish(exit_code=0 if exc_type is None else 1)
+        return False
+
+    def define_metric(self, name, **kwargs):
+        from visml.sdk import metric_definition
+        return metric_definition(self, name, **kwargs)
+
+    def flush(self, timeout=30):
+        """Drain the current local queue; return False if persistence times out."""
+        acquired = self._client_lock.acquire(timeout=timeout)
+        if not acquired:
+            return False
+        try:
+            self._flush_queues_inline()
+            return not self._queued_logs and self._sending_batch is None and self.write_failures == 0
+        finally:
+            self._client_lock.release()
+
     def _hf_token_for_remote(self) -> str | None:
         return huggingface_hub.utils.get_token() if self._space_id else None
 
@@ -260,6 +310,9 @@ class Run:
         }
 
     def _get_username(self) -> str | None:
+        if self._space_id is None:
+            # Local/self-hosted logging must not contact Hugging Face merely to label a run.
+            return os.environ.get('USER') or os.environ.get('USERNAME')
         try:
             return _get_default_namespace()
         except Exception:
@@ -372,6 +425,8 @@ class Run:
         for batch in batches:
             batch.persist()
         self._complete_batch(batches)
+        from visml.sdk import persist_state, safe
+        safe(persist_state, self)
 
     def _local_batch_sender(self):
         while (
@@ -434,11 +489,13 @@ class Run:
                         "metrics": [],
                         "steps": [],
                         "log_ids": [],
+                        "producer_ids": [],
                         "config": None,
                     }
                 logs_by_run[key]["metrics"].append(entry["metrics"])
                 logs_by_run[key]["steps"].append(entry.get("step"))
                 logs_by_run[key]["log_ids"].append(entry.get("log_id"))
+                logs_by_run[key]['producer_ids'].append(entry.get('vis_producer_id'))
                 if entry.get("config") and logs_by_run[key]["config"] is None:
                     logs_by_run[key]["config"] = entry["config"]
 
@@ -452,12 +509,16 @@ class Run:
                     steps=data["steps"],
                     config=data["config"],
                     log_ids=data["log_ids"] if has_log_ids else None,
+                    **({'producer_ids': data['producer_ids']} if self._vis_shared else {}),
                 )
+                self.last_persisted_step = SQLiteStorage.get_max_step_for_run(project,run,run_id=run_id) if self._vis_shared else max((step for step in data['steps'] if step is not None), default=self.last_persisted_step)
         except Exception as e:
+            self.write_failures += 1
             self._warn_once(
                 "write-logs-to-sqlite",
-                f"trackio failed to flush metric logs for run '{self.name}': {e}. User code will continue, but this batch could not be persisted.",
+                f"trackio failed to flush metric logs for run '{self.name}': {e}. User code will continue; attempting the local JSONL recovery inbox.",
             )
+            self._write_records_to_local_inbox([fragments.metric_record(entry) for entry in logs], 'vis-sqlite-fallback')
 
     def _write_system_logs_to_sqlite(self, logs: list[SystemLogEntry]):
         if self._storage_mode == "jsonl":
@@ -1243,13 +1304,49 @@ class Run:
                     description="remote Trackio logging thread",
                 )
 
-    def log(self, metrics: dict, step: int | None = None):
+    def log(self, metrics: dict, step: int | None = None, commit: bool | None = None):
+        with self._vis_log_lock:
+            if self._vis_shared and self._vis_owner_pid != os.getpid():
+                raise RuntimeError('Each shared producer process must call init; do not inherit a Run across fork')
+            if self._vis_shared and step is not None:
+                raise NotImplementedError('Shared mode uses declared metric axes; explicit SDK step is not supported')
+            if self._vis_shared and any(isinstance(value,(Trace,Table,TrackioMedia)) or (isinstance(value,list) and any(isinstance(item,Trace) for item in value)) or TrackioHtml.is_loggable_figure(value) for value in metrics.values()):
+                raise NotImplementedError('Shared media/Table/Trace logging is not implemented; use scalar metrics')
+            if self._vis_finished:
+                raise RuntimeError('Cannot log to a finished run')
+            if step is not None and (not isinstance(step, int) or isinstance(step, bool) or step < 0):
+                raise ValueError('step must be a nonnegative integer')
+            if self._vis_pending and step is not None and step != self._next_step:
+                pending = self._vis_pending
+                self._vis_pending = {}
+                self._log_impl(pending)
+            self._vis_pending.update(metrics)
+            should_commit = (step is None) if commit is None else commit
+            # Explicit step defaults to a committed row for backwards Trackio compatibility.
+            if commit is None and step is not None:
+                should_commit = True
+            if not should_commit:
+                if step is not None:
+                    self._next_step = step
+                return
+            from visml.sdk import record_origins, safe
+
+            if self._vis_shared:
+                from visml.shared import refresh_metric_definitions
+
+                safe(refresh_metric_definitions, self)
+            payload = self._vis_pending
+            self._vis_pending = {}
+            safe(record_origins, self, payload)
+            self._log_impl(payload, step)
+
+    def _log_impl(self, metrics: dict, step: int | None = None):
         try:
             renamed_keys = []
             new_metrics = {}
 
             for k, v in metrics.items():
-                if k in utils.RESERVED_KEYS or k.startswith("__"):
+                if (k in utils.RESERVED_KEYS and not any(d.get('step_metric') == k for d in self._vis_metric_defs.values())) or k.startswith("__"):
                     new_key = f"__{k}"
                     renamed_keys.append(k)
                     new_metrics[new_key] = v
@@ -1317,13 +1414,29 @@ class Run:
                             f"trackio.log() skipped metric {key!r}: {e}"
                         )
             metrics = serialized
+            from visml.sdk import defined_axis
+            for metric_key, value in metrics.items():
+                if self._vis_shared:
+                    self._vis_summary_versions[metric_key] = self._vis_summary_versions.get(metric_key, 0) + 1
+                reducer = defined_axis(self, metric_key).get('summary') or 'last'
+                if reducer == 'none':
+                    self.summary.pop(metric_key, None)
+                elif reducer in ('min', 'max', 'mean') and isinstance(value, (int, float)):
+                    stats = self._vis_summary_stats.setdefault(metric_key, {'count': 0, 'sum': 0, 'min': value, 'max': value})
+                    stats['count'] += 1
+                    stats['sum'] += value
+                    stats['min'] = min(stats['min'], value)
+                    stats['max'] = max(stats['max'], value)
+                    self.summary[metric_key] = stats['sum'] / stats['count'] if reducer == 'mean' else stats[reducer]
+                else:
+                    self.summary[metric_key] = value
 
             if step is None:
                 step = self._next_step
             self._next_step = max(self._next_step, step + 1)
 
             config_to_log = None
-            if not self._config_logged and self.config:
+            if not self._config_logged and self.config and not self._vis_shared:
                 config_to_log = utils.to_json_safe(self.config)
                 self._config_logged = True
 
@@ -1337,6 +1450,9 @@ class Run:
                 "log_id": uuid.uuid4().hex,
             }
 
+            if self._vis_shared:
+                log_entry['step'] = None
+                log_entry['vis_producer_id'] = self._vis_producer_id
             with self._queue_lock:
                 self._queued_logs.append(log_entry)
                 self._ensure_sender_alive()
@@ -1875,7 +1991,12 @@ class Run:
         except Exception as e:
             _emit_nonfatal_warning(f"trackio.log_system() failed: {e}")
 
-    def finish(self):
+    def finish(self, exit_code: int = 0):
+        if self._vis_finished:
+            return
+        if self._vis_pending:
+            self.log({})
+        self._vis_finished = True
         try:
             if self._console_capture is not None:
                 try:
@@ -1970,3 +2091,6 @@ class Run:
                     )
         except Exception as e:
             _emit_nonfatal_warning(f"trackio.finish() failed: {e}")
+        finally:
+            from visml.sdk import persist_state, safe
+            safe(persist_state, self, exit_code=exit_code)

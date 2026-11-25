@@ -1004,6 +1004,8 @@ class SQLiteStorage:
                     )
 
                 SQLiteStorage._apply_schema_migrations(cursor)
+                from visml.storage import migrate
+                migrate(conn)
                 if SQLiteStorage._supports_run_ids(conn):
                     cursor.execute(
                         """CREATE INDEX IF NOT EXISTS idx_metrics_run_record
@@ -2038,6 +2040,7 @@ class SQLiteStorage:
         log_ids: list[str] | None = None,
         space_id: str | None = None,
         run_id: str | None = None,
+        producer_ids: list[str | None] | None = None,
     ):
         """
         Safely log bulk metrics to the database. Before logging, this method will ensure the database exists
@@ -2046,6 +2049,8 @@ class SQLiteStorage:
         """
         if not metrics_list:
             return
+        if producer_ids is not None and len(producer_ids)!=len(metrics_list):
+            raise ValueError('producer_ids must match metrics_list length')
 
         if timestamps is None:
             timestamps = [datetime.now(timezone.utc).isoformat()] * len(metrics_list)
@@ -2056,6 +2061,11 @@ class SQLiteStorage:
                 cursor = conn.cursor()
                 supports_run_ids = SQLiteStorage._supports_run_ids(conn)
                 resolved_run_id = run_id or run
+                if producer_ids:
+                    ids=set(pid for pid in producer_ids if pid)
+                    known={row[0] for row in cursor.execute('SELECT id FROM vis_run_producers WHERE run_id=?',(resolved_run_id,))}
+                    if ids-known:
+                        raise ValueError('Unknown/deleted shared producer; refusing to resurrect its run')
 
                 if steps is None:
                     steps = list(range(len(metrics_list)))
@@ -2140,6 +2150,9 @@ class SQLiteStorage:
                         data,
                     )
 
+                if producer_ids and log_ids:
+                    cursor.executemany('INSERT OR IGNORE INTO vis_metric_producers(log_id,run_id,producer_id) SELECT ?,?,? WHERE EXISTS(SELECT 1 FROM metrics WHERE log_id=? AND run_id=?)',
+                        [(lid,resolved_run_id,pid,lid,resolved_run_id) for lid,pid in zip(log_ids,producer_ids) if lid and pid])
                 SQLiteStorage._insert_trace_rows(cursor, trace_rows)
 
                 if config:
@@ -3817,7 +3830,11 @@ class SQLiteStorage:
                     SQLiteStorage._detach_run_artifact_refs(
                         cursor, run_identity[0], run_identity[1], run
                     )
+                    from visml.storage import delete_run_extensions
+                    delete_run_extensions(cursor, run_identity[1])
                     conn.commit()
+                    from visml.storage import delete_run_files
+                    delete_run_files(project,run_identity[1])
                     return True
                 except sqlite3.Error:
                     return False
@@ -4204,6 +4221,11 @@ class SQLiteStorage:
         if not source_db_path.exists():
             return False
 
+        with SQLiteStorage._get_connection(source_db_path) as check_conn:
+            if check_conn.execute("SELECT 1 FROM sqlite_master WHERE name='vis_run_state'").fetchone():
+                identity = SQLiteStorage._resolve_run_identity(check_conn, run_name=run, run_id=run_id)
+                if identity and check_conn.execute('SELECT 1 FROM vis_run_state WHERE run_id=?', (identity[1],)).fetchone():
+                    raise NotImplementedError('Moving Vis-ML runs across projects requires a recoverable migration; export/import instead')
         target_db_path = SQLiteStorage.init_db(new_project)
 
         first_lock, second_lock = sorted(

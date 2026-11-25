@@ -1,0 +1,9 @@
+{
+  "name": "visml-codex-acp-tools",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Pinned optional ACP adapter; not a second backend service",
+  "dependencies": {
+    "@agentclientprotocol/codex-acp": "^2.7.0"
+  }
+}

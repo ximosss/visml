@@ -54,6 +54,7 @@ def metric_record(entry: LogEntry | dict) -> dict:
         if entry.get("config")
         else None,
         "log_id": entry.get("log_id"),
+        **({'vis_producer_id':entry['vis_producer_id']} if entry.get('vis_producer_id') else {}),
     }
 
 
@@ -206,6 +207,7 @@ def import_records(records: list[dict]) -> int:
             timestamps=[r["timestamp"] for r in group] if has_timestamps else None,
             config=config,
             log_ids=[r.get("log_id") for r in group],
+            **({'producer_ids':[r.get('vis_producer_id') for r in group]} if any(r.get('vis_producer_id') for r in group) else {}),
         )
         imported += len(group)
 

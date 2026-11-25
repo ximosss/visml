@@ -18,13 +18,11 @@ from trackio import context_vars, deploy, utils
 from trackio._unsupported import (
     ArtifactTTL,
     Classes,
-    Config,
     EvalTable,
     Graph,
     JoinedTable,
     Molecule,
     Plotly,
-    Settings,
 )
 from trackio.alerts import AlertLevel
 from trackio.api import Api
@@ -81,6 +79,8 @@ class _TupleNoPrint(tuple):
 
 __all__ = [
     "init",
+    "define_metric",
+    "teardown",
     "log",
     "log_system",
     "log_gpu",
@@ -129,6 +129,8 @@ Video = TrackioVideo
 Html = TrackioHtml
 Object3D = TrackioObject3D
 
+
+from visml.sdk import Config, Settings
 
 config = {}
 
@@ -317,6 +319,12 @@ def init(
     webhook_url: str | None = None,
     webhook_min_level: AlertLevel | str | None = None,
     capture_console: bool | None = None,
+    id: str | None = None,
+    entity: str | None = None,
+    tags: list[str] | None = None,
+    notes: str | None = None,
+    dir: str | Path | None = None,
+    mode: str | None = None,
 ) -> Run:
     """
     Creates a new Trackio project and returns a [`Run`] object.
@@ -421,8 +429,15 @@ def init(
         `Run`: A [`Run`] object that can be used to log metrics and finish the run.
     """
     SQLiteStorage.validate_project_name(project)
+    if os.environ.get('VISML_PROJECT_ID') == project and os.environ.get('VISML_RUN_ID') and id is None:
+        id = os.environ['VISML_RUN_ID']
+        resume = 'allow'
 
-    if settings is not None:
+    from visml.sdk import Settings as VisSettings
+    resolved_mode = mode or (settings.mode if isinstance(settings, VisSettings) else None) or os.environ.get('TRACKIO_MODE') or os.environ.get('WANDB_MODE') or 'online'
+    if resolved_mode not in ('online', 'offline', 'disabled', 'shared'):
+        raise ValueError('mode must be online, offline, disabled or shared')
+    if settings is not None and not isinstance(settings, VisSettings):
         _emit_nonfatal_warning(
             "* Warning: settings is not used. Provided for compatibility with wandb.init(). Please create an issue at: https://github.com/gradio-app/trackio/issues if you need a specific feature implemented."
         )
@@ -437,8 +452,25 @@ def init(
             )
         context_vars.current_run.set(None)
 
+    if resolved_mode == 'disabled':
+        from visml.sdk import DisabledRun
+        disabled = DisabledRun(project, name=name, id=id, config=config, entity=entity, tags=tags, notes=notes)
+        context_vars.current_run.set(disabled)
+        context_vars.current_project.set(project)
+        globals()['config'] = disabled.config
+        return disabled
+
+    if isinstance(settings, VisSettings) and settings.options.get('x_disable_stats'):
+        auto_log_cpu = auto_log_gpu = False
     bucket_id_was_explicit = bucket_id is not None
     space_id, server_url = utils.resolve_space_id_and_server_url(space_id, server_url)
+    shared_spec = None
+    if resolved_mode == 'shared':
+        if space_id or server_url or bucket_id or dataset_id:
+            raise NotImplementedError('Shared mode currently supports local SQLite only, not remote transport')
+        from visml.shared import preflight
+        shared_settings = settings if isinstance(settings, VisSettings) else VisSettings(mode='shared')
+        shared_spec = preflight(project,id,shared_settings)
     if bucket_id is None and utils.on_spaces():
         bucket_id = os.environ.get("TRACKIO_BUCKET_ID")
     if server_url is not None and not server_url.startswith(("http://", "https://")):
@@ -622,7 +654,24 @@ def init(
         if name is not None
         else None
     )
-    resolved_run_id = None
+    resolved_run_id = id
+    resume = resume or 'never'
+    if id is not None:
+        existing_run = next((record for record in existing_run_records if isinstance(record, dict) and record['id'] == id), None)
+        if existing_run is None and remote_source is None and SQLiteStorage.get_project_db_path(project).exists():
+            from visml.storage import db
+            with db(project) as connection:
+                record = connection.execute('SELECT run_id,run_name FROM configs WHERE run_id=?',(id,)).fetchone()
+                if record:
+                    existing_run = {'id':record[0],'name':record[1]}
+        if existing_run is not None and (name is None or shared_spec):
+            name = existing_run['name']
+        if existing_run is not None and resume == 'never':
+            raise ValueError(f'Run ID {id!r} already exists; use resume="allow" or "must"')
+        if resume == 'must' and existing_run is None:
+            raise ValueError(f'Run ID {id!r} does not exist')
+        if name is None:
+            name = id
 
     if resume == "must":
         if name is None:
@@ -640,6 +689,22 @@ def init(
     else:
         raise ValueError("resume must be one of: 'must', 'allow', or 'never'")
 
+    if (
+        remote_source is None
+        and shared_spec is None
+        and resolved_run_id
+        and utils.get_storage_mode() == "sqlite"
+        and SQLiteStorage.get_project_db_path(project).exists()
+    ):
+        from visml.sdk import check_nonshared_run
+        from visml.storage import db
+
+        with db(project) as connection:
+            check_nonshared_run(connection, resolved_run_id)
+
+    if resumed and remote_source is None and existing_run and name != existing_run['name']:
+        SQLiteStorage.rename_run(project, existing_run['name'], name, run_id=resolved_run_id)
+
     initial_last_step = (
         _safe_get_last_step_for_init(
             project,
@@ -654,6 +719,10 @@ def init(
         if name is not None
         else None
     )
+
+    if resumed and remote_source is None:
+        previous_config = SQLiteStorage.get_run_config(project, name, run_id=resolved_run_id) or {}
+        config = {**{k:v for k,v in previous_config.items() if not k.startswith('_')}, **(config or {})}
 
     auto_log_cpu_detected = False
     if auto_log_cpu is None:
@@ -702,6 +771,8 @@ def init(
         webhook_url=webhook_url,
         webhook_min_level=webhook_min_level,
         capture_console=resolve_capture_console(capture_console),
+        capture_git=not (isinstance(settings, VisSettings) and settings.options.get('disable_git')),
+        vis_shared=shared_spec,
     )
 
     if space_id is not None:
@@ -732,6 +803,13 @@ def init(
 
     context_vars.current_run.set(run)
     globals()["config"] = run.config
+    from visml.sdk import persist_state, safe
+    if tags is not None:
+        run.tags = tags
+    if notes is not None:
+        run.notes = notes
+    run.entity = entity
+    safe(persist_state, run)
 
     # NOTE: trackio.init() deliberately does NOT mutate any logbook that happens
     # to live in the current directory. Auto-noting a dashboard cell here used to
@@ -749,7 +827,20 @@ def init(
     return run
 
 
-def log(metrics: dict, step: int | None = None) -> None:
+def define_metric(name, **kwargs):
+    current = context_vars.current_run.get()
+    if current is None:
+        raise RuntimeError('Call trackio.init() before define_metric()')
+    return current.define_metric(name, **kwargs)
+
+
+def teardown():
+    current = context_vars.current_run.get()
+    if current is not None:
+        finish()
+
+
+def log(metrics: dict, step: int | None = None, commit: bool | None = None) -> None:
     """
     Logs metrics to the current run.
 
@@ -766,6 +857,7 @@ def log(metrics: dict, step: int | None = None) -> None:
     run.log(
         metrics=metrics,
         step=step,
+        commit=commit,
     )
 
 
@@ -927,7 +1019,7 @@ def log_cpu(run: Run | None = None) -> dict:
     return _log_cpu(run=run)
 
 
-def finish():
+def finish(exit_code: int = 0):
     """
     Finishes the current run.
     """
@@ -935,7 +1027,7 @@ def finish():
     if run is None:
         raise RuntimeError("Call trackio.init() before trackio.finish().")
     try:
-        run.finish()
+        run.finish(exit_code=exit_code)
     finally:
         context_vars.current_run.set(None)
 

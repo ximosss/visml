@@ -11,7 +11,7 @@ authors = [
     { name = "Saba Noorassa", email = "saba@huggingface.co" },
 ]
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 dependencies = [
     "huggingface-hub>=1.31.0,<3",
     "httpx2>=2.0.0,<3",
@@ -23,6 +23,8 @@ dependencies = [
     "orjson>=3.0,<4.0.0",
     "brotli>=1.2.1,<2.0.0",
     "tomli>=2.0.0; python_version < '3.11'",
+    "pydantic>=2.10,<3",
+    "PyYAML>=6.0,<7",
 ]
 classifiers = [
     "Programming Language :: Python :: 3",
@@ -36,6 +38,9 @@ homepage = "https://github.com/gradio-app/trackio"
 repository = "https://github.com/gradio-app/trackio"
 
 [project.optional-dependencies]
+vis-agent = ["agent-client-protocol>=0.8,<1"]
+vis-import = ["wandb>=0.21,<1"]
+vis-test = ["pytest>=8,<10", "httpx>=0.28,<1", "ruff==0.9.3"]
 dev = [
     "ruff==0.9.3",
     "pytest>=8.0.0,<10.0.0",
@@ -65,12 +70,13 @@ mcp = [
 
 [project.scripts]
 trackio = "trackio.cli:main"
+vis = "visml.cli:main"
 
 [tool.hatch.build.hooks.custom]
 
 [tool.hatch.build.targets.wheel]
 core-metadata-version = "2.4"
-packages = ["trackio"]
+packages = ["trackio", "visml"]
 artifacts = ["trackio/frontend/dist/**", "trackio/frontend_templates/**"]
 
 [tool.hatch.version]
@@ -113,6 +119,8 @@ dummy-variable-rgx = "^(_+|(_+[a-zA-Z0-9_]*[a-zA-Z0-9]+?))$"
 [tool.ruff.lint.per-file-ignores]
 "autonomous-experiments/**/*.py" = ["PLC0415"]
 "tests/**/*.py" = ["PLC0415"]
+# Optional ACP/W&B imports and SDK/storage import cycles are intentionally lazy.
+"visml/**/*.py" = ["PLC0415"]
 "trackio/apple_gpu.py" = ["PLC0415"]
 "trackio/gpu.py" = ["PLC0415"]
 "trackio/imports.py" = ["PLC0415"]

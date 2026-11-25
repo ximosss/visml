@@ -1,3 +1,5 @@
+> **Vis-ML fork**：后端安装与使用见 [`README_VISML.md`](README_VISML.md)，真实验收与 W&B 差距见 [`BACKEND_STATUS.md`](BACKEND_STATUS.md)。以下保留 Trackio 上游说明；本 fork 需要 Python 3.11+。
+
 <p align="center">
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="trackio/assets/trackio_logo_type_dark_transparent.png">
