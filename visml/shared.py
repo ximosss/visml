@@ -46,6 +46,22 @@ def alive(row):
     return identity(row["pid"]) == row["identity"]
 
 
+def summary_values(values):
+    """Keep rich native payloads out of scalar summaries and reducer state."""
+
+    def rich(value):
+        if isinstance(value, dict):
+            kind = value.get("_type")
+            return (isinstance(kind, str) and kind.startswith("trackio.")) or any(
+                rich(item) for item in value.values()
+            )
+        if isinstance(value, (list, tuple)):
+            return any(rich(item) for item in value)
+        return False
+
+    return {key: value for key, value in values.items() if not rich(value)}
+
+
 def spec(settings):
     options = settings.options
     primary = options.get("x_primary", True)
@@ -80,6 +96,12 @@ def preflight(project, run_id, settings):
     deadline = time.monotonic() + timeout
     while True:
         with db(project) as conn:
+            from visml.run_moves import check_run_not_redirected
+
+            check_run_not_redirected(conn, run_id)
+            from visml.lifecycle import check_reserved_identity
+
+            check_reserved_identity(conn, run_id)
             state = conn.execute(
                 "SELECT source,status FROM vis_run_state WHERE run_id=?", (run_id,)
             ).fetchone()
@@ -146,7 +168,13 @@ def register(run):
 
     options = run._vis_shared
     with db(run.project) as conn:
+        from visml.run_moves import check_run_not_redirected
+
         conn.execute("BEGIN IMMEDIATE")
+        check_run_not_redirected(conn, run.id)
+        from visml.lifecycle import check_reserved_identity
+
+        check_reserved_identity(conn, run.id)
         _reap(conn, run.id)
         previous = conn.execute(
             "SELECT * FROM vis_run_state WHERE run_id=?", (run.id,)
@@ -304,7 +332,7 @@ def _persist(run, exit_code=None):
     from visml.sdk import persist_config, resolve_definition
 
     with run._vis_log_lock:
-        summary = serialize_values(copy.deepcopy(dict(run.summary)))
+        summary = summary_values(serialize_values(copy.deepcopy(dict(run.summary))))
         stats = copy.deepcopy(run._vis_summary_stats)
         versions = dict(run._vis_summary_versions)
         config = copy.deepcopy(dict(run.config))
@@ -323,7 +351,7 @@ def _persist(run, exit_code=None):
         # No metadata resurrecting or status reversal after finish.
         if producer[0] != "running":
             return
-        global_summary = json.loads(state["summary"])
+        global_summary = summary_values(json.loads(state["summary"]))
         global_stats = json.loads(state["reducer_state"])
         for key, value in summary.items():
             if (

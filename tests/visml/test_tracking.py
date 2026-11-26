@@ -177,7 +177,7 @@ def test_migrations_idempotent_and_upstream_version(experiment):
         SQLiteStorage.init_db("test-project")
     with sqlite3.connect(path) as conn:
         assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
-        assert conn.execute("SELECT COUNT(*) FROM vis_migrations").fetchone()[0] == 5
+        assert conn.execute("SELECT COUNT(*) FROM vis_migrations").fetchone()[0] == 7
 
 
 def test_rename_delete_and_move(experiment):

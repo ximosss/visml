@@ -20,6 +20,24 @@ class RunModeError(ValueError):
 
 
 def check_nonshared_run(conn, run_id):
+    from visml.run_moves import check_run_not_redirected
+
+    check_run_not_redirected(conn, run_id)
+    from visml.lifecycle import check_reserved_identity
+
+    check_reserved_identity(conn, run_id)
+    if (
+        conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='vis_import_jobs'"
+        ).fetchone()
+        and conn.execute(
+            "SELECT 1 FROM vis_import_jobs WHERE run_id=? AND status!='completed'",
+            (run_id,),
+        ).fetchone()
+    ):
+        raise RunModeError(
+            "Run ID is reserved by an incomplete import job; use a new SDK run ID"
+        )
     row = conn.execute(
         "SELECT source FROM vis_run_state WHERE run_id=?", (run_id,)
     ).fetchone()
@@ -157,6 +175,10 @@ def safe(fn, *args, **kwargs):
     except RunModeError:
         raise  # Ownership violations must not degrade into an unregistered writer.
     except Exception as e:
+        from visml.run_moves import RunMoveError
+
+        if fn is register_run and isinstance(e, RunMoveError):
+            raise  # Never turn a move/identity violation into an unregistered writer.
         from trackio.utils import _emit_nonfatal_warning
 
         _emit_nonfatal_warning(

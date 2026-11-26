@@ -1310,8 +1310,6 @@ class Run:
                 raise RuntimeError('Each shared producer process must call init; do not inherit a Run across fork')
             if self._vis_shared and step is not None:
                 raise NotImplementedError('Shared mode uses declared metric axes; explicit SDK step is not supported')
-            if self._vis_shared and any(isinstance(value,(Trace,Table,TrackioMedia)) or (isinstance(value,list) and any(isinstance(item,Trace) for item in value)) or TrackioHtml.is_loggable_figure(value) for value in metrics.values()):
-                raise NotImplementedError('Shared media/Table/Trace logging is not implemented; use scalar metrics')
             if self._vis_finished:
                 raise RuntimeError('Cannot log to a finished run')
             if step is not None and (not isinstance(step, int) or isinstance(step, bool) or step < 0):
@@ -1359,6 +1357,9 @@ class Run:
                 )
 
             metrics = new_metrics
+            # Shared steps are allocated later by SQLite. This producer-local
+            # directory is only a media staging hint, not the stored step: native
+            # media filenames are UUIDs, including media nested in Tables/Traces.
             media_step = step if step is not None else self._next_step
             for key, value in list(metrics.items()):
                 try:
@@ -1415,7 +1416,12 @@ class Run:
                         )
             metrics = serialized
             from visml.sdk import defined_axis
-            for metric_key, value in metrics.items():
+            summary_metrics = metrics
+            if self._vis_shared:
+                from visml.shared import summary_values
+
+                summary_metrics = summary_values(metrics)
+            for metric_key, value in summary_metrics.items():
                 if self._vis_shared:
                     self._vis_summary_versions[metric_key] = self._vis_summary_versions.get(metric_key, 0) + 1
                 reducer = defined_axis(self, metric_key).get('summary') or 'last'

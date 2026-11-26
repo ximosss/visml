@@ -1,0 +1,549 @@
+"""Bounded, read-only run comparison and descriptive independent-replicate statistics.
+
+No chart query/cache/downsampling is used. Limits fail closed, never compute statistics
+from a truncated input. Group bands use the exact intersection of observed finite x,
+without interpolation, carry-forward or imputation. std is sample std (n=1 => None).
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import math
+import os
+import re
+import sqlite3
+import statistics
+import subprocess
+import threading
+from pathlib import Path
+
+from visml.sdk import resolve_definition
+from visml.storage import dumps, project_path
+
+MAX_ROWS = 100_000
+MAX_OUTPUT_BYTES = 2_000_000
+MAX_METADATA_BYTES = 1_000_000
+
+
+@contextlib.contextmanager
+def _snapshot(project):
+    # Unlike storage.db this must not migrate legacy projects on read.
+    conn = sqlite3.connect(
+        project_path(project).resolve().as_uri() + "?mode=ro", uri=True
+    )
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA query_only=ON")
+    conn.execute("BEGIN")
+    try:
+        yield conn
+    finally:
+        conn.rollback()
+        conn.close()
+
+
+def _rows(conn, sql, args=()):
+    rows = conn.execute(sql, args).fetchmany(MAX_ROWS + 1)
+    if len(rows) > MAX_ROWS:
+        raise ValueError("Raw row budget exceeded; statistics were not computed")
+    return rows
+
+
+def _json(text):
+    if len(text.encode()) > MAX_METADATA_BYTES:
+        raise ValueError("Metadata budget exceeded")
+    return json.loads(text)
+
+
+def _bounded(value):
+    if len(dumps(value).encode()) > MAX_OUTPUT_BYTES:
+        raise ValueError("Output budget exceeded; request fewer metrics/runs/points")
+    return value
+
+
+def _number(value):
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+    )
+
+
+def _stats(values):
+    if not values:
+        return {"n": 0, "mean": None, "std": None, "min": None, "max": None}
+    result = {
+        "n": len(values),
+        "mean": statistics.mean(values),
+        "std": statistics.stdev(values) if len(values) > 1 else None,
+        "min": min(values),
+        "max": max(values),
+    }
+    if any(v is not None and not _number(v) for v in result.values()):
+        raise ValueError("Statistics exceed finite numeric range")
+    return result
+
+
+def _run(conn, rid):
+    tables = {
+        r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+    }
+    cfg = conn.execute("SELECT config FROM configs WHERE run_id=?", (rid,)).fetchone()
+    state = (
+        conn.execute("SELECT * FROM vis_run_state WHERE run_id=?", (rid,)).fetchone()
+        if "vis_run_state" in tables
+        else None
+    )
+    if (
+        not cfg
+        and not state
+        and not conn.execute(
+            "SELECT 1 FROM metrics WHERE run_id=? LIMIT 1", (rid,)
+        ).fetchone()
+    ):
+        raise FileNotFoundError(f"Run not found: {rid}")
+    raw = dict(state) if state else {}
+    result = {
+        "id": rid,
+        "config": _json(cfg[0]) if cfg else {},
+        "config_present": bool(cfg),
+        "source": raw.get("source", "unknown"),
+        "definitions": _json(raw.get("metric_defs", "{}")),
+        "summary": _json(raw.get("summary", "{}")),
+        "provenance": _json(raw.get("provenance", "{}")),
+    }
+    result["origins"] = (
+        [
+            dict(r)
+            for r in _rows(
+                conn,
+                "SELECT metric_key,file,line FROM vis_metric_origins WHERE run_id=?",
+                (rid,),
+            )
+        ]
+        if "vis_metric_origins" in tables
+        else []
+    )
+    result["producer_configs"] = (
+        [
+            _json(r[0])
+            for r in _rows(
+                conn, "SELECT config FROM vis_run_producers WHERE run_id=?", (rid,)
+            )
+        ]
+        if "vis_run_producers" in tables
+        else []
+    )
+    sources = [result["provenance"]]
+    for table in ("vis_run_attempts", "vis_run_producers"):
+        if table in tables:
+            sources.extend(
+                _json(r[0])
+                for r in _rows(
+                    conn, f"SELECT provenance FROM {table} WHERE run_id=?", (rid,)
+                )
+            )
+    signatures = {(p.get("repo"), p.get("commit"), p.get("diff_hash")) for p in sources}
+    flags = []
+    if len(signatures) > 1 or any(p.get("mixed_source_history") for p in sources):
+        flags.append("mixed")
+    if any(p.get("dirty") is True for p in sources):
+        flags.append("dirty")
+    if any(
+        p.get("capture_status") != "complete"
+        or p.get("dirty") is not False
+        or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", str(p.get("commit", "")))
+        for p in sources
+    ):
+        flags.append("unknown_version")
+    result["version_flags"] = flags
+    return result
+
+
+def _definition(run, key):
+    value = resolve_definition(run["definitions"], key)
+    return {"status": "known" if value else "unknown", "value": value}
+
+
+def _points(conn, rid, key, axis, definition):
+    step_key = definition["value"].get("step_metric")
+    if axis == "defined" and not step_key:
+        raise ValueError(f"Explicit step_metric required for defined axis: {rid}/{key}")
+    xkey = step_key if axis == "defined" else "_timestamp"
+
+    def path(k):
+        return "$." + json.dumps(k, ensure_ascii=False)
+
+    # Project requested scalars in SQLite instead of loading large media-bearing rows.
+    rows = _rows(
+        conn,
+        "SELECT id,step,json_extract(metrics,?) y,json_type(metrics,?) kind,json_extract(metrics,?) axis_value FROM metrics WHERE run_id=? AND json_type(metrics,?) IS NOT NULL ORDER BY id",
+        (path(key), path(key), path(xkey), rid, path(key)),
+    )
+    points, invalid = [], 0
+    for row in rows:
+        x = row["step"] if axis == "step" else row["axis_value"]
+        y = row["y"]
+        if row["kind"] not in ("integer", "real") or not _number(y) or not _number(x):
+            invalid += 1
+            continue
+        points.append((x, y))
+    return points, {"raw_observations": len(rows), "invalid_or_missing_axis": invalid}
+
+
+def _unique(points):
+    result = {}
+    for x, y in points:
+        if x in result:
+            raise ValueError(
+                f"Duplicate x={x!r}; no implicit last/mean reduction is allowed"
+            )
+        result[x] = y
+    return result
+
+
+def _validate(metric_keys, x_axis, max_points):
+    if (
+        not metric_keys
+        or len(metric_keys) > 30
+        or len(set(metric_keys)) != len(metric_keys)
+    ):
+        raise ValueError("Require 1..30 unique metric keys")
+    if any(not isinstance(k, str) or not k or len(k) > 512 for k in metric_keys):
+        raise ValueError("Invalid metric key")
+    if x_axis not in ("step", "defined", "timestamp"):
+        raise ValueError(
+            "Axis must be step, defined or timestamp (logged _timestamp only)"
+        )
+    if not isinstance(max_points, int) or not 1 <= max_points <= 10_000:
+        raise ValueError("max_points must be 1..10000")
+
+
+def _git(repo, args, limit):
+    # No shell, external diff, textconv, global config or inherited GIT_* overrides.
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(
+        GIT_CONFIG_NOSYSTEM="1",
+        GIT_CONFIG_GLOBAL=os.devnull,
+        GIT_TERMINAL_PROMPT="0",
+        GIT_OPTIONAL_LOCKS="0",
+    )
+    with subprocess.Popen(
+        ["git", "--no-pager", "-C", str(repo), *args],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        env=env,
+    ) as process:
+        timer = threading.Timer(3, process.kill)
+        timer.start()
+        try:
+            assert process.stdout is not None
+            data = process.stdout.read(limit + 1)
+            if len(data) > limit:
+                process.kill()
+            code = process.wait()
+        finally:
+            timer.cancel()
+    if len(data) > limit:
+        return data[:limit].decode(errors="replace"), True
+    if code:
+        raise ValueError("Historical git objects unavailable or git timed out")
+    return data.decode(errors="replace"), False
+
+
+def _code(conn, left, right, enabled, limit):
+    result = {
+        "status": "disabled",
+        "left_flags": left["version_flags"],
+        "right_flags": right["version_flags"],
+    }
+    if not enabled:
+        return result
+    if left["version_flags"] or right["version_flags"]:
+        return {**result, "status": "untrusted_version"}
+    row = conn.execute("SELECT payload FROM vis_project_info WHERE id=1").fetchone()
+    allowed = _json(row[0]).get("repo") if row else None
+    if not allowed:
+        return {**result, "status": "repo_not_allowed"}
+    repo = Path(allowed).resolve()
+    sources = [r["provenance"] for r in (left, right)]
+    if any(not p.get("repo") or Path(p["repo"]).resolve() != repo for p in sources):
+        return {**result, "status": "repo_not_allowed"}
+    try:
+        root, _ = _git(repo, ["rev-parse", "--show-toplevel"], 4096)
+        if Path(root.strip()).resolve() != repo:
+            return {**result, "status": "repo_not_allowed"}
+        commits = [p["commit"] for p in sources]
+        for commit in commits:
+            kind, _ = _git(repo, ["cat-file", "-t", commit], 100)
+            if kind.strip() != "commit":
+                raise ValueError("Not a commit")
+        diff, truncated = _git(
+            repo,
+            [
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+                *commits,
+                "--",
+            ],
+            limit,
+        )
+        return {
+            **result,
+            "status": "available",
+            "commits": commits,
+            "diff": diff,
+            "truncated": truncated,
+            "historical_only": True,
+        }
+    except (OSError, ValueError):
+        return {**result, "status": "history_unavailable"}
+
+
+def compare_runs(
+    project: str,
+    left_run_id: str,
+    right_run_id: str,
+    *,
+    metric_keys: list[str],
+    x_axis: str = "step",
+    max_points: int = 1000,
+    include_code: bool = False,
+    max_diff_bytes: int = 65536,
+) -> dict:
+    """Compare config, definitions, raw metrics and optionally authorized historical code.
+
+    Deltas are right-left. Unknown/different definitions suppress metric deltas.
+    Point output is a prefix of fully computed exact matches, not statistical input.
+    """
+    _validate(metric_keys, x_axis, max_points)
+    if not 1 <= max_diff_bytes <= 262144:
+        raise ValueError("max_diff_bytes must be 1..262144")
+    with _snapshot(project) as conn:
+        left, right = (_run(conn, rid) for rid in (left_run_id, right_run_id))
+        config = [
+            {
+                "key": k,
+                "left_present": k in left["config"],
+                "right_present": k in right["config"],
+                "left": left["config"].get(k),
+                "right": right["config"].get(k),
+            }
+            for k in sorted(left["config"].keys() | right["config"].keys())
+            if k not in left["config"]
+            or k not in right["config"]
+            or dumps(left["config"][k]) != dumps(right["config"][k])
+        ]
+        metrics = []
+        for key in metric_keys:
+            ld, rd = _definition(left, key), _definition(right, key)
+            status = (
+                "different"
+                if ld != rd
+                else ("unknown" if ld["status"] == "unknown" else "same")
+            )
+            lp, lc = _points(conn, left_run_id, key, x_axis, ld)
+            rp, rc = _points(conn, right_run_id, key, x_axis, rd)
+            item = {
+                "metric_key": key,
+                "definition_status": status,
+                "left_definition": ld,
+                "right_definition": rd,
+                "left": {**_stats([p[1] for p in lp]), **lc},
+                "right": {**_stats([p[1] for p in rp]), **rc},
+                "delta_points": [],
+            }
+            lv, rv = left["summary"].get(key), right["summary"].get(key)
+            item["stored_summary"] = {
+                "left_present": key in left["summary"],
+                "right_present": key in right["summary"],
+                "left": lv,
+                "right": rv,
+                "delta": rv - lv
+                if status == "same" and _number(lv) and _number(rv)
+                else None,
+            }
+            if status == "same":
+                lm, rm = _unique(lp), _unique(rp)
+                common = sorted(lm.keys() & rm.keys())
+                item.update(
+                    common_x_count=len(common),
+                    truncated=len(common) > max_points,
+                    delta_points=[
+                        {"x": x, "left": lm[x], "right": rm[x], "delta": rm[x] - lm[x]}
+                        for x in common[:max_points]
+                    ],
+                )
+            metrics.append(item)
+        code = _code(conn, left, right, include_code, max_diff_bytes)
+        return _bounded(
+            {
+                "left": left,
+                "right": right,
+                "config_diff": config,
+                "metrics": metrics,
+                "code": code,
+                "x_axis": x_axis,
+                "alignment": "exact_common_x_no_interpolation",
+                "limits": _limits(max_points),
+            }
+        )
+
+
+def _limits(max_points):
+    return {
+        "max_raw_rows_per_run_metric": MAX_ROWS,
+        "max_output_bytes": MAX_OUTPUT_BYTES,
+        "replicate_config_ignored_keys": ["_Created"],
+        "max_points": max_points,
+        "std": "sample_ddof_1; null for n<2",
+        "missing": "no imputation; exact common finite x only",
+        "interpretation": "descriptive only; not confidence intervals, causal effects or significance tests",
+    }
+
+
+def _config_value(config, key):
+    # Exact top-level key wins, otherwise a dotted nested path. Missing != null.
+    if key in config:
+        return True, config[key]
+    value = config
+    for part in key.split("."):
+        if not isinstance(value, dict) or part not in value:
+            return False, None
+        value = value[part]
+    return True, value
+
+
+def aggregate_group(
+    project: str,
+    group_id: str,
+    *,
+    metric_keys: list[str],
+    x_axis: str = "step",
+    max_points: int = 1000,
+) -> dict:
+    """Aggregate one run per distinct config[replicate_key]; never producers as seeds.
+
+    Reject missing/duplicate seeds, config conflicts outside the replicate key,
+    unknown/different metric definitions and repeated x within a run. Summary values
+    are separately labelled stored summaries, never conflated with raw-point means.
+    """
+    _validate(metric_keys, x_axis, max_points)
+    with _snapshot(project) as conn:
+        group = conn.execute(
+            "SELECT * FROM vis_groups WHERE id=?", (group_id,)
+        ).fetchone()
+        if group is None:
+            raise FileNotFoundError(f"Group not found: {group_id}")
+        replicate_key = group["replicate_key"]
+        if not replicate_key:
+            raise ValueError("Group requires an explicit replicate_key")
+        ids = [
+            r[0]
+            for r in conn.execute(
+                "SELECT run_id FROM vis_group_runs WHERE group_id=? ORDER BY run_id",
+                (group_id,),
+            )
+        ]
+        if not 1 <= len(ids) <= 200:
+            raise ValueError("Group must contain 1..200 runs")
+        runs = [_run(conn, rid) for rid in ids]
+        seeds, configs = {}, []
+        for run in runs:
+            present, seed = _config_value(run["config"], replicate_key)
+            if (
+                not present
+                or seed is None
+                or isinstance(seed, bool)
+                or not isinstance(seed, (str, int, float))
+                or (isinstance(seed, (int, float)) and not _number(seed))
+            ):
+                raise ValueError(f"Missing/invalid replicate value: {run['id']}")
+            for producer_config in run["producer_configs"]:
+                producer_present, producer_seed = _config_value(
+                    producer_config, replicate_key
+                )
+                if producer_present and producer_seed != seed:
+                    raise ValueError(
+                        f"Producer replicate definition conflict: {run['id']}"
+                    )
+            # Numeric equality intentionally treats 1 and 1.0 as the same seed.
+            if seed in seeds:
+                raise ValueError(f"Duplicate replicate value: {seed!r}")
+            seeds[seed] = run["id"]
+            cfg = json.loads(dumps(run["config"]))
+            # SDK-generated creation time is not a training parameter.
+            cfg.pop("_Created", None)
+            if replicate_key in cfg:
+                del cfg[replicate_key]
+            else:
+                target = cfg
+                parts = replicate_key.split(".")
+                for part in parts[:-1]:
+                    target = target[part]
+                del target[parts[-1]]
+            configs.append(dumps(cfg))
+        if len(set(configs)) != 1:
+            raise ValueError(
+                "Replicate definition conflict: non-replicate config differs"
+            )
+        metrics = []
+        for key in metric_keys:
+            definitions = [_definition(run, key) for run in runs]
+            if (
+                any(d["status"] != "known" for d in definitions)
+                or len({dumps(d) for d in definitions}) != 1
+            ):
+                raise ValueError(f"Unknown/different metric definitions: {key}")
+            maps, coverage = [], []
+            for run, definition in zip(runs, definitions):
+                points, counts = _points(conn, run["id"], key, x_axis, definition)
+                mapping = _unique(points)
+                maps.append(mapping)
+                coverage.append(
+                    {"run_id": run["id"], **counts, "finite_points": len(mapping)}
+                )
+            common = sorted(set.intersection(*(set(m) for m in maps)))
+            summaries = [r["summary"].get(key) for r in runs]
+            metrics.append(
+                {
+                    "metric_key": key,
+                    "definition": definitions[0],
+                    "common_x_count": len(common),
+                    "truncated": len(common) > max_points,
+                    "points": [
+                        {"x": x, **_stats([m[x] for m in maps])}
+                        for x in common[:max_points]
+                    ],
+                    "coverage": [
+                        {**c, "excluded_noncommon_x": len(m) - len(common)}
+                        for c, m in zip(coverage, maps)
+                    ],
+                    "stored_summary": {
+                        **_stats([v for v in summaries if _number(v)]),
+                        "missing_or_nonnumeric": sum(not _number(v) for v in summaries),
+                        "semantics": "one stored summary per run; reducer defined by metric definition",
+                    },
+                }
+            )
+        return _bounded(
+            {
+                "group_id": group_id,
+                "replicate_key": replicate_key,
+                "replicates": [
+                    {"value": seed, "run_id": rid} for seed, rid in seeds.items()
+                ],
+                "runs": runs,
+                "metrics": metrics,
+                "x_axis": x_axis,
+                "alignment": "exact_common_x_no_interpolation",
+                "limits": _limits(max_points),
+                "warnings": ["Single replicate: sample std unavailable"]
+                if len(runs) == 1
+                else [],
+            }
+        )

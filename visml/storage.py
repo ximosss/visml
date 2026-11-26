@@ -164,6 +164,30 @@ def migrate(conn: sqlite3.Connection):
                 "INSERT INTO vis_migrations VALUES(5,?,?)",
                 ("local-shared-producers-v1", time.time()),
             )
+        if not conn.execute("SELECT 1 FROM vis_migrations WHERE version=6").fetchone():
+            from visml.episodes import ensure_schema as episode_schema
+            from visml.maintenance import ensure_schema as maintenance_schema
+
+            episode_schema(conn)
+            maintenance_schema(conn)
+            conn.execute(
+                "INSERT INTO vis_migrations VALUES(6,?,?)",
+                ("episodes-and-maintenance-sessions-v1", time.time()),
+            )
+        if not conn.execute("SELECT 1 FROM vis_migrations WHERE version=7").fetchone():
+            from visml.agents import ensure_schema as agent_schema
+            from visml.annotations import ensure_schema as comment_schema
+            from visml.layouts import ensure_schema as layout_schema
+            from visml.resources import ensure_schema as resource_schema
+
+            agent_schema(conn)
+            comment_schema(conn)
+            layout_schema(conn)
+            resource_schema(conn)
+            conn.execute(
+                "INSERT INTO vis_migrations VALUES(7,?,?)",
+                ("comments-layouts-agent-sessions-resource-catalog-v1", time.time()),
+            )
         conn.execute("RELEASE vis_migrate")
     except BaseException:
         conn.execute("ROLLBACK TO vis_migrate")
@@ -188,6 +212,9 @@ def project_path(project: str, *, must_exist=True) -> Path:
         raise ValueError(
             "Project ID must be 1–120 ASCII letters, digits, _ or -, starting with a letter/digit"
         )
+    from visml.run_moves import assert_no_pending_run_moves
+
+    assert_no_pending_run_moves(data_dir=data_root())
     path = SQLiteStorage.get_project_db_path(project)
     if must_exist and not path.is_file():
         raise FileNotFoundError(f"Project not found: {project}")
@@ -196,32 +223,39 @@ def project_path(project: str, *, must_exist=True) -> Path:
 
 @contextlib.contextmanager
 def db(project: str):
-    path = project_path(project)
-    conn = sqlite3.connect(path, timeout=5)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys=ON")
-    conn.execute("PRAGMA busy_timeout=5000")
-    try:
-        # init_db integration ensures schema for SDK writes; this also opens legacy projects.
-        if (
-            not conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE name='vis_migrations'"
-            ).fetchone()
-            or not conn.execute(
-                "SELECT 1 FROM vis_migrations WHERE version=5"
-            ).fetchone()
-        ):
-            migrate(conn)
-        yield conn
-        conn.commit()
-    except BaseException:
-        conn.rollback()
-        raise
-    finally:
-        conn.close()
+    from visml.run_moves import admission
+
+    with admission(data_dir=data_root()):
+        path = project_path(project)
+        conn = sqlite3.connect(path, timeout=5)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys=ON")
+        conn.execute("PRAGMA busy_timeout=5000")
+        try:
+            # Preserve applied migrations, including migration 7.
+            if (
+                not conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE name='vis_migrations'"
+                ).fetchone()
+                or not conn.execute(
+                    "SELECT 1 FROM vis_migrations WHERE version=7"
+                ).fetchone()
+            ):
+                migrate(conn)
+            yield conn
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
 
 
 def delete_run_extensions(cursor, run_id: str):
+    existing = {
+        row[0]
+        for row in cursor.execute("SELECT name FROM sqlite_master WHERE type='table'")
+    }
     for table in (
         "vis_group_runs",
         "vis_metric_origins",
@@ -232,9 +266,15 @@ def delete_run_extensions(cursor, run_id: str):
         "vis_shared_state",
         "vis_run_producers",
         "vis_metric_producers",
+        "vis_episodes",
+        "vis_import_jobs",
+        "vis_resource_imports",
+        "vis_resources",
     ):
-        cursor.execute(f"DELETE FROM {table} WHERE run_id=?", (run_id,))
-    cursor.execute("DELETE FROM vis_query_cache")
+        if table in existing:
+            cursor.execute(f"DELETE FROM {table} WHERE run_id=?", (run_id,))
+    if "vis_query_cache" in existing:
+        cursor.execute("DELETE FROM vis_query_cache")
     # Pages/threads/analyses retain immutable evidence; resolvers report missing runs.
 
 
@@ -253,22 +293,40 @@ def emit(conn, thread_id: str, kind: str, payload: dict, turn_id: str | None = N
 
 
 def delete_run_files(project, run_id):
-    """Best-effort cleanup after the DB commit; never follow an escaping run symlink."""
+    """Best-effort cleanup, pinned to no-follow directory FDs (never a sibling target)."""
+    import os
+    import re
     import shutil
+    import stat
     import warnings
 
-    base = (data_root() / "runs").resolve()
-    path = (base / project / run_id).resolve()
     if (
-        not run_id
+        not isinstance(run_id, str)
+        or run_id in ("", ".", "..")
         or Path(run_id).name != run_id
-        or not path.is_relative_to(base)
-        or path == base
+        or "\\" in run_id
+        or "\0" in run_id
+        or not isinstance(project, str)
+        or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,119}", project)
     ):
         return
+    path = data_root() / "runs" / project / run_id
     try:
-        if path.is_dir():
-            shutil.rmtree(path)
+        if not shutil.rmtree.avoids_symlink_attacks:
+            raise OSError("Safe descriptor-relative directory cleanup is unavailable")
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        with contextlib.ExitStack() as stack:
+            base_fd = os.open(data_root().resolve() / "runs", flags)
+            stack.callback(os.close, base_fd)
+            project_fd = os.open(project, flags, dir_fd=base_fd)
+            stack.callback(os.close, project_fd)
+            mode = os.stat(run_id, dir_fd=project_fd, follow_symlinks=False).st_mode
+            if stat.S_ISLNK(mode):
+                os.unlink(run_id, dir_fd=project_fd)
+            elif stat.S_ISDIR(mode):
+                shutil.rmtree(run_id, dir_fd=project_fd)
+    except FileNotFoundError:
+        pass
     except OSError as exc:
         warnings.warn(
             f"Run was deleted but captured logs need manual cleanup: {path}: {exc}",

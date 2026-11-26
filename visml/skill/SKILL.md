@@ -20,6 +20,10 @@ vis metrics PROJECT --runs RUN --keys train/loss --axis defined --max-points 200
 vis metrics PROJECT --runs RUN --keys train/loss --raw --max-points 1000 --after 0
 vis note list
 vis note show --path projects/PROJECT/notes/findings.md
+vis search PROJECT loss --kind metric --kind note --kind idea
+vis idea list PROJECT
+vis episode compare PROJECT --sample QUESTION_ID --runs RUN_A,RUN_B
+vis episode show PROJECT --id EPISODE_ID
 ```
 
 Addresses percent-encode `@` in metric names: `avg%401`. `/` remains a metric path separator.
@@ -42,8 +46,14 @@ vis card propose PROJECT --file card.json
 Required JSON: `metric_key`, `commit`, `sections`, `citations`.
 `sections` has nonempty `definition`, `code`, `chain`, `reading`.
 Each citation has repository-relative `file`, integer `start_line`, `end_line`.
+Only these fields are accepted; sections contain nonempty text (chain may instead be a list of nonempty strings).
 The service checks the historical git file and line range, stores a blob hash and snippet,
 and rejects nonexistent references. A dirty workspace is not equivalent to its HEAD commit.
+Default context selects a card separately for each run by historical cited-file contents.
+A missing/unverifiable choice is not permission to substitute the latest card or current HEAD.
+Code references use `vis://PROJECT/code/COMMIT/path/to/file.py`; Idea references use
+`vis://PROJECT/idea/projects/PROJECT/cards/IDEA_ID.md`; episodes use
+`vis://PROJECT/run/RUN/episode/EPISODE_ID`. Never infer reward semantics from a status label.
 
 ## Submit a trend analysis
 
@@ -71,3 +81,22 @@ For an existing note, pass `--base-hash HASH`. Agent edits are limited to the re
 outside that region cannot be replaced. Proposals do not modify the authoritative file;
 a human must review the diff and apply them. The agent token cannot apply/revert proposals,
 approve its own permissions, delete runs, or change project settings.
+
+## Maintain an Idea through review
+
+Project/Idea maintenance sessions use the same frozen preview and turn transport,
+not a synthetic metric page. Real progress comes from linked runs; an unknown target
+means no percentage, not zero progress or completion. Shared producers are not seeds.
+
+```sh
+vis idea list PROJECT
+vis idea changes PROJECT
+vis idea propose PROJECT --file idea-change.json
+```
+
+The JSON contains `path`, `base_hash`, and `patch`. Allowed properties are `status`,
+`conclusion`, `groups`, `runs`, `parent`, and `target_steps`. Status is
+`idea | doing | done | dropped`; groups/runs are full addresses. Human titles,
+hypotheses, body text and identity cannot be replaced through this endpoint.
+Property proposals and note proposals remain pending until a human applies them;
+never claim that proposing a conclusion has already changed the authoritative note.

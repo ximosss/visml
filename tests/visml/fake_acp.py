@@ -4,6 +4,7 @@ import hashlib
 import json
 import sys
 import time
+from pathlib import Path
 
 
 def send(value):
@@ -14,28 +15,107 @@ def response(identity, result):
     send({"jsonrpc": "2.0", "id": identity, "result": result})
 
 
+def modes(mode="read-only"):
+    return {"currentModeId": mode, "availableModes": [{"id": mode, "name": mode}]}
+
+
+def replay(session_id):
+    for _ in range(50):
+        send(
+            {
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": session_id,
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": "OLD REPLAY"},
+                    },
+                },
+            }
+        )
+
+
+loaded = False
 for line in sys.stdin:
     message = json.loads(line)
     method = message.get("method")
     params = message.get("params", {})
     identity = message.get("id")
+    if "--record-file" in sys.argv:
+        record = Path(sys.argv[sys.argv.index("--record-file") + 1])
+        with record.open("a") as stream:
+            stream.write(json.dumps({"method": method, "params": params}) + "\n")
     if method == "initialize":
         response(
             identity,
             {
                 "protocolVersion": 1,
-                "agentCapabilities": {},
+                "agentCapabilities": {
+                    "loadSession": any(
+                        flag in sys.argv for flag in ("--load", "--load-success")
+                    )
+                },
                 "agentInfo": {"name": "test-peer", "version": "1"},
             },
         )
     elif method == "session/new":
-        modes = {
-            "currentModeId": "read-only",
-            "availableModes": [{"id": "read-only", "name": "Read only"}],
-        }
-        response(identity, {"sessionId": "test-session", "modes": modes})
+        mode = "plan" if "--plan" in sys.argv else "read-only"
+        loaded = False
+        if "--lifecycle-replay" in sys.argv:
+            send(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": "test-session",
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": "OLD REPLAY"},
+                        },
+                    },
+                }
+            )
+        response(identity, {"sessionId": "test-session", "modes": modes(mode)})
+    elif method == "session/load":
+        replay(params["sessionId"])
+        loaded = True
+        if "--load-success" in sys.argv:
+            response(
+                identity,
+                {}
+                if "--load-no-modes" in sys.argv
+                else {
+                    "modes": modes(
+                        "plan" if "--load-plan-only" in sys.argv else "read-only"
+                    )
+                },
+            )
+        else:
+            send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": identity,
+                    "error": {
+                        "code": -32603,
+                        "message": "Native load intentionally fails in test peer",
+                    },
+                }
+            )
     elif method == "session/set_mode":
-        response(identity, {})
+        if loaded and "--load-mode-failure" in sys.argv:
+            send(
+                {
+                    "jsonrpc": "2.0",
+                    "id": identity,
+                    "error": {
+                        "code": -32603,
+                        "message": "Mode change rejected",
+                    },
+                }
+            )
+        else:
+            response(identity, {})
     elif method == "session/prompt":
         if "--slow" in sys.argv:
             time.sleep(60)
@@ -113,6 +193,22 @@ for line in sys.stdin:
                                 if "--prompt-hash" in sys.argv
                                 else "Evidence received.",
                             },
+                        },
+                    },
+                }
+            )
+        if "--usage" in sys.argv:
+            send(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": "test-session",
+                        "update": {
+                            "sessionUpdate": "usage_update",
+                            "used": 42,
+                            "size": 1000,
+                            "cost": {"amount": 0.125, "currency": "USD"},
                         },
                     },
                 }

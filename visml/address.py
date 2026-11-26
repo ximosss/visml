@@ -65,16 +65,110 @@ def parse(address):
                 "kind": parts[0] + "_metric",
                 "metric_key": unquote("/".join(parts[3:])),
             }
+        if (
+            parts[0] == "run"
+            and parts[2] == "episode"
+            and len(parts) == 4
+            and selector is None
+        ):
+            return {
+                **result,
+                "kind": "episode",
+                "run_id": result["id"],
+                "id": unquote(parts[3]),
+            }
         if parts[0] == "run" and parts[2] == "config" and len(parts) > 3:
             return {**result, "kind": "config", "key": unquote("/".join(parts[3:]))}
-    if parts[0] in ("note", "page", "context") and len(parts) > 1:
+    if parts[0] == "code" and len(parts) > 2 and selector is None:
+        return {
+            **result,
+            "kind": "code",
+            "commit": unquote(parts[1]),
+            "file": unquote("/".join(parts[2:])),
+        }
+    if parts[0] == "episode" and len(parts) == 2 and selector is None:
+        return {**result, "kind": "episode", "id": unquote(parts[1])}
+    if (
+        parts[0] == "context"
+        and len(parts) == 4
+        and parts[2] == "block"
+        and selector is None
+    ):
+        if not re.fullmatch(r"[0-9]{1,5}", parts[3]):
+            raise ValueError("Invalid context block index")
+        return {
+            **result,
+            "kind": "context_block",
+            "id": unquote(parts[1]),
+            "index": int(parts[3]),
+        }
+    if parts[0] == "thread" and len(parts) == 2 and selector is None:
+        return {**result, "kind": "thread", "id": unquote(parts[1])}
+    if parts[0] in ("note", "idea", "page", "context") and len(parts) > 1:
         return {**result, "kind": parts[0], "id": unquote("/".join(parts[1:]))}
     raise ValueError("Unsupported Vis-ML object type")
 
 
-def resolve(address, run_ids=None, max_points=200):
+def resolve(address, run_ids=None, max_points=200, *, _visited=None):
     target = parse(address)
     project, kind = target["project"], target["kind"]
+    if kind == "episode" and not target.get("run_id"):
+        from visml.run_moves import resolve_object_redirect
+
+        redirect = resolve_object_redirect(project, kind, target["id"])
+        if redirect:
+            visited = set() if _visited is None else set(_visited)
+            identity = (project, "episode:" + target["id"])
+            if identity in visited or len(visited) >= 16:
+                raise ValueError("Object redirect cycle or depth limit")
+            visited.add(identity)
+            result = resolve(
+                redirect["address"], max_points=max_points, _visited=visited
+            )
+            return {
+                **result,
+                "requested_address": address,
+                "redirects": [redirect, *result.get("redirects", [])],
+            }
+    owner_run = (
+        target.get("run_id")
+        if kind == "episode"
+        else target.get("id")
+        if kind in ("run", "run_metric", "config")
+        else None
+    )
+    if owner_run:
+        from visml.run_moves import resolve_run_redirect
+
+        redirect = resolve_run_redirect(project, owner_run)
+        if redirect:
+            visited = set() if _visited is None else set(_visited)
+            identity = (project, owner_run)
+            if identity in visited or len(visited) >= 16:
+                raise ValueError("Run redirect cycle or depth limit")
+            visited.add(identity)
+            destination, rid = redirect["target_project"], redirect["target_run_id"]
+            if kind == "run_metric":
+                next_address = metric_address(
+                    destination,
+                    target["metric_key"],
+                    run_id=rid,
+                    selector=target["selector"],
+                )
+            elif kind == "config":
+                next_address = f"vis://{destination}/run/{quote(rid, safe='')}/config/{quote(target['key'], safe='/')}"
+            elif kind == "episode":
+                next_address = f"vis://{destination}/run/{quote(rid, safe='')}/episode/{quote(target['id'], safe='')}"
+            else:
+                next_address = redirect["address"]
+            result = resolve(
+                next_address, run_ids=run_ids, max_points=max_points, _visited=visited
+            )
+            return {
+                **result,
+                "requested_address": address,
+                "redirects": [redirect, *result.get("redirects", [])],
+            }
     if kind == "run":
         return {**target, "data": tracking.run_detail(project, target["id"])}
     if kind == "group":
@@ -84,16 +178,48 @@ def resolve(address, run_ids=None, max_points=200):
         if not group:
             raise FileNotFoundError("Group not found")
         return {**target, "data": group}
+    if kind == "episode":
+        from visml.episodes import get_episode
+
+        return {
+            **target,
+            "data": get_episode(project, target["id"], run_id=target.get("run_id")),
+        }
     if kind == "config":
         run = tracking.run_detail(project, target["id"])
         value = tracking.field(run, "config." + target["key"])
         if value is None and target["key"] not in run["config"]:
             raise FileNotFoundError("Configuration key not found")
         return {**target, "data": value}
-    if kind == "note":
-        from visml.notes import read_note
+    if kind in ("note", "idea"):
+        from visml.notes import list_notes, read_note
 
-        return {**target, "data": read_note(target["id"])}
+        tracking.project_info(project)
+        if target["id"] not in {note["path"] for note in list_notes(project)}:
+            raise FileNotFoundError("Note is not visible in this project")
+        note = read_note(target["id"])
+        if kind == "idea" and (
+            not note["frontmatter"].get("id")
+            or note["frontmatter"].get("status")
+            not in ("idea", "doing", "done", "dropped")
+        ):
+            raise ValueError("Reference is not an Idea card")
+        return {**target, "data": note}
+    if kind == "code":
+        from visml.context_index import historical_code
+
+        return {
+            **target,
+            "data": historical_code(project, target["commit"], target["file"]),
+        }
+    if kind == "thread":
+        from visml.transcripts import summary
+
+        return {**target, "data": summary(project, target["id"])}
+    if kind == "context_block":
+        from visml.research import context_block
+
+        return {**target, "data": context_block(project, target["id"], target["index"])}
     if kind == "context":
         from visml.research import snapshot
 

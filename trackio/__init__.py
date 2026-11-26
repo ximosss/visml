@@ -1066,6 +1066,14 @@ def alert(
 
 
 def delete_project(project: str, force: bool = False) -> bool:
+    """Delete a local project, refusing pending moves and retained move dependencies."""
+    from visml.lifecycle import project_deletion
+
+    with project_deletion(project):
+        return _delete_project_unlocked(project, force)
+
+
+def _delete_project_unlocked(project: str, force: bool = False) -> bool:
     """
     Deletes a project by removing its local SQLite database.
 

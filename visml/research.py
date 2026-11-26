@@ -230,6 +230,65 @@ def cards(project, metric_key=None):
     return [{**dict(r), "payload": json.loads(r["payload"])} for r in rows]
 
 
+def get_card(project, identity):
+    with db(project) as conn:
+        row = conn.execute(
+            "SELECT * FROM vis_metric_cards WHERE id=?", (identity,)
+        ).fetchone()
+    if row is None:
+        raise FileNotFoundError("Card not found")
+    return {**dict(row), "payload": json.loads(row["payload"])}
+
+
+def budget_blocks(project, identity, blocks, removed=None):
+    """Keep every overflow retrievable from the immutable snapshot, never address:null."""
+    trimmed: list[dict[str, Any]] = []
+    overflow: dict[str, Any] = {}
+    total = 0
+    for block in blocks:
+        if block["kind"] in (removed or []) and block["kind"] not in ("metric", "view"):
+            continue
+        if (
+            len(dumps(block).encode()) > 16000
+            or total + len(dumps(block).encode()) > 48000
+        ):
+            index = str(len(trimmed))
+            # These sources are already frozen elsewhere in the same payload.
+            if block["kind"] == "references":
+                overflow[index] = {"from": "references"}
+            elif block["kind"] == "brief":
+                overflow[index] = {"from": "project"}
+            else:
+                overflow[index] = {"block": block}
+            block = {
+                "kind": block["kind"],
+                "truncated": True,
+                "address": f"vis://{project}/context/{identity}/block/{index}",
+                "content": "Context budget exceeded; vis show this address retrieves the frozen original block.",
+            }
+        trimmed.append(block)
+        total += len(dumps(block).encode())
+    return trimmed, overflow, total
+
+
+def context_block(project, identity, index):
+    if type(index) is not int or index < 0:
+        raise ValueError("Invalid context block index")
+    payload = snapshot(project, identity)["payload"]
+    if index >= len(payload["blocks"]):
+        raise FileNotFoundError("Context block not found")
+    entry = payload.get("overflow_blocks", {}).get(str(index))
+    if entry is None:
+        return payload["blocks"][index]
+    if "block" in entry:
+        return entry["block"]
+    source = entry["from"]
+    return {
+        "kind": "brief" if source == "project" else source,
+        "content": payload[source],
+    }
+
+
 def render_prompt(blocks, message, history, skill):
     """Pure rendering: preview stores exactly this text; transport must not rebuild it."""
     return (
@@ -267,8 +326,12 @@ def compile_context(
     )
     info = tracking.project_info(project)
     rows = [tracking.run_detail(project, rid) for rid in page["runs"]]
-    card_versions = cards(project, page["metric_key"])
-    # Only metadata, not git diff or environment variables, is sent to the model by default.
+    selection_by_run = card_selection(project, page["metric_key"], page["runs"])
+    selection_receipt = _selection_receipt(selection_by_run)
+    selected_ids = sorted(
+        {item["card"]["id"] for item in selection_by_run.values() if item["card"]}
+    )
+    # Historical committed origin lines only; never send working-tree diff or environment.
     current_commit = None
     if info.get("repo"):
         try:
@@ -305,12 +368,17 @@ def compile_context(
             ],
             "capture_status": r["provenance"].get("capture_status"),
             "origins": r["origins"],
+            "metric_sources": run_metric_sources(project, r["id"], page["metric_key"]),
         }
         for r in rows
     ]
-    from visml.notes import list_notes
+    from visml.context_index import metric_notes, related_ideas
 
-    related = list_notes(project)
+    related = metric_notes(project, page["metric_key"])
+    linked_ideas = related_ideas(project, page["runs"])
+    from visml.annotations import comments_projection
+
+    comments = comments_projection(project, page_id)
     metric_context = {
         "x_axis": data["x_axis"],
         "axis_definitions": data["axis_definitions"],
@@ -367,8 +435,10 @@ def compile_context(
             },
         },
         {"kind": "brief", "content": info},
-        {"kind": "card", "content": card_versions[:1]},
+        {"kind": "card", "content": selection_by_run},
         {"kind": "notes", "content": related},
+        {"kind": "ideas", "content": linked_ideas},
+        {"kind": "comments", "content": comments},
     ]
     explicit = []
     for address in references or []:
@@ -398,7 +468,17 @@ def compile_context(
         for key, current in [
             ("view", view),
             ("project", info),
-            ("cards", [card["id"] for card in card_versions[:1]]),
+            ("cards", selected_ids),
+            ("card_selection", selection_receipt),
+            ("comments_revision", digest(comments)),
+            (
+                "related_notes",
+                [{"path": note["path"], "hash": note["hash"]} for note in related],
+            ),
+            (
+                "related_ideas",
+                [{"path": idea["path"], "hash": idea["hash"]} for idea in linked_ideas],
+            ),
             ("watermark", data["watermark"]),
         ]:
             before = old["data"]["watermark"] if key == "watermark" else old.get(key)
@@ -415,21 +495,7 @@ def compile_context(
             }
     if changes:
         blocks.append({"kind": "changes", "content": changes})
-    trimmed = []
-    total = 0
-    for block in blocks:
-        if block["kind"] in (removed or []) and block["kind"] not in ("metric", "view"):
-            continue
-        encoded = dumps(block)
-        if len(encoded.encode()) > 16000 or total + len(encoded.encode()) > 48000:
-            block = {
-                "kind": block["kind"],
-                "address": block.get("address"),
-                "content": "Content exceeds context budget; retrieve via vis show.",
-                "truncated": True,
-            }
-        trimmed.append(block)
-        total += len(dumps(block).encode())
+    trimmed, overflow, total = budget_blocks(project, identity, blocks, removed)
     # Source data is frozen even when prompt uses only an address; evidence validation uses this receipt.
     payload = {
         "page_id": page_id,
@@ -437,10 +503,23 @@ def compile_context(
         "message": message,
         "agent": agent,
         "blocks": trimmed,
+        "overflow_blocks": overflow,
         "data": data,
         "view": view,
         "project": info,
-        "cards": [c["id"] for c in card_versions[:1]],
+        "cards": selected_ids,
+        "card_selection": selection_receipt,
+        "run_ranges": {
+            r["id"]: {key: r[key] for key in ("last_step", "row_count", "revision")}
+            for r in rows
+        },
+        "comments_revision": digest(comments),
+        "related_notes": [
+            {"path": note["path"], "hash": note["hash"]} for note in related
+        ],
+        "related_ideas": [
+            {"path": idea["path"], "hash": idea["hash"]} for idea in linked_ideas
+        ],
         "references": explicit,
         "removed": removed or [],
         "budget": {
@@ -452,12 +531,21 @@ def compile_context(
         "changes": changes,
     }
     skill = (Path(__file__).parent / "skill" / "SKILL.md").read_text()
-    prompt = render_prompt(trimmed, message, history, skill)
-    import hashlib
+    from visml.continuation import freeze_prompt
 
-    payload["prompt"] = prompt
-    payload["prompt_hash"] = hashlib.sha256(prompt.encode()).hexdigest()
-    payload["budget"]["prompt_bytes"] = len(prompt.encode())
+    payload.update(
+        freeze_prompt(
+            project,
+            page["thread_id"],
+            agent,
+            info.get("repo"),
+            trimmed,
+            message,
+            history,
+            skill,
+        )
+    )
+    payload["budget"]["prompt_bytes"] = len(payload["prompt"].encode())
     hash_ = digest(payload)
     with db(project) as conn:
         conn.execute(
@@ -477,61 +565,177 @@ def snapshot(project, identity):
     return {**dict(row), "payload": json.loads(row["payload"])}
 
 
-def card_propose(project, payload):
-    required = {"metric_key", "commit", "sections", "citations"}
-    if not required.issubset(payload):
-        raise ValueError(f"Required card fields: {sorted(required)}")
-    sections = payload["sections"]
-    if any(not sections.get(k) for k in ("definition", "code", "chain", "reading")):
-        raise ValueError(
-            "Four nonempty card sections required: definition, code, chain, reading"
-        )
-    if not payload["citations"]:
-        raise ValueError("At least one code citation required")
-    commit = payload["commit"]
-    if not re.fullmatch(r"[0-9a-fA-F]{7,40}", commit):
+def _citation_fields(citation):
+    if not isinstance(citation, dict) or set(citation) != {
+        "file",
+        "start_line",
+        "end_line",
+    }:
+        raise ValueError("Citation requires only file, start_line and end_line")
+    file = citation["file"]
+    if (
+        not isinstance(file, str)
+        or not file.strip()
+        or Path(file).is_absolute()
+        or ".." in Path(file).parts
+        or "\\" in file
+        or ":" in file
+        or "\0" in file
+        or any(part in ("", ".") for part in file.split("/"))
+    ):
+        raise ValueError("Citation must be a repository-relative file")
+    start, end = citation["start_line"], citation["end_line"]
+    if type(start) is not int or type(end) is not int or not 1 <= start <= end:
+        raise ValueError("Invalid citation lines")
+    return file, start, end
+
+
+def code_reference_content(project, commit, file, start_line, end_line):
+    """Read only a committed text blob; never fall back to the working tree."""
+    import hashlib
+
+    file, start, end = _citation_fields(
+        {"file": file, "start_line": start_line, "end_line": end_line}
+    )
+    if not isinstance(commit, str) or not re.fullmatch(r"[0-9a-fA-F]{7,40}", commit):
         raise ValueError("Expected a git commit hash")
     repo = tracking.project_info(project).get("repo")
     if not repo or not Path(repo).expanduser().is_dir():
         raise ValueError("Configure the project repository first")
     repo = Path(repo).expanduser().resolve()
-    commit = git(repo, "rev-parse", commit + "^{commit}")
+    try:
+        commit = git(repo, "rev-parse", commit + "^{commit}")
+        content = git(repo, "show", f"{commit}:{file}", binary=True)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ValueError(
+            f"Historical citation unavailable: {file} at {commit}"
+        ) from exc
+    if len(content) > 2_000_000 or b"\0" in content:
+        raise ValueError("Citation must be a small text file")
+    try:
+        lines = content.decode("utf-8").splitlines()
+    except UnicodeDecodeError as exc:
+        raise ValueError("Citation must be UTF-8 text") from exc
+    if end > len(lines):
+        raise ValueError(
+            f"Invalid citation lines for {file}: file has {len(lines)} lines"
+        )
+    return {
+        "commit": commit,
+        "file": file,
+        "start_line": start,
+        "end_line": end,
+        "blob_hash": hashlib.sha256(content).hexdigest(),
+        "snippet": "\n".join(lines[start - 1 : end]),
+    }
+
+
+def card_citation_content(project, card_id, citation_index):
+    """Retrieve verified historical code, without executing or modifying it."""
+    card = next((c for c in cards(project) if c["id"] == card_id), None)
+    if card is None:
+        raise FileNotFoundError("Card not found")
+    citations = card["payload"]["citations"]
+    if type(citation_index) is not int or not 0 <= citation_index < len(citations):
+        raise ValueError("Invalid citation index")
+    c = citations[citation_index]
+    result = code_reference_content(
+        project, card["payload"]["commit"], c["file"], c["start_line"], c["end_line"]
+    )
+    if result["blob_hash"] != c.get("blob_hash"):
+        raise ValueError("Historical citation hash mismatch")
+    return result
+
+
+def run_metric_sources(project, run_id, metric_key):
+    """Expose captured metric origins and their historical lines, or explicit limitations."""
+    run = tracking.run_detail(project, run_id)
+    source = run["provenance"]
+    warning = _source_warning(source)
+    repo = tracking.project_info(project).get("repo")
+    origins = [o for o in run["origins"] if o["metric_key"] == metric_key]
+    result = {
+        "commit": source.get("commit"),
+        "origins": [],
+        "status": "unverifiable" if warning else "available",
+    }
+    if warning:
+        result["reason"] = warning
+    for origin in origins:
+        entry = {**origin, "status": "unverifiable"}
+        try:
+            if warning:
+                raise ValueError(warning)
+            if not repo:
+                raise ValueError("Configure the project repository first")
+            file = Path(origin["file"])
+            if file.is_absolute():
+                file = file.relative_to(Path(repo).expanduser().resolve())
+            entry["content"] = code_reference_content(
+                project,
+                source["commit"],
+                file.as_posix(),
+                origin["line"],
+                origin["line"],
+            )
+            entry["status"] = "available"
+        except (ValueError, TypeError, KeyError) as exc:
+            entry["reason"] = str(exc)
+            result["status"] = "unverifiable"
+        result["origins"].append(entry)
+    if not origins:
+        result.update(
+            status="unverifiable",
+            reason=warning or "No captured origin for this metric",
+        )
+    return result
+
+
+def card_propose(project, payload):
+    required = {"metric_key", "commit", "sections", "citations"}
+    if (
+        not isinstance(payload, dict)
+        or not required <= set(payload)
+        or set(payload) - required - {"chain"}
+    ):
+        raise ValueError(
+            f"Required card fields: {sorted(required)}; only optional extra is chain"
+        )
+    if not isinstance(payload["metric_key"], str) or not payload["metric_key"].strip():
+        raise ValueError("Invalid metric_key")
+    sections = payload["sections"]
+    if not isinstance(sections, dict) or set(sections) != {
+        "definition",
+        "code",
+        "chain",
+        "reading",
+    }:
+        raise ValueError(
+            "Four card sections required: definition, code, chain, reading"
+        )
+    for key, value in sections.items():
+        if key == "chain" and isinstance(value, list):
+            valid = bool(value) and all(isinstance(v, str) and v.strip() for v in value)
+        else:
+            valid = isinstance(value, str) and bool(value.strip())
+        if not valid:
+            raise ValueError(f"Invalid nonempty card section: {key}")
+    if (
+        not isinstance(payload["citations"], list)
+        or not 1 <= len(payload["citations"]) <= 50
+    ):
+        raise ValueError("Require 1..50 code citations")
+    if "chain" in payload:
+        from visml.metric_chain import validate
+
+        validate(payload["chain"], len(payload["citations"]))
     verified = []
     for citation in payload["citations"]:
-        file = citation["file"]
-        start = citation["start_line"]
-        end = citation["end_line"]
-        if (
-            Path(file).is_absolute()
-            or ".." in Path(file).parts
-            or "\\" in file
-            or ":" in file
-        ):
-            raise ValueError("Citation must be a repository-relative file")
-        try:
-            content = git(repo, "show", f"{commit}:{file}", binary=True)
-        except subprocess.SubprocessError as exc:
-            raise ValueError(f"Citation file does not exist at commit: {file}") from exc
-        if len(content) > 2_000_000 or b"\0" in content:
-            raise ValueError("Citation must be a small text file")
-        lines = content.decode("utf-8").splitlines()
-        if (
-            not isinstance(start, int)
-            or not isinstance(end, int)
-            or not 1 <= start <= end <= len(lines)
-        ):
-            raise ValueError(
-                f"Invalid citation lines for {file}: file has {len(lines)} lines"
-            )
-        import hashlib
-
-        verified.append(
-            {
-                **citation,
-                "blob_hash": hashlib.sha256(content).hexdigest(),
-                "snippet": "\n".join(lines[start - 1 : end]),
-            }
-        )
+        file, start, end = _citation_fields(citation)
+        result = code_reference_content(project, payload["commit"], file, start, end)
+        verified.append({k: v for k, v in result.items() if k != "commit"})
+    commit = result["commit"]
+    repo = Path(tracking.project_info(project)["repo"]).expanduser().resolve()
     result = {
         **payload,
         "commit": commit,
@@ -548,39 +752,133 @@ def card_propose(project, payload):
     return {"id": identity, "source_identity": source, "payload": result}
 
 
+def _source_warning(source):
+    if source.get("mixed_source_history"):
+        return "Mixed source history; a single commit cannot represent this run"
+    if source.get("dirty"):
+        return "Dirty workspace; committed files do not capture the run's changes"
+    if not source.get("commit") or source.get("dirty") is not False:
+        return "Unknown commit or workspace cleanliness; current HEAD is not a historical snapshot"
+    return None
+
+
 def card_applicability(project, card_id, run_id):
     card = next((c for c in cards(project) if c["id"] == card_id), None)
     if not card:
         raise FileNotFoundError("Card not found")
     run = tracking.run_detail(project, run_id)
     source = run["provenance"]
-    if (
-        not source.get("commit")
-        or source.get("dirty")
-        or source.get("mixed_source_history")
-    ):
-        return {
-            "status": "unverifiable",
-            "reason": "Missing commit, dirty workspace or mixed source history; current HEAD is not a historical snapshot",
-        }
-    repo = tracking.project_info(project).get("repo")
-    changed = []
+    warning = _source_warning(source)
+    if warning:
+        return {"status": "unverifiable", "reason": warning}
     import hashlib
 
-    for citation in card["payload"]["citations"]:
+    repo = tracking.project_info(project).get("repo")
+    if not repo or not Path(repo).expanduser().is_dir():
+        return {
+            "status": "unverifiable",
+            "reason": "Configure the project repository first",
+        }
+    repo = Path(repo).expanduser().resolve()
+    commit = source["commit"]
+    if not isinstance(commit, str) or not re.fullmatch(r"[0-9a-fA-F]{7,40}", commit):
+        return {"status": "unverifiable", "reason": "Invalid historical commit"}
+    try:
+        commit = git(repo, "rev-parse", commit + "^{commit}")
+    except (OSError, subprocess.SubprocessError):
+        return {
+            "status": "unverifiable",
+            "reason": "Run's historical commit is unavailable",
+        }
+    citations = card["payload"].get("citations")
+    if not isinstance(citations, list) or not citations:
+        return {"status": "unverifiable", "reason": "Card has no verified citations"}
+    changed = []
+    for citation in citations:
         try:
-            content = git(
-                repo, "show", f"{source['commit']}:{citation['file']}", binary=True
+            file, _, _ = _citation_fields(
+                {k: citation[k] for k in ("file", "start_line", "end_line")}
             )
-        except (subprocess.SubprocessError, OSError):
-            changed.append(citation["file"])
+            expected = citation.get("blob_hash")
+            if not isinstance(expected, str) or not re.fullmatch(
+                r"[0-9a-f]{64}", expected
+            ):
+                raise ValueError("Invalid stored citation hash")
+        except (ValueError, KeyError, TypeError) as exc:
+            return {"status": "unverifiable", "reason": str(exc)}
+        try:
+            content = git(repo, "show", f"{commit}:{file}", binary=True)
+        except subprocess.CalledProcessError:
+            # The commit exists: a deleted/moved cited file is a source change.
+            changed.append(file)
             continue
-        if hashlib.sha256(content).hexdigest() != citation["blob_hash"]:
-            changed.append(citation["file"])
+        except (OSError, subprocess.SubprocessError):
+            return {
+                "status": "unverifiable",
+                "reason": "Historical file could not be read",
+            }
+        if hashlib.sha256(content).hexdigest() != expected:
+            changed.append(file)
     return {
         "status": "changed" if changed else "cited_files_unchanged",
         "changed": changed,
         "caveat": "Unchanged cited files do not prove all transitive dependencies/configuration have unchanged semantics",
+    }
+
+
+def card_for_run(project, metric_key, run_id):
+    """Select the newest applicable proposal, not simply the newest metric card."""
+    run = tracking.run_detail(
+        project, run_id
+    )  # Missing runs must never look like cache misses.
+    candidates = []
+    for card in cards(project, metric_key):
+        applicability = card_applicability(project, card["id"], run_id)
+        candidates.append({"card_id": card["id"], **applicability})
+        if applicability["status"] == "cited_files_unchanged":
+            return {
+                "run_id": run_id,
+                "metric_key": metric_key,
+                "status": "selected",
+                "card": card,
+                "applicability": applicability,
+                "candidates": candidates,
+            }
+    warning = _source_warning(run["provenance"])
+    repo = tracking.project_info(project).get("repo")
+    if not warning and (not repo or not Path(repo).expanduser().is_dir()):
+        warning = (
+            "Configure the project repository first; historical code is unavailable"
+        )
+    failures = [c["reason"] for c in candidates if c["status"] == "unverifiable"]
+    return {
+        "run_id": run_id,
+        "metric_key": metric_key,
+        "status": "unverifiable" if warning or failures else "missing",
+        "card": None,
+        "candidates": candidates,
+        "reason": warning
+        or (
+            failures[0]
+            if failures
+            else "No applicable verified card; submit a real agent proposal with historical citations"
+        ),
+    }
+
+
+def card_selection(project, metric_key, run_ids):
+    return {rid: card_for_run(project, metric_key, rid) for rid in sorted(set(run_ids))}
+
+
+def _selection_receipt(selection):
+    return {
+        rid: {
+            "card_id": item["card"]["id"] if item["card"] else None,
+            "status": item["status"],
+            "applicability": item.get("applicability"),
+            "reason": item.get("reason"),
+        }
+        for rid, item in selection.items()
     }
 
 
@@ -756,7 +1054,30 @@ def analysis_status(project, identity):
     if not row:
         raise FileNotFoundError("Analysis not found")
     frozen = snapshot(project, row["snapshot_id"])["payload"]
-    current = {r["id"]: r["revision"] for r in tracking.runs(project)}
+    current_runs = {r["id"]: r for r in tracking.runs(project)}
+    current = {rid: run["revision"] for rid, run in current_runs.items()}
+    data_changes = {}
+    for rid, before in frozen.get("run_ranges", {}).items():
+        run = current_runs.get(rid)
+        after = (
+            {key: run[key] for key in ("last_step", "row_count", "revision")}
+            if run
+            else None
+        )
+        if before != after:
+            data_changes[rid] = {
+                "before": before,
+                "after": after,
+                "added_rows": max(0, after["row_count"] - before["row_count"])
+                if after
+                else None,
+                "added_steps": max(0, after["last_step"] - before["last_step"])
+                if after
+                and after["last_step"] is not None
+                and before["last_step"] is not None
+                else None,
+                "step_semantics": "Increase in stored logging step, not necessarily optimizer or declared-axis steps",
+            }
     reasons = [
         f"{rid}: data changed or run deleted"
         for rid, rev in frozen["data"]["watermark"].items()
@@ -805,7 +1126,16 @@ def analysis_status(project, identity):
                 reference["resolved_run_ids"]
             ):
                 reasons.append("Referenced group membership changed")
-        elif reference["kind"] == "note":
+        elif reference["kind"] == "thread":
+            from visml.transcripts import summary
+
+            try:
+                current_hash = summary(reference["project"], reference["id"])["hash"]
+            except FileNotFoundError:
+                current_hash = None
+            if current_hash != reference["data"]["hash"]:
+                reasons.append("Referenced conversation summary changed or was deleted")
+        elif reference["kind"] in ("note", "idea"):
             from visml.notes import read_note
 
             try:
@@ -814,39 +1144,72 @@ def analysis_status(project, identity):
                 current_hash = None
             if current_hash != reference["data"]["hash"]:
                 reasons.append("Referenced note changed or was deleted")
+    from visml.notes import read_note
+
+    for receipt in frozen.get("related_notes", []) + frozen.get("related_ideas", []):
+        try:
+            current_hash = read_note(receipt["path"])["hash"]
+        except FileNotFoundError:
+            current_hash = None
+        if current_hash != receipt["hash"]:
+            reasons.append(
+                f"Default context note changed or was deleted: {receipt['path']}"
+            )
+    if "comments_revision" in frozen:
+        from visml.annotations import comments_projection
+
+        try:
+            current_comments = digest(comments_projection(project, row["page_id"]))
+        except FileNotFoundError:
+            current_comments = None
+        if current_comments != frozen["comments_revision"]:
+            reasons.append("Human chart comments changed or were deleted")
     if tracking.project_info(project) != frozen["project"]:
         reasons.append("Project target, baseline or metadata changed")
-    current_cards = [
-        c["id"]
-        for c in cards(project, get_page(project, row["page_id"])["metric_key"])[:1]
-    ]
-    if current_cards != frozen["cards"]:
-        reasons.append("Metric definition card changed")
+    page = get_page(project, row["page_id"])
+    if "card_selection" in frozen:
+        # Compare the frozen per-run choice, not unrelated newer proposals.
+        current_selection = {}
+        for rid in frozen["card_selection"]:
+            try:
+                current_selection.update(
+                    _selection_receipt(
+                        card_selection(project, page["metric_key"], [rid])
+                    )
+                )
+            except FileNotFoundError:
+                current_selection[rid] = None
+        if current_selection != frozen["card_selection"]:
+            reasons.append("Metric definition card selection changed")
+    else:
+        # Older receipts have only card ids; compare applicable ids without inventing
+        # per-run historical choices or treating an unrelated latest card as a change.
+        current_cards = set()
+        for rid in frozen["data"]["watermark"]:
+            try:
+                choice = card_for_run(project, page["metric_key"], rid)
+            except FileNotFoundError:
+                continue
+            if choice["card"]:
+                current_cards.add(choice["card"]["id"])
+        if current_cards != set(frozen.get("cards", [])):
+            reasons.append("Metric definition card changed")
     return {
         "id": identity,
         "stale": bool(reasons),
         "reasons": reasons,
+        "data_changes": data_changes,
         "snapshot_id": row["snapshot_id"],
         "payload": json.loads(row["payload"]),
     }
 
 
-def save_analysis_note(project, identity, path):
-    from visml.notes import propose
+def save_analysis_note(project, identity, path, **options):
+    from visml.note_evidence import save_analysis_note as save_verified_note
 
-    result = analysis_status(project, identity)
-    data = result["payload"]
-    text = "# " + data["conclusion"] + "\n\n## 依据\n\n"
-    text += "\n".join(
-        f"- [{e['value']}]({e['address']}) ({e.get('statistic', 'point')}; snapshot {result['snapshot_id']})"
-        for e in data["evidence"]
-    )
-    text += f"\n\n[冻结的分析输入](vis://{project}/context/{result['snapshot_id']})\n"
-    text += (
-        "\n\n## 不确定\n\n"
-        + str(data["uncertainty"])
-        + "\n\n## 下一步\n\n"
-        + str(data["next"])
-        + "\n"
-    )
-    return propose(path, text, None)
+    result = save_verified_note(project, identity, path, **options)
+    # Preserve the old proposal id/status for successful callers while also
+    # exposing explicit numeric coverage and the no-save preview result.
+    if result["proposal"]:
+        result = {**result, **result["proposal"]}
+    return result

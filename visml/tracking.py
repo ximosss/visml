@@ -53,15 +53,44 @@ def update_project(project, patch):
     return {"id": project, **value}
 
 
+def open_project(project):
+    """Explicit navigation receipt; reads alone do not reorder the homepage."""
+    info = project_info(project)
+    with db(project) as conn:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS vis_project_access(id INTEGER PRIMARY KEY CHECK(id=1),opened_at REAL NOT NULL)"
+        )
+        opened_at = time.time()
+        conn.execute(
+            "INSERT INTO vis_project_access VALUES(1,?) ON CONFLICT(id) DO UPDATE SET opened_at=excluded.opened_at",
+            (opened_at,),
+        )
+    return {**info, "last_opened_at": opened_at}
+
+
 def projects():
     from trackio.sqlite_storage import SQLiteStorage
 
-    return [
-        project_info(p)
-        for p in SQLiteStorage.get_projects()
-        if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,119}", p)
-        and not p.startswith(("registry-", "vis-"))
-    ]
+    result = []
+    for project in SQLiteStorage.get_projects():
+        if not re.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9_-]{0,119}", project
+        ) or project.startswith(("registry-", "vis-")):
+            continue
+        info = project_info(project)
+        with db(project) as conn:
+            exists = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='vis_project_access'"
+            ).fetchone()
+            row = (
+                conn.execute(
+                    "SELECT opened_at FROM vis_project_access WHERE id=1"
+                ).fetchone()
+                if exists
+                else None
+            )
+        result.append({**info, "last_opened_at": row[0] if row else None})
+    return sorted(result, key=lambda item: (-(item["last_opened_at"] or 0), item["id"]))
 
 
 def runs(project):
@@ -98,6 +127,10 @@ def runs(project):
         cfg = configs.get(rid, {})
         state = states.get(rid, {})
         summary = {**latest.get(rid, {}), **json.loads(state.get("summary", "{}"))}
+        if state.get("source") == "sdk-shared":
+            from visml.shared import summary_values
+
+            summary = summary_values(summary)
         result.append(
             {
                 "id": rid,

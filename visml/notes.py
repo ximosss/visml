@@ -8,6 +8,7 @@ import hashlib
 import math
 import os
 import re
+import stat
 import subprocess
 import tempfile
 import time
@@ -202,6 +203,7 @@ def write_note(name, text, expected_hash):
     )  # Invalid existing files are readable, invalid replacements are not accepted.
     path = safe_path(name)
     with write_lock():
+        _no_symlinks(name)
         current = read_note(name)["hash"] if path.exists() else None
         if current != expected_hash:
             raise Conflict("Note changed since it was read; reload and merge")
@@ -227,14 +229,156 @@ def write_note(name, text, expected_hash):
     return {**read_note(name), **result}
 
 
+def _no_symlinks(name):
+    safe_path(name)
+    path = root()
+    for part in Path(name).parts:
+        path /= part
+        if path.is_symlink():
+            raise ValueError("Symlink note paths cannot be modified")
+
+
+def _propose_delete(name, base_hash):
+    """Internal human-revert operation; never expose as an agent/HTTP mutation."""
+    with write_lock():
+        _no_symlinks(name)
+        before = read_note(name)
+        if base_hash is None or before["hash"] != base_hash:
+            raise Conflict("Note changed since the applied version")
+    identity = uid("change")
+    with db(workspace()) as conn:
+        conn.execute(
+            "INSERT INTO vis_note_changes(id,path,base_hash,before_text,after_text,status,source,created_at,operation) VALUES(?,?,?,?,?,'proposed','human-revert',?,'delete')",
+            (identity, name, base_hash, before["text"], "", time.time()),
+        )
+    return change(identity)
+
+
+def _delete_started(value):
+    # A durable receipt means the file operation may already have happened.
+    # Reject must not label that operation rejected; retry apply to finalize it.
+    return value["operation"] == "delete" and os.path.lexists(
+        root() / ".vis-deleted" / value["id"]
+    )
+
+
+def _delete_note(value):
+    """CAS move into a private receipt, retained for crash recovery and audit.
+
+    No symlink components are followed. Absence alone is never proof of success:
+    only this proposal's archived exact before-image allows a retry to finalize.
+    External editors do not share our lock; a detected rename/hash race restores
+    the moved entry without overwriting a newly created file, or retains it in
+    the receipt for explicit recovery if the original name has been reused.
+    """
+    if (
+        value["source"] != "human-revert"
+        or value["before_text"] is None
+        or value["base_hash"] != sha(value["before_text"])
+        or value["after_text"] != ""
+        or not re.fullmatch(r"change-[0-9a-f]{32}", value["id"])
+    ):
+        raise ValueError("Invalid human deletion proposal")
+
+    def open_dir(stack, name, parent=None):
+        fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+        stack.callback(os.close, fd)
+        return fd
+
+    def image_hash(name, directory):
+        fd = os.open(
+            name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory
+        )
+        with os.fdopen(fd) as handle:
+            info = os.fstat(handle.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size > 2_000_000:
+                raise ValueError("Deletion requires a regular note of at most 2 MB")
+            result = sha(handle.read())
+            os.fsync(handle.fileno())
+            return result, info
+
+    with write_lock(), contextlib.ExitStack() as stack:
+        _no_symlinks(value["path"])
+        base = open_dir(stack, root())
+        try:
+            os.mkdir(".vis-deleted", mode=0o700, dir_fd=base)
+        except FileExistsError:
+            pass
+        archive = open_dir(stack, ".vis-deleted", base)
+        parent = base
+        parts = Path(value["path"]).parts
+        for part in parts[:-1]:
+            parent = open_dir(stack, part, parent)
+        filename, receipt = parts[-1], value["id"]
+        try:
+            archived_hash, _ = image_hash(receipt, archive)
+        except FileNotFoundError:
+            archived_hash = None
+        if archived_hash is not None:
+            if archived_hash != value["base_hash"]:
+                raise Conflict(
+                    "Deletion receipt differs; recover archived content explicitly"
+                )
+            try:
+                os.stat(filename, dir_fd=parent, follow_symlinks=False)
+            except FileNotFoundError:
+                os.fsync(archive)
+                os.fsync(parent)
+                os.fsync(base)
+                return
+            raise Conflict("Note was recreated after deletion; refusing to remove it")
+        try:
+            current_hash, info = image_hash(filename, parent)
+        except FileNotFoundError:
+            raise Conflict("Note is missing without a deletion receipt") from None
+        current = os.stat(filename, dir_fd=parent, follow_symlinks=False)
+        if current_hash != value["base_hash"] or (current.st_dev, current.st_ino) != (
+            info.st_dev,
+            info.st_ino,
+        ):
+            raise Conflict("Note changed since the applied version")
+        os.rename(filename, receipt, src_dir_fd=parent, dst_dir_fd=archive)
+        try:
+            archived_hash, _ = image_hash(receipt, archive)
+            if archived_hash != value["base_hash"]:
+                raise Conflict("Note changed during deletion")
+        except (ValueError, OSError, Conflict):
+            # link is exclusive: never clobber an external editor's replacement.
+            try:
+                os.link(
+                    receipt,
+                    filename,
+                    src_dir_fd=archive,
+                    dst_dir_fd=parent,
+                    follow_symlinks=False,
+                )
+                os.unlink(receipt, dir_fd=archive)
+            except FileExistsError:
+                pass  # Retain the unexpected image for manual recovery.
+            os.fsync(archive)
+            os.fsync(parent)
+            raise
+        os.fsync(archive)
+        os.fsync(parent)
+        os.fsync(base)
+        git_commit(root() / value["path"])
+
+
 def workspace():
     from trackio.sqlite_storage import SQLiteStorage
 
     SQLiteStorage.init_db("vis-workspace")
     with db("vis-workspace") as conn:
+        conn.execute("BEGIN IMMEDIATE")
         conn.execute(
-            "CREATE TABLE IF NOT EXISTS vis_note_changes(id TEXT PRIMARY KEY,path TEXT NOT NULL,base_hash TEXT,before_text TEXT,after_text TEXT NOT NULL,status TEXT NOT NULL,source TEXT NOT NULL,created_at REAL NOT NULL,applied_hash TEXT)"
+            "CREATE TABLE IF NOT EXISTS vis_note_changes(id TEXT PRIMARY KEY,path TEXT NOT NULL,base_hash TEXT,before_text TEXT,after_text TEXT NOT NULL,status TEXT NOT NULL,source TEXT NOT NULL,created_at REAL NOT NULL,applied_hash TEXT,operation TEXT NOT NULL DEFAULT 'write')"
         )
+        if "operation" not in {
+            r["name"] for r in conn.execute("PRAGMA table_info(vis_note_changes)")
+        }:
+            conn.execute(
+                "ALTER TABLE vis_note_changes ADD COLUMN operation TEXT NOT NULL DEFAULT 'write'"
+            )
     return "vis-workspace"
 
 
@@ -263,7 +407,7 @@ def propose(name, text, base_hash, source="agent"):
     identity = uid("change")
     with db(workspace()) as conn:
         conn.execute(
-            "INSERT INTO vis_note_changes VALUES(?,?,?,?,?,?,?,?,NULL)",
+            "INSERT INTO vis_note_changes(id,path,base_hash,before_text,after_text,status,source,created_at,applied_hash,operation) VALUES(?,?,?,?,?,?,?,?,NULL,'write')",
             (
                 identity,
                 name,
@@ -300,14 +444,55 @@ def change(identity):
 
 
 def apply(identity):
-    value = change(identity)
-    if value["status"] != "proposed":
-        raise Conflict("Proposal is not pending")
-    result = write_note(value["path"], value["after_text"], value["base_hash"])
+    if change(identity)["source"] == "idea-agent":
+        from visml.ideas import _graph_lock
+
+        # Match Idea writes' lock order: graph, proposal DB, note file.
+        with _graph_lock():
+            return _apply(identity)
+    return _apply(identity)
+
+
+def _apply(identity):
+    # Serialize status checks with apply/reject, not just the Markdown CAS write.
+    # Files and SQLite cannot commit atomically: a retry can finalize an exact
+    # after-image left by an interrupted apply, but never overwrites a later edit.
     with db(workspace()) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
+            "SELECT * FROM vis_note_changes WHERE id=?", (identity,)
+        ).fetchone()
+        if not row:
+            raise FileNotFoundError("Note proposal not found")
+        if row["status"] != "proposed":
+            raise Conflict("Proposal is not pending")
+        if row["source"] == "idea-agent":
+            from visml.ideas import _validate_update_proposal
+
+            _validate_update_proposal(row)
+        if row["operation"] == "delete":
+            _delete_note(row)
+            applied_hash = None  # Absence, not the hash of an empty Markdown file.
+        elif row["operation"] == "write":
+            _no_symlinks(row["path"])
+            after_hash = sha(row["after_text"])
+            try:
+                result = write_note(row["path"], row["after_text"], row["base_hash"])
+                if result["hash"] != after_hash:
+                    raise Conflict("Note changed before apply could record its result")
+                applied_hash = after_hash
+            except Conflict:
+                current = (
+                    read_note(row["path"]) if safe_path(row["path"]).exists() else None
+                )
+                if current is None or current["hash"] != after_hash:
+                    raise
+                applied_hash = after_hash
+        else:
+            raise ValueError("Unsupported note proposal operation")
         conn.execute(
             "UPDATE vis_note_changes SET status='applied',applied_hash=? WHERE id=? AND status='proposed'",
-            (result["hash"], identity),
+            (applied_hash, identity),
         )
     return change(identity)
 
@@ -316,10 +501,14 @@ def revert(identity):
     value = change(identity)
     if value["status"] != "applied":
         raise Conflict("Proposal is not applied")
+    if value["operation"] == "delete":
+        # Restoring is another reviewed create, CAS against absence.
+        _no_symlinks(value["path"])
+        return propose(value["path"], value["before_text"], None, source="human-revert")
     if value["before_text"] is None:
-        raise Conflict(
-            "Undo a newly created note by reviewing/deleting it explicitly; automatic deletion is disabled"
-        )
+        if value["applied_hash"] != sha(value["after_text"]):
+            raise Conflict("Applied version differs from the reviewed creation")
+        return _propose_delete(value["path"], value["applied_hash"])
     # Undo is another proposal against exactly the applied version, not git reset.
     return propose(
         value["path"],

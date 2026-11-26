@@ -69,6 +69,11 @@ def test_metrics_ws_detects_sdk_commit_without_service_write():
             run.log({"loss": 1}, step=0)
             assert run.flush()
             event = websocket.receive_json()
+            # The stream also carries workspace invalidations; dispatch by type.
+            if event["type"] == "workspace.changed":
+                assert "revision" in event
+                event = websocket.receive_json()
+            assert event["type"] == "metrics.changed"
             assert event["revisions"][run.id] == 1
             assert time.monotonic() - before < 5
     run.finish()

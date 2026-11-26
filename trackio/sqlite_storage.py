@@ -583,7 +583,10 @@ class SQLiteStorage:
         ],
     }
 
+    from visml.run_moves import admitted_connection as _move_admitted_connection
+
     @staticmethod
+    @_move_admitted_connection
     @contextmanager
     def _get_connection(
         db_path: Path,
@@ -681,6 +684,9 @@ class SQLiteStorage:
         Initialize the SQLite database with required tables.
         Returns the database path.
         """
+        from visml.run_moves import assert_no_pending_run_moves
+
+        assert_no_pending_run_moves(data_dir=TRACKIO_DIR)
         SQLiteStorage._ensure_hub_loaded()
         db_path = SQLiteStorage.get_project_db_path(project)
         db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -3837,6 +3843,7 @@ class SQLiteStorage:
                     delete_run_files(project,run_identity[1])
                     return True
                 except sqlite3.Error:
+                    conn.rollback()
                     return False
 
     @staticmethod
@@ -4225,7 +4232,7 @@ class SQLiteStorage:
             if check_conn.execute("SELECT 1 FROM sqlite_master WHERE name='vis_run_state'").fetchone():
                 identity = SQLiteStorage._resolve_run_identity(check_conn, run_name=run, run_id=run_id)
                 if identity and check_conn.execute('SELECT 1 FROM vis_run_state WHERE run_id=?', (identity[1],)).fetchone():
-                    raise NotImplementedError('Moving Vis-ML runs across projects requires a recoverable migration; export/import instead')
+                    raise NotImplementedError('Use visml.run_moves.move_run(source_project, run_id, target_project, offline=True) with the service and all writers stopped')
         target_db_path = SQLiteStorage.init_db(new_project)
 
         first_lock, second_lock = sorted(

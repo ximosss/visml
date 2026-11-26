@@ -15,12 +15,31 @@ from urllib.parse import urlsplit
 
 from pydantic import ValidationError
 from starlette.concurrency import run_in_threadpool
-from starlette.responses import JSONResponse
+from starlette.responses import JSONResponse, Response
 from starlette.routing import BaseRoute, Route, WebSocketRoute
 from starlette.websockets import WebSocketDisconnect
 
+from visml import annotations as chart_comments
+from visml import (
+    comparison,
+    context_index,
+    diagnostics,
+    episodes,
+    ideas,
+    import_jobs,
+    layouts,
+    lifecycle,
+    maintenance,
+    metric_chain,
+    note_evidence,
+    notes,
+    research,
+    resources,
+    run_moves,
+    subscriptions,
+    tracking,
+)
 from visml import contracts as c
-from visml import notes, research, tracking
 from visml.address import resolve
 from visml.agents import AgentManager
 from visml.capture import captured_logs
@@ -118,6 +137,11 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app):
         data_root().mkdir(parents=True, exist_ok=True)
+        journal = data_root() / run_moves.JOURNAL
+        if journal.exists() or journal.is_symlink():
+            # Recovery takes its own service/admission locks; do it BEFORE
+            # claiming the service lock, never accept half-published databases.
+            await asyncio.to_thread(run_moves.recover_run_moves)
         handle = (data_root() / "service.lock").open("a")
         try:
             if lock:
@@ -181,6 +205,9 @@ def create_app(
                 result = await fn(request, **params)
             else:
                 result = await run_in_threadpool(fn, request, **params)
+            if isinstance(result, Response):
+                result.headers.setdefault("X-Request-ID", request_id)
+                return result
             return JSONResponse(
                 tracking.clean(result), headers={"X-Request-ID": request_id}
             )
@@ -191,12 +218,14 @@ def create_app(
                 "Invalid request",
                 exc.errors(include_url=False, include_input=False),
             )
-        except notes.Conflict as exc:
+        except (notes.Conflict, episodes.Conflict) as exc:
             status, code, message, details = 409, "conflict", str(exc), None
         except FileNotFoundError as exc:
             status, code, message, details = 404, "not_found", str(exc), None
         except NotImplementedError as exc:
             status, code, message, details = 501, "not_implemented", str(exc), None
+        except run_moves.PendingRunMove as exc:
+            status, code, message, details = 503, "run_move_pending", str(exc), None
         except (ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
             status, code, message, details = 400, "invalid_request", str(exc), None
         except sqlite3.IntegrityError as exc:
@@ -252,6 +281,14 @@ def create_app(
             if isinstance(value, type) and issubclass(value, c.RequestModel)
         },
     )
+    route(
+        "/diagnostics",
+        "GET",
+        lambda req: diagnostics.report(
+            check_storage=req.query_params.get("check_storage") == "1"
+        ),
+    )
+    route("/agents", "GET", lambda req: manager.public_profiles())
     route("/projects", "GET", lambda req: tracking.projects())
     route(
         "/projects",
@@ -260,6 +297,8 @@ def create_app(
         c.ProjectCreate,
     )
     route("/projects/{p}", "GET", lambda req, p: tracking.project_info(p))
+    route("/projects/{p}/state", "GET", lambda req, p: subscriptions.state(p))
+    route("/projects/{p}/open", "POST", lambda req, p: tracking.open_project(p))
     route(
         "/projects/{p}",
         "PATCH",
@@ -273,6 +312,29 @@ def create_app(
         c.RunQuery,
     )
     route("/projects/{p}/runs/{r}", "GET", lambda req, p, r: tracking.run_detail(p, r))
+    route(
+        "/projects/{p}/runs/compare",
+        "POST",
+        lambda req, p, **kw: comparison.compare_runs(p, **kw),
+        c.RunCompare,
+    )
+    route(
+        "/projects/{p}/groups/{g}/aggregate",
+        "POST",
+        lambda req, p, g, **kw: comparison.aggregate_group(p, g, **kw),
+        c.GroupAggregate,
+    )
+    route(
+        "/projects/{p}/layouts/{name}",
+        "GET",
+        lambda req, p, name: layouts.get_layout(p, name),
+    )
+    route(
+        "/projects/{p}/layouts/{name}",
+        "PUT",
+        lambda req, p, name, **kw: layouts.save_layout(p, name=name, **kw),
+        c.LayoutSave,
+    )
     route(
         "/projects/{p}/runs/{r}/logs",
         "GET",
@@ -320,6 +382,12 @@ def create_app(
     )
     route("/resolve", "POST", lambda req, **kw: resolve(**kw), c.Resolve)
     route(
+        "/projects/{p}/contexts/search",
+        "POST",
+        lambda req, p, **kw: context_index.search(p, **kw),
+        c.ContextSearch,
+    )
+    route(
         "/projects/{p}/pages",
         "GET",
         lambda req, p: research.pages(p, req.query_params.get("status")),
@@ -329,6 +397,45 @@ def create_app(
         "POST",
         lambda req, p, **kw: research.open_page(p, **kw),
         c.PageOpen,
+    )
+    route(
+        "/projects/{p}/pages/{pid}/comments",
+        "GET",
+        lambda req, p, pid: chart_comments.list_comments(
+            p,
+            pid,
+            limit=int(req.query_params.get("limit", 100)),
+            offset=int(req.query_params.get("offset", 0)),
+        ),
+    )
+    route(
+        "/projects/{p}/pages/{pid}/comments",
+        "POST",
+        lambda req, p, pid, **kw: chart_comments.create_comment(p, pid, **kw),
+        c.CommentCreate,
+    )
+    route(
+        "/projects/{p}/comments/{identity}",
+        "GET",
+        lambda req, p, identity: chart_comments.get_comment(p, identity),
+    )
+    route(
+        "/projects/{p}/comments/{identity}",
+        "PATCH",
+        lambda req, p, identity, **kw: chart_comments.update_comment(p, identity, **kw),
+        c.CommentPatch,
+    )
+    route(
+        "/projects/{p}/comments/{identity}",
+        "DELETE",
+        lambda req, p, identity, **kw: chart_comments.delete_comment(p, identity, **kw),
+        c.Revision,
+    )
+    route(
+        "/projects/{p}/notes/verify",
+        "POST",
+        lambda req, p, **kw: chart_comments.verify_note(p, **kw),
+        c.NoteVerify,
     )
     route(
         "/projects/{p}/pages/{pid}",
@@ -354,10 +461,19 @@ def create_app(
         "DELETE",
         lambda req, p, pid: research.delete_page(p, pid),
     )
+
+    def compile_metric_context(req, p, **kw):
+        manager.prepare_preview(p, kw.get("agent", "codex"))
+        return research.compile_context(p, **kw)
+
+    def compile_maintenance_context(req, p, **kw):
+        manager.prepare_preview(p, kw.get("agent", "codex"))
+        return maintenance.compile_context(p, **kw)
+
     route(
         "/projects/{p}/contexts/compile",
         "POST",
-        lambda req, p, **kw: research.compile_context(p, **kw),
+        compile_metric_context,
         c.ContextCompile,
     )
     route(
@@ -405,6 +521,26 @@ def create_app(
         c.Proposal,
     )
     route(
+        "/projects/{p}/cards/selection",
+        "POST",
+        lambda req, p, metric_key, run_ids: research.card_selection(
+            p, metric_key, run_ids
+        ),
+        c.CardSelection,
+    )
+    route(
+        "/projects/{p}/cards/{identity}",
+        "GET",
+        lambda req, p, identity: research.get_card(p, identity),
+    )
+    route(
+        "/projects/{p}/cards/{identity}/citations/{index:int}",
+        "GET",
+        lambda req, p, identity, index: research.card_citation_content(
+            p, identity, index
+        ),
+    )
+    route(
         "/projects/{p}/cards/{identity}/runs/{r}",
         "GET",
         lambda req, p, identity, r: research.card_applicability(p, identity, r),
@@ -423,8 +559,39 @@ def create_app(
     route(
         "/projects/{p}/analyses/{identity}/note",
         "POST",
-        lambda req, p, identity, path: research.save_analysis_note(p, identity, path),
+        lambda req, p, identity, **kw: research.save_analysis_note(p, identity, **kw),
         c.AnalysisSaveNote,
+    )
+    route(
+        "/projects/{p}/threads/{t}/turns/{identity}/note",
+        "POST",
+        lambda req, p, t, identity, **kw: note_evidence.save_answer_note(
+            p, t, identity, **kw
+        ),
+        c.AnswerSaveNote,
+    )
+    route(
+        "/projects/{p}/cards/{identity}/chain",
+        "POST",
+        lambda req, p, identity, **kw: metric_chain.resolve_chain(p, identity, **kw),
+        c.ChainResolve,
+    )
+    route(
+        "/projects/{p}/runs/{r}/resources",
+        "GET",
+        lambda req, p, r: resources.list_resources(p, r),
+    )
+    route(
+        "/projects/{p}/runs/{r}/resources/{identity}",
+        "GET",
+        lambda req, p, r, identity: Response(
+            resources.read_resource(p, r, identity),
+            media_type="application/octet-stream",
+            headers={
+                "X-Content-Type-Options": "nosniff",
+                "Content-Disposition": "attachment; filename=resource.bin",
+            },
+        ),
     )
     route(
         "/notes", "GET", lambda req: notes.list_notes(req.query_params.get("project"))
@@ -439,7 +606,7 @@ def create_app(
     route(
         "/note-changes",
         "POST",
-        lambda req, **kw: notes.propose(name=kw.pop("path"), **kw),
+        lambda req, **kw: ideas.propose_maintenance(name=kw.pop("path"), **kw),
         c.NoteProposal,
     )
     route(
@@ -458,17 +625,111 @@ def create_app(
     route(
         "/projects/{p}/ideas",
         "POST",
-        lambda req, p, **kw: notes.create_card(p, **kw),
+        lambda req, p, **kw: ideas.create_card(p, **kw),
         c.IdeaCreate,
+    )
+    route("/projects/{p}/ideas", "GET", lambda req, p: ideas.snapshot(p))
+    route("/projects/{p}/ideas/lineage", "GET", lambda req, p: ideas.lineage(p))
+    route("/projects/{p}/notes/tree", "GET", lambda req, p: ideas.file_tree(p))
+    route(
+        "/projects/{p}/notes/search",
+        "GET",
+        lambda req, p: ideas.search(
+            p, req.query_params.get("q", ""), int(req.query_params.get("limit", 100))
+        ),
+    )
+    route(
+        "/ideas/properties",
+        "PATCH",
+        lambda req, path, **kw: ideas.update_card(path, **kw),
+        c.IdeaPatch,
+    )
+
+    def idea_proposal(req, p, path, **kw):
+        if notes.read_note(path)["frontmatter"].get("project") != p:
+            raise ValueError("Idea property proposals must target the owning project")
+        return ideas.propose_update(path, **kw)
+
+    route("/projects/{p}/ideas/proposals", "POST", idea_proposal, c.IdeaProposal)
+    route(
+        "/projects/{p}/note-changes",
+        "GET",
+        lambda req, p: ideas.proposals(p, req.query_params.get("status")),
+    )
+    route(
+        "/note-changes/{identity}/reject",
+        "POST",
+        lambda req, identity: ideas.reject_proposal(identity),
+    )
+    route(
+        "/projects/{p}/episodes/query",
+        "POST",
+        lambda req, p, **kw: episodes.list_episodes(p, **kw),
+        c.EpisodeQuery,
+    )
+    route(
+        "/projects/{p}/episodes/{identity}",
+        "GET",
+        lambda req, p, identity: episodes.get_episode(p, identity),
+    )
+    route(
+        "/projects/{p}/runs/{r}/episodes",
+        "POST",
+        lambda req, p, r, **kw: episodes.record_episode(p, r, **kw),
+        c.EpisodeWrite,
+    )
+    route(
+        "/projects/{p}/runs/{r}/episodes/{identity}",
+        "GET",
+        lambda req, p, r, identity: episodes.get_episode(p, identity, run_id=r),
+    )
+    route(
+        "/projects/{p}/imports", "GET", lambda req, p: import_jobs.list_import_jobs(p)
+    )
+    route(
+        "/projects/{p}/imports/{identity}",
+        "GET",
+        lambda req, p, identity: import_jobs.get_import_job(p, identity),
+    )
+    route(
+        "/projects/{p}/imports/{identity}/cancel",
+        "POST",
+        lambda req, p, identity: import_jobs.cancel_import_job(p, identity),
     )
     route(
         "/ideas/status",
         "POST",
-        lambda req, path, **kw: notes.card_status(path, **kw),
+        lambda req, path, status, expected_hash: ideas.update_card(
+            path, {"status": status}, expected_hash
+        ),
         c.IdeaStatus,
     )
+    route("/projects/{p}/maintenance", "GET", lambda req, p: maintenance.sessions(p))
     route(
-        "/projects/{p}/artifacts", "GET", lambda req, p: SQLiteStorage.get_artifacts(p)
+        "/projects/{p}/maintenance",
+        "POST",
+        lambda req, p, **kw: maintenance.create_session(p, **kw),
+        c.MaintenanceCreate,
+    )
+    route(
+        "/projects/{p}/maintenance/contexts/compile",
+        "POST",
+        compile_maintenance_context,
+        c.MaintenanceCompile,
+    )
+    route(
+        "/projects/{p}/maintenance/{identity}",
+        "GET",
+        lambda req, p, identity: maintenance.get_session(p, identity),
+    )
+    route(
+        "/projects/{p}/maintenance/{identity}",
+        "PATCH",
+        lambda req, p, identity, **kw: maintenance.update_session(p, identity, **kw),
+        c.MaintenancePatch,
+    )
+    route(
+        "/projects/{p}/artifacts", "GET", lambda req, p: lifecycle.artifact_catalog(p)
     )
     route(
         "/projects/{p}/runs/{r}/artifacts",
@@ -487,6 +748,7 @@ def create_app(
             thread = hello.get("thread_id")
             after = int(hello.get("after", 0))
             watermark = None
+            workspace_revision = None
             tracking.project_info(project)
             while True:
                 if thread:
@@ -514,6 +776,12 @@ def create_app(
                         5,
                     )
                     watermark = current
+                workspace = await asyncio.to_thread(subscriptions.state, project)
+                if workspace_revision != workspace["revision"]:
+                    await asyncio.wait_for(
+                        ws.send_json({"type": "workspace.changed", **workspace}), 5
+                    )
+                    workspace_revision = workspace["revision"]
                 await asyncio.sleep(1)
         except (WebSocketDisconnect, asyncio.TimeoutError):
             pass
