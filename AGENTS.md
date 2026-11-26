@@ -1,6 +1,6 @@
 # Vis-ML：开发规范的唯一入口
 
-产品需求见 `PRD.md`，实现状态见 `BACKEND_STATUS.md`；设计历史不是实现承诺。基础设施用法见 `DEVELOPMENT.md`，后端用法见 `README_VISML.md`，上游基线见 `UPSTREAM.md`。`CLAUDE.md` 和 `CONTRIBUTING.md` 不另定义相冲突的命令。
+文档总索引见 [docs/README.md](docs/README.md)。产品需求见 [PRD](docs/product/PRD.md)，实现状态与待办见 [BACKEND_STATUS](docs/status/BACKEND_STATUS.md)；设计历史不是实现承诺。基础设施用法见 [DEVELOPMENT](docs/development/DEVELOPMENT.md)，后端用法见 [BACKEND](docs/guides/BACKEND.md)，上游基线见 [UPSTREAM](docs/development/UPSTREAM.md)。`CLAUDE.md` 和 `CONTRIBUTING.md` 不另定义相冲突的命令。
 
 ## 必须遵守的开发流程
 
@@ -16,7 +16,7 @@
 make install          # frozen Python + npm ci + 仓库本地 hooks
 make dev              # 后端；每 worktree 独立 .local/data，默认不启用真实 agent
 make dev-web          # 独立前端样例，不代表已经接后端
-make check            # 格式、lint、Python/TypeScript checker、版本/锁一致性
+make check            # 格式、lint、Python/TypeScript、版本/锁和文档链接检查
 make test             # Vis-ML + 基础设施 + 选定上游回归，离线、临时数据目录
 make ci               # 与 CI 同一组检查、测试、web 构建
 make format           # 格式化自有 Python，不自动 stage
@@ -33,5 +33,6 @@ make format           # 格式化自有 Python，不自动 stage
 - 真实数据默认 `~/.vis-ml/`；开发入口用隔离的 `.local/data`。不要将数据库、凭证、service.token、真实导出数据提交到仓库。
 - 本机 W&B 与 bird 实验仓库只读：不重启容器、不改源数据、不打印 API key、不安装/更改外部训练环境。
 - 默认测试不得需要 GPU、真实 agent 登录或云凭证；这些单列为人工集成验收，不混入默认 CI。
+- 自有文档只在 `docs/` 的分类路径维护，不在根目录放重复版本；移动时修复本地链接并通过文档检查。上游材料用途/归档边界见 [清单](docs/upstream/README.md)，不能把核心 fork 当备份删除。
 - `web/` 仍是样例数据和脚本 agent。基础设施检查不等于前端已经接通后端。
-- 上游发布/云自动化已归档禁用；不运行其发布脚本，不自动打标签/发布。fork 版本和发布规则见 `RELEASE.md`。
+- 上游发布/云自动化已归档禁用；不运行其发布脚本，不自动打标签/发布。fork 版本和发布规则见 [RELEASE](docs/development/RELEASE.md)。

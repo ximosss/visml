@@ -101,6 +101,9 @@ def main() -> int:
             frontend = any(p.startswith("web/") for p in files)
             if backend:
                 subprocess.run(["make", "check-backend"], cwd=ROOT, check=True)
+            else:
+                # Also cover docs-only/deletion-only commits excluded from blob scanning.
+                subprocess.run(["make", "check-docs"], cwd=ROOT, check=True)
             if frontend:
                 subprocess.run(["make", "check-web"], cwd=ROOT, check=True)
         else:

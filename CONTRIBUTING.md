@@ -1,6 +1,6 @@
 # Contributing to Vis-ML
 
-开发规范以 [`AGENTS.md`](AGENTS.md) 为准，操作指南见 [`DEVELOPMENT.md`](DEVELOPMENT.md)。本项目是 Trackio fork，不适用上游暂停接受 PR 或专属发布账户的流程。
+开发规范以 [`AGENTS.md`](AGENTS.md) 为准，操作指南见 [开发指南](docs/development/DEVELOPMENT.md)。本项目是 Trackio fork，不适用上游暂停接受 PR 或专属发布账户的流程。
 
 1. 从主目录执行 `make worktree-new BRANCH=feat/name`，进入打印出的任务目录。
 2. 执行 `make install`；按需使用 `make dev` 或 `make dev-web`。

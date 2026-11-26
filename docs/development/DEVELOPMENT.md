@@ -1,6 +1,6 @@
 # 固定开发入口与基础设施
 
-开发规范唯一入口：`AGENTS.md`。本文讲操作；功能实现状态仍以 `BACKEND_STATUS.md` 为准。
+开发规范唯一入口：[AGENTS.md](../../AGENTS.md)。本文讲操作；功能实现状态仍以[状态文档](../status/BACKEND_STATUS.md)为准。全部材料见[文档索引](../README.md)。下文工具/源码路径均相对仓库根目录。
 
 ## 1. 工具与安装
 
@@ -57,14 +57,15 @@ make dev-web             # 前端 demo，另开终端；未连接后端
 
 开发服务默认使用当前 worktree 的 `.local/data`，不碰真实 `~/.vis-ml/`。main 后端默认 7861、web 默认 5173；任务目录派生稳定端口。端口冲突会失败，不自动换端口或终止其他进程；可显式指定 PORT。派生端口不是数学上的全局唯一保证。
 
-若要查看真实数据，必须显式指定 `DATA_DIR`；这不是默认测试/开发步骤。真实 agent 配置和生产用法见 `README_VISML.md`，不要将凭证复制到任务分支。
+若要查看真实数据，必须显式指定 `DATA_DIR`；这不是默认测试/开发步骤。真实 agent 配置和生产用法见[后端指南](../guides/BACKEND.md)，不要将凭证复制到任务分支。
 
 ## 4. 检查、测试与 CI
 
 | 命令 | 实际执行 |
 |---|---|
-| `make check-backend` | uv 锁一致性、Ruff format/check、mypy、fork 版本与 lock 检查 |
+| `make check-backend` | uv 锁一致性、Ruff format/check、mypy、fork 版本与 lock、本地文档链接检查 |
 | `make check-web` | ESLint（零警告）、TypeScript 编译检查 |
+| `make check-docs` | 自有导航/文档的本地 Markdown 目标检查；不联网、不验证全部锚点 |
 | `make check` | 上述两类静态检查 |
 | `make test` | Vis-ML、基础设施、选定上游 SDK/SQLite/Trace/Artifact/Registry/console/安全/fragments 回归 |
 | `make test-backend` | 仅 Vis-ML 与基础设施，较快反馈 |
@@ -73,13 +74,13 @@ make dev-web             # 前端 demo，另开终端；未连接后端
 | `make ci` | 后端 check/test + web check/test/build；与 CI jobs 使用同一底层入口 |
 | `make format` | 只格式化自有 Python 范围，不 stage、不修正业务内容 |
 
-Python 静态门禁覆盖 `visml/`、`tests/visml/`、`tests/infra/` 与四个基础设施脚本。mypy 检查全部 Vis-ML 模块和脚本的未注解函数体，但尚非全量 strict 注解；仅可解释的 optional 第三方边界允许局部豁免。继承的整个 Trackio 仓库没有被假称已全部类型化/重新格式化，上游集成点由选定回归保护。
+Python 静态门禁覆盖 `visml/`、`tests/visml/`、`tests/infra/` 与入口/门禁/文档检查脚本。mypy 检查全部 Vis-ML 模块和脚本的未注解函数体，但尚非全量 strict 注解；仅可解释的 optional 第三方边界允许局部豁免。继承的整个 Trackio 仓库没有被假称已全部类型化/重新格式化，上游集成点由选定回归保护。
 
 前端仍由 `typescript-compiler` 别名下的 TypeScript 7 编译；TypeScript 6 仅提供 ESLint parser 所需 API，不是把实际类型检查降级。
 
 默认测试先清除继承的 TRACKIO_*/VISML_*/WANDB_* 和 GIT_* 配置（包括远端地址、write token、运行模式、bucket 与 webhook），以及 Space/HF 鉴权和代理配置，再注入临时 TRACKIO_DIR、HF 离线和直连本地测试的代理豁免。HF 离线标志本身不能阻止自托管传输；不需要真实模型、GPU、W&B 登录或云凭证。它们不等于断电、soak、真实 agent 或浏览器端到端验收。web 目前测试地址和统计等纯函数，不是假称 UI 交互已经测全。
 
-`.github/workflows/visml-ci.yml` 对 main 的 push/PR 启用 backend 与 web jobs，使用 Python 3.13、固定 uv 与 `.node-version`。权限仅 contents: read，不发布、不调用本机 W&B。上游 15 个 workflows 原样归档为 `.yml.disabled`，不再误跑 Python 3.10、云清理、评论或发包。
+`.github/workflows/visml-ci.yml` 对 main 的 push/PR 启用 backend 与 web jobs，使用 Python 3.13、固定 uv 与 `.node-version`。权限仅 contents: read，不发布、不调用本机 W&B。上游 15 个 workflows 原样归档为 `.yml.disabled`，不再误跑 Python 3.10、云清理、评论或发包。已退役的 Changesets/pnpm 整组材料在 `archive/upstream/release-tooling/`，不再保留根 Node 工程。
 
 **远端边界**：当前仅配置 upstream，没有项目 origin；本地验证不等于 GitHub CI 已运行。添加自己的 GitHub origin 后，首次 PR 验证 workflow，再将两个 job 设为 main 的 required checks、禁止直接 push（如需要）。远端保护规则和权限不能靠仓库文件自动宣称已生效。
 
@@ -87,11 +88,11 @@ Python 静态门禁覆盖 `visml/`、`tests/visml/`、`tests/infra/` 与四个�
 
 `make install` 为本仓库设置 `core.hooksPath=.githooks`，不写全局配置：
 
-- pre-commit：验证任务 worktree，检查 staged whitespace、本地数据/凭证，按改动运行后端/前端静态检查，不修改或自动 stage 文件。新增、修改、复制、重命名与文件类型变化（T）均扫描 index 中的 staged blob，不以工作树的安全替换遮盖凭证，也不读取符号链接目标。
+- pre-commit：验证任务 worktree，检查 staged whitespace、本地数据/凭证，按改动运行后端/前端静态检查，不修改或自动 stage 文件；纯文档或仅删除的提交也运行本地文档链接检查。新增、修改、复制、重命名与文件类型变化（T）均扫描 index 中的 staged blob，不以工作树的安全替换遮盖凭证，也不读取符号链接目标。
 - pre-push：只允许检查并推送当前干净 HEAD（包括指向它的 tag），拒绝其他分支提交或未提交修补；运行 `make ci` 后再次确认 HEAD/工作区没变。仅删除远端 ref 时跳过构建；不会自己发起 push。
 - 静态检查针对当前工作树；CI 针对实际提交内容。部分 stage 或用户绕过 hooks 时，不能把本地检查视为提交内容的完备证明。
 - 凭证规则是基础防误提交，不是万能秘密扫描器；提交前仍须人工看 diff。
 
 ## 6. 版本
 
-`make version` 显示唯一 Python 包版本。UV 的动态 editable 锁允许不记录 version；检查兼容这种格式，并核对安装的包元数据。开发入口还验证 editable 指向当前 worktree，拒绝共享的 `.venv` 目录链接。`make version-bump PART=patch` 仅在任务 worktree 修改 fork 后缀和本地包锁元数据，失败回滚，不升级全部依赖、不自动 tag/push/publish。详见 `RELEASE.md`。
+`make version` 显示唯一 Python 包版本。UV 的动态 editable 锁允许不记录 version；检查兼容这种格式，并核对安装的包元数据。开发入口还验证 editable 指向当前 worktree，拒绝共享的 `.venv` 目录链接。`make version-bump PART=patch` 仅在任务 worktree 修改 fork 后缀和本地包锁元数据，失败回滚，不升级全部依赖、不自动 tag/push/publish。详见[发布说明](RELEASE.md)。

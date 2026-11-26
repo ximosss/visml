@@ -1,7 +1,9 @@
 # Vis-ML 设计讨论纪要
 
 日期:2026-11-16(最近更新:2026-11-23)
-状态:历史设计讨论纪要,不是最终规格。现已有前端 demo 与部分后端实现;需求以 `PRD.md` 为准,实现和实测情况见 `BACKEND_STATUS.md`。
+状态:历史设计讨论纪要,不是最终规格。现已有前端 demo 与部分后端实现;需求以[PRD](../product/PRD.md)为准,实现和实测情况见[状态文档](../status/BACKEND_STATUS.md)。
+
+本文旧目录图/文件名保留为讨论历史；当前路径以[文档索引](../README.md)为准，上游集成记录见[UPSTREAM](../development/UPSTREAM.md)。
 
 ## 1. 定位
 

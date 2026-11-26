@@ -1,5 +1,7 @@
 # Trackio fork 基线与集成点
 
+[文档索引](../README.md) · [保留与归档材料清单](../upstream/README.md)。下文源码/工具路径均相对仓库根目录。
+
 ## 基线
 
 - 上游：`https://github.com/gradio-app/trackio.git`
@@ -50,7 +52,7 @@ make check-backend
 make test
 ```
 
-选定上游回归清单唯一维护在 `scripts/dev.py::REGRESSION_TESTS`，包含原有 SDK/SQLite/Trace/Artifact/Registry/console/鉴权/路径安全/fragments、Vis-ML 和基础设施测试。完整本地门禁用 `make ci`；范围见 `DEVELOPMENT.md`。
+选定上游回归清单唯一维护在 `scripts/dev.py::REGRESSION_TESTS`，包含原有 SDK/SQLite/Trace/Artifact/Registry/console/鉴权/路径安全/fragments、Vis-ML 和基础设施测试。完整本地门禁用 `make ci`；范围见[开发指南](DEVELOPMENT.md)。
 
 2026-11-25：移除专用训练框架适配器后重新执行此选定回归集，370 passed（上游 274 + 当前扩展 96），不是上游全部测试。数字恰与旧验收相同，但当前测试组成不含已删除的适配器用例；保留原生 shared restart 并新增原生命令参数回归。前端 UI、GPU 硬件、云/Space/外部服务测试不包含在该数字中。
 

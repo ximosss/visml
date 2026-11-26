@@ -2,8 +2,10 @@
 
 从 Devin 本地会话记录 (`~/.local/share/devin/cli/sessions.db`) 中提取的图片。
 
-- `pasted/` 是用户在对话里粘贴的图片
-- `tool/` 是 agent 工具调用产生的截图(read 本地图片文件)
+- [chip-impatiens/pasted/](chip-impatiens/pasted/) 是用户在对话里粘贴的图片。
+- [chip-impatiens/tool/](chip-impatiens/tool/) 是 agent 工具调用产生的截图。
+
+表格中的 `pasted/`、`tool/` 路径相对该会话目录 `chip-impatiens/`。这些原始讨论素材不代表后端功能验收；分类导航见[文档索引](../../README.md)。
 
 ## Vis-ml 所需的 MLOps 基础组件与整体架构分析 (`chip-impatiens`)
 

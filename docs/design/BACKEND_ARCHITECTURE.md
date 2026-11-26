@@ -1,8 +1,8 @@
 # Vis-ML 后端架构提案
 
-日期：2026-11-24。状态：架构提案，已开始实施；本文中的完整 schema/API 不代表全部已实现。实际代码、测试与缺口以 `BACKEND_STATUS.md` 为准。
+日期：2026-11-24。状态：架构提案，已开始实施；本文中的完整 schema/API 不代表全部已实现。实际代码、测试与缺口以[状态文档](../status/BACKEND_STATUS.md)为准；分类导航见[索引](../README.md)。
 
-依据：完整阅读 PRD.md、DESIGN.md，检查 demo 的 store、agent、types、数据、上下文、地址、报告、图表、Runs、MetricPage、Idea、Overview 等主要实现；补查 Trackio 和 ACP 官方代码/文档。提案初稿时未启动 Trackio 或真实 ACP agent；后续已完成后端、真实 ACP 回合与本机 shared 能力验证，见 `BACKEND_STATUS.md`。下文保留设计阶段记录，不能把未标记完成的设计视为实测结果。
+依据：完整阅读[PRD](../product/PRD.md)、[设计纪要](DESIGN.md)，检查 demo 的 store、agent、types、数据、上下文、地址、报告、图表、Runs、MetricPage、Idea、Overview 等主要实现；补查 Trackio 和 ACP 官方代码/文档。提案初稿时未启动 Trackio 或真实 ACP agent；后续已完成后端、真实 ACP 回合与本机 shared 能力验证，见 `BACKEND_STATUS.md`。下文保留设计阶段记录，不能把未标记完成的设计视为实测结果。
 
 ## 1. 结论与边界
 
@@ -210,7 +210,7 @@ Idea 的状态、父卡片、关联组、结论仍以 frontmatter 为准。数�
 - **磁盘满/本地存储损坏**：非致命告警，计数并报告，不能同时保证训练永不阻塞和数据绝不丢。不得静默标记记录成功。
 - **git 慢或失败**：有超时；来源记录标记 unknown/partial，不导致训练失败。
 - **异常终态**：finish 可记失败，vis run 可捕获退出码；SIGKILL 后无终态的 run 标为 interrupted/unknown。仅心跳过期只能说 stale，不能推断 failed。
-- **DDP**：仍约定各角色只由 rank 0 记录，避免每个 rank 重复记录。后续已实现同机不同角色的 shared run（primary/finisher 分离），并发 CPU 测试通过；完整 GPU 入口仍待验收，见 `README_VISML.md`。
+- **DDP**：仍约定各角色只由 rank 0 记录，避免每个 rank 重复记录。后续已实现同机不同角色的 shared run（primary/finisher 分离），并发 CPU 测试通过；完整 GPU 入口仍待验收，见[后端指南](../guides/BACKEND.md)。
 
 SDK 自动捕获 command、commit、dirty、diff。完整 stdout/stderr 和可靠退出码推荐 `vis run -- python train.py`；直接 import 的日志捕获覆盖范围需要独立验收，不能承诺捕获第三方原生进程的所有输出。
 

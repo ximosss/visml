@@ -1,11 +1,13 @@
 # Vis-ML 版本与发布
 
+[开发指南](DEVELOPMENT.md) · [文档索引](../README.md)。下文路径均相对仓库根目录。
+
 ## 当前策略
 
 - 代码提交、分支/worktree 管理与软件发行版本是不同的事情。
 - `main` 是集成基线，功能在独立任务分支/worktree 中提交。
 - Python 包保留 `trackio`；唯一版本源为 `trackio/package.json` 的 `UPSTREAM+visml.MAJOR.MINOR.PATCH`。Hatch/SDK 读取同一源，`make check` 同时校验 uv.lock。
-- 根 package.json、web/package.json 的私有工具版本不是 Python 发行版本。
+- `web/package.json` 的前端版本不是 Python 发行版本。旧根 Node/Changesets 工具已移至 `archive/upstream/release-tooling/`，不是活动入口。
 
 ## 操作
 

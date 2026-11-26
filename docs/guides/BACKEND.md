@@ -1,10 +1,10 @@
 # Vis-ML 后端
 
-实现状态、W&B 差距和实测记录见 `BACKEND_STATUS.md`；需求见 `PRD.md`，架构提案见 `BACKEND_ARCHITECTURE.md`。本轮不改 `web/`。
+实现状态、W&B 差距和实测记录见[状态文档](../status/BACKEND_STATUS.md)；需求见[PRD](../product/PRD.md)，架构提案见[设计文档](../design/BACKEND_ARCHITECTURE.md)。全部材料见[文档索引](../README.md)。`web/` 仍为未接线样例；下文命令与数据路径相对仓库根目录。
 
 ## 安装与启动
 
-Python **3.11+**，开发/CI 使用 `.python-version` 的 3.13。依赖已锁在 `uv.lock`。开发规范与 worktree 流程见 `AGENTS.md`、`DEVELOPMENT.md`。
+Python **3.11+**，开发/CI 使用 `.python-version` 的 3.13。依赖已锁在 `uv.lock`。开发规范与 worktree 流程见[AGENTS](../../AGENTS.md)、[开发指南](../development/DEVELOPMENT.md)。
 
 ```sh
 make install       # Python + web 锁定依赖，本仓库 hooks
@@ -177,4 +177,4 @@ cd ../..
 .venv/bin/ruff check visml tests/visml
 ```
 
-扩展点和上游基线见 `UPSTREAM.md`。不要用复制正在写入的单个 `.db` 文件代替一致性备份；正式跨文件备份/导出包尚未实现。
+扩展点和上游基线见[UPSTREAM](../development/UPSTREAM.md)。不要用复制正在写入的单个 `.db` 文件代替一致性备份；正式跨文件备份/导出包尚未实现。

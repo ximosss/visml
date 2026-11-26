@@ -1,6 +1,8 @@
 # 后端实现与验收状态
 
-更新：2026-11-26。以实际代码和测试为准，不代表 PRD 的 P0 已全部完成。
+更新：2026-11-26。以实际代码和测试为准，不代表[PRD](../product/PRD.md)的 P0 已全部完成。
+
+[文档索引](../README.md) · [后端使用](../guides/BACKEND.md) · [开发入口](../development/DEVELOPMENT.md)。本文件含当前待办（第 6 节）和各轮验收历史；早期记录中的根目录文件名已迁入分类目录。
 
 ## 结论
 
@@ -160,3 +162,14 @@ shared 的规范是：primary 拥有 canonical 配置/名称；其他 producer �
 4. 锁版本 fixture 统一使用 installed=False，单独 mock 安装元数据做正/负测试；fixture 0.1.0/0.1.1 均覆盖，并在模拟宿主安装 0.1.1 下复跑 6 项通过。
 
 本次环境可用 Python 3.13.7、Node 24 与 `~/.local/bin/uv`；已实际重跑 `make ci`，**477 Python tests passed**（13 warnings），**9 Node tests passed**，格式/Ruff/mypy/ESLint/TypeScript 与构建通过。不是沿用上一轮 433 的结果。远端 CI/分支保护仍未声称启用；真实 W&B 与外部实验数据未修改。
+
+## 9. 仓库与文档归类
+
+- 自有需求、设计、实现状态、开发/发布/上游集成记录与后端指南已分别放入 `docs/product/`、`design/`、`status/`、`development/`、`guides/`；会话素材放在 `docs/assets/`。本文仍是实现状态和待办的唯一文档，不在根目录留重复版本。
+- 根 README 改为 Vis-ML 简明入口，全部分类见[文档索引](../README.md)。标准 agent/贡献/安全入口与根许可保留。
+- Trackio 核心、包内前端/模板、版本文件、打包配置、上游选定测试及 `docs/source/` 保留原路径；没有把实际运行依赖当成旧备份删掉。
+- 上游 changelog、安全政策归入 `docs/upstream/`；根安全入口明确 fork 边界，不冒用上游受理承诺。Changesets/pnpm/旧打包脚本整组退役至 `archive/upstream/release-tooling/`，旧计划稿归档。详情见[上游材料清单](../upstream/README.md)。
+- 可选 examples/contrib/autonomous-experiments 本轮不执行、不删除；不是当前默认产品能力，后续裁剪需独立处理路径依赖。
+- 新增离线本地链接检查，接入 make check/CI 与纯文档提交门禁；不宣称检查上游特殊构建语法或所有锚点。增加目录布局和文档测试。
+
+本轮实际 `make ci`：**509 Python tests passed**（13 warnings）、**9 Node tests passed**，Ruff/mypy/ESLint/TypeScript、本地文档链接与构建通过。另成功构建 backend wheel + sdist，检查原生包/版本源/根 README/许可仍在，并从生成的 sdist 重建 wheel。构建显式跳过上游 frontend，不把此结果称作完整 dashboard/UI 验收。

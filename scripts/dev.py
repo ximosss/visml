@@ -21,6 +21,7 @@ BACKEND_PATHS = [
     "scripts/worktree.py",
     "scripts/hooks.py",
     "scripts/version.py",
+    "scripts/check_docs.py",
 ]
 REGRESSION_TESTS = [
     "tests/unit/test_run.py",
@@ -145,6 +146,7 @@ def check_backend() -> None:
     backend("ruff", "check", *BACKEND_PATHS)
     backend("mypy")
     run([python(), "scripts/version.py", "check"])
+    run([python(), "scripts/check_docs.py"])
 
 
 def test_environment(directory: str) -> dict[str, str]:

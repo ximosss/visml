@@ -158,7 +158,7 @@ cache-keys = [{ file = "pyproject.toml" }, { file = "trackio/package.json" }]
 
 [tool.mypy]
 python_version = "3.11"
-files = ["visml", "scripts/dev.py", "scripts/worktree.py", "scripts/hooks.py", "scripts/version.py"]
+files = ["visml", "scripts/dev.py", "scripts/worktree.py", "scripts/hooks.py", "scripts/version.py", "scripts/check_docs.py"]
 check_untyped_defs = true
 follow_imports = "silent"
 warn_unused_ignores = true

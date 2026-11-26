@@ -1,6 +1,6 @@
 # Tests
 
-From the repository root, use `make test` for the default offline regression suite, `make test-backend` for Vis-ML + infrastructure only, or `make ci` for the complete local quality gate. Install first with `make install`. See `AGENTS.md` and `DEVELOPMENT.md` for the authoritative workflow.
+From the repository root, use `make test` for the default offline regression suite, `make test-backend` for Vis-ML + infrastructure only, or `make ci` for the complete local quality gate. Install first with `make install`. See [AGENTS.md](../AGENTS.md) and [the development guide](../docs/development/DEVELOPMENT.md) for the authoritative workflow.
 
 - `visml/`: native SDK, storage, API/WS, research/evidence, notes, and fake ACP protocol regression tests. Fake ACP tests are not proof of live-provider behavior.
 - `infra/`: real disposable Git/worktree lifecycles, gate safety, version/lock behavior and CI configuration.
