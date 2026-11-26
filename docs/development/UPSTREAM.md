@@ -16,9 +16,9 @@
 | 文件 | 改动 |
 |---|---|
 | `trackio/utils.py` | 持久数据目录默认 `~/.vis-ml/`，继续支持 TRACKIO_DIR |
-| `trackio/__init__.py` | stable ID/resume、有限 W&B 调用兼容、disabled、Settings、define_metric、exit_code、capture 包装器关联 |
-| `trackio/run.py` | 薄 SDK hook、来源、flush/summary、commit 聚合、退出状态、失败诊断/JSONL fallback；后台线程前注册 shared producer；local/self-hosted 不请求 HF whoami |
-| `trackio/sqlite_storage.py` | 上游迁移后调用 vis migrate；shared 点与 producer 原子关联；删除扩展子数据/日志；拒绝不安全的跨项目 move |
+| `trackio/__init__.py` | stable ID/resume、有限 W&B 兼容、disabled/Settings/define_metric/exit_code/capture；delete_project 的移动准入及依赖保护 |
+| `trackio/run.py` | SDK hook、来源/flush/summary/commit/终态/inbox；shared scalar/媒体/Table/Trace；后台线程前注册 producer；local/self-hosted 不请求 HF whoami |
+| `trackio/sqlite_storage.py` | vis migrate；shared 点/producer 关联；删除扩展及失败回滚；连接生命周期移动准入。原热 move 仍拒绝 Vis run，显式离线移动走 visml/run_moves.py |
 | `trackio/fragments.py` / `typehints.py` | fallback/inbox 保留 producer ID；未重写上游 metrics JSON schema |
 | `trackio/package.json` | fork 的 Python local version 标识 |
 | `pyproject.toml` / `uv.lock` | 包含 visml、vis 命令、Python 3.11+ 与可选 ACP/W&B/test 依赖 |
@@ -37,9 +37,13 @@
   3. 追加式 run 来源 attempts。
   4. 项目级单调 revision 时钟，避免删除/重建相同 run ID 后误命中旧分析版本。
   5. shared run 状态、producer 尝试、metric→producer 映射；上游事实表不变。
+  6. Episode 与持久研究维护会话。
+  7. 人工评论、Runs 布局、ACP session receipt 和资源 catalog。
+- 导入任务、笔记 operation 兼容列及移动 alias/reservation/producer mapping 等操作表按各领域的幂等 ensure 或离线克隆事务建立；不改已应用的 v1–v7 定义。
 - 所有新表/触发器加 `vis_` 前缀。
 - 删除 run：清理来源、组成员、修订、导入映射、缓存和捕获日志；历史页面/线程/冻结证据有意保留，解析已删除对象时显式失败。
-- 跨项目 move 暂拒绝带 Vis 状态的 run，不能假装上游的固定表清单会自动迁移新表。
+- 带 Vis 状态的 run 仅通过显式离线 move：服务/所有 writer 停止、目标预初始化、inbox 已恢复；pre/post images 与 journal 支持 roll-forward，准入锁覆盖连接和导出/删除/诊断。未知 run-bound 表或唯一键冲突拒绝，不假装固定表清单自动支持未来插件。
+- 研究页/冻结内容与原始媒体文件保留；old run/Episode 地址有 alias，终点删除后身份不可复用。项目删除必须保护 retained alias/media/Artifact 依赖；不要绕过 `lifecycle.py`。完整行为与恢复命令见[后端指南](../guides/BACKEND.md)。
 - 上游 Parquet/Space 同步仍不会包含所有 Vis 表；不要用它当 Vis-ML 完整备份。
 
 ## 回归检查
@@ -55,6 +59,8 @@ make test
 选定上游回归清单唯一维护在 `scripts/dev.py::REGRESSION_TESTS`，包含原有 SDK/SQLite/Trace/Artifact/Registry/console/鉴权/路径安全/fragments、Vis-ML 和基础设施测试。完整本地门禁用 `make ci`；范围见[开发指南](DEVELOPMENT.md)。
 
 2026-11-25：移除专用训练框架适配器后重新执行此选定回归集，370 passed（上游 274 + 当前扩展 96），不是上游全部测试。数字恰与旧验收相同，但当前测试组成不含已删除的适配器用例；保留原生 shared restart 并新增原生命令参数回归。前端 UI、GPU 硬件、云/Space/外部服务测试不包含在该数字中。
+
+2026-11-27：本轮实际 `make ci` 为 **973 Python tests passed、9 Node tests passed**，包含新增本地后端及逐移动发布边界的子进程故障恢复。确切范围与保留事项见[状态文档](../status/BACKEND_STATUS.md)，不把此结果称为全上游/浏览器/GPU/所有云端 CLI 验收。
 
 SDK 故障/不同 run 并发/同一 run shared 并发与 ACP 事件顺序/权限/取消的测试在 `tests/visml/`；假 ACP 协议进程仅供测试，生产 profiles 默认空，真实 Codex 另行实测。
 

@@ -1,10 +1,12 @@
 # 后端实现与验收状态
 
-更新：2026-11-26。以实际代码和测试为准，不代表[PRD](../product/PRD.md)的 P0 已全部完成。
+更新：2026-11-27。以实际代码和测试为准，不代表[PRD](../product/PRD.md)的 P0 已全部完成。
 
 [文档索引](../README.md) · [后端使用](../guides/BACKEND.md) · [开发入口](../development/DEVELOPMENT.md)。本文件含当前待办（第 6 节）和各轮验收历史；早期记录中的根目录文件名已迁入分类目录。
 
 ## 结论
+
+**最新验收见第 11 节：** `feat/backend-completion` 已完成本轮本地后端补全，核心代码提交 `5fdb0f5`；正式 `make ci` 为 **973 Python tests passed、9 Node tests passed**。第 10 节是此前沙箱受限阶段的历史记录，环境阻碍已解除；不能把那个阶段的“尚未测试”当成当前结论，也不能把当前测试当作所有外部 CLI/GPU/浏览器均已验收。
 
 已从纯前端 demo 进入 **Trackio fork 上的可运行后端**：真数据记录/查询、只读 W&B 导入、持久化研究工作区、真实 Codex ACP、结构化证据与笔记提案均有实现。
 
@@ -16,24 +18,24 @@
 
 | 领域 | 已实现 | 仍有边界 |
 |---|---|---|
-| SDK | `init/log/finish`，稳定 ID、resume、config 更新、summary/reducer、`commit=False`、disabled、退出码；有限本机 shared mode | 兼容子集，不是 wandb 全 API；shared 不支持远端、媒体/Trace、显式 SDK step 或重新开放已关闭 ID |
+| SDK | `init/log/finish`、resume/config/summary/reducer、disabled/退出码；本机 shared scalar/Table/媒体/Trace；显式 Episode API | 兼容子集；shared 不支持远端、显式 SDK step 或重新开放已关闭 ID；Episode 同步写入且仅支持本地 SQLite |
 | 本地记录 | 复用 Trackio 后台写入，服务离线可记录；flush/失败计数/持久步数；SQLite 失败尝试 JSONL inbox | SIGKILL、断电、磁盘满不是零丢失保证；元数据扩展主要支持本地 SQLite |
 | 来源 | 命令、commit、dirty、有限 diff、log 调用位置、追加式 resume 来源记录、shared producer 来源 | 未跟踪文件/子模块不是完整快照；混合代码来源的 run 不假装定义一致 |
 | 查询 | config/summary 排序过滤分组、指标目录、原始分页、精确统计、EMA、保极值降采样、源定义横轴、producer 筛选 | 冷查询仍需扫描源 JSON；不是全量指标列式索引 |
-| run 组 | 多对多成员、目标方向、replicate_key、元数据，SDK group 自动入组 | 暂无种子聚合波动带/参数敏感度计算 |
-| 实时 | 数据库触发器 revision、项目单调时钟、每秒 WS 失效通知；线程 seq 补齐 | 通知型订阅，客户端需重拉数据；未做大规模压力测试 |
-| 生命周期 | 改名稳定 ID、删除扩展数据/日志及导入映射、保留历史证据 | 活跃 producer 应先停止再删除；跨项目移动 Vis run 明确拒绝；文件清理失败会告警 |
-| 地址 | 编码/解析/求值：run、metric、group、config、note、page、context；点/区间/final/min/max | 不是 DESIGN 中所有未来对象类型；自定义绘图轴不隐式改变地址 step 语义 |
+| run 组/对比 | 多对多成员、目标方向、replicate_key、SDK 自动入组；原始点的种子聚合、样本标准差和 run config/代码/指标对比 | 聚合要求可信且相同定义、不同种子及一致非种子配置；仅精确公共 x，不插值，不证明显著性；参数敏感度未做 |
+| 实时 | 数据库 revision/项目时钟、线程 seq 补齐；workspace 内容 token 覆盖外部笔记、Idea、评论、布局、提案、资源 | 通知型订阅需重拉；内容 token 不是单调序号；未做大规模压力测试 |
+| 生命周期 | 改名/删除扩展；离线跨项目移动的 journal、进程中断 roll-forward、准入锁、旧地址重定向及 ID 保留 | 仅本机规范 ID，目标先初始化；冲突拒绝；需停服务/全部 writer 并清空 inbox；旧页/文件留作证据，有依赖的项目禁止直接删除 |
+| 地址 | run/metric/group/config/note/page/context/Idea/code/episode/thread/overflow block；点/区间/final/min/max；移动地址多跳重定向 | 非全部未来对象；自定义轴不隐式改变地址 step 语义；历史对话为有界、明确标注的提取式摘要 |
 | 页面/History | 持久化、run 集合去重、并发唯一性、CAS、关闭/恢复、历史入口删除 | 删除入口保留旧笔记需要的证据；未做拖拽排序 UI |
-| 上下文 | 自动来源、引用解析、预算、冻结数据/prompt/hash、历史摘录、变化提示、精确预览后发送 | CLI 内部系统提示不可见；历史是有界摘录，不是假称模型总结或原生 resume |
-| Agent | 官方 Python ACP SDK + 真 Codex 适配器；能力记录、read-only 模式、工具/文本/usage/权限事件 | 每回合新会话；Claude/OpenCode/其他 CLI 未接；未做长期空闲池与原生 session 恢复 |
+| 上下文 | 默认关联 Idea/指标笔记/评论，搜索与显式引用；超限内容可经冻结 block 地址取回；精确 prompt/hash | CLI 内部系统提示/原生记忆不可见；v3 同时冻结 native 与 fallback 文本，降级摘录不假称模型总结 |
+| Agent | ACP 多 profile/安全模式显式映射、环境白名单、能力/usage；原生 load_session 与冻结 fallback；真 Codex 历史验收 | 其余 CLI 的安装/登录与真实回合尚未逐个验收；无空闲池，回合后回收；不编造费用或原生支持 |
 | 权限/取消 | 60 秒超时、一次性决定、迟到拒绝、协议取消与进程组回收；回合级 scoped token | 最终文件/命令沙箱仍依赖 CLI，本平台不是额外 OS 沙箱 |
-| 指标卡 | 四段校验、历史文件/行检查、blob hash/片段、每 run 的适用性检查 | 出处存在不等于解释正确；旧 run 没有 commit 时不能伪造历史定义 |
+| 指标卡 | 严格四段/历史引用校验；逐 run 按历史文件 hash 选卡；可选结构化导航链到 code/metric/episode | 出处和导航存在不等于解释或因果链正确；未知/dirty/mixed 来源不伪造定义 |
 | 分析 | 数字对冻结点/统计校验、query/marks/revision、过期检查、旧输入保存 | 自由聊天不是验证产物；额外临时查询不自动变成 read receipt；不证明因果/显著性 |
-| 笔记/想法 | 普通 Markdown、YAML、外部修改下次读取可见、卡片创建/状态、CAS、git、提案/diff/应用/逆向提案 | 无 watcher 推送/完整索引；自动进度汇总、谱系、孤立 run 与完整 Idea 工作流未完成 |
+| 笔记/想法 | Markdown/CAS/git、Idea 状态/进度/谱系/孤立 run、维护会话、属性提案、审核/拒绝/删除式撤销/恢复；回答与分析数值引用/核对 | 搜索读取时构建，无常驻 watcher；不臆测自由文本数字，歧义默认不保存，显式放行有警告 |
 | Artifact/Registry | 保留上游本地引用/版本/别名/血缘；Vis API 读列表 | 未做模型×数据集矩阵、磁盘清理或 W&B artifact 文件迁移 |
-| 部署 | 一个 ASGI/uvicorn worker、目录锁、loopback、Host/Origin、Bearer、请求大小限制 | 暂不开放公网；远端采集/恢复上传、一致性跨文件备份与导出包未实现 |
-| LLM 可观测性 | 保留上游 Trace | **Episode/逐 token 流与查看器未实现**，仍属 M4 |
+| 部署/运维 | 单 worker/目录锁/loopback/Host/Origin/Bearer；诊断、离线全目录备份、单项目包、恢复与移动启动恢复 | 不开放公网；无远端采集/恢复上传；非在线跨文件快照，恢复原子发布依赖 Linux |
+| LLM 可观测性 | 原生 Episode/奖励分量/对话/工具事件/文本 token 任意数值流、同题比较，保留上游 Trace | 浏览器查看器、多模态 token 未做，不能称完整 M4 已验收 |
 
 ## 2. 本机 W&B 实测：不是 demo 数据
 
@@ -96,7 +98,7 @@
 
 本机 shared 实测用 3 个真实子进程写同一个 run，90 条记录的存储 step 唯一，summary 均值/min/max 正确，primary config 未被 secondary 覆盖，finisher 提前结束也不会提前标全局完成；点保留 producer_id，支持按 producer 取数。崩溃、替换、重复 primary、缺 finisher、恢复 inbox 来源保持另有测试。另验证同一 producer 并发 metadata flush 不重复累计、相同值再次 log 仍更新 last summary、已完成时间戳不随 reconcile 漂移。
 
-shared 的规范是：primary 拥有 canonical 配置/名称；其他 producer 保存自己的配置；标签唯一；summary 合并而不是全量覆盖；定义冲突拒绝；显式 `log(step=...)`、shared media/Trace、跨机器 transport 暂不支持。终态按每个标签最后一次尝试判断，旧 interrupted 记录保留。已关闭 shared ID 不作为新任务重新打开。
+shared 的规范是：primary 拥有 canonical 配置/名称；其他 producer 保存自己的配置；标签唯一；summary 合并而不是全量覆盖；定义冲突拒绝。显式 `log(step=...)` 与跨机器 transport 仍不支持；本轮已补 Table/媒体/Trace，见第 11 节。终态按每个标签最后一次尝试判断，旧 interrupted 记录保留。已关闭 shared ID 不作为新任务重新打开。
 
 未修改外部实验仓库或其虚拟环境，也没有运行完整 GPU 训练；外部框架的依赖、启动器和 workspace 不属于本项目的接入工作。
 
@@ -129,14 +131,15 @@ shared 的规范是：primary 拥有 canonical 配置/名称；其他 producer �
 - 删除对应测试，通用的崩溃 primary 替换测试迁至 `tests/visml/test_shared_restart.py`；原生 shared、指标/来源与研究能力保留。外部实验仓库、虚拟环境和 W&B 源数据均未修改。
 - 当前代码和重新构建的 wheel 均不含这层接入逻辑；后续按产品需求建设原生能力。
 
-## 6. 下一步的真实 P0 缺口
+## 6. 当前剩余事项
 
-1. 按产品需求完善原生 SDK 与研究流程的边界（如 shared media/Trace），不再新增特定训练框架的接入层或将其作为验收目标。
-2. 导入器改为流式/可恢复任务，补日志与媒体/产物迁移，而非无限扩大当前整文件路径。
-3. 完成真实代码来源下的指标卡生成与校验闭环；未知历史代码的 run 继续明确提示未知。
-4. 完善 Idea 派生进度、变更订阅、索引与 agent 维护入口。
-5. 一致性备份/恢复、长期取消/崩溃压力测试、敏感配置排除与运维诊断。
-6. 最后再把前端 store/agent 脚本替换成 API/WS 投影，而不是把 demo 对象原样落库。
+本轮本地后端已通过正式门禁，验收范围见第 11 节。下列边界仍明确保留，不用“后端完成”冒充所有未来功能或人工集成均已通过：
+
+1. 将 `web/` 的样例 store/脚本 agent 接到 API/WS，做浏览器端到端验收；包括 Episode/token 查看器。前端本轮未改。
+2. 其余目标 CLI 的实际安装、登录和真实回合验收；默认 CI 只用真实 stdio 协议端测通多 profile/native load/fallback，不依赖云凭证。断网期间没有重新跑云端 agent。
+3. W&B 媒体/日志/产物自动下载与上游 Registry 整体迁移未做；本轮资源迁移要求显式本地 manifest，产物只登记引用，不复制 checkpoint。
+4. 长期云端/真实训练 soak、GPU、断电/磁盘满、非合作 writer 故障验证；本轮已有有界取消/队列 stress 和逐发布边界的真实进程死亡恢复测试，不等于上述全部情况。
+5. 后续 P2：参数敏感度、模型×数据集矩阵、磁盘/历史 journal 自动 GC、多模态 token，以及远端 transport 等。仍不增加特定训练框架适配层。
 
 ## 7. 开发基础设施（2026-11-26）
 
@@ -173,3 +176,59 @@ shared 的规范是：primary 拥有 canonical 配置/名称；其他 producer �
 - 新增离线本地链接检查，接入 make check/CI 与纯文档提交门禁；不宣称检查上游特殊构建语法或所有锚点。增加目录布局和文档测试。
 
 本轮实际 `make ci`：**509 Python tests passed**（13 warnings）、**9 Node tests passed**，Ruff/mypy/ESLint/TypeScript、本地文档链接与构建通过。另成功构建 backend wheel + sdist，检查原生包/版本源/根 README/许可仍在，并从生成的 sdist 重建 wheel。构建显式跳过上游 frontend，不把此结果称作完整 dashboard/UI 验收。
+
+## 10. 初始沙箱阶段记录（2026-11-26；已由第 11 节收口）
+
+2026-11-26，在独立 worktree 的 `feat/backend-completion` 开发；main 未改动，不新增特定训练框架适配，也未访问真实 W&B/实验数据。
+
+### 已写入的实现与回归用例
+
+- **Idea 研究闭环**：`visml/ideas.py` 解析真实组/run 地址，去重汇总状态与进度；只有明确目标才给百分比。提供跨项目来源、失效引用、卡片属性 CAS、防父关系环、谱系/孤立 run、文件树、全文搜索和待审提案列表。维护属性提案只允许 status/conclusion/groups/runs/parent/target_steps，保留人写的身份、标题、假设和正文；应用时重验引用和图关系。
+- **维护会话与上下文**：`maintenance.py` 保存项目/Idea 会话，不伪造指标页；复用真实 ACP 回合、事件、权限、取消与冻结 prompt。`context_index.py` 提供 `@` 搜索、历史代码地址、指标笔记反向引用与关联 Idea。`subscriptions.py` 提供可重建的内容 revision，WS 增加 workspace.changed，包含外部 Markdown 和待审提案变化。没有引入常驻 watcher 或声称跨文件原子快照。
+- **指标卡**：严格校验四段/引用；逐 run 依据历史引用文件 hash 选适用卡，未知/dirty/混合来源不假装可验证；历史片段可读。分析保存选卡回执、默认笔记/Idea hash 与 run 范围，返回新增记录/存储 step 差值，仍不证明因果或统计显著性。
+- **笔记撤销与恢复**：审核应用串行检查 proposal 状态，精确 after-image 支持文件已写但状态未提交的重试。新建笔记的撤销产生待审删除提案，删除 CAS/不跟随链接，保留私有回执；删除后恢复也是待审提案，不直接删除或 git reset。异常竞争可能留下需人工检查的归档，暂未自动清理。
+- **流式导入**：`import_jobs.py` 支持 JSONL 元数据＋逐行 scalar、事务级 checkpoint、幂等恢复、输入 hash、限制、取消、失败报告与源/ID 保护。`imports.py` 导出逐条写；旧 JSON 可两遍有界内存转换。CLI 显式登记路径，HTTP 仅列表/详情/取消。保留旧整 run API；媒体、产物、console 和结构化历史迁移未实现。
+- **离线备份**：`backup.py` 对整个 data-dir 做 SQLite backup/integrity、服务/活跃 SDK 检查、源树稳定性验证、manifest/hash、敏感文件排除与安全恢复。原子不覆盖并同步发布目录；不是单项目导出、不是在线快照，恢复目前依赖 Linux renameat2。已记录到 config/笔记/日志的秘密不会被自动内容脱敏。
+- **Episode/token 后端**：`episodes.py` 提供不可变原生记录、采样身份幂等、筛选/排序/分页、消息/工具结果、奖励分量、文本 token 任意数值流与同题跨 run/step 比较；`visml.log_episode` 是显式同步本地 API，默认失败不抛出以免打断训练。新增迁移 6；删除 run 清理 episode 和导入任务。**未做浏览器查看器**，不是完整 M4 验收。
+- **补充完整性修复**：删除扩展兼容未迁移旧库，失败时回滚事实表；日志目录清理使用不跟随链接的目录 FD，避免删到另一个 run。未完成导入不能被 SDK 接管；legacy 与 job 双向保护 source/run ID。项目最近打开单独持久化，不污染分析项目元数据。
+
+API、CLI 与 skill 已同步；用法见[后端指南](../guides/BACKEND.md)。新增测试涵盖领域服务、HTTP 契约、真实 stdio 协议测试的维护会话、SDK 记录、并发/中断/路径安全和旧 schema 迁移；**这些 pytest 本轮尚未运行**。
+
+### 本轮实际验证与阻碍
+
+- 当前可执行 Python 是 3.10.12；既有 3.13.7 虚拟环境链接目标不可用。uv 缺失，系统 Node 20 不满足项目版本要求。`make install` 和 `make ci` 均在缺 uv 处失败。
+- 已尝试用户级官方工具下载：既有 loopback 代理拒绝连接，移除代理后外网 DNS 失败。没有改系统、降低 Python/Node 门禁、刷新锁文件或共享其他 worktree 的 editable 环境。
+- 独立 Ruff 可执行文件完成格式与 lint；Python AST、本地文档链接、CLI 参数解析及 `git diff --check` 可执行并检查。另在临时 SQLite/真实 Git/文件目录下运行领域冒烟，部分使用 Trackio 路径/schema 替身；**这些只是局部诊断，不等于正式 SDK、HTTP、pytest、mypy 或 make ci 通过**。
+- 因统一 CI 未通过，按规范未 commit、未集成 main、未 push；也未沿用此前 509/9 的结果宣称新增功能已验收。
+
+### 当时待办（当前以第 6 节为准）
+
+1. 恢复冻结依赖的 Python/Node/uv 环境，运行 `make install`、`make ci`，修复正式测试/类型检查发现的问题，逐批审查提交后再 fast-forward 集成。
+2. shared media/Table/Trace 继续明确拒绝：不能仅去掉 SDK 检查；还需验证文件并发、生产者关联、API summary 不受媒体污染及恢复路径。本轮未启用未验证方案。
+3. 真实代码指标卡生成、维护提案和新导入/恢复功能的人工端到端验收；长期取消/崩溃压力、运维诊断和完整媒体/日志/产物迁移仍未完成。
+4. 单项目筛选导出、其余 agent CLI、原生 session 恢复等剩余 P1/P2 不因新增模块自动变成已实现。前端与 Episode/token 查看器仍另行接线与验收。
+
+## 11. 正式后端收口（2026-11-27）
+
+环境恢复后，在独立 `feat/backend-completion` worktree 执行冻结依赖的 `make install`，并修复正式检查发现的类型收窄、manifest 类型校验、WS 多事件分发等问题。核心实现已提交为 `5fdb0f5`；不涉及真实 W&B/外部实验数据、GPU 或前端改造。
+
+### 本轮补齐
+
+- 第 10 节中的 Idea、维护会话、逐 run 指标卡、流式任务、Episode/token、备份均跑了实际测试，不再只依赖替身诊断。新增迁移 6/7，旧 schema 回归保留。
+- 本机 shared 原生媒体、嵌套 Table/Trace 复用 UUID 文件和 `log_id`/producer 关联；三进程验证文件不冲突、Trace 父子可读、inbox 恢复且 scalar summary/reducer 不被媒体污染。
+- run 配置/历史代码/指标差异及种子组原始点聚合；布局 CAS；图上评论 CRUD/CAS 与冻结默认上下文；显式笔记数值核验；代码/指标/Episode 导航链与历史对话提取式摘要引用。
+- 回答/分析保存为笔记时，数值必须有冻结读回执或明确 binding；包含精确 count/百分比/step 区间。歧义、舍入或派生算术不臆测，默认返回未完成报告而不保存；显式放行会把警告和完整核验回执写入待审提案。没有把自由聊天包装成经过验证的因果结论。
+- 超预算上下文都有可解析的冻结 block 地址；原生 ACP v3 预览冻结 native/fallback 两份文本及 hash，按真实 load 结果选择，不重拼提示、不把回放当新回复。配置变化会使旧 session receipt 失效。原生恢复、失败降级、切 profile、权限、usage 和有界队列/关闭 stress 通过真实 stdio 协议测试。
+- 单项目包与全目录备份分开：保留项目数据库/笔记提案/历史/媒体/捕获日志/资源 CAS，报告外部引用，不携带其他项目数据库或服务凭证；支持新独立目录恢复。移动后保留的源路径媒体也按真实引用纳入目标项目包。
+- 本地资源 manifest 导入：日志/媒体 bytes 校验、内容寻址、来源、精确 record/log 绑定与产物引用元数据；HTTP 只按 opaque ID 下载且禁 MIME sniffing，不接受任意服务器路径。
+- **离线 run 移动**：源/目标克隆、持久 pre/post images、prepared/committing journal、逐文件发布与 fsync、启动自动恢复；连接生命周期准入阻止半移动读写。规范 run ID 保持不变；冲突、活跃 writer/import/agent、未恢复 inbox 均拒绝。研究页/冻结证据及原始文件保留并明确报告；Artifact producer 以不可变映射保存。
+- 旧 run/config/metric/Episode 地址可多跳解析，循环受限。SDK/两种导入/原始恢复写入均不能复用旧身份；删除移动终点后保留身份预约，防止旧地址指向新实验。项目删除、备份、导出和诊断也纳入准入；有历史别名/媒体/产物依赖的项目禁止直接删除。
+
+### 确切验收结果
+
+- 实际 `make ci`：**973 Python tests passed，15 warnings；9 Node tests passed**。Ruff 格式/lint、mypy（40 个源文件）、ESLint、TypeScript、文档本地链接和 web production build 均通过；Vite 大包提示仍在。
+- 测试覆盖真实 SDK、本机多进程、SQLite、文件、真实 stdio；移动在每个发布边界终止实际子进程并恢复，含二次恢复被中断、malformed journal、读写准入、导入/删除/地址/项目包联动。HTTP 契约使用 TestClient，不假称浏览器验收。
+- 离线构建 wheel + sdist，并由 sdist 构建 wheel；检查 37 个必需后端文件/skill 均入包，未带本地凭证或数据。没有新增依赖或无约束更新锁。
+- 没有重跑真实云端 agent（用户断网），没有外部训练/GPU验收或远端 CI/分支保护生效承诺。默认测试仍不需要这些环境。
+
+仍然不是完整 W&B 全 API、在线跨文件事务、云服务或已接通的前端；当前保留事项见第 6 节。
