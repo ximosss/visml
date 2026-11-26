@@ -1,0 +1,69 @@
+name: VisML CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: visml-ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    name: Backend (Python 3.13)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      SKIP_FRONTEND_BUILD: "1"
+      UV_PYTHON: "3.13"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v4
+        with:
+          python-version: "3.13"
+      # setup-uv adds uv to PATH; pip must not resolve the project dependencies.
+      - name: Install uv
+        uses: astral-sh/setup-uv@v3
+        with:
+          version: "0.13.9"
+      - name: Verify uv is on PATH
+        run: uv --version
+      # This target owns frozen sync with vis-agent, vis-test and spaces extras.
+      - name: Install backend
+        run: make install-backend
+      # Scoped formatting/lint/typecheck and offline tests are owned by Makefile.
+      - name: Check backend
+        run: make check-backend
+      - name: Test backend
+        run: make test
+
+  web:
+    name: Web (Node 22)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          # Match the tested Node 22 patch; lint/build require at least 22.13.
+          node-version-file: .node-version
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Install web
+        run: make install-web
+      - name: Check web
+        run: make check-web
+      # Node's test runner executes compiled TypeScript pure-function regressions.
+      - name: Test web
+        run: make test-web
+      - name: Build web
+        run: make build-web

@@ -8,6 +8,7 @@ import re
 import subprocess
 import time
 from pathlib import Path
+from typing import Any
 
 from visml import tracking
 from visml.address import metric_address, resolve
@@ -660,6 +661,8 @@ def analysis_propose(project, payload):
             )
         series, receipt_query, receipt_address = chosen
         statistic = item.get("statistic", "point")
+        selector: str | None
+        mark_range: list[Any] | None
         if statistic == "point":
             matches = [
                 p

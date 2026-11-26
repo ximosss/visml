@@ -1,6 +1,6 @@
 # 后端实现与验收状态
 
-更新：2026-11-25。以实际代码和测试为准，不代表 PRD 的 P0 已全部完成。
+更新：2026-11-26。以实际代码和测试为准，不代表 PRD 的 P0 已全部完成。
 
 ## 结论
 
@@ -135,3 +135,17 @@ shared 的规范是：primary 拥有 canonical 配置/名称；其他 producer �
 4. 完善 Idea 派生进度、变更订阅、索引与 agent 维护入口。
 5. 一致性备份/恢复、长期取消/崩溃压力测试、敏感配置排除与运维诊断。
 6. 最后再把前端 store/agent 脚本替换成 API/WS 投影，而不是把 demo 对象原样落库。
+
+## 7. 开发基础设施（2026-11-26）
+
+- 规范集中到 `AGENTS.md`，Claude/贡献/测试/发布文档不再保留冲突入口；`DEVELOPMENT.md` 说明完整工作流。
+- 根 `Makefile` 固定 install/dev/check/test/ci；每任务分支一个独立 worktree，提供安全创建/绑定检查/fast-forward 集成/拒绝脏或未合并删除。main 保留主目录。
+- 独立 editable 虚拟环境与 web 依赖；开发数据/端口隔离，拒绝共享 .venv 链接和指向其他 checkout 的安装元数据。
+- Ruff、mypy 渐进式检查、ESLint、TS7 checker、Node 纯函数单测及 Vite build 已接入同一命令；类型检查发现的 run artifact 接口参数错误已修复并补回归。
+- 本地 pre-commit 验证任务目录、staged 敏感文件及静态检查；pre-push 只接受当前干净 HEAD，运行 CI 后复核快照；不会自动 commit/push。
+- 版本单一来源、安装元数据与锁检查、本地 fork 后缀 bump/失败回滚；动态 editable 锁无 version 字段时也支持，UV cache-keys 包含版本文件。
+- 新 CI 对 main push/PR 分后端/web jobs，调用相同 make 入口；15 个上游发布/云/特权 workflows 原样归档禁用。
+
+本轮实际执行：独立任务目录 `make install`、`make ci` 全通过；Python **433 passed**（274 上游 + 97 Vis-ML + 62 基础设施，13 warnings），前端 **9 tests passed**；Ruff/mypy/ESLint/TypeScript 与生产构建通过。Node 22.23.5 与本机 Node 24 均验证前端检查/测试/构建。后端和 web 开发入口均有真实 HTTP 启停 smoke，未触碰真实数据。另用临时 Git 项目与真实 uv 验证 fork version bump 不改变 fixture main。
+
+边界：仍有 Vite 大包提示；未声称全上游类型化、全浏览器/GPU/云端测试。当前没有项目 origin，GitHub CI 与远端 main required checks 尚不能在本地宣称已生效；配置自己的 origin 后需首次 PR 验证和仓库保护设置，见 `DEVELOPMENT.md`。这些是基础设施验收，不代表产品功能缺口已补完。

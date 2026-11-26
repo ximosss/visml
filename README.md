@@ -1,4 +1,14 @@
-> **Vis-ML fork**：后端安装与使用见 [`README_VISML.md`](README_VISML.md)，真实验收与 W&B 差距见 [`BACKEND_STATUS.md`](BACKEND_STATUS.md)。以下保留 Trackio 上游说明；本 fork 需要 Python 3.11+。
+> **Vis-ML fork**：开发规范以 [`AGENTS.md`](AGENTS.md) 为准，固定入口见 [`DEVELOPMENT.md`](DEVELOPMENT.md)；后端使用见 [`README_VISML.md`](README_VISML.md)，实现与验收见 [`BACKEND_STATUS.md`](BACKEND_STATUS.md)。下方保留 Trackio 上游说明，不代替本 fork 的开发/发布流程。
+
+```sh
+make install   # 锁定依赖 + 本地 Git hooks
+make dev       # 隔离数据的后端开发服务
+make check     # 格式/lint/类型/版本检查
+make test      # 默认离线回归
+make ci        # 与 CI 相同的检查、测试和 web 构建
+```
+
+开发先用 `make worktree-new BRANCH=feat/name` 创建任务 worktree；main 仅作集成基线。
 
 <p align="center">
 <picture>

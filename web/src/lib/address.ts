@@ -19,7 +19,7 @@ export type Parsed =
   | null;
 
 export function parseAddress(raw: string): Parsed {
-  let a = raw;
+  let a: string;
   try {
     a = decodeURI(raw);
   } catch {

@@ -1,155 +1,35 @@
-# Making a release
+# Vis-ML 版本与发布
 
-> [!NOTE]
-> VERSION needs to be formatted following the `v{major}.{minor}.{patch}` convention. We need to follow this convention to be able to retrieve versioned scripts.
+## 当前策略
 
-## Major/Minor Release
+- 代码提交、分支/worktree 管理与软件发行版本是不同的事情。
+- `main` 是集成基线，功能在独立任务分支/worktree 中提交。
+- Python 包保留 `trackio`；唯一版本源为 `trackio/package.json` 的 `UPSTREAM+visml.MAJOR.MINOR.PATCH`。Hatch/SDK 读取同一源，`make check` 同时校验 uv.lock。
+- 根 package.json、web/package.json 的私有工具版本不是 Python 发行版本。
 
-### 1. Ensure your local repository is up to date with the upstream repository
+## 操作
 
-```bash
-git checkout main
-git pull origin main
+```sh
+make version                       # 不安装、不写文件，只显示当前版本
+make version-bump PART=patch        # 或 minor/major；仅修改 fork 后缀及锁中本地包元数据
+make install-backend               # 刷新本 worktree 的 editable metadata
+make ci
+git add trackio/package.json uv.lock
+git commit -m "chore: bump Vis-ML fork version"
 ```
 
-> [!WARNING]
-> Do not merge other pull requests into `main` until the release is done. This is to ensure that the release is stable and does not include any untested changes. Announce internally (#prj-trackio) to other maintainers that you are doing a release and that they must not merge PRs until the release is done.
+bump 必须在规范任务 worktree 执行；版本/依赖文件已有未提交改动时拒绝操作。失败恢复原版本和锁；不升级整套依赖，不自动 commit/tag/push。它不修改上游版本前缀。
 
-### 2. Create a release branch from main
+默认没有自动发行。需要本地 backend wheel 时可显式执行：
 
-```bash
-git checkout -b release-v{major}.{minor}
+```sh
+SKIP_FRONTEND_BUILD=1 uv build --wheel
 ```
 
-### 3. Change the version in the following file
+这不会构建前端或证明 UI 资产完整；正式 dashboard wheel 需要先准备上游 frontend/dist。发布前另需审查包内容、迁移兼容与备份/恢复。
 
-- `trackio/version.txt`:
+## 上游自动化已禁用
 
-  ```diff
-  - {major}.{minor}.0.dev0
-  + {major}.{minor}.0
-  ```
+继承的发布、Space、预览与 privileged workflows 原样放在 `.github/workflows/upstream/*.yml.disabled`，不会由本 fork 默认 CI 触发。上游账户、token、PyPI 身份均不视为本 fork 已配置。
 
-### 4. Commit and push these changes
-
-```shell
-git add trackio/version.txt
-git commit -m 'Release: {major}.{minor}'
-git push origin release-v{major}.{minor}
-```
-
-### 5. Create a pull request
-
-from `release-v{major}.{minor}` to `main`, named `Release: v{major}.{minor}`, wait for tests to pass, and request a review.
-
-### 6. Once the pull request is approved, merge it into `main`
-
-This will automatically trigger the CI to pubish the package to PyPI.
-
-### 7. Add a tag in git to mark the release
-
-```shell
-git checkout main
-git pull origin main
-git tag -a v{major}.{minor}.0 -m 'Adds tag v{major}.{minor}.0 for PyPI'
-git push origin v{major}.{minor}.0
-```
-
-### 8. Create a branch `v{major}.{minor}-release` for future patch releases
-
-```shell
-git checkout -b v{major}.{minor}-release
-git push origin v{major}.{minor}-release
-```
-
-This ensures that future patch releases (`v{major}.{minor}.1`, `v{major}.{minor}.2`, etc.) can be made separately from `main`.
-
-### 9. Create a GitHub Release
-
-1. Go to the repo’s [releases section](https://github.com/huggingface/trackio/releases) on GitHub.
-2. Click **Draft a new release**.
-3. Select the `v{major}.{minor}.0` tag you just created in step 7.
-4. Add a title (`v{major}.{minor}.0`) and a short description of what’s new.
-5. Click **Publish Release**.
-
-### 13. Bump to dev version
-
-1. Create a branch `bump-dev-version-{major}.{minor+1}` from `main` and checkout to it.
-
-   ```shell
-   git checkout -b bump-dev-version-{major}.{minor+1}
-   ```
-
-2. Change the version in `trackio/version.txt`
-
-   ```diff
-   - {major}.{minor}.0
-   + {major}.{minor+1}.0.dev0
-   ```
-
-3. Commit and push these changes
-
-   ```shell
-   git add trackio/version.txt
-   git commit -m '⬆️ Bump dev version'
-   git push origin bump-dev-version-{major}.{minor+1}
-   ```
-
-4. Create a pull request from `bump-dev-version-{major}.{minor+1}` to `main`, named `⬆️ Bump dev version`, and request urgent review.
-
-5. Once the pull request is approved, merge it into `main`.
-
-6. The codebase is now ready for the next development cycle, inform the team in the #prj-trackio channel.
-
-## Making a patch release
-
-### 1. Ensure your local repository is up to date with the upstream repository
-
-```bash
-git checkout v{major}.{minor}-release
-git pull origin main
-```
-
-### 2. Cherry-pick the changes you want to include in the patch release
-
-```bash
-git cherry-pick <commit-hash-0>
-git cherry-pick <commit-hash-1>
-...
-```
-
-### 3. Change the version in the following files
-
-- `trackio/version.txt`:
-
-  ```diff
-  - {major}.{minor}.{patch-1}
-  + {major}.{minor}.{patch}
-  ```
-
-### 4. Commit and push these changes
-
-```shell
-git add trackio/version.txt
-git commit -m 'Release: {major}.{minor}.{patch}'
-git push origin v{major}.{minor}-release
-```
-
-### 5. Wait for the CI to pass
-
-This will automatically trigger the CI to publish the package to PyPI.
-
-### 6. Add a tag in git to mark the release
-
-```shell
-git tag -a v{major}.{minor}.{patch} -m 'Adds tag v{major}.{minor}.{patch} for PyPI'
-git push origin v{major}.{minor}.{patch}
-```
-
-### 7. Create a GitHub Release
-
-1. Go to the repo’s [releases section](https://github.com/huggingface/trackio/releases) on GitHub.
-2. Click **Draft a new release**.
-3. Select the `v{major}.{minor}.{patch}` tag you just created in step 6.
-4. Add a title (`v{major}.{minor}.{patch}`) and a short description of what’s new.
-5. Click **Publish Release**.
+若以后需要发布，必须单独配置仓库 origin、目标包仓库、身份权限、审批环境和手动触发流程。默认不恢复上游的自动发包/tag 脚本，也不把 `make ci` 的通过当成发布授权。

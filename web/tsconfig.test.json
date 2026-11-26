@@ -1,0 +1,12 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "module": "CommonJS",
+    "moduleResolution": "bundler",
+    "noEmit": false,
+    "rootDir": "src",
+    "outDir": ".test-build",
+    "types": []
+  },
+  "include": ["src/lib/address.ts", "src/lib/stats.ts"]
+}

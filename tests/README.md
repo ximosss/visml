@@ -1,11 +1,11 @@
-# Python Tests
+# Tests
 
-This directory contains Python unit tests which can be run by running `pytest test` in the root directory.
+From the repository root, use `make test` for the default offline regression suite, `make test-backend` for Vis-ML + infrastructure only, or `make ci` for the complete local quality gate. Install first with `make install`. See `AGENTS.md` and `DEVELOPMENT.md` for the authoritative workflow.
 
-This directory consists of 3 kinds of tests, all run with `pytest`:
+- `visml/`: native SDK, storage, API/WS, research/evidence, notes, and fake ACP protocol regression tests. Fake ACP tests are not proof of live-provider behavior.
+- `infra/`: real disposable Git/worktree lifecycles, gate safety, version/lock behavior and CI configuration.
+- `unit/`: retained upstream unit/local integration tests; the default selected list lives only in `scripts/dev.py::REGRESSION_TESTS`.
+- `ui/`: retained upstream dashboard Playwright tests; not the Vis-ML web demo and not in the default gate.
+- `e2e-spaces/`: external cloud deployment tests; not run automatically in this fork.
 
-1. Python tests in the `unit` subdirectory: most are classic unit tests for the corresponding module (e.g. `test_run.py` contains tests for `run.py`), and a few are lightweight local integration tests that still live under `unit`
-
-2. UI tests run via Playright in the `ui` folder: each of the files in this folder contain UI tests that involve launching Trackio in the browser and confirming that the UI elements are present and interact as expected.
-
-3. Finally directory also includes the `e2e-spaces` subdirectory, which deploy Trackio onto Spaces and then confirm that that the data is logged as expected.
+Frontend pure-function tests are separate: `make test-web`. GPU, browser and cloud/live-agent tests require explicit setup/authorization and are not silently included in default CI. Default Python tests receive a temporary data directory and cannot rely on real W&B credentials or user Git environment variables.

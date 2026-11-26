@@ -31,3 +31,5 @@ examples/files/object3d/
 /visml-data/
 .pytest_cache/
 .ruff_cache/
+.mypy_cache/
+.local/

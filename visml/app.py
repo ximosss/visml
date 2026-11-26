@@ -16,7 +16,7 @@ from urllib.parse import urlsplit
 from pydantic import ValidationError
 from starlette.concurrency import run_in_threadpool
 from starlette.responses import JSONResponse
-from starlette.routing import Route, WebSocketRoute
+from starlette.routing import BaseRoute, Route, WebSocketRoute
 from starlette.websockets import WebSocketDisconnect
 
 from visml import contracts as c
@@ -225,7 +225,7 @@ def create_app(
             status_code=status,
         )
 
-    routes = []
+    routes: list[BaseRoute] = []
 
     def route(path, method, fn, model=None):
         async def handler(request):
@@ -473,7 +473,7 @@ def create_app(
     route(
         "/projects/{p}/runs/{r}/artifacts",
         "GET",
-        lambda req, p, r: SQLiteStorage.get_run_artifacts(p, r),
+        lambda req, p, r: SQLiteStorage.get_run_artifacts(p, run_name=None, run_id=r),
     )
 
     async def websocket(ws):

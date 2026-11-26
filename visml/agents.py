@@ -287,15 +287,20 @@ class AgentManager:
                 )
                 stderr = bytearray()
 
+                assert process.stderr is not None  # Requested PIPE above.
+                stderr_reader = process.stderr
+
                 async def drain():
-                    while chunk := await process.stderr.read(4096):
+                    while chunk := await stderr_reader.read(4096):
                         stderr.extend(chunk)
                         if len(stderr) > 8192:
                             del stderr[:-8192]
 
                 drain_task = asyncio.create_task(drain())
+                # Optional Client methods aren't advertised in ClientCapabilities().
+                bridge = Bridge()  # type: ignore[abstract]
                 async with connect_to_agent(
-                    Bridge(), process.stdin, process.stdout
+                    bridge, process.stdin, process.stdout
                 ) as conn:
                     async with asyncio.timeout(self.turn_timeout):
                         initialized = await asyncio.wait_for(

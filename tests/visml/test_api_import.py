@@ -46,6 +46,12 @@ def test_api_contract_security_and_query(experiment, api):
     assert api.post("/api/vis/v1/projects", json={"id": "forbidden"}).status_code == 403
 
 
+def test_run_artifacts_endpoint_uses_stable_run_id(experiment, api):
+    response = api.get("/api/vis/v1/projects/test-project/runs/r1/artifacts")
+    assert response.status_code == 200, response.text
+    assert response.json() == {"input": [], "output": []}
+
+
 def test_page_and_context_rest(experiment, api):
     page = api.post(
         "/api/vis/v1/projects/test-project/pages/open",

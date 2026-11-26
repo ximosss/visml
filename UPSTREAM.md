@@ -5,7 +5,7 @@
 - 上游：`https://github.com/gradio-app/trackio.git`
 - 发布标签：`trackio@0.45.1`
 - 标签对应 commit：`03d804f3bd0277fc855d39f92e3621e6f33faf46`
-- 本地开发分支：`visml`；远端名 `upstream`。当前从发布标签浅克隆引入，未跟 main。
+- 本项目集成分支是 `main`，任务分支使用独立 worktree；遗留 `visml` ref 仍停在上游基线。远端名 `upstream`。最初从发布标签浅克隆引入，不直接跟踪上游 main。
 - 保留 `trackio` 包名，fork 发行版本为 `0.45.1+visml.0.1.0`，避免与未修改的上游安装混淆。
 - 原有 Vis-ML 文档、`web/` 和项目专用 `AGENTS.md` 在引入时保留，没有用上游的 AGENTS 符号链接覆盖它们。
 
@@ -42,29 +42,15 @@
 
 ## 回归检查
 
-先同步锁定依赖：
+开发与 CI 统一调用根目录入口，不另外维护复制的测试命令：
 
 ```sh
-uv sync --frozen --extra vis-agent --extra vis-test --extra spaces
-.venv/bin/ruff check visml tests/visml
-.venv/bin/python -m pytest \
-  tests/unit/test_run.py \
-  tests/unit/test_sqlite_storage.py \
-  tests/unit/test_local_logging.py \
-  tests/unit/test_run_nonblocking.py \
-  tests/unit/test_trace.py \
-  tests/unit/test_artifact.py \
-  tests/unit/test_artifact_persistence.py \
-  tests/unit/test_artifact_references.py \
-  tests/unit/test_artifact_e2e.py \
-  tests/unit/test_registry.py \
-  tests/unit/test_registry_resolution.py \
-  tests/unit/test_console.py \
-  tests/unit/test_token_auth.py \
-  tests/unit/test_media_path_confinement.py \
-  tests/unit/test_fragments.py \
-  tests/visml -q
+make install-backend
+make check-backend
+make test
 ```
+
+选定上游回归清单唯一维护在 `scripts/dev.py::REGRESSION_TESTS`，包含原有 SDK/SQLite/Trace/Artifact/Registry/console/鉴权/路径安全/fragments、Vis-ML 和基础设施测试。完整本地门禁用 `make ci`；范围见 `DEVELOPMENT.md`。
 
 2026-11-25：移除专用训练框架适配器后重新执行此选定回归集，370 passed（上游 274 + 当前扩展 96），不是上游全部测试。数字恰与旧验收相同，但当前测试组成不含已删除的适配器用例；保留原生 shared restart 并新增原生命令参数回归。前端 UI、GPU 硬件、云/Space/外部服务测试不包含在该数字中。
 
@@ -74,11 +60,4 @@ SDK 故障/不同 run 并发/同一 run shared 并发与 ACP 事件顺序/权限
 
 只在确有需要时取新的发布标签，先备份真实数据，用临时数据根跑迁移与生命周期回归；不要直接升级 main。
 
-版本文件变化后强制刷新本地动态包元数据：
-
-```sh
-uv lock --refresh-package trackio --exclude-newer YYYY-MM-DD
-uv sync --frozen --extra vis-agent --extra vis-test --extra spaces --reinstall-package trackio
-```
-
-`YYYY-MM-DD` 使用一周前的日期。合并后重点核查 Run sender/finish、run ID、init_db、delete/move、config 序列化和 app factory。不要修改已应用迁移的含义；加新迁移。
+fork 版本更新统一用 `make version-bump PART=patch`，之后 `make install-backend` 自动刷新本 worktree 的动态包元数据。UV cache-keys 包含版本文件，解析截止日期以 pyproject.toml 的 UTC 配置为准；依赖升级仍须人工审查并至少滞后一周。合并后重点核查 Run sender/finish、run ID、init_db、delete/move、config 序列化和 app factory。不要修改已应用迁移的含义；加新迁移。

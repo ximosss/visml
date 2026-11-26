@@ -1,0 +1,97 @@
+# 固定开发入口与基础设施
+
+开发规范唯一入口：`AGENTS.md`。本文讲操作；功能实现状态仍以 `BACKEND_STATUS.md` 为准。
+
+## 1. 工具与安装
+
+- Python 开发/CI 使用 `.python-version`（3.13），包最低支持 3.11；每个 worktree 自己安装 `.venv`。
+- uv 基线 0.13.9，放 PATH 或 `~/.local/bin/uv`。入口可由系统 Python 3.10+ 引导，但不会拿它替代项目虚拟环境。
+- Node 推荐 `.node-version`（CI 固定 22.23.5），也支持本机已有的 Node 24.x；Node 22 至少 22.13。npm 用锁文件安装。
+- 需要 Git、GNU make；系统工具须先准备，项目不会自动改系统软件、Git 全局配置或外部训练环境。
+
+```sh
+make install          # frozen backend + npm ci --include=dev + 仓库本地 hooks
+make help
+```
+
+后端同步 `vis-agent/vis-test/spaces` extras，跳过上游 dashboard 的隐式 npm 构建。`spaces` 用于保留的 Parquet 回归，不会部署云服务。前端不会借用其他 worktree 的 node_modules。
+
+`make install-backend` / `make install-web` 可单独安装，CI 用这两个目标；`make hooks` 可单独启用 hooks。锁文件不符时修复/审查锁，不用无约束 install 刷新全部依赖。Python 解析时间上限以 `pyproject.toml` 的 UTC `tool.uv.exclude-newer` 为准；定向更新截止日期时同时更新该配置与锁，避免不同时区的日期解释漂移。新增 Python 依赖使用 `uv add ... --exclude-newer=<至少一周前日期>`；新增前端依赖使用 `npm add --before=<至少一周前日期>`。
+
+## 2. 一个任务分支，一个 worktree
+
+主 worktree 固定留在 `main`，不在此开发；未 checkout 的遗留 `visml` 分支只是一条旧 ref，不代表另一套活动代码。
+
+```sh
+make worktree-new BRANCH=feat/my-task             # 默认从 main 创建；也可 BASE=...
+# 进入输出的 .worktrees/<分支可读前缀>-<完整摘要> 目录
+make install
+make worktree-check
+git status
+```
+
+helper 通过 Git 注册信息检查绑定；分支名绝不当成路径或 shell 执行，拒绝路径逃逸、同分支重复 checkout、detached 开发以及主目录分支错位。已有但尚未 checkout 的分支可显式交给 new；已 checkout 的分支不能重复创建。旧的非标准目录不被自动接管。
+
+提交与集成：
+
+```sh
+make ci
+git add <本次改动>
+git commit -m "feat: focused change"       # 显式、小步；工具不自动 commit
+make worktree-finish BRANCH=feat/my-task   # 工作区干净；只 fast-forward main，不 push
+```
+
+主分支与任务分支分叉、任一方有未提交/未跟踪文件时 finish 拒绝；不会 reset/rebase/强推。finish 保留任务分支与目录，不能把尚未提交的成果当成已集成。
+
+删除前先在任务目录运行 `make clean`，再回到主目录运行 `make worktree-remove BRANCH=feat/my-task`。clean 只删除可重建的虚拟环境、web 依赖、构建产物与缓存，不删 `.local` 数据、不清理别的 worktree。remove 拒绝当前目录、main、脏目录、尚未合并的提交及剩余忽略文件；先备份并自行处理数据，不提供 force 捷径。
+
+这是一套项目门禁，不是操作系统沙箱：用户仍可绕过 hooks 或直接调用 Git，因此不能声称 Git 本身强制任意操作都满足工作流。
+
+## 3. 启动与隔离
+
+```sh
+make dev                 # 后端，默认不启动真实 agent
+make dev PORT=7862 DATA_DIR=/explicit/development/data
+make dev-web             # 前端 demo，另开终端；未连接后端
+```
+
+开发服务默认使用当前 worktree 的 `.local/data`，不碰真实 `~/.vis-ml/`。main 后端默认 7861、web 默认 5173；任务目录派生稳定端口。端口冲突会失败，不自动换端口或终止其他进程；可显式指定 PORT。派生端口不是数学上的全局唯一保证。
+
+若要查看真实数据，必须显式指定 `DATA_DIR`；这不是默认测试/开发步骤。真实 agent 配置和生产用法见 `README_VISML.md`，不要将凭证复制到任务分支。
+
+## 4. 检查、测试与 CI
+
+| 命令 | 实际执行 |
+|---|---|
+| `make check-backend` | uv 锁一致性、Ruff format/check、mypy、fork 版本与 lock 检查 |
+| `make check-web` | ESLint（零警告）、TypeScript 编译检查 |
+| `make check` | 上述两类静态检查 |
+| `make test` | Vis-ML、基础设施、选定上游 SDK/SQLite/Trace/Artifact/Registry/console/安全/fragments 回归 |
+| `make test-backend` | 仅 Vis-ML 与基础设施，较快反馈 |
+| `make test-web` | 编译真实 TS 纯函数并用 Node test runner 回归，不拿 typecheck 充当单测 |
+| `make build-web` | TypeScript + Vite 生产构建 |
+| `make ci` | 后端 check/test + web check/test/build；与 CI jobs 使用同一底层入口 |
+| `make format` | 只格式化自有 Python 范围，不 stage、不修正业务内容 |
+
+Python 静态门禁覆盖 `visml/`、`tests/visml/`、`tests/infra/` 与四个基础设施脚本。mypy 检查全部 Vis-ML 模块和脚本的未注解函数体，但尚非全量 strict 注解；仅可解释的 optional 第三方边界允许局部豁免。继承的整个 Trackio 仓库没有被假称已全部类型化/重新格式化，上游集成点由选定回归保护。
+
+前端仍由 `typescript-compiler` 别名下的 TypeScript 7 编译；TypeScript 6 仅提供 ESLint parser 所需 API，不是把实际类型检查降级。
+
+默认测试强制临时 TRACKIO_DIR、HF 离线、清除用户 GIT_* 环境重定向、移除传给子进程的服务 token；不需要真实模型、GPU、W&B 登录或云凭证。它们不等于断电、soak、真实 agent 或浏览器端到端验收。web 目前测试地址和统计等纯函数，不是假称 UI 交互已经测全。
+
+`.github/workflows/visml-ci.yml` 对 main 的 push/PR 启用 backend 与 web jobs，使用 Python 3.13、固定 uv 与 `.node-version`。权限仅 contents: read，不发布、不调用本机 W&B。上游 15 个 workflows 原样归档为 `.yml.disabled`，不再误跑 Python 3.10、云清理、评论或发包。
+
+**远端边界**：当前仅配置 upstream，没有项目 origin；本地验证不等于 GitHub CI 已运行。添加自己的 GitHub origin 后，首次 PR 验证 workflow，再将两个 job 设为 main 的 required checks、禁止直接 push（如需要）。远端保护规则和权限不能靠仓库文件自动宣称已生效。
+
+## 5. Git 门禁
+
+`make install` 为本仓库设置 `core.hooksPath=.githooks`，不写全局配置：
+
+- pre-commit：验证任务 worktree，检查 staged whitespace、本地数据/凭证，按改动运行后端/前端静态检查，不修改或自动 stage 文件。
+- pre-push：只允许检查并推送当前干净 HEAD（包括指向它的 tag），拒绝其他分支提交或未提交修补；运行 `make ci` 后再次确认 HEAD/工作区没变。仅删除远端 ref 时跳过构建；不会自己发起 push。
+- 静态检查针对当前工作树；CI 针对实际提交内容。部分 stage 或用户绕过 hooks 时，不能把本地检查视为提交内容的完备证明。
+- 凭证规则是基础防误提交，不是万能秘密扫描器；提交前仍须人工看 diff。
+
+## 6. 版本
+
+`make version` 显示唯一 Python 包版本。UV 的动态 editable 锁允许不记录 version；检查兼容这种格式，并核对安装的包元数据。开发入口还验证 editable 指向当前 worktree，拒绝共享的 `.venv` 目录链接。`make version-bump PART=patch` 仅在任务 worktree 修改 fork 后缀和本地包锁元数据，失败回滚，不升级全部依赖、不自动 tag/push/publish。详见 `RELEASE.md`。

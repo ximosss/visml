@@ -40,7 +40,13 @@ repository = "https://github.com/gradio-app/trackio"
 [project.optional-dependencies]
 vis-agent = ["agent-client-protocol>=0.8,<1"]
 vis-import = ["wandb>=0.21,<1"]
-vis-test = ["pytest>=8,<10", "httpx>=0.28,<1", "ruff==0.9.3"]
+vis-test = [
+    "pytest>=8,<10",
+    "httpx>=0.28,<1",
+    "ruff==0.9.3",
+    "mypy>=1.15,<2",
+    "types-pyyaml>=6,<7",
+]
 dev = [
     "ruff==0.9.3",
     "pytest>=8.0.0,<10.0.0",
@@ -100,7 +106,7 @@ exclude = [
 line-length = 88
 indent-width = 4
 
-target-version = "py310"
+target-version = "py311"
 
 [tool.ruff.lint]
 # Enable Pyflakes (`F`) and a subset of the pycodestyle (`E`)
@@ -121,6 +127,10 @@ dummy-variable-rgx = "^(_+|(_+[a-zA-Z0-9_]*[a-zA-Z0-9]+?))$"
 "tests/**/*.py" = ["PLC0415"]
 # Optional ACP/W&B imports and SDK/storage import cycles are intentionally lazy.
 "visml/**/*.py" = ["PLC0415"]
+"scripts/dev.py" = ["PLC0415"]
+"scripts/worktree.py" = ["PLC0415"]
+"scripts/hooks.py" = ["PLC0415"]
+"scripts/version.py" = ["PLC0415"]
 "trackio/apple_gpu.py" = ["PLC0415"]
 "trackio/gpu.py" = ["PLC0415"]
 "trackio/imports.py" = ["PLC0415"]
@@ -129,7 +139,7 @@ dummy-variable-rgx = "^(_+|(_+[a-zA-Z0-9_]*[a-zA-Z0-9]+?))$"
 "trackio/utils.py" = ["PLC0415"]
 
 [tool.ruff.format]
-# Use single quotes for strings.
+# Use double quotes for strings.
 quote-style = "double"
 
 # Indent with spaces, rather than tabs.
@@ -140,3 +150,20 @@ skip-magic-trailing-comma = false
 
 # Like Black, automatically detect the appropriate line ending.
 line-ending = "auto"
+
+[tool.uv]
+# Persist the resolution cutoff so lock validation is timezone-independent.
+exclude-newer = "2026-11-18T16:00:00Z"
+cache-keys = [{ file = "pyproject.toml" }, { file = "trackio/package.json" }]
+
+[tool.mypy]
+python_version = "3.11"
+files = ["visml", "scripts/dev.py", "scripts/worktree.py", "scripts/hooks.py", "scripts/version.py"]
+check_untyped_defs = true
+follow_imports = "silent"
+warn_unused_ignores = true
+warn_redundant_casts = true
+
+[[tool.mypy.overrides]]
+module = ["wandb", "wandb.*"]
+ignore_missing_imports = true

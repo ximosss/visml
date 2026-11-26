@@ -1,27 +1,37 @@
-# Vis-ML
+# Vis-ML：开发规范的唯一入口
 
-需求在 `PRD.md`,历史设计在 `DESIGN.md`,架构提案在 `BACKEND_ARCHITECTURE.md`。**实现状态以 `BACKEND_STATUS.md` 为准**，后端用法见 `README_VISML.md`。`web/` 仍是未接后端的前端样例，不能把前端展示当成后端事实。
+产品需求见 `PRD.md`，实现状态见 `BACKEND_STATUS.md`；设计历史不是实现承诺。基础设施用法见 `DEVELOPMENT.md`，后端用法见 `README_VISML.md`，上游基线见 `UPSTREAM.md`。`CLAUDE.md` 和 `CONTRIBUTING.md` 不另定义相冲突的命令。
 
-## 后端
+## 必须遵守的开发流程
 
-- 仓库基于 Trackio 发布标签 fork，上游基线与集成点见 `UPSTREAM.md`；新增代码在 `visml/`，测试在 `tests/visml/`。保留包名 `trackio`。
-- Python 3.11+。`uv sync --frozen --extra vis-agent --extra vis-test --extra spaces` 安装锁定依赖；当前机器的 uv 在 `~/.local/bin/uv`。
-- 检查：`.venv/bin/python -m pytest tests/visml -q`、`.venv/bin/ruff check visml tests/visml`；修改上游集成点还须跑 `UPSTREAM.md` 中的回归测试。
-- `vis serve` 启动同一个 Trackio ASGI 服务，默认 127.0.0.1:7861。SDK 不依赖服务在线；真实 agent 默认不启用。
-- 默认数据在 `~/.vis-ml/`，不要把真实数据库、导出数据、凭证或 service.token 放进仓库。
-- **W&B、bird 实验仓库就在本机**，此前文档中称为“远端”的也是当前主机。只读访问本机 W&B；不重启容器、不修改源数据、不打印 API key。
-- `uv.lock` 是可复现基线。新增 Python 依赖时使用 `uv ... --exclude-newer=<一周前日期>`，不要无意中升级所有上游依赖。
+- `main` 固定留在主 worktree，仅作集成基线。开发必须使用一个任务分支对应一个独立 worktree，不在主目录反复切分支。
+- `make worktree-new BRANCH=feat/name` 创建隔离目录；进入返回目录后 `make install`。`make worktree-check` 检查绑定。遗留未 checkout 的分支不代表另一份活跃实现，不自动删除。
+- 小步提交，不把整段开发长期留在未提交工作区。提交前检查 diff、敏感信息与 `git status`，先运行 `make ci`，再显式 `git commit`。工具不自动生成提交、不强推、不擅自推送。
+- 完成后 `make worktree-finish BRANCH=feat/name` 仅在干净且可 fast-forward 时集成到 main；保留任务目录。不得通过强制删除或 reset 掩盖冲突。
+- 清理任务前先 `make clean` 清除可重建依赖/缓存，再从主目录 `make worktree-remove BRANCH=feat/name`。任何未提交、未合并或其他忽略文件（包括本地数据）都会阻止删除，先自行备份/处理。
 
-## web/
+## 唯一固定入口
 
 ```sh
-cd web
-npm install
-npm run dev      # http://localhost:5173,端口被占用时会直接报错
-npm run build    # tsc --noEmit 加 vite build,改完代码后跑这个做检查
+make install          # frozen Python + npm ci + 仓库本地 hooks
+make dev              # 后端；每 worktree 独立 .local/data，默认不启用真实 agent
+make dev-web          # 独立前端样例，不代表已经接后端
+make check            # 格式、lint、Python/TypeScript checker、版本/锁一致性
+make test             # Vis-ML + 基础设施 + 选定上游回归，离线、临时数据目录
+make ci               # 与 CI 同一组检查、测试、web 构建
+make format           # 格式化自有 Python，不自动 stage
 ```
 
-- 前端没有单元测试。前端检查用 `npm run build`,再在浏览器里看;后端另有 pytest。
-- 路由用 URL 的 hash,例如 `#/p/bird-text2sql-rl/runs`、`#/p/bird-text2sql-rl/page/pg-reward`、`#/p/bird-text2sql-rl/idea/notes/STATUS.md`。
-- 样例数据在 `web/src/data/`,按固定种子生成;脚本化的 agent 在 `web/src/agent.ts`。
-- 装依赖时用 `npm add --before=<一周前的日期>`,避开刚发布的版本。
+`make help` 查看其他入口。不要维护第二套 CI 命令或绕过检查来宣称通过。Git hooks 在 `make install` 时启用：提交检查任务 worktree 与敏感文件，按改动运行静态检查；push 前执行 `make ci`。Git hooks 可被用户显式绕过，不是远端分支保护的替代品；CI 才检查提交的实际内容。
+
+## 范围与安全
+
+- 基于 Trackio fork，保留包名 `trackio`；新增领域代码在 `visml/`，不要接入/适配特定训练框架代替建设原生功能。
+- Python 最低 3.11，开发/CI 用 `.python-version`；Node 版本见 `.node-version`。每个 worktree 独立 `.venv` 和 `web/node_modules`，不得共享 editable install。
+- Python 依赖用 uv，默认只 `--frozen` 同步；新增/定向升级时使用 `--exclude-newer=<至少一周前日期>`，不无意升级上游依赖。前端新增依赖用 `npm add --before=<至少一周前日期>`，安装锁用 `npm ci`。
+- 质量门禁覆盖 `visml/`、基础设施脚本与相应测试；保留的上游代码通过选定回归验证，未声称全量重新格式化/类型化。mypy 为渐进式检查，包含未注解函数体；不得全局忽略错误来刷绿。
+- 真实数据默认 `~/.vis-ml/`；开发入口用隔离的 `.local/data`。不要将数据库、凭证、service.token、真实导出数据提交到仓库。
+- 本机 W&B 与 bird 实验仓库只读：不重启容器、不改源数据、不打印 API key、不安装/更改外部训练环境。
+- 默认测试不得需要 GPU、真实 agent 登录或云凭证；这些单列为人工集成验收，不混入默认 CI。
+- `web/` 仍是样例数据和脚本 agent。基础设施检查不等于前端已经接通后端。
+- 上游发布/云自动化已归档禁用；不运行其发布脚本，不自动打标签/发布。fork 版本和发布规则见 `RELEASE.md`。

@@ -7,6 +7,7 @@ import math
 import re
 import time
 from datetime import datetime
+from typing import Any
 
 from visml.storage import db, digest, dumps, project_path, uid
 
@@ -74,7 +75,7 @@ def runs(project):
             r["run_id"]: dict(r) for r in conn.execute("SELECT * FROM vis_run_state")
         }
         revisions = dict(conn.execute("SELECT run_id,revision FROM vis_data_revisions"))
-        memberships = {}
+        memberships: dict[str, list[str]] = {}
         for row in conn.execute("SELECT run_id,group_id FROM vis_group_runs"):
             memberships.setdefault(row[0], []).append(row[1])
         from visml.shared import describe
@@ -84,7 +85,7 @@ def runs(project):
             for rid, state in states.items()
             if state["source"] == "sdk-shared"
         }
-        latest = {}
+        latest: dict[str, dict[str, Any]] = {}
         # Walk ordered source rows once. Sparse keys retain their latest observation.
         for rid in records.keys() - states.keys():
             for row in conn.execute(
@@ -312,7 +313,7 @@ def group_member(project, gid, rid, add=True):
 
 
 def catalog(project):
-    result = {}
+    entries: dict[str, dict[str, Any]] = {}
     with db(project) as conn:
         conn.execute("BEGIN")
         watermark = digest(
@@ -331,7 +332,7 @@ def catalog(project):
             return json.loads(cached[0])
         for row in conn.execute("SELECT run_id,metrics FROM metrics ORDER BY id"):
             for key, value in json.loads(row[1]).items():
-                info = result.setdefault(
+                info = entries.setdefault(
                     key,
                     {
                         "key": key,
@@ -348,7 +349,7 @@ def catalog(project):
                 ) or (
                     isinstance(value, str) and value in ("NaN", "Infinity", "-Infinity")
                 )
-        result = [{**v, "runs": sorted(v["runs"])} for _, v in sorted(result.items())]
+        result = [{**v, "runs": sorted(v["runs"])} for _, v in sorted(entries.items())]
     # Cache is derived and tagged with its read watermark; concurrent SDK writes make it a miss.
     with db(project) as conn:
         conn.execute(
@@ -439,7 +440,9 @@ def metric_query(
         ).fetchone()
         if cached:
             return json.loads(cached[0])
-        points = {(rid, key): [] for rid in run_ids for key in metric_keys}
+        points: dict[tuple[str, str], list[dict[str, Any]]] = {
+            (rid, key): [] for rid in run_ids for key in metric_keys
+        }
         axis_cache = {}
         for rid in run_ids:
             for key in metric_keys:

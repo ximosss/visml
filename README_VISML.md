@@ -4,12 +4,20 @@
 
 ## 安装与启动
 
-Python **3.11+**，本机实测使用 3.13。依赖已锁在 `uv.lock`。
+Python **3.11+**，开发/CI 使用 `.python-version` 的 3.13。依赖已锁在 `uv.lock`。开发规范与 worktree 流程见 `AGENTS.md`、`DEVELOPMENT.md`。
 
 ```sh
-uv sync --frozen --extra vis-agent --extra vis-test --extra spaces
+make install       # Python + web 锁定依赖，本仓库 hooks
+make dev           # 隔离的 .local/data，不默认读取真实数据库
+make check
+make test
+```
+
+仅需后端可用 `make install-backend`。以下是明确使用真实数据的运维 CLI，而非另一套开发入口：
+
+```sh
 .venv/bin/vis doctor
-.venv/bin/vis serve                       # 127.0.0.1:7861，单 worker
+.venv/bin/vis serve                       # 默认 ~/.vis-ml，127.0.0.1:7861
 ```
 
 `uv` 在当前机器位于 `~/.local/bin/uv`。`spaces` 仅用于保留上游 Parquet 回归测试，不是要求部署到 Space。真实 W&B 导出另装 `--extra vis-import`；本机已有 `/home/ximo/local_wandb/.venv` 可做只读导出。

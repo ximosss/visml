@@ -218,7 +218,7 @@ export function routeToHash(s: State): string {
 }
 
 export function applyHash(raw: string) {
-  let hash = raw;
+  let hash: string;
   try {
     hash = decodeURI(raw);
   } catch {
