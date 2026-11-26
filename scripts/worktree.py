@@ -282,6 +282,17 @@ class Repository:
 
     @staticmethod
     def clean(path: Path, *, ignored: bool = True) -> None:
+        # status (and worktree remove) can miss tracked changes hidden by
+        # index flags. With -v, lowercase tags mean assume-unchanged; S/s
+        # means skip-worktree (including both flags together). Inspect only:
+        # never clear flags or refresh the user's index to prove cleanliness.
+        # NUL records keep unusual filenames from masquerading as tags.
+        entries = git(path, "ls-files", "--cached", "-v", "-z").split("\0")
+        if any(entry and (entry[0] == "S" or entry[0].islower()) for entry in entries):
+            raise WorktreeError(
+                f"Index flags (assume-unchanged or skip-worktree) in {path}; "
+                "review and clear them explicitly before retrying."
+            )
         if git(path, "status", "--porcelain=v1", "--untracked-files=all"):
             raise WorktreeError(f"Dirty or untracked files in {path}")
         # Removing a worktree must not silently discard ignored artifacts.

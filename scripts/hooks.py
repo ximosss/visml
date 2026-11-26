@@ -29,7 +29,7 @@ def staged_files() -> list[str]:
     return [
         x.decode()
         for x in git(
-            "diff", "--cached", "--name-only", "--diff-filter=ACMR", "-z"
+            "diff", "--cached", "--name-only", "--diff-filter=ACMRT", "-z"
         ).split(b"\0")
         if x
     ]
@@ -45,6 +45,7 @@ def validate_staged() -> list[str]:
             or path.suffix in {".db", ".db-wal", ".db-shm"}
         ):
             raise ValueError(f"Refusing to commit local state/credential: {name}")
+        # Inspect the index blob, never the worktree or a symlink's target.
         if CREDENTIALS.search(git("show", f":{name}")):
             raise ValueError(f"Possible credential/private key in staged file: {name}")
     return files

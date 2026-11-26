@@ -147,14 +147,38 @@ def check_backend() -> None:
     run([python(), "scripts/version.py", "check"])
 
 
+def test_environment(directory: str) -> dict[str, str]:
+    # Do not forward SDK endpoints, credentials, mode overrides or future SDK knobs.
+    # HF_HUB_OFFLINE alone does not block Trackio's self-hosted HTTP transport.
+    prefixes = ("TRACKIO_", "VISML_", "WANDB_", "GIT_")
+    blocked = {
+        "SPACE_ID",
+        "SPACE_HOST",
+        "SYSTEM",
+        "HF_TOKEN",
+        "HF_TOKEN_PATH",
+        "HF_ENDPOINT",
+        "HUGGING_FACE_HUB_TOKEN",
+        "HUGGINGFACE_HUB_TOKEN",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+    }
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith(prefixes) and key not in blocked
+    }
+    env.update(TRACKIO_DIR=directory, HF_HUB_OFFLINE="1", NO_PROXY="*", no_proxy="*")
+    return env
+
+
 def tests(paths: list[str]) -> None:
     with tempfile.TemporaryDirectory(prefix="visml-test-") as directory:
-        env = {**os.environ, "TRACKIO_DIR": directory, "HF_HUB_OFFLINE": "1"}
-        env.pop("VISML_TOKEN", None)
-        for key in list(env):
-            if key.startswith("GIT_"):
-                env.pop(key)
-        run([python(), "-m", "pytest", *paths, "-q"], env=env)
+        run([python(), "-m", "pytest", *paths, "-q"], env=test_environment(directory))
 
 
 def clean() -> None:

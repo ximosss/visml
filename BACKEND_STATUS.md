@@ -149,3 +149,14 @@ shared 的规范是：primary 拥有 canonical 配置/名称；其他 producer �
 本轮实际执行：独立任务目录 `make install`、`make ci` 全通过；Python **433 passed**（274 上游 + 97 Vis-ML + 62 基础设施，13 warnings），前端 **9 tests passed**；Ruff/mypy/ESLint/TypeScript 与生产构建通过。Node 22.23.5 与本机 Node 24 均验证前端检查/测试/构建。后端和 web 开发入口均有真实 HTTP 启停 smoke，未触碰真实数据。另用临时 Git 项目与真实 uv 验证 fork version bump 不改变 fixture main。
 
 边界：仍有 Vite 大包提示；未声称全上游类型化、全浏览器/GPU/云端测试。当前没有项目 origin，GitHub CI 与远端 main required checks 尚不能在本地宣称已生效；配置自己的 origin 后需首次 PR 验证和仓库保护设置，见 `DEVELOPMENT.md`。这些是基础设施验收，不代表产品功能缺口已补完。
+
+## 8. 基础设施审查修复
+
+针对 `a8a4bb5` 的四项审查问题已修复：
+
+1. 默认 pytest 子进程不再继承 TRACKIO_*/VISML_*/WANDB_* 的地址、鉴权、模式或其他配置；清理 Space/HF 凭证与代理后再注入测试目录与离线配置。真实 SDK 子进程对继承的 loopback canary 服务零请求。
+2. worktree 删除、集成和失败 checkout 清理前只读检查 index 标志，拒绝 assume-unchanged/skip-worktree 及组合，即使没有可见修改；不自动清除标志，隐藏修改文件被保留。
+3. staged 凭证扫描纳入类型变化 T，验证符号链接转普通文件的 index blob，工作树擦除凭证不影响拒绝；不读取链接目标。
+4. 锁版本 fixture 统一使用 installed=False，单独 mock 安装元数据做正/负测试；fixture 0.1.0/0.1.1 均覆盖，并在模拟宿主安装 0.1.1 下复跑 6 项通过。
+
+本次环境可用 Python 3.13.7、Node 24 与 `~/.local/bin/uv`；已实际重跑 `make ci`，**477 Python tests passed**（13 warnings），**9 Node tests passed**，格式/Ruff/mypy/ESLint/TypeScript 与构建通过。不是沿用上一轮 433 的结果。远端 CI/分支保护仍未声称启用；真实 W&B 与外部实验数据未修改。

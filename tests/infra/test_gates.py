@@ -111,16 +111,16 @@ def test_clean_preserves_local_data_and_other_worktrees(tmp_path):
     assert not (tmp_path / "visml/__pycache__").exists()
 
 
-def setup_version(tmp_path):
+def setup_version(tmp_path, package_version="0.45.1+visml.0.1.0"):
     module = load("version")
     module.ROOT = tmp_path
     module.PACKAGE = tmp_path / "trackio/package.json"
     module.PACKAGE.parent.mkdir()
     module.PACKAGE.write_text(
-        json.dumps({"version": "0.45.1+visml.0.1.0", "other": "preserved"})
+        json.dumps({"version": package_version, "other": "preserved"})
     )
     (tmp_path / "uv.lock").write_text(
-        '[[package]]\nname = "trackio"\nversion = "0.45.1+visml.0.1.0"\n'
+        '[[package]]\nname = "trackio"\nversion = ' + json.dumps(package_version) + "\n"
     )
     (tmp_path / "pyproject.toml").write_text(
         '[tool.hatch.version]\npath = "trackio/package.json"\n'
@@ -128,14 +128,39 @@ def setup_version(tmp_path):
     return module
 
 
-def test_version_check_rejects_stale_lock(tmp_path):
-    module = setup_version(tmp_path)
-    module.check()
+@pytest.mark.parametrize(
+    "package_version", ["0.45.1+visml.0.1.0", "0.45.1+visml.0.1.1"]
+)
+def test_version_check_rejects_stale_lock(tmp_path, package_version):
+    module = setup_version(tmp_path, package_version)
+    module.check(installed=False)
     (tmp_path / "uv.lock").write_text(
         '[[package]]\nname = "trackio"\nversion = "wrong"\n'
     )
     with pytest.raises(ValueError, match="disagree"):
+        module.check(installed=False)
+
+
+@pytest.mark.parametrize(
+    "package_version", ["0.45.1+visml.0.1.0", "0.45.1+visml.0.1.1"]
+)
+@pytest.mark.parametrize("matches", [True, False])
+def test_installed_version_metadata_is_checked_independently(
+    tmp_path, monkeypatch, package_version, matches
+):
+    from importlib import metadata
+
+    module = setup_version(tmp_path, package_version)
+    monkeypatch.setattr(
+        metadata,
+        "version",
+        lambda name: package_version if matches else "0.45.1+visml.9.9.9",
+    )
+    if matches:
         module.check()
+    else:
+        with pytest.raises(ValueError, match="Installed metadata is stale"):
+            module.check()
 
 
 def test_version_bump_rolls_back_if_lock_refresh_fails(tmp_path, monkeypatch):

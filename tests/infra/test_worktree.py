@@ -188,6 +188,92 @@ def test_remove_protects_local_files(repo, kind):
     assert git(repo, "branch", "--list", "feature/task")
 
 
+INDEX_FLAGS = [
+    pytest.param(("--assume-unchanged",), "h", id="assume-unchanged"),
+    pytest.param(("--skip-worktree",), "S", id="skip-worktree"),
+    pytest.param(("--assume-unchanged", "--skip-worktree"), "s", id="both"),
+]
+
+
+def flag_file(path, flags, filename="file"):
+    # Separate invocations ensure both bits really are set in the combined case.
+    for flag in flags:
+        git(path, "update-index", flag, "--", filename)
+    return git(path, "ls-files", "-v", "-z")
+
+
+@pytest.mark.parametrize("flags,tag", INDEX_FLAGS)
+@pytest.mark.parametrize("modified", [False, True])
+@pytest.mark.parametrize("filename", ["file", 'odd name\nS quote"\\name'])
+def test_remove_refuses_hidden_index_flags(repo, flags, tag, modified, filename):
+    if filename != "file":
+        git(repo, "mv", "file", filename)
+        git(repo, "commit", "-m", "unusual filename")
+    task = new(repo)
+    before = flag_file(task, flags, filename)
+    assert f"{tag} {filename}\0" in before
+    contents = "hidden local edit\n" if modified else "initial\n"
+    (task / filename).write_text(contents)
+    # Reproduce the false-clean status that previously allowed deletion.
+    assert git(task, "status", "--porcelain=v1", "--untracked-files=all") == ""
+    refs = git(repo, "show-ref", "--heads")
+    result = cli(repo, "remove", "feature/task", expected=1)
+    assert "Index flags" in result.stderr
+    assert (task / filename).read_text() == contents
+    assert git(task, "ls-files", "-v", "-z") == before
+    assert git(repo, "show-ref", "--heads") == refs
+    assert str(task) in git(repo, "worktree", "list", "--porcelain")
+
+
+@pytest.mark.parametrize("flags,tag", INDEX_FLAGS)
+@pytest.mark.parametrize("modified", [False, True])
+@pytest.mark.parametrize("flag_main", [False, True])
+def test_finish_refuses_hidden_index_flags(repo, flags, tag, modified, flag_main):
+    task = new(repo)
+    commit(task)
+    path = repo if flag_main else task
+    before = flag_file(path, flags)
+    assert f"{tag} file\0" in before
+    contents = "hidden local edit\n" if modified else (path / "file").read_text()
+    (path / "file").write_text(contents)
+    assert git(path, "status", "--porcelain=v1", "--untracked-files=all") == ""
+    refs = git(repo, "show-ref", "--heads")
+    result = cli(repo, "finish", "feature/task", expected=1)
+    assert "Index flags" in result.stderr
+    assert (path / "file").read_text() == contents
+    assert git(path, "ls-files", "-v", "-z") == before
+    assert git(repo, "show-ref", "--heads") == refs
+    assert task.exists()
+    assert not (repo / ".git" / "MERGE_HEAD").exists()
+
+
+@pytest.mark.parametrize("flags,tag", INDEX_FLAGS)
+@pytest.mark.parametrize("modified", [False, True])
+def test_failed_hook_preserves_hidden_index_flags(repo, flags, tag, modified):
+    hook = repo / ".git/hooks/post-checkout"
+    hook.write_text(
+        "#!/bin/sh\n"
+        + "".join(f"git update-index {flag} -- file\n" for flag in flags)
+        + ("printf 'hidden local edit\\n' > file\n" if modified else "")
+        + "exit 1\n"
+    )
+    hook.chmod(0o755)
+    result = cli(repo, "new", "failed-flags", expected=1)
+    assert "preserving checkout" in result.stderr
+    assert "Index flags" in result.stderr
+    tasks = list((repo / ".worktrees").iterdir())
+    assert len(tasks) == 1
+    task = tasks[0]
+    assert (task / "file").read_text() == (
+        "hidden local edit\n" if modified else "initial\n"
+    )
+    assert f"{tag} file\0" in git(task, "ls-files", "-v", "-z")
+    assert git(task, "status", "--porcelain=v1", "--untracked-files=all") == ""
+    assert git(task, "branch", "--show-current") == ""
+    assert git(repo, "branch", "--list", "failed-flags") == ""
+    assert str(task) in git(repo, "worktree", "list", "--porcelain")
+
+
 def test_remove_protects_main_current_and_unmerged(repo):
     task = new(repo)
     cli(repo, "remove", "main", expected=1)

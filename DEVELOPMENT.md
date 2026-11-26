@@ -43,7 +43,7 @@ make worktree-finish BRANCH=feat/my-task   # 工作区干净；只 fast-forward 
 
 主分支与任务分支分叉、任一方有未提交/未跟踪文件时 finish 拒绝；不会 reset/rebase/强推。finish 保留任务分支与目录，不能把尚未提交的成果当成已集成。
 
-删除前先在任务目录运行 `make clean`，再回到主目录运行 `make worktree-remove BRANCH=feat/my-task`。clean 只删除可重建的虚拟环境、web 依赖、构建产物与缓存，不删 `.local` 数据、不清理别的 worktree。remove 拒绝当前目录、main、脏目录、尚未合并的提交及剩余忽略文件；先备份并自行处理数据，不提供 force 捷径。
+删除前先在任务目录运行 `make clean`，再回到主目录运行 `make worktree-remove BRANCH=feat/my-task`。clean 只删除可重建的虚拟环境、web 依赖、构建产物与缓存，不删 `.local` 数据、不清理别的 worktree。remove 拒绝当前目录、main、脏目录、尚未合并的提交及剩余忽略文件。删除/集成/失败 checkout 清理前，还会只读检查 index，拒绝 assume-unchanged、skip-worktree 及组合标志（即使 status 看起来干净）；先审查修改与标志，工具不会自动清除。先备份并自行处理数据，不提供 force 捷径。
 
 这是一套项目门禁，不是操作系统沙箱：用户仍可绕过 hooks 或直接调用 Git，因此不能声称 Git 本身强制任意操作都满足工作流。
 
@@ -77,7 +77,7 @@ Python 静态门禁覆盖 `visml/`、`tests/visml/`、`tests/infra/` 与四个�
 
 前端仍由 `typescript-compiler` 别名下的 TypeScript 7 编译；TypeScript 6 仅提供 ESLint parser 所需 API，不是把实际类型检查降级。
 
-默认测试强制临时 TRACKIO_DIR、HF 离线、清除用户 GIT_* 环境重定向、移除传给子进程的服务 token；不需要真实模型、GPU、W&B 登录或云凭证。它们不等于断电、soak、真实 agent 或浏览器端到端验收。web 目前测试地址和统计等纯函数，不是假称 UI 交互已经测全。
+默认测试先清除继承的 TRACKIO_*/VISML_*/WANDB_* 和 GIT_* 配置（包括远端地址、write token、运行模式、bucket 与 webhook），以及 Space/HF 鉴权和代理配置，再注入临时 TRACKIO_DIR、HF 离线和直连本地测试的代理豁免。HF 离线标志本身不能阻止自托管传输；不需要真实模型、GPU、W&B 登录或云凭证。它们不等于断电、soak、真实 agent 或浏览器端到端验收。web 目前测试地址和统计等纯函数，不是假称 UI 交互已经测全。
 
 `.github/workflows/visml-ci.yml` 对 main 的 push/PR 启用 backend 与 web jobs，使用 Python 3.13、固定 uv 与 `.node-version`。权限仅 contents: read，不发布、不调用本机 W&B。上游 15 个 workflows 原样归档为 `.yml.disabled`，不再误跑 Python 3.10、云清理、评论或发包。
 
@@ -87,7 +87,7 @@ Python 静态门禁覆盖 `visml/`、`tests/visml/`、`tests/infra/` 与四个�
 
 `make install` 为本仓库设置 `core.hooksPath=.githooks`，不写全局配置：
 
-- pre-commit：验证任务 worktree，检查 staged whitespace、本地数据/凭证，按改动运行后端/前端静态检查，不修改或自动 stage 文件。
+- pre-commit：验证任务 worktree，检查 staged whitespace、本地数据/凭证，按改动运行后端/前端静态检查，不修改或自动 stage 文件。新增、修改、复制、重命名与文件类型变化（T）均扫描 index 中的 staged blob，不以工作树的安全替换遮盖凭证，也不读取符号链接目标。
 - pre-push：只允许检查并推送当前干净 HEAD（包括指向它的 tag），拒绝其他分支提交或未提交修补；运行 `make ci` 后再次确认 HEAD/工作区没变。仅删除远端 ref 时跳过构建；不会自己发起 push。
 - 静态检查针对当前工作树；CI 针对实际提交内容。部分 stage 或用户绕过 hooks 时，不能把本地检查视为提交内容的完备证明。
 - 凭证规则是基础防误提交，不是万能秘密扫描器；提交前仍须人工看 diff。
