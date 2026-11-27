@@ -8,5 +8,5 @@
     "outDir": ".test-build",
     "types": []
   },
-  "include": ["src/lib/address.ts", "src/lib/stats.ts"]
+  "include": ["src/lib/address.ts", "src/lib/stats.ts", "src/lib/api.ts"]
 }

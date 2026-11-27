@@ -15,7 +15,7 @@
 ```sh
 make install          # frozen Python + npm ci + 仓库本地 hooks
 make dev              # 后端；每 worktree 独立 .local/data，默认不启用真实 agent
-make dev-web          # 独立前端样例，不代表已经接后端
+make dev-web          # Runs / Overview 真实 API/WS 前端，同 worktree 后端代理
 make check            # 格式、lint、Python/TypeScript、版本/锁和文档链接检查
 make test             # Vis-ML + 基础设施 + 选定上游回归，离线、临时数据目录
 make ci               # 与 CI 同一组检查、测试、web 构建
@@ -34,5 +34,5 @@ make format           # 格式化自有 Python，不自动 stage
 - 本机 W&B 与 bird 实验仓库只读：不重启容器、不改源数据、不打印 API key、不安装/更改外部训练环境。
 - 默认测试不得需要 GPU、真实 agent 登录或云凭证；这些单列为人工集成验收，不混入默认 CI。
 - 自有文档只在 `docs/` 的分类路径维护，不在根目录放重复版本；移动时修复本地链接并通过文档检查。上游材料用途/归档边界见 [清单](docs/upstream/README.md)，不能把核心 fork 当备份删除。
-- `web/` 仍是样例数据和脚本 agent。基础设施检查不等于前端已经接通后端。
+- `web/` 默认入口的 Runs / Overview 使用真实 API/WS；其余研究界面仍未接线，旧 demo store/脚本 agent 不进入默认入口。浏览器与真实数据验收单列，不用基础设施检查冒充 UI 验收。
 - 上游发布/云自动化已归档禁用；不运行其发布脚本，不自动打标签/发布。fork 版本和发布规则见 [RELEASE](docs/development/RELEASE.md)。

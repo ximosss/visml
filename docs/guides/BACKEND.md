@@ -1,6 +1,6 @@
 # Vis-ML 后端
 
-实现状态、W&B 差距和实测记录见[状态文档](../status/BACKEND_STATUS.md)；需求见[PRD](../product/PRD.md)，架构提案见[设计文档](../design/BACKEND_ARCHITECTURE.md)。全部材料见[文档索引](../README.md)。`web/` 仍为未接线样例；下文命令与数据路径相对仓库根目录。
+实现状态、W&B 差距和实测记录见[状态文档](../status/BACKEND_STATUS.md)；需求见[PRD](../product/PRD.md)，架构提案见[设计文档](../design/BACKEND_ARCHITECTURE.md)。全部材料见[文档索引](../README.md)。`web/` 的 Runs / Overview 已接真实 API/WS，运行方式见[前端指南](WEB.md)，其余研究界面尚未接线；下文命令与数据路径相对仓库根目录。
 
 ## 安装与启动
 

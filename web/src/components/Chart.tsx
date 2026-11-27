@@ -74,7 +74,7 @@ function buildOption(p: Props) {
   return {
     animation: false,
     grid: { left: 46, right: 14, top: 12, bottom: 24 },
-    xAxis: { type: 'value', min: 0, max: 'dataMax', axisLine: { lineStyle: { color: '#39404f' } }, axisLabel: { color: '#8a93a6', fontSize: 10 }, splitLine: { show: false } },
+    xAxis: { type: 'value', min: 'dataMin', max: 'dataMax', axisLine: { lineStyle: { color: '#39404f' } }, axisLabel: { color: '#8a93a6', fontSize: 10 }, splitLine: { show: false } },
     yAxis: { type: 'value', scale: true, axisLabel: { color: '#8a93a6', fontSize: 10, formatter: axisLabel }, splitLine: { lineStyle: { color: '#232834' } } },
     tooltip: {
       trigger: 'axis',
@@ -85,7 +85,7 @@ function buildOption(p: Props) {
       formatter: (items: { seriesName: string; value: [number, number]; color: string }[]) => {
         const rows = items.filter(it => !it.seriesName.endsWith(RAW));
         if (!rows.length) return '';
-        return `step ${rows[0].value[0]}<br/>` + rows.map(it => `<span style="color:${it.color}">●</span> ${it.seriesName}&nbsp;&nbsp;<b>${fmt(it.value[1])}</b>`).join('<br/>');
+        return `x ${rows[0].value[0]}<br/>` + rows.map(it => `<span style="color:${it.color}">●</span> ${echarts.format.encodeHTML(it.seriesName)}&nbsp;&nbsp;<b>${fmt(it.value[1])}</b>`).join('<br/>');
       },
     },
     brush: p.onSelect ? { xAxisIndex: 0, brushType: 'lineX', brushMode: 'single', transformable: false, brushStyle: { color: 'rgba(91,141,239,0.2)', borderColor: '#5b8def' } } : undefined,

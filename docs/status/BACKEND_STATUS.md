@@ -6,13 +6,15 @@
 
 ## 结论
 
-**最新验收见第 11 节：** `feat/backend-completion` 已完成本轮本地后端补全，核心代码提交 `5fdb0f5`；正式 `make ci` 为 **973 Python tests passed、9 Node tests passed**。第 10 节是此前沙箱受限阶段的历史记录，环境阻碍已解除；不能把那个阶段的“尚未测试”当成当前结论，也不能把当前测试当作所有外部 CLI/GPU/浏览器均已验收。
+**前端与真实 W&B / 浏览器增量验收见第 12 节；后端收口见第 11 节。**
+
+此前后端验收： `feat/backend-completion` 已完成本轮本地后端补全，核心代码提交 `5fdb0f5`；正式 `make ci` 为 **973 Python tests passed、9 Node tests passed**。第 10 节是此前沙箱受限阶段的历史记录，环境阻碍已解除；不能把那个阶段的“尚未测试”当成当前结论，也不能把当前测试当作所有外部 CLI/GPU/浏览器均已验收。
 
 已从纯前端 demo 进入 **Trackio fork 上的可运行后端**：真数据记录/查询、只读 W&B 导入、持久化研究工作区、真实 Codex ACP、结构化证据与笔记提案均有实现。
 
 **个人实验的核心记录与查询已经可用；不能宣称完整替代 W&B。** 本机多进程记录是 Vis-ML 的原生能力。用户已明确：要所需功能，不要接入 prime-rl；此前新增的专用入口、import 转换、facade、bootstrap 及对应测试已移除，不再把特定框架接入当作实现目标或验收标准。
 
-`web/` 本轮未改，仍使用原来的样例状态/脚本 agent，不会自动显示本后端的数据。
+第 11 节后端轮未改 `web/`；第 12 节已将默认入口的 Runs / Overview 接到真实 API/WS。Idea / History / agent / Episode 前端仍未接线，保留的旧 demo 不参与默认入口。
 
 ## 1. 实现范围
 
@@ -135,7 +137,7 @@ shared 的规范是：primary 拥有 canonical 配置/名称；其他 producer �
 
 本轮本地后端已通过正式门禁，验收范围见第 11 节。下列边界仍明确保留，不用“后端完成”冒充所有未来功能或人工集成均已通过：
 
-1. 将 `web/` 的样例 store/脚本 agent 接到 API/WS，做浏览器端到端验收；包括 Episode/token 查看器。前端本轮未改。
+1. Runs / Overview 的真实 API/WS、bird 浏览器核对和原生 SDK 实时更新已完成（第 12 节）；继续接研究页/真实 agent/History/Idea 与 Episode/token 查看器。当前前端不支持元数据编辑、完整 run 表格列配置、Registry 或全部 PRD 图表交互。
 2. 其余目标 CLI 的实际安装、登录和真实回合验收；默认 CI 只用真实 stdio 协议端测通多 profile/native load/fallback，不依赖云凭证。断网期间没有重新跑云端 agent。
 3. W&B 媒体/日志/产物自动下载与上游 Registry 整体迁移未做；本轮资源迁移要求显式本地 manifest，产物只登记引用，不复制 checkpoint。
 4. 长期云端/真实训练 soak、GPU、断电/磁盘满、非合作 writer 故障验证；本轮已有有界取消/队列 stress 和逐发布边界的真实进程死亡恢复测试，不等于上述全部情况。
@@ -231,4 +233,41 @@ API、CLI 与 skill 已同步；用法见[后端指南](../guides/BACKEND.md)。
 - 离线构建 wheel + sdist，并由 sdist 构建 wheel；检查 37 个必需后端文件/skill 均入包，未带本地凭证或数据。没有新增依赖或无约束更新锁。
 - 没有重跑真实云端 agent（用户断网），没有外部训练/GPU验收或远端 CI/分支保护生效承诺。默认测试仍不需要这些环境。
 
-仍然不是完整 W&B 全 API、在线跨文件事务、云服务或已接通的前端；当前保留事项见第 6 节。
+本后端轮仍不是完整 W&B 全 API、在线跨文件事务或云服务；后续前端增量见第 12 节，当前保留事项见第 6 节。
+
+## 12. Runs / Overview 真实 API/WS 与浏览器验收（2026-11-27）
+
+在独立 `feat/web-real-runs` worktree 实现；运行和可选复核脚本见[前端指南](../guides/WEB.md)。不增加框架适配或依赖，不改 W&B/外部 bird 实验环境。
+
+### 接线范围
+
+- 默认入口 `LiveApp` 不加载样例 store、脚本 agent 或模拟增长定时器。项目列表、Overview 元数据/状态/来源/组成员计数、真实 run 列表与详情均来自后端；未知代码版本不补造。
+- API 客户端按真实 POST `/runs/query` 契约分页获取 run；指标目录搜索真实键，按选中 run/metric 查询。默认声明轴、无平滑，每 run 至多 500 展示点，区分原始数、采样与完整选区统计；可选 step/record/timestamp 与包含端点区间。
+- Vite 同源 HTTP/WS 代理跟随 worktree 默认端口，可显式覆盖后端地址。token 只保留内存，WS 首消息鉴权、不进入 URL；鉴权失败明确显示。失效通知合并重拉，查询取消/过期响应保护，断线退避重连与手动重试。
+- 浏览器重启验收发现闲置 WS 只写不读会漏掉断开，令 uvicorn 退出卡在后台任务、持有 service.lock；现用独立接收任务监听断开，统一取消并 join 轮询/接收任务。新增真实 uvicorn 子进程和 socket 关闭/取消/发送失败/意外异常回归，不以强制退出超时掩盖泄漏。
+
+### 本次真实 W&B 读取
+
+使用既有 `/home/ximo/local_wandb/.venv` 的 `wandb.Api` 与已有 `.netrc`，只读访问 `http://127.0.0.1:45873`。没有 login/init、源端写入、容器重启或外部环境安装。
+
+- 重新读取 `ximo-lee/bird-text2sql-rl` 的 `0858bb6b0573a77a`、`a23601626ef37792`；名称、config、summary、tags、finished 状态及最后历史 step 30 / 33568，均与已有导入后通过 HTTP 返回的数据精确一致。
+- 对 pilot40 的 `eval/revisql-bird-platinum-validation/effective/agent/avg@1`，重新 `scan_history` 读取该键及 `prime_step`，全部 **70 个 (x,y) 点逐点等于 API 的 defined-axis 响应**。
+- 另核对真实奖励 `train/agg/effective/agent/reward/mean`：smoke2 有 2 点，pilot40 有 1,336 个唯一源记录，含负值。过滤键的 W&B `scan_history` 实测重复返回 `_step=9000` 一次；按 `_step` 核对该重复完全相同、去重后与 API 原始点集合一致，均值在浮点累加容差内一致，不将重复传输计为新记录。
+- 本次没有重扫近 1 GB 的全部历史键；全量历史导入比较是第 2 节的历史验收。本次不将 70 点复核冒充所有历史重新导出。
+
+### 浏览器与实时实测
+
+由真实 `~/.vis-ml/bird-text2sql-rl.db` 做 SQLite backup 到任务目录 `.local/browser-data`，启动自己的 loopback 后端及 Vite 代理；未修改原 `~/.vis-ml` 或 W&B。Playwright 使用本机已有 Chromium，无新增项目依赖。
+
+- 浏览器验证两个真实 ID、**31 / 33,569 行**、Overview **33,600 行**、pilot40 详情/配置/summary、70 点曲线与 `prime_step` 轴；错误 token 有明确失败状态，正确 token 能恢复。
+- 浏览器比较真实奖励曲线：smoke2 展示 2/2 点，pilot40 展示 500/1,336 点并标记 minmax；负值最小值及完整原始均值与源端去重结果一致，不套用 demo 的 0/1 假设。
+- 浏览器设置 declared-axis **300–450**，显示 **8 点**，精确统计均值 **0.7529987373737373**（常规表格显示 0.752999）；截图与结果保存在忽略的 `.local/`，不提交实验数据。
+- 只在隔离副本创建独立原生 SDK run；浏览器不点刷新即从 2 个变为 3 个 run。选中测试指标后 resume 追加一点，曲线自动从 3 点变为 4 点；没有给导入 run ID 写假点。
+- 实际停止自己的 Vis-ML 测试服务，浏览器进入 reconnecting；正常退出释放锁后重启服务，自动恢复 live 并重拉；Overview 与浏览器返回导航通过。验证 token 不落 localStorage/sessionStorage，无浏览器页面异常。
+- `web/tests/bird.browser.cjs` 已在该隔离副本实际执行通过；它是显式真实数据验收，不混进默认离线 CI。W&B 导入不是常驻同步，源实验的后续更新仍需显式导入。
+
+### 正式门禁与保留边界
+
+本轮实际 `make ci`：**982 Python tests passed，15 warnings；21 Node tests passed**。格式/Ruff/mypy、ESLint/TypeScript、文档链接与生产构建通过；Vite 大包提示仍在。新增离线客户端回归覆盖真实 POST 分页契约、路径编码、Bearer、错误/取消、WS 鉴权、退避重连和清理；新增开发端口代理一致性回归。浏览器验收按上述独立实际执行，不将 mock 测试称作 UI 端到端。
+
+仍未接真实 agent/指标研究页、History/Idea、Episode/token 查看器；Overview 只读，不宣称完整 M1/全部 PRD 交互均已验收。默认 CI 不需要 W&B/浏览器/云凭证，浏览器实测不代替长期高频写入 soak 或全部浏览器覆盖。

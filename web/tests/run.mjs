@@ -15,7 +15,7 @@ try {
   // TS7 is the application compiler; TS6 exists only for ESLint's compiler API.
   run(['node_modules/typescript-compiler/bin/tsc', '-p', 'tsconfig.test.json']);
   writeFileSync(new URL('package.json', output), '{"type":"commonjs"}\n');
-  run(['--test', 'tests/demo.test.cjs']);
+  run(['--test', 'tests/demo.test.cjs', 'tests/api.test.cjs']);
 } finally {
   rmSync(output, { recursive: true, force: true });
 }

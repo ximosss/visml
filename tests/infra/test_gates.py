@@ -23,6 +23,24 @@ def load(name):
     return module
 
 
+@pytest.mark.parametrize("branch", ["main", "feat/live-data"])
+def test_dev_web_proxy_matches_isolated_backend(branch, monkeypatch):
+    module = load("dev")
+    calls = []
+    monkeypatch.setattr(module, "development_branch", lambda: branch)
+    monkeypatch.setattr(module, "node_check", lambda: None)
+    monkeypatch.setattr(module, "python", lambda: "python")
+    monkeypatch.setattr(module, "run", lambda args, **kw: calls.append((args, kw)))
+    monkeypatch.delenv("VISML_API_TARGET", raising=False)
+    module.dev(None, None)
+    module.dev_web(None)
+    assert calls[1][1]["env"]["VISML_API_TARGET"] == calls[0][1]["env"]["VISML_URL"]
+    monkeypatch.setenv("VISML_API_TARGET", "http://127.0.0.1:12345")
+    module.dev_web(56789)
+    assert calls[2][1]["env"]["VISML_API_TARGET"] == "http://127.0.0.1:12345"
+    assert "56789" in calls[2][0]
+
+
 @pytest.fixture
 def git_repo(tmp_path, monkeypatch):
     for key in list(os.environ):

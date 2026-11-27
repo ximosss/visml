@@ -251,6 +251,11 @@ def dev_web(port: int | None) -> None:
             "--strictPort",
         ],
         cwd=ROOT / "web",
+        env={
+            **os.environ,
+            "VISML_API_TARGET": os.environ.get("VISML_API_TARGET")
+            or f"http://127.0.0.1:{7861 if branch == 'main' else 18000 + int(hashlib.sha256(str(ROOT).encode()).hexdigest()[:8], 16) % 20000}",
+        },
     )
 
 
