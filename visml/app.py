@@ -17,7 +17,7 @@ from pydantic import ValidationError
 from starlette.concurrency import run_in_threadpool
 from starlette.responses import JSONResponse, Response
 from starlette.routing import BaseRoute, Route, WebSocketRoute
-from starlette.websockets import WebSocketDisconnect
+from starlette.websockets import WebSocketDisconnect, WebSocketState
 
 from visml import annotations as chart_comments
 from visml import (
@@ -738,6 +738,24 @@ def create_app(
     )
 
     async def websocket(ws):
+        async def send(message):
+            try:
+                await asyncio.wait_for(ws.send_json(message), 5)
+            except RuntimeError:
+                # Only swallow socket state races, not errors in the poller.
+                if (
+                    ws.client_state == WebSocketState.DISCONNECTED
+                    or ws.application_state == WebSocketState.DISCONNECTED
+                ):
+                    raise WebSocketDisconnect() from None
+                raise
+
+        async def disconnected():
+            # The hello is the only subscription input. Drain later frames without
+            # interpreting them, so idle peer/server closes are observed promptly.
+            while (await ws.receive())["type"] != "websocket.disconnect":
+                pass
+
         await ws.accept()
         try:
             hello = await asyncio.wait_for(ws.receive_json(), 10)
@@ -747,47 +765,64 @@ def create_app(
             project = hello["project"]
             thread = hello.get("thread_id")
             after = int(hello.get("after", 0))
-            watermark = None
-            workspace_revision = None
             tracking.project_info(project)
-            while True:
-                if thread:
-                    batch = await asyncio.to_thread(
-                        research.events, project, thread, after, 500
-                    )
-                    for event in batch:
-                        await asyncio.wait_for(
-                            ws.send_json({"type": "thread.event", "event": event}), 5
+
+            async def poll():
+                nonlocal after
+                watermark = None
+                workspace_revision = None
+                while True:
+                    if thread:
+                        batch = await asyncio.to_thread(
+                            research.events, project, thread, after, 500
                         )
-                        after = event["seq"]
-                with db(project) as conn:
-                    current = dict(
-                        conn.execute("SELECT run_id,revision FROM vis_data_revisions")
-                    )
-                if watermark != current:
-                    await asyncio.wait_for(
-                        ws.send_json(
+                        for event in batch:
+                            await send({"type": "thread.event", "event": event})
+                            after = event["seq"]
+                    with db(project) as conn:
+                        current = dict(
+                            conn.execute(
+                                "SELECT run_id,revision FROM vis_data_revisions"
+                            )
+                        )
+                    if watermark != current:
+                        await send(
                             {
                                 "type": "metrics.changed",
                                 "project": project,
                                 "revisions": current,
                             }
-                        ),
-                        5,
-                    )
-                    watermark = current
-                workspace = await asyncio.to_thread(subscriptions.state, project)
-                if workspace_revision != workspace["revision"]:
-                    await asyncio.wait_for(
-                        ws.send_json({"type": "workspace.changed", **workspace}), 5
-                    )
-                    workspace_revision = workspace["revision"]
-                await asyncio.sleep(1)
+                        )
+                        watermark = current
+                    workspace = await asyncio.to_thread(subscriptions.state, project)
+                    if workspace_revision != workspace["revision"]:
+                        await send({"type": "workspace.changed", **workspace})
+                        workspace_revision = workspace["revision"]
+                    await asyncio.sleep(1)
+
+            tasks = [asyncio.create_task(poll()), asyncio.create_task(disconnected())]
+            try:
+                done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+                for task in done:
+                    task.result()
+            finally:
+                # Join both children even on handler cancellation or send failure.
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
         except (WebSocketDisconnect, asyncio.TimeoutError):
             pass
         except (ValueError, KeyError, FileNotFoundError):
-            with contextlib.suppress(RuntimeError):
+            try:
                 await ws.close(code=4400)
+            except WebSocketDisconnect:
+                pass
+            except RuntimeError:
+                if (
+                    ws.client_state != WebSocketState.DISCONNECTED
+                    and ws.application_state != WebSocketState.DISCONNECTED
+                ):
+                    raise
 
     routes.append(WebSocketRoute(API + "/events", websocket))
     app = create_trackio_starlette_app(
