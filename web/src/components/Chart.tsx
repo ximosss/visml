@@ -112,10 +112,11 @@ export const Chart = memo(function Chart(props: Props) {
       const area = (e as { areas?: { coordRange?: number[]; range?: number[] }[] }).areas?.[0];
       let r = area?.coordRange;
       if (!r && area?.range) r = area.range.map(px => c.convertFromPixel({ xAxisIndex: 0 }, px) as unknown as number);
-      if (r && onSelect.current) {
-        const a = Math.max(0, Math.round(Math.min(r[0], r[1])));
-        const b = Math.round(Math.max(r[0], r[1]));
-        if (b - a >= 2) onSelect.current(a, b);
+      if (r?.length === 2 && r.every(Number.isFinite) && onSelect.current) {
+        const a = Math.min(r[0], r[1]);
+        const b = Math.max(r[0], r[1]);
+        // These are values of the selected axis, not integer logging steps.
+        if (a < b) onSelect.current(a, b);
       }
       setTimeout(() => !c.isDisposed() && c.dispatchAction({ type: 'brush', areas: [] }), 0);
     });

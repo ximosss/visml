@@ -1,3 +1,11 @@
+import type {
+  AgentProfile, CancelTurnResult, ContextCompileRequest, ContextSnapshot, NoteProposal,
+  PageDeleteResult, PageOpenRequest, PageOpenResult, PagePatchRequest, PageRecord,
+  PermissionDecisionResult, SaveAnswerRequest, SaveAnswerResult, ThreadEvent,
+  ThreadSubscription, Turn, TurnStartRequest,
+} from './researchTypes';
+export type * from './researchTypes';
+
 export type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue };
 export type JsonObject = { [key: string]: JsonValue };
 
@@ -136,6 +144,15 @@ export class ApiError extends Error {
   }
 }
 
+function isThreadEvent(value: unknown): value is ThreadEvent {
+  if (!value || typeof value !== 'object') return false;
+  const event = value as Partial<ThreadEvent>;
+  return typeof event.thread_id === 'string' && Number.isSafeInteger(event.seq) && (event.seq ?? 0) > 0
+    && (event.turn_id === null || typeof event.turn_id === 'string')
+    && typeof event.type === 'string' && typeof event.ts === 'number'
+    && !!event.payload && typeof event.payload === 'object' && !Array.isArray(event.payload);
+}
+
 const base = '/api/vis/v1';
 const projectPath = (project: string) => `/projects/${encodeURIComponent(project)}`;
 
@@ -143,9 +160,9 @@ const projectPath = (project: string) => `/projects/${encodeURIComponent(project
 export class Api {
   constructor(private readonly token: string = '') {}
 
-  private async request<T>(path: string, signal?: AbortSignal, body?: MetricQuery | RunPageQuery): Promise<T> {
+  private async request<T>(path: string, signal?: AbortSignal, body?: MetricQuery | RunPageQuery | PageOpenRequest | PagePatchRequest | ContextCompileRequest | TurnStartRequest | SaveAnswerRequest | { option_id: string | null }, method?: 'GET' | 'POST' | 'PATCH' | 'DELETE'): Promise<T> {
     const response = await fetch(base + path, {
-      method: body === undefined ? 'GET' : 'POST',
+      method: method ?? (body === undefined ? 'GET' : 'POST'),
       headers: {
         Accept: 'application/json',
         Authorization: `Bearer ${this.token}`,
@@ -203,12 +220,75 @@ export class Api {
     return this.request(`${projectPath(project)}/metrics/query`, signal, query);
   }
 
-  subscribe(project: string, onChange: () => void, onStatus: (status: ConnectionStatus) => void): () => void {
+  pages(project: string, signal?: AbortSignal): Promise<PageRecord[]> {
+    return this.request(`${projectPath(project)}/pages`, signal);
+  }
+
+  openPage(project: string, body: PageOpenRequest, signal?: AbortSignal): Promise<PageOpenResult> {
+    return this.request(`${projectPath(project)}/pages/open`, signal, body);
+  }
+
+  page(project: string, id: string, signal?: AbortSignal): Promise<PageRecord> {
+    return this.request(`${projectPath(project)}/pages/${encodeURIComponent(id)}`, signal);
+  }
+
+  patchPage(project: string, id: string, body: PagePatchRequest, signal?: AbortSignal): Promise<PageRecord> {
+    return this.request(`${projectPath(project)}/pages/${encodeURIComponent(id)}`, signal, body, 'PATCH');
+  }
+
+  deletePage(project: string, id: string, signal?: AbortSignal): Promise<PageDeleteResult> {
+    return this.request(`${projectPath(project)}/pages/${encodeURIComponent(id)}`, signal, undefined, 'DELETE');
+  }
+
+  agents(signal?: AbortSignal): Promise<AgentProfile[]> {
+    return this.request('/agents', signal);
+  }
+
+  compileContext(project: string, body: ContextCompileRequest, signal?: AbortSignal): Promise<ContextSnapshot> {
+    return this.request(`${projectPath(project)}/contexts/compile`, signal, body);
+  }
+
+  startTurn(project: string, thread: string, body: TurnStartRequest, signal?: AbortSignal): Promise<Turn> {
+    return this.request(`${projectPath(project)}/threads/${encodeURIComponent(thread)}/turns`, signal, body);
+  }
+
+  /** Drain HTTP cursor pages; seq is a thread-local cursor, not an array offset. */
+  async events(project: string, thread: string, after = 0, signal?: AbortSignal): Promise<ThreadEvent[]> {
+    const result: ThreadEvent[] = [];
+    let cursor = after;
+    while (true) {
+      const batch = await this.request<ThreadEvent[]>(`${projectPath(project)}/threads/${encodeURIComponent(thread)}/events?after=${encodeURIComponent(cursor)}&limit=500`, signal);
+      result.push(...batch);
+      if (batch.length < 500) return result;
+      const next = Math.max(...batch.map(event => event.seq));
+      if (next <= cursor) throw new Error('Thread event cursor did not advance');
+      cursor = next;
+    }
+  }
+
+  cancelTurn(project: string, _thread: string, turn: string, signal?: AbortSignal): Promise<CancelTurnResult> {
+    return this.request(`${projectPath(project)}/turns/${encodeURIComponent(turn)}/cancel`, signal, undefined, 'POST');
+  }
+
+  decidePermission(project: string, _thread: string, permission: string, optionId: string | null, signal?: AbortSignal): Promise<PermissionDecisionResult> {
+    return this.request(`${projectPath(project)}/permissions/${encodeURIComponent(permission)}/decision`, signal, { option_id: optionId });
+  }
+
+  saveAnswer(project: string, thread: string, turn: string, body: SaveAnswerRequest, signal?: AbortSignal): Promise<SaveAnswerResult> {
+    return this.request(`${projectPath(project)}/threads/${encodeURIComponent(thread)}/turns/${encodeURIComponent(turn)}/note`, signal, body);
+  }
+
+  noteProposal(id: string, signal?: AbortSignal): Promise<NoteProposal> {
+    return this.request(`/note-changes/${encodeURIComponent(id)}`, signal);
+  }
+
+  subscribe(project: string, onChange: () => void, onStatus: (status: ConnectionStatus) => void, options?: ThreadSubscription): () => void {
     let stopped = false;
     let socket: WebSocket | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let failures = 0;
     let reconnecting = false;
+    let after = options?.after ?? 0;
     const connect = () => {
       if (stopped) return;
       onStatus(reconnecting ? 'reconnecting' : 'connecting');
@@ -228,7 +308,7 @@ export class Api {
       const active = () => !stopped && socket === current;
       current.onopen = () => {
         if (!active()) return;
-        current.send(JSON.stringify({ token: this.token, project }));
+        current.send(JSON.stringify({ token: this.token, project, ...(options ? { thread_id: options.threadId, after } : {}) }));
         // Refresh even if changes happened while disconnected (including initial connection).
         onChange();
       };
@@ -237,14 +317,25 @@ export class Api {
         let message: unknown;
         try { message = JSON.parse(event.data); } catch { return; }
         if (!message || typeof message !== 'object' || !('type' in message)) return;
-        if (message.type !== 'metrics.changed' && message.type !== 'workspace.changed') return;
+        if (message.type !== 'metrics.changed' && message.type !== 'workspace.changed' && message.type !== 'thread.event') return;
+        let threadEvent: ThreadEvent | undefined;
+        if (message.type === 'thread.event') {
+          if (!options || !('event' in message) || !isThreadEvent(message.event) || message.event.thread_id !== options.threadId) return;
+          threadEvent = message.event;
+        }
         if ('project' in message && message.project !== project) return;
         if (!live) {
           live = true;
           failures = 0; // Only authenticated traffic resets backoff, not a TCP open.
           onStatus('live');
         }
-        onChange();
+        if (threadEvent && options) {
+          after = Math.max(after, threadEvent.seq);
+          // Deliver duplicates too: consumers own transcript deduplication.
+          options.onEvent(threadEvent);
+        } else {
+          onChange();
+        }
       };
       current.onerror = () => {
         // Browsers follow transport errors with close; retry there to avoid duplicate timers.

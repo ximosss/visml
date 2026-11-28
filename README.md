@@ -2,7 +2,7 @@
 
 本地优先的实验记录与研究工作区：记录指标和代码来源、比较 run、冻结分析上下文，通过 agent 解读并将结论沉淀为可审核的笔记。
 
-后端基于 **Trackio fork**，保留 Python 包名 `trackio`。已有真实记录、查询、Codex ACP 与证据/笔记链路；**`web/` 的 Runs / Overview 已接真实 API/WS，其余研究界面尚未接线**。不提供特定训练框架适配，不宣称完整替代 W&B。
+后端基于 **Trackio fork**，保留 Python 包名 `trackio`。已有真实记录、查询、Codex ACP 与证据/笔记链路；**`web/` 的 Runs / Overview、指标研究页与 History 已接真实 API/WS，支持显式启用真实 agent 并保存待审笔记提案；Idea / Episode 等尚未接线**。不提供特定训练框架适配，不宣称完整替代 W&B。
 
 ## 开始开发
 
@@ -13,7 +13,7 @@ make worktree-new BRANCH=feat/my-task
 # 进入输出的任务目录
 make install
 make dev         # 后端，数据隔离到当前 worktree 的 .local/data
-make dev-web     # Runs / Overview 前端，另开终端
+make dev-web     # 真实数据与指标研究前端，另开终端
 make check
 make test
 make ci
@@ -44,7 +44,7 @@ make ci
 ```text
 visml/       本项目领域服务、HTTP/WS、CLI、agent 与证据/笔记
 trackio/     实际运行依赖的上游 fork，不是可删除的备份
-web/         Runs / Overview 真实数据前端；保留未接线 demo 源码
+web/         真实数据、指标研究与 History 前端；保留未接线 demo 源码
 scripts/     当前开发/检查入口及保留的上游辅助脚本
 tests/       Vis-ML、基础设施与保留的上游测试
 docs/        分类文档、设计素材、上游参考

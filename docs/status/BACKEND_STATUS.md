@@ -1,12 +1,12 @@
 # 后端实现与验收状态
 
-更新：2026-11-27。以实际代码和测试为准，不代表[PRD](../product/PRD.md)的 P0 已全部完成。
+更新：2026-11-28（UTC）。以实际代码和测试为准，不代表[PRD](../product/PRD.md)的 P0 已全部完成。
 
 [文档索引](../README.md) · [后端使用](../guides/BACKEND.md) · [开发入口](../development/DEVELOPMENT.md)。本文件含当前待办（第 6 节）和各轮验收历史；早期记录中的根目录文件名已迁入分类目录。
 
 ## 结论
 
-**前端与真实 W&B / 浏览器增量验收见第 12 节；后端收口见第 11 节。**
+**最新指标研究 / 真实 agent / 笔记提案 / History 浏览器验收见第 13 节；Runs 与 W&B 核对见第 12 节，后端收口见第 11 节。**
 
 此前后端验收： `feat/backend-completion` 已完成本轮本地后端补全，核心代码提交 `5fdb0f5`；正式 `make ci` 为 **973 Python tests passed、9 Node tests passed**。第 10 节是此前沙箱受限阶段的历史记录，环境阻碍已解除；不能把那个阶段的“尚未测试”当成当前结论，也不能把当前测试当作所有外部 CLI/GPU/浏览器均已验收。
 
@@ -14,7 +14,7 @@
 
 **个人实验的核心记录与查询已经可用；不能宣称完整替代 W&B。** 本机多进程记录是 Vis-ML 的原生能力。用户已明确：要所需功能，不要接入 prime-rl；此前新增的专用入口、import 转换、facade、bootstrap 及对应测试已移除，不再把特定框架接入当作实现目标或验收标准。
 
-第 11 节后端轮未改 `web/`；第 12 节已将默认入口的 Runs / Overview 接到真实 API/WS。Idea / History / agent / Episode 前端仍未接线，保留的旧 demo 不参与默认入口。
+第 11 节后端轮未改 `web/`；第 12 节接通 Runs / Overview，第 13 节接通持久化指标研究、显式真实 agent、数值核验笔记提案与 History。Idea / Episode 查看器、指标卡编辑与笔记审批等界面仍未接线，保留的旧 demo 不参与默认入口。
 
 ## 1. 实现范围
 
@@ -137,7 +137,7 @@ shared 的规范是：primary 拥有 canonical 配置/名称；其他 producer �
 
 本轮本地后端已通过正式门禁，验收范围见第 11 节。下列边界仍明确保留，不用“后端完成”冒充所有未来功能或人工集成均已通过：
 
-1. Runs / Overview 的真实 API/WS、bird 浏览器核对和原生 SDK 实时更新已完成（第 12 节）；继续接研究页/真实 agent/History/Idea 与 Episode/token 查看器。当前前端不支持元数据编辑、完整 run 表格列配置、Registry 或全部 PRD 图表交互。
+1. Runs / Overview（第 12 节）及真实指标研究/agent/待审笔记提案/History 闭环（第 13 节）已完成本轮接线。继续接 Idea、Episode/token 查看器、指标卡/评论/提案审批等界面；当前前端不支持元数据编辑、完整 run 表格列配置、Registry 或全部 PRD 图表交互。
 2. 其余目标 CLI 的实际安装、登录和真实回合验收；默认 CI 只用真实 stdio 协议端测通多 profile/native load/fallback，不依赖云凭证。断网期间没有重新跑云端 agent。
 3. W&B 媒体/日志/产物自动下载与上游 Registry 整体迁移未做；本轮资源迁移要求显式本地 manifest，产物只登记引用，不复制 checkpoint。
 4. 长期云端/真实训练 soak、GPU、断电/磁盘满、非合作 writer 故障验证；本轮已有有界取消/队列 stress 和逐发布边界的真实进程死亡恢复测试，不等于上述全部情况。
@@ -270,4 +270,39 @@ API、CLI 与 skill 已同步；用法见[后端指南](../guides/BACKEND.md)。
 
 本轮实际 `make ci`：**982 Python tests passed，15 warnings；21 Node tests passed**。格式/Ruff/mypy、ESLint/TypeScript、文档链接与生产构建通过；Vite 大包提示仍在。新增离线客户端回归覆盖真实 POST 分页契约、路径编码、Bearer、错误/取消、WS 鉴权、退避重连和清理；新增开发端口代理一致性回归。浏览器验收按上述独立实际执行，不将 mock 测试称作 UI 端到端。
 
-仍未接真实 agent/指标研究页、History/Idea、Episode/token 查看器；Overview 只读，不宣称完整 M1/全部 PRD 交互均已验收。默认 CI 不需要 W&B/浏览器/云凭证，浏览器实测不代替长期高频写入 soak 或全部浏览器覆盖。
+第 12 轮结束时仍未接真实 agent/指标研究页、History/Idea、Episode/token 查看器；后续指标研究与 History 见第 13 节。Overview 只读，不宣称完整 M1/全部 PRD 交互均已验收。默认 CI 不需要 W&B/浏览器/云凭证，浏览器实测不代替长期高频写入 soak 或全部浏览器覆盖。
+
+## 13. 指标研究、真实 agent、待审笔记与 History（2026-11-28 UTC）
+
+在独立 `feat/live-research-page` worktree 实现，运行方式与显式可选验收脚本见[前端指南](../guides/WEB.md)。沿用冻结依赖，无新增包；W&B 与外部 bird 实验仓库只读。
+
+### 接线与安全边界
+
+- Runs 的 **Open research page** 将真实 run 集合、指标、横轴和区间保存成持久页。复用 open 页，closed 冲突明确选择恢复旧线程或创建独立线程；复用/恢复后单独 CAS 更新所选视图。
+- 研究页区分当前曲线与冻结证据，支持服务器全序列 EMA、真实轴/选区、CAS 保存与外部 revision 冲突。刷选保留小数和负值，不将声明轴误作存储 step。数值输入是稳定草稿，必须 Set bounds 后才能保存/编译，避免边输入边覆写或悄悄发送旧区间。
+- 后端 profile 列表、精确冻结 prompt 预览与 hash、v3 native/fallback 两分支均有真实 UI。发送只交 snapshot ID 和稳定 request key，不重拼文本；编辑使预览失效，网络返回不确定时只能重试原发送。
+- HTTP 事件分页与 WS thread seq 补齐/去重，显示真实文本、工具、权限、实际 usage 和终态；权限一次性/超时提示，显式取消。页面切换、刷新、重连不把旧事件当新回答，迟到通知不能把终态改回运行中。WS 通知合并后更新当前曲线，不改写冻结快照。
+- 已完成回答先做严格数值预览；未完成/歧义不冒充保存。用户填写明确 bindings 后，服务核对冻结 count/mean/点等；成功仅创建 proposed 笔记，展示 ID、diff 和 before/after，不自动审批/应用或放行未核验内容。解析器只核对识别到的数值，不解释中文数词，也不证明散文或因果结论。
+- History 列出具体页 ID/时间/revision，确认关闭、恢复原页/线程。等价新页已打开时明确冲突并可跳转，不替换旧线程；后台刷新不会抹掉人正在确认的动作。删除和提案审批/再次查询仍走 API/CLI，未制作浏览器审批/删除页。
+- 同时修复后端并发边界：关闭先提交 CAS，再取消已准入回合；过期 close 不产生取消副作用。turn admission 在 SQLite 写事务内再次检查页/session 状态与 revision，防止关闭和排队竞态；不跨 await cancellation 持有写锁。
+- 首次完整 CI 暴露已有的启动重定向读取偶发 storage_busy：在线 alias 查询误用离线 backup 的 timeout=0，只读 schema 查询遇到瞬时锁就失败。已改用与普通在线连接相同的 SQLite 忙处理，仍 mode=ro，不改变离线备份 fail-fast 策略；新增持有真实 SQLite 锁的确定性回归，不放宽接口断言、不靠应用层重试刷绿。
+- 另将旧 WS/TestClient 关闭时 AnyIO 取消与子任务 join 的竞态确定性复现：只对取消/回收子任务的 cleanup 做 shield，避免裸 CancelledError 逃逸；连接仍在线时的显式取消继续传播，不全局吞掉取消异常。
+
+### 本次人工浏览器与真实数据验收
+
+用 SQLite backup 从 `~/.vis-ml/bird-text2sql-rl.db` 创建 `.local/research-data` 独立副本，所有页面/回合/提案/原生测试写入均在副本；没有修改原数据、W&B 容器或外部训练环境。本轮未重新导出 W&B 全历史，源端核对沿用第 12 节；这里验证的是浏览器研究链路。
+
+- Chromium：pilot40 的 defined/prime_step **300–450** 选区为 **8 点，原始均值 0.7529987373737373**。从 Runs 打开研究页，检查所选视图与精确冻结统计。
+- 使用已有只读 `codex` profile 和已有登录完成真实 ACP 回合：首次 v2、随后 v3 两分支预览；持久事件中的实际 prompt hash 均匹配已预览分支。观察到真实 native_session 恢复及 fallback，而不是把历史回放当新回复。
+- 模型首轮曾输出中文数词；这不当作已完成阿拉伯数字核验。明确要求阿拉伯数字后，真实回答给出 8 与完整均值，数值预览先返回歧义，再填写 ordinal/count/mean/main 绑定，通过后创建 **尚未应用** 的笔记提案。
+- 刷新重新鉴权，关闭 → History → 恢复，保留相同 page/thread/turn，无重复文本重放和浏览器页面异常，token 不落 localStorage/sessionStorage。
+- 单独用**明确标注的 stdio 协议测试端，不是模型**，在浏览器点击返回的 deny 选项，验证一次性权限 resolved/completed；对慢协议端取消，验证进程回收与持久 cancelled。没有为制造权限请求而尝试写外部代码。
+- 外部 PATCH 视图后浏览器阻止旧预览发送；另拦截发送前 GET 制造并发 revision 变化，验证没有发起 turn POST，也不会误当成不确定发送而锁死编辑/重新加载。小数/负数区间 CAS 保存不取整；修改问题或未应用/不完整区间使预览失效。关闭匹配旧页后选择新建，History 恢复旧页正确报告等价 open 页冲突；关闭新页后可恢复指定原线程。
+- 独立原生 SDK 测试 run：当前研究曲线通过 WS 从 3 点更新为 4 点，同时已预览证据仍保持原 snapshot 的 3 点，未给导入 run ID 写假点。
+- `web/tests/research.browser.cjs` 已在隔离副本、真实 codex profile 实际执行通过（包括最终 v2 预览/实际 hash/绑定提案/刷新恢复）；可选脚本明确要求开启真实回合，不进入默认 CI。截图/本地配置/数据均留在忽略的 `.local/`，不提交。
+
+### 正式门禁与保留事项
+
+最终实际 `make ci`：**1000 Python tests passed，15 warnings；36 Node tests passed**。格式/Ruff/mypy、ESLint/TypeScript、文档本地链接和生产构建通过；Vite 大包提示仍在。默认回归新增页/上下文/回合/提案 API 契约、HTTP/WS cursor、事件去重与终态、稳定 request key/预检失败分类、选区草稿与路由，以及后端准入/CAS/只读重定向锁/WS teardown。真实云端回合与浏览器实测按上述单列，不以 mock 测试冒充。
+
+这是一条真实浏览器闭环，不等于完整 M2/M3 或所有目标 CLI 已验收。指标卡编辑/链路/评论、Idea、笔记提案列表与人工审批 UI、Episode/token 查看器仍需接线；大规模并发、长期高频写入、所有浏览器及公网部署没有在本轮承诺。默认 CI 仍不依赖云端 agent、登录或真实 W&B 数据。

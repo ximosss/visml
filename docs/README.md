@@ -10,7 +10,7 @@
 | 实现 | [后端状态与待办](status/BACKEND_STATUS.md) | 当前实现、实测与缺口；待办在第 6 节 |
 | 设计历史 | [讨论纪要](design/DESIGN.md) | 调研、决策与未定建议，不当作已实现 |
 | 设计历史 | [架构提案](design/BACKEND_ARCHITECTURE.md) | 方案及边界，不是全部已落地的 schema |
-| 使用 | [前端指南](guides/WEB.md) | Runs / Overview、同源代理、token 与浏览器验收 |
+| 使用 | [前端指南](guides/WEB.md) | 真实数据、指标研究/agent/笔记提案/History、代理与浏览器验收 |
 | 使用 | [后端指南](guides/BACKEND.md) | SDK、服务、查询、agent、证据和笔记 |
 | 开发 | [开发指南](development/DEVELOPMENT.md) | 固定入口、环境、worktree、门禁与 CI |
 | 开发 | [版本与发布](development/RELEASE.md) | 唯一版本源、bump 与禁止自动发布 |

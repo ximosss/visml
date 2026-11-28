@@ -1,6 +1,6 @@
 # Vis-ML 后端
 
-实现状态、W&B 差距和实测记录见[状态文档](../status/BACKEND_STATUS.md)；需求见[PRD](../product/PRD.md)，架构提案见[设计文档](../design/BACKEND_ARCHITECTURE.md)。全部材料见[文档索引](../README.md)。`web/` 的 Runs / Overview 已接真实 API/WS，运行方式见[前端指南](WEB.md)，其余研究界面尚未接线；下文命令与数据路径相对仓库根目录。
+实现状态、W&B 差距和实测记录见[状态文档](../status/BACKEND_STATUS.md)；需求见[PRD](../product/PRD.md)，架构提案见[设计文档](../design/BACKEND_ARCHITECTURE.md)。全部材料见[文档索引](../README.md)。`web/` 的 Runs / Overview、指标研究页与 History 已接真实 API/WS，运行方式见[前端指南](WEB.md)；Idea / Episode 等尚未接线；下文命令与数据路径相对仓库根目录。
 
 ## 安装与启动
 
@@ -27,7 +27,7 @@ make test
 - 写请求需要 Bearer token。服务自动生成 `数据目录/service.token`（0600）；CLI 自动读取，不要把它提交到仓库或发给模型。
 - HTTP 只读访问也检查 Host/Origin，WebSocket 首条消息需要 token。CLI 启动器拒绝绑定公网，远程浏览请走 SSH 隧道。
 - `vis serve` 是同一个 Trackio ASGI 进程，不另起 Node 业务服务。`trackio show` 仍是上游查看器，不能代替这个入口；SDK 打印的上游查看器提示尚保留。
-- 此版本不提供前端接线；后端健康检查为 `/api/vis/v1/health`，请求模型为 `/api/vis/v1/schema`。
+- 前端运行与真实 agent 闭环见前端指南；后端健康检查为 `/api/vis/v1/health`，请求模型为 `/api/vis/v1/schema`。
 
 ## 训练记录：服务不需要在线
 

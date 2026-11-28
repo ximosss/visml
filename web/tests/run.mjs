@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { rmSync, writeFileSync } from 'node:fs';
+import { readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
@@ -15,7 +15,7 @@ try {
   // TS7 is the application compiler; TS6 exists only for ESLint's compiler API.
   run(['node_modules/typescript-compiler/bin/tsc', '-p', 'tsconfig.test.json']);
   writeFileSync(new URL('package.json', output), '{"type":"commonjs"}\n');
-  run(['--test', 'tests/demo.test.cjs', 'tests/api.test.cjs']);
+  run(['--test', ...readdirSync(new URL('./', import.meta.url)).filter(name => name.endsWith('.test.cjs')).sort().map(name => `tests/${name}`)]);
 } finally {
   rmSync(output, { recursive: true, force: true });
 }
