@@ -10,6 +10,7 @@ import subprocess
 import sys
 import time
 
+import anyio
 import pytest
 from starlette.websockets import WebSocket, WebSocketDisconnect, WebSocketState
 from websockets.sync.client import connect
@@ -96,6 +97,63 @@ def test_event_tasks_are_joined(experiment, monkeypatch, exit_mode):
                 count = len(polled)
                 await asyncio.sleep(1.1)
                 assert len(polled) == count
+            assert not (asyncio.all_tasks() - before)
+        finally:
+            handler.cancel()
+            await asyncio.gather(handler, return_exceptions=True)
+
+    asyncio.run(exercise())
+
+
+def test_scope_cancel_during_idle_disconnect_join(experiment):
+    """TestClient cancels its scope just after delivering the peer disconnect."""
+
+    async def exercise():
+        app = create_app(token="secret", lock=False)
+        endpoint = next(
+            route.endpoint for route in app.routes if route.path == API + "/events"
+        )
+        incoming = asyncio.Queue()
+        incoming.put_nowait({"type": "websocket.connect"})
+        incoming.put_nowait(
+            {
+                "type": "websocket.receive",
+                "text": json.dumps({"token": "secret", "project": "test-project"}),
+            }
+        )
+        metrics = asyncio.Event()
+
+        async def send(message):
+            if message["type"] == "websocket.send":
+                assert json.loads(message["text"])["type"] == "metrics.changed"
+                metrics.set()
+                try:
+                    # The client has its first metrics, but the send has not yet
+                    # returned to the poller (workspace work has not completed).
+                    await asyncio.Future()
+                except asyncio.CancelledError:
+                    # Peer close cancels the poller. Cancel TestClient's enclosing
+                    # scope at precisely the ensuing child-join checkpoint.
+                    scope.cancel()
+                    raise
+
+        ws = WebSocket(
+            {"type": "websocket", "path": API + "/events"}, incoming.get, send
+        )
+
+        async def serve():
+            nonlocal scope
+            with anyio.CancelScope() as scope:
+                await endpoint(ws)
+
+        scope = None
+        before = asyncio.all_tasks()
+        handler = asyncio.create_task(serve())
+        try:
+            await metrics.wait()
+            incoming.put_nowait({"type": "websocket.disconnect", "code": 1000})
+            await handler
+            assert scope.cancel_called
             assert not (asyncio.all_tasks() - before)
         finally:
             handler.cancel()

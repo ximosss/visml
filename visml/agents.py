@@ -233,6 +233,26 @@ class AgentManager:
                 if old["snapshot_id"] != snapshot_id:
                     raise Conflict("Idempotency key was used with different context")
                 return dict(old)
+            # Serialize admission with page/session CAS updates. The earlier
+            # read is only a preflight: a close may commit before this lock.
+            table = (
+                "vis_maintenance_sessions"
+                if snap.get("scope") == "maintenance"
+                else "vis_pages"
+            )
+            current = conn.execute(
+                f"SELECT thread_id,status,revision FROM {table} WHERE id=?",
+                (snap["page_id"],),
+            ).fetchone()
+            if not current:
+                raise FileNotFoundError("Page or maintenance session not found")
+            if current["thread_id"] != thread_id:
+                raise ValueError("Snapshot belongs to another thread")
+            if (
+                current["status"] != "open"
+                or current["revision"] != snap["page_revision"]
+            ):
+                raise Conflict("Page changed after preview; compile context again")
             if conn.execute(
                 "SELECT 1 FROM vis_turns WHERE thread_id=? AND status IN ('queued','starting','running','waiting_permission','cancelling')",
                 (thread_id,),

@@ -13,6 +13,7 @@ import sqlite3
 from contextlib import asynccontextmanager
 from urllib.parse import urlsplit
 
+import anyio
 from pydantic import ValidationError
 from starlette.concurrency import run_in_threadpool
 from starlette.responses import JSONResponse, Response
@@ -444,8 +445,11 @@ def create_app(
     )
 
     async def patch_page(req, p, pid, **kw):
+        # Commit the CAS before any cancellation side effects. Turn admission
+        # rechecks the page under its write lock, so no new turn can slip past
+        # a committed close. Never hold that lock while awaiting cancellation.
+        page = await asyncio.to_thread(research.update_page, p, pid, **kw)
         if kw.get("status") == "closed":
-            page = research.get_page(p, pid)
             with db(p) as conn:
                 active = conn.execute(
                     "SELECT id FROM vis_turns WHERE thread_id=? AND status IN ('queued','starting','running','waiting_permission','cancelling')",
@@ -453,7 +457,7 @@ def create_app(
                 ).fetchall()
             for turn in active:
                 await manager.cancel(p, turn[0])
-        return await asyncio.to_thread(research.update_page, p, pid, **kw)
+        return page
 
     route("/projects/{p}/pages/{pid}", "PATCH", patch_page, c.PagePatch)
     route(
@@ -806,10 +810,14 @@ def create_app(
                 for task in done:
                     task.result()
             finally:
-                # Join both children even on handler cancellation or send failure.
-                for task in tasks:
-                    task.cancel()
-                await asyncio.gather(*tasks, return_exceptions=True)
+                # Shield the join from AnyIO's repeated scope cancellation (e.g.
+                # TestClient close). Otherwise gather can replace that cancellation
+                # with a child's bare CancelledError, escaping the owning scope.
+                # Cancellation of the connected handler still propagates after join.
+                with anyio.CancelScope(shield=True):
+                    for task in tasks:
+                        task.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
         except (WebSocketDisconnect, asyncio.TimeoutError):
             pass
         except (ValueError, KeyError, FileNotFoundError):
