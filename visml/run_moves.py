@@ -189,6 +189,21 @@ def _object_redirect_schema(conn):
         move_id TEXT NOT NULL,PRIMARY KEY(kind,object_id))""")
 
 
+@contextlib.contextmanager
+def _redirect_reader(path):
+    # Redirects are online reads, not offline backup probes. The backup helper
+    # deliberately fails fast (timeout=0), which makes even transient WAL
+    # recovery/checkpoint locks from concurrent service connections fail here.
+    # Use SQLite's normal connection busy handling, as in storage.db, while
+    # retaining mode=ro: a lookup must never create or modify a database.
+    conn = sqlite3.connect(_regular(path).as_uri() + "?mode=ro", uri=True)
+    conn.row_factory = sqlite3.Row
+    try:
+        yield conn
+    finally:
+        conn.close()
+
+
 def resolve_object_redirect(project, kind, object_id, *, data_dir=None):
     """Resolve one committed project-scoped object hop; never creates a DB.
 
@@ -203,7 +218,7 @@ def resolve_object_redirect(project, kind, object_id, *, data_dir=None):
         path = root / (project + ".db")
         if not path.exists():
             return None
-        with contextlib.closing(backup._connect(_regular(path))) as conn:
+        with _redirect_reader(path) as conn:
             if "vis_object_redirects" not in _tables(conn):
                 return None
             row = conn.execute(
@@ -248,7 +263,7 @@ def resolve_run_redirect(project, run_id, *, data_dir=None):
         path = root / (project + ".db")
         if not path.exists():
             return None
-        with contextlib.closing(backup._connect(_regular(path))) as conn:
+        with _redirect_reader(path) as conn:
             if "vis_run_redirects" not in _tables(conn):
                 return None
             row = conn.execute(
