@@ -78,7 +78,7 @@ make dev-web             # 真实数据/指标研究/History，另开终端；�
 
 Python 静态门禁覆盖 `visml/`、`tests/visml/`、`tests/infra/` 与入口/门禁/文档检查脚本。mypy 检查全部 Vis-ML 模块和脚本的未注解函数体，但尚非全量 strict 注解；仅可解释的 optional 第三方边界允许局部豁免。继承的整个 Trackio 仓库没有被假称已全部类型化/重新格式化，上游集成点由选定回归保护。
 
-前端仍由 `typescript-compiler` 别名下的 TypeScript 7 编译；TypeScript 6 仅提供 ESLint parser 所需 API，不是把实际类型检查降级。
+前端仍由 `typescript-compiler` 别名下的 TypeScript 7 编译；TypeScript 6 仅提供 ESLint parser 所需 API，不是把实际类型检查降级。`tsconfig.json` 只检查浏览器 `src/`，`tsconfig.node.json` 单独检查 Vite 配置并显式使用本 worktree 的 Node 类型；`make check-web` / build 同时执行两者。`@types/node` 是锁定的直接开发依赖，不依赖父目录恰好存在的 `node_modules/@types`。依赖变化后先 `make install`，不要借用上级或其他 checkout 的安装掩盖缺包。
 
 默认测试先清除继承的 TRACKIO_*/VISML_*/WANDB_* 和 GIT_* 配置（包括远端地址、write token、运行模式、bucket 与 webhook），以及 Space/HF 鉴权和代理配置，再注入临时 TRACKIO_DIR、HF 离线和直连本地测试的代理豁免。HF 离线标志本身不能阻止自托管传输；不需要真实模型、GPU、W&B 登录或云凭证。它们不等于断电、soak、真实 agent 或浏览器端到端验收。web 默认测试地址、统计、研究页事件/选区状态及真实 API/WS 客户端的离线 mock，不是假称 UI 交互已经测全；真实 bird 浏览器验收为显式可选步骤，见前端指南。
 

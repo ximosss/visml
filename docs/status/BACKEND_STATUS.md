@@ -1,12 +1,12 @@
 # 后端实现与验收状态
 
-更新：2026-11-28（UTC）。以实际代码和测试为准，不代表[PRD](../product/PRD.md)的 P0 已全部完成。
+更新：2026-11-29（UTC）。以实际代码和测试为准，不代表[PRD](../product/PRD.md)的 P0 已全部完成。
 
 [文档索引](../README.md) · [后端使用](../guides/BACKEND.md) · [开发入口](../development/DEVELOPMENT.md)。本文件含当前待办（第 6 节）和各轮验收历史；早期记录中的根目录文件名已迁入分类目录。
 
 ## 结论
 
-**最新指标研究 / 真实 agent / 笔记提案 / History 浏览器验收见第 13 节；Runs 与 W&B 核对见第 12 节，后端收口见第 11 节。**
+**指标研究 / 真实 agent / 笔记提案 / History 浏览器验收见第 13 节，干净 GitHub CI 类型环境修复见第 14 节；Runs 与 W&B 核对见第 12 节，后端收口见第 11 节。**
 
 此前后端验收： `feat/backend-completion` 已完成本轮本地后端补全，核心代码提交 `5fdb0f5`；正式 `make ci` 为 **973 Python tests passed、9 Node tests passed**。第 10 节是此前沙箱受限阶段的历史记录，环境阻碍已解除；不能把那个阶段的“尚未测试”当成当前结论，也不能把当前测试当作所有外部 CLI/GPU/浏览器均已验收。
 
@@ -306,3 +306,15 @@ API、CLI 与 skill 已同步；用法见[后端指南](../guides/BACKEND.md)。
 最终实际 `make ci`：**1000 Python tests passed，15 warnings；36 Node tests passed**。格式/Ruff/mypy、ESLint/TypeScript、文档本地链接和生产构建通过；Vite 大包提示仍在。默认回归新增页/上下文/回合/提案 API 契约、HTTP/WS cursor、事件去重与终态、稳定 request key/预检失败分类、选区草稿与路由，以及后端准入/CAS/只读重定向锁/WS teardown。真实云端回合与浏览器实测按上述单列，不以 mock 测试冒充。
 
 这是一条真实浏览器闭环，不等于完整 M2/M3 或所有目标 CLI 已验收。指标卡编辑/链路/评论、Idea、笔记提案列表与人工审批 UI、Episode/token 查看器仍需接线；大规模并发、长期高频写入、所有浏览器及公网部署没有在本轮承诺。默认 CI 仍不依赖云端 agent、登录或真实 W&B 数据。
+
+## 14. 干净 GitHub CI 的 Node 类型环境（2026-11-29 UTC）
+
+用户配置 GitHub CLI 后，实际读取 VisML CI run `46224047715`（提交 `8cfc72e9`）失败日志：Backend 通过，Web 在 `make check-web` 的 TypeScript 检查报 `vite.config.ts(12,17): TS2591 Cannot find name 'process'`。Actions 的 Node 20 弃用提示是独立 warning，不是这次失败原因；未通过关闭检查或切换 Node 大版本绕过。
+
+- **根因**：Vite 配置使用 Node `process.env`，但 web 没有声明 `@types/node`。本机仓库父级意外存在该类型包，经 Vite 的声明引用参与解析，导致任务 worktree 里 Node 22 / 24 检查都曾通过，干净 runner 则失败。此前本地通过不能代表干净远端通过。
+- **确定性复现**：用 `git archive 8cfc72e9` 创建不位于仓库目录下的干净副本，按 CI 的 Node **22.23.5**、npm **10.9.9**、`CI=true` 执行相同 `make install-web check-web`，准确复现同一 TS2591；没有移动/删改父目录真实依赖来凑环境。
+- **修复**：按至少一周前的截止日期定向新增并精确锁定开发依赖 `@types/node 22.20.5` 及其 `undici-types 6.21.0`；其余包版本/完整性与原有 libc 平台元数据不变。浏览器配置仅包括 src；新增 Node 配置检查 vite.config.ts，显式 types=node、typeRoots 限于本 worktree，避免父级安装再次掩盖缺包。check/build 仍通过原 make 入口，同时检查两份配置，未排除 Vite 配置刷绿。
+- **回归**：新增两项离线基础设施断言，覆盖直接依赖/锁一致性、浏览器/Node 类型边界和双配置检查入口。另用缺失本地 typeRoots 的诊断确认，即使父目录仍有 Node 类型也必须报错。
+- **隔离验收**：同一干净副本覆入修复后，冻结重装、检查、36 个 Node 测试和生产构建均通过；主 JS/CSS 产物与修复前本地构建 hash 一致，这是类型/依赖修复，不修改产品业务逻辑。
+
+本轮在 Node 22.23.5 下实际 `make ci`：**1002 Python tests passed，15 warnings；36 Node tests passed**，格式/lint/类型/文档链接和构建通过。另在 Node 24.14.1 下重跑前端检查、36 测试和构建通过。远端旧 run 仍是失败记录；只有推送修复后的新 run 才能确认 GitHub CI 已转绿，不以本地验收替代远端状态。
