@@ -1,10 +1,10 @@
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
-import App from './LiveApp';
-import './styles.css';
+import { NotebookApp } from './features/shell/NotebookApp';
+import './styles/tokens.css';
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
-    <App />
+    <NotebookApp />
   </StrictMode>,
 );

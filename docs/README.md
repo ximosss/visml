@@ -8,6 +8,7 @@
 |---|---|---|
 | 产品 | [PRD](product/PRD.md) | 要做什么、验收与优先级 |
 | 实现 | [后端状态与待办](status/BACKEND_STATUS.md) | 当前实现、实测与缺口；待办在第 6 节 |
+| 设计 | [前端设计规范](design/FRONTEND_DESIGN_SPEC.md) | ML 研究笔记本设计规范、离散思维块与组件架构 |
 | 设计历史 | [讨论纪要](design/DESIGN.md) | 调研、决策与未定建议，不当作已实现 |
 | 设计历史 | [架构提案](design/BACKEND_ARCHITECTURE.md) | 方案及边界，不是全部已落地的 schema |
 | 使用 | [前端指南](guides/WEB.md) | 真实数据、指标研究/agent/笔记提案/History、代理与浏览器验收 |

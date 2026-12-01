@@ -4,7 +4,12 @@ import type {
   PermissionDecisionResult, SaveAnswerRequest, SaveAnswerResult, ThreadEvent,
   ThreadSubscription, Turn, TurnStartRequest,
 } from './researchTypes';
+import type {
+  CardSelectionResult, IdeaCard, IdeaCreateRequest, IdeaSnapshot, IdeaStatus,
+  IdeaUpdateRequest, MetricCardRecord, NoteFile, ProjectPatchRequest, RunGroup,
+} from './ideaTypes';
 export type * from './researchTypes';
+export type * from './ideaTypes';
 
 export type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue };
 export type JsonObject = { [key: string]: JsonValue };
@@ -160,7 +165,7 @@ const projectPath = (project: string) => `/projects/${encodeURIComponent(project
 export class Api {
   constructor(private readonly token: string = '') {}
 
-  private async request<T>(path: string, signal?: AbortSignal, body?: MetricQuery | RunPageQuery | PageOpenRequest | PagePatchRequest | ContextCompileRequest | TurnStartRequest | SaveAnswerRequest | { option_id: string | null }, method?: 'GET' | 'POST' | 'PATCH' | 'DELETE'): Promise<T> {
+  private async request<T>(path: string, signal?: AbortSignal, body?: unknown, method?: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE'): Promise<T> {
     const response = await fetch(base + path, {
       method: method ?? (body === undefined ? 'GET' : 'POST'),
       headers: {
@@ -198,9 +203,8 @@ export class Api {
     const runs: Run[] = [];
     let offset = 0;
     while (true) {
-      const page = await this.request<RunQueryResult>(`${projectPath(project)}/runs/query`, signal, {
-        offset, limit: 500, sort_by: 'id',
-      });
+      const query: RunPageQuery = { offset, limit: 500, sort_by: 'id' };
+      const page = await this.request<RunQueryResult>(`${projectPath(project)}/runs/query`, signal, query);
       runs.push(...page.items);
       offset += page.items.length;
       // An empty page also terminates if runs were removed between requests.
@@ -280,6 +284,76 @@ export class Api {
 
   noteProposal(id: string, signal?: AbortSignal): Promise<NoteProposal> {
     return this.request(`/note-changes/${encodeURIComponent(id)}`, signal);
+  }
+
+  createProject(body: { id: string } & ProjectPatchRequest, signal?: AbortSignal): Promise<Project> {
+    return this.request('/projects', signal, body, 'POST');
+  }
+
+  updateProject(project: string, body: ProjectPatchRequest, signal?: AbortSignal): Promise<Project> {
+    return this.request(`${projectPath(project)}`, signal, body, 'PATCH');
+  }
+
+  openProject(project: string, signal?: AbortSignal): Promise<Project> {
+    return this.request(`${projectPath(project)}/open`, signal, {}, 'POST');
+  }
+
+  groups(project: string, signal?: AbortSignal): Promise<RunGroup[]> {
+    return this.request(`${projectPath(project)}/groups`, signal);
+  }
+
+  ideas(project: string, signal?: AbortSignal): Promise<IdeaSnapshot> {
+    return this.request(`${projectPath(project)}/ideas`, signal);
+  }
+
+  createIdea(project: string, body: IdeaCreateRequest, signal?: AbortSignal): Promise<IdeaCard> {
+    return this.request(`${projectPath(project)}/ideas`, signal, body, 'POST');
+  }
+
+  updateIdea(body: IdeaUpdateRequest, signal?: AbortSignal): Promise<IdeaCard> {
+    return this.request('/ideas/properties', signal, body, 'PATCH');
+  }
+
+  setIdeaStatus(path: string, status: IdeaStatus, expectedHash: string, signal?: AbortSignal): Promise<IdeaCard> {
+    return this.request('/ideas/status', signal, { path, status, expected_hash: expectedHash }, 'POST');
+  }
+
+  readNote(path: string, signal?: AbortSignal): Promise<NoteFile> {
+    return this.request(`/notes/${path.split('/').map(encodeURIComponent).join('/')}`, signal);
+  }
+
+  writeNote(path: string, text: string, expectedHash?: string | null, signal?: AbortSignal): Promise<NoteFile> {
+    return this.request(
+      `/notes/${path.split('/').map(encodeURIComponent).join('/')}`,
+      signal,
+      { text, ...(expectedHash ? { expected_hash: expectedHash } : {}) },
+      'PUT',
+    );
+  }
+
+  noteChanges(project: string, status?: 'proposed' | 'applied' | 'rejected', signal?: AbortSignal): Promise<NoteProposal[]> {
+    const query = status ? `?status=${encodeURIComponent(status)}` : '';
+    return this.request(`${projectPath(project)}/note-changes${query}`, signal);
+  }
+
+  applyNoteChange(id: string, signal?: AbortSignal): Promise<NoteProposal> {
+    return this.request(`/note-changes/${encodeURIComponent(id)}/apply`, signal, {}, 'POST');
+  }
+
+  rejectNoteChange(id: string, signal?: AbortSignal): Promise<NoteProposal> {
+    return this.request(`/note-changes/${encodeURIComponent(id)}/reject`, signal, {}, 'POST');
+  }
+
+  cardSelection(project: string, metricKey: string, runIds: string[], signal?: AbortSignal): Promise<CardSelectionResult> {
+    return this.request(`${projectPath(project)}/cards/selection`, signal, { metric_key: metricKey, run_ids: runIds }, 'POST');
+  }
+
+  getCard(project: string, cardId: string, signal?: AbortSignal): Promise<MetricCardRecord> {
+    return this.request(`${projectPath(project)}/cards/${encodeURIComponent(cardId)}`, signal);
+  }
+
+  cardCitation(project: string, cardId: string, index: number, signal?: AbortSignal): Promise<{ file: string; start_line: number; end_line: number; content: string }> {
+    return this.request(`${projectPath(project)}/cards/${encodeURIComponent(cardId)}/citations/${index}`, signal);
   }
 
   subscribe(project: string, onChange: () => void, onStatus: (status: ConnectionStatus) => void, options?: ThreadSubscription): () => void {
