@@ -17,7 +17,7 @@ make install          # frozen Python + npm ci + 仓库本地 hooks
 make dev              # 后端；每 worktree 独立 .local/data，默认不启用真实 agent
 make dev-web          # Runs / Overview / 指标研究 / History，同 worktree 后端代理
 make check            # 格式、lint、Python/TypeScript、版本/锁和文档链接检查
-make test             # Vis-ML + 基础设施 + 选定上游回归，离线、临时数据目录
+make test             # Python 全量离线回归（Vis-ML + 基础设施 + 选定上游；前端单测用 make test-web 或 make ci）
 make ci               # 与 CI 同一组检查、测试、web 构建
 make format           # 格式化自有 Python，不自动 stage
 ```

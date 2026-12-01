@@ -321,3 +321,24 @@ def test_ci_uses_shared_make_targets_and_no_upstream_jobs():
         "make build-web",
     } <= commands
     assert len(list((REPO / ".github/workflows/upstream").glob("*.yml.disabled"))) == 15
+
+
+@pytest.mark.parametrize(
+    "staged,expected",
+    [
+        ([".github/workflows/visml-ci.yml"], [["make", "check-backend"]]),
+        ([".node-version"], [["make", "check-docs"], ["make", "check-web"]]),
+    ],
+)
+def test_pre_commit_routes_workflow_and_node_version_changes(
+    monkeypatch, staged, expected
+):
+    module = load("hooks")
+    calls = []
+    monkeypatch.setattr(sys, "argv", ["hooks.py", "pre-commit"])
+    monkeypatch.setattr(module, "git", lambda *args: b"")
+    monkeypatch.setattr(module, "validate_staged", lambda: staged)
+    monkeypatch.setattr(module.subprocess, "run", lambda argv, **kw: calls.append(argv))
+    assert module.main() == 0
+    for command in expected:
+        assert command in calls

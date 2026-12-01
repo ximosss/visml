@@ -94,11 +94,13 @@ def main() -> int:
             git("diff", "--cached", "--check")
             files = validate_staged()
             backend = any(
-                p.startswith(("visml/", "trackio/", "tests/", "scripts/"))
+                p.startswith(
+                    ("visml/", "trackio/", "tests/", "scripts/", ".github/workflows/")
+                )
                 or p in ("pyproject.toml", "uv.lock", "Makefile", ".python-version")
                 for p in files
             )
-            frontend = any(p.startswith("web/") for p in files)
+            frontend = any(p.startswith("web/") or p == ".node-version" for p in files)
             if backend:
                 subprocess.run(["make", "check-backend"], cwd=ROOT, check=True)
             else:

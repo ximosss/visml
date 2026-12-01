@@ -45,6 +45,8 @@ def test_retired_release_tooling_is_grouped_and_not_an_active_root_project():
     assert (
         ROOT / "archive/upstream/plans/issue-491-custom-frontends-plan.md"
     ).is_file()
+    assert not (ROOT / ".cursor/commands/validate-examples.md").exists()
+    assert (ROOT / "archive/upstream/cursor-commands/validate-examples.md").is_file()
 
 
 @pytest.mark.parametrize("staged", [["docs/product/PRD.md"], []])

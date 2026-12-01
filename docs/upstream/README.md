@@ -22,7 +22,7 @@ Vis-ML 是 Trackio fork，不是旁边额外放了一份可随意删除的 Track
 | `contrib/` | Go/JS/Rust 等独立客户端；不是 Vis-ML 必需路径，但移动涉及模块路径与导入 |
 | `autonomous-experiments/` | 上游实验示例与 prompt；不代表 Vis-ML 已有自动训练能力，本轮不运行 |
 | `tests/ui/`、`tests/e2e-spaces/` | 保留的浏览器/云集成测试，默认不运行，更不能默认拿真实账号执行 |
-| `.agents/skills/trackio/` | 上游 SDK 工具参考，使用时结合本 fork 实际版本及根规范 |
+| `.agents/skills/trackio/`、`.agents/commands/logbook.md` | 上游 Trackio SDK skill 与 logbook 命令（由 `trackio/cli.py` 引用，按原路径保留）；不代表 Vis-ML 默认工作流或 HF Space 发布，使用时以根 `AGENTS.md` 为准 |
 
 这些目录是可选择后续裁剪的范围，不是本次已证明可以无风险删除的垃圾。当前默认 CI 不执行它们，不等于其内部代码/路径完全没有用途。
 
@@ -32,6 +32,7 @@ Vis-ML 是 Trackio fork，不是旁边额外放了一份可随意删除的 Track
 - [SECURITY.md](SECURITY.md)：上游政策原文；当前 fork 的边界见[根安全入口](../../SECURITY.md)。
 - [发布工具链快照](../../archive/upstream/release-tooling/)：原根 `.changeset`、Node package、pnpm workspace/锁和 build_pypi.sh 整组归档。不是当前版本管理入口，也不再保证从归档目录可运行。
 - [旧计划稿](../../archive/upstream/plans/)：上游 Issue 491 设计资料，不当作本项目待办。
+- [旧 Cursor 命令](../../archive/upstream/cursor-commands/)：上游示例验证命令（含 `pip install` 指示），已移出 `.cursor/` 以免与 Vis-ML 的 `uv` 锁安装规范冲突。
 - [旧 workflows](../../.github/workflows/upstream/README.md)：早已禁用的发布/云/特权任务。
 
 当前 Python 构建读取的是根 [Vis-ML README](../../README.md)，不再展示上游整篇宣传页。原始上游首页可在 Git 标签 `trackio@0.45.1:README.md` 查阅；未删除包内说明或改写原许可。

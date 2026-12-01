@@ -69,7 +69,7 @@ make dev-web             # 真实数据/指标研究/History，另开终端；�
 | `make check-web` | ESLint（零警告）、TypeScript 编译检查 |
 | `make check-docs` | 自有导航/文档的本地 Markdown 目标检查；不联网、不验证全部锚点 |
 | `make check` | 上述两类静态检查 |
-| `make test` | Vis-ML、基础设施、选定上游 SDK/SQLite/Trace/Artifact/Registry/console/安全/fragments 回归 |
+| `make test` | Python 全量离线回归：Vis-ML、基础设施、选定上游 SDK/SQLite/Trace/Artifact/Registry/console/安全/fragments 回归（不含前端；前端测试用 `make test-web` 或 `make ci`） |
 | `make test-backend` | 仅 Vis-ML 与基础设施，较快反馈 |
 | `make test-web` | 编译真实 TS 纯函数并用 Node test runner 回归，不拿 typecheck 充当单测 |
 | `make build-web` | TypeScript + Vite 生产构建 |
@@ -84,7 +84,7 @@ Python 静态门禁覆盖 `visml/`、`tests/visml/`、`tests/infra/` 与入口/�
 
 `.github/workflows/visml-ci.yml` 对 main 的 push/PR 启用 backend 与 web jobs，使用 Python 3.13、固定 uv 与 `.node-version`。权限仅 contents: read，不发布、不调用本机 W&B。上游 15 个 workflows 原样归档为 `.yml.disabled`，不再误跑 Python 3.10、云清理、评论或发包。已退役的 Changesets/pnpm 整组材料在 `archive/upstream/release-tooling/`，不再保留根 Node 工程。
 
-**远端边界**：当前仅配置 upstream，没有项目 origin；本地验证不等于 GitHub CI 已运行。添加自己的 GitHub origin 后，首次 PR 验证 workflow，再将两个 job 设为 main 的 required checks、禁止直接 push（如需要）。远端保护规则和权限不能靠仓库文件自动宣称已生效。
+**远端边界**：项目已配置 GitHub `origin` 并启用 `VisML CI`，但本地验证仍不等于远端 CI 已通过。仓库文件本身不能自动启用远端分支保护；若仓库权限支持（公开仓或具备分支保护能力的计划），应将两个 job 设为 `main` 的 required checks 并禁止直接 push，否则需依赖本地 hooks 与工作流自律。
 
 ## 5. Git 门禁
 
