@@ -190,7 +190,7 @@ shared 的规范是：primary 拥有 canonical 配置/名称；其他 producer �
 - **指标卡**：严格校验四段/引用；逐 run 依据历史引用文件 hash 选适用卡，未知/dirty/混合来源不假装可验证；历史片段可读。分析保存选卡回执、默认笔记/Idea hash 与 run 范围，返回新增记录/存储 step 差值，仍不证明因果或统计显著性。
 - **笔记撤销与恢复**：审核应用串行检查 proposal 状态，精确 after-image 支持文件已写但状态未提交的重试。新建笔记的撤销产生待审删除提案，删除 CAS/不跟随链接，保留私有回执；删除后恢复也是待审提案，不直接删除或 git reset。异常竞争可能留下需人工检查的归档，暂未自动清理。
 - **流式导入**：`import_jobs.py` 支持 JSONL 元数据＋逐行 scalar、事务级 checkpoint、幂等恢复、输入 hash、限制、取消、失败报告与源/ID 保护。`imports.py` 导出逐条写；旧 JSON 可两遍有界内存转换。CLI 显式登记路径，HTTP 仅列表/详情/取消。保留旧整 run API；媒体、产物、console 和结构化历史迁移未实现。
-- **离线备份**：`backup.py` 对整个 data-dir 做 SQLite backup/integrity、服务/活跃 SDK 检查、源树稳定性验证、manifest/hash、敏感文件排除与安全恢复。原子不覆盖并同步发布目录；不是单项目导出、不是在线快照，恢复目前依赖 Linux renameat2。已记录到 config/笔记/日志的秘密不会被自动内容脱敏。
+- **离线备份**：`backup.py` 对整个 data-dir 做 SQLite backup/integrity、服务/活跃 SDK 检查、源树稳定性验证、manifest/hash、敏感文件排除与安全恢复。原子不覆盖并同步发布目录；不是单项目导出、不是在线快照，恢复原子发布支持 Linux `renameat2(RENAME_NOREPLACE)` 与 macOS `renamex_np(RENAME_EXCL)`。已记录到 config/笔记/日志的秘密不会被自动内容脱敏。
 - **Episode/token 后端**：`episodes.py` 提供不可变原生记录、采样身份幂等、筛选/排序/分页、消息/工具结果、奖励分量、文本 token 任意数值流与同题跨 run/step 比较；`visml.log_episode` 是显式同步本地 API，默认失败不抛出以免打断训练。新增迁移 6；删除 run 清理 episode 和导入任务。**未做浏览器查看器**，不是完整 M4 验收。
 - **补充完整性修复**：删除扩展兼容未迁移旧库，失败时回滚事实表；日志目录清理使用不跟随链接的目录 FD，避免删到另一个 run。未完成导入不能被 SDK 接管；legacy 与 job 双向保护 source/run ID。项目最近打开单独持久化，不污染分析项目元数据。
 

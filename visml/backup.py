@@ -11,7 +11,8 @@ Bundles are uncompressed tar files with a versioned SHA-256 manifest. Hashes
 provide corruption detection, NOT authentication. Local credentials/configuration
 and locks are omitted by name, not by scanning arbitrary user data for secrets.
 Restore requires a new destination and never merges with an existing directory.
-Atomic directory publication currently requires Linux renameat2(RENAME_NOREPLACE).
+Atomic directory publication requires Linux renameat2(RENAME_NOREPLACE) or macOS
+renamex_np(RENAME_EXCL).
 """
 
 from __future__ import annotations
@@ -27,6 +28,7 @@ import re
 import shutil
 import sqlite3
 import stat
+import sys
 import tarfile
 import tempfile
 from pathlib import Path, PurePosixPath
@@ -361,9 +363,27 @@ def _member_path(name):
 def _publish_directory(source, destination):
     libc = ctypes.CDLL(None, use_errno=True)
     rename = getattr(libc, "renameat2", None)
-    if rename is None:
-        raise BackupError("Atomic no-replace restore requires Linux renameat2")
-    if rename(-100, os.fsencode(source), -100, os.fsencode(destination), 1):
+    if rename is not None:
+        rename.argtypes = [
+            ctypes.c_int,
+            ctypes.c_char_p,
+            ctypes.c_int,
+            ctypes.c_char_p,
+            ctypes.c_uint,
+        ]
+        rename.restype = ctypes.c_int
+        failed = rename(-100, os.fsencode(source), -100, os.fsencode(destination), 1)
+    elif sys.platform == "darwin" and getattr(libc, "renamex_np", None) is not None:
+        renamex = libc.renamex_np
+        renamex.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+        renamex.restype = ctypes.c_int
+        # macOS <sys/stdio.h>: RENAME_EXCL (0x00000004) fails with EEXIST if target exists.
+        failed = renamex(os.fsencode(source), os.fsencode(destination), 0x00000004)
+    else:
+        raise BackupError(
+            "Atomic no-replace restore requires Linux renameat2 or macOS renamex_np"
+        )
+    if failed:
         code = ctypes.get_errno()
         if code == errno.EEXIST:
             raise FileExistsError(destination)

@@ -58,7 +58,10 @@ def test_default_environment_drops_all_sdk_configuration(tmp_path, monkeypatch):
     assert {key for key in env if key.startswith(("TRACKIO_", "VISML_", "WANDB_"))} == {
         "TRACKIO_DIR"
     }
-    assert env["TRACKIO_DIR"] == str(tmp_path)
+    assert env["TRACKIO_DIR"] == str(tmp_path.resolve())
+    if os.name != "nt":
+        assert not Path(env["TMPDIR"]).is_symlink()
+        assert Path(env["TMPDIR"]) == Path(env["TMPDIR"]).resolve()
     assert env["HF_HUB_OFFLINE"] == "1"
     assert env["NO_PROXY"] == env["no_proxy"] == "*"
     assert env["TEST_PRESERVED_SETTING"] == "present"

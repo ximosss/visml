@@ -270,7 +270,7 @@ vis --data-dir /private/vis-data backup --output /private/backups/vis.tar
 vis restore --file /private/backups/vis.tar --destination /private/restored-data
 ```
 
-包覆盖整个数据目录的 SQLite、笔记和普通文件，不是单项目筛选导出。备份要求离线，会检查服务锁、已知活跃 SDK 状态和文件稳定性，SQLite 使用 backup/integrity 检查。排除 service token、常见凭证/agent 本地配置和锁；这不是内容级秘密扫描器，已记录在 run config/笔记/日志中的密钥仍可能在包里，须当敏感数据保存。恢复校验 manifest/hash、归档路径与资源上限，只向不存在的新目录原子发布，不覆盖旧数据、不自动生成新凭证。当前恢复原子发布依赖 Linux renameat2。
+包覆盖整个数据目录的 SQLite、笔记和普通文件，不是单项目筛选导出。备份要求离线，会检查服务锁、已知活跃 SDK 状态和文件稳定性，SQLite 使用 backup/integrity 检查。排除 service token、常见凭证/agent 本地配置和锁；这不是内容级秘密扫描器，已记录在 run config/笔记/日志中的密钥仍可能在包里，须当敏感数据保存。恢复校验 manifest/hash、归档路径与资源上限，只向不存在的新目录原子发布，不覆盖旧数据、不自动生成新凭证。当前恢复原子发布支持 Linux `renameat2(RENAME_NOREPLACE)` 与 macOS `renamex_np(RENAME_EXCL)`。
 
 不承诺在线跨文件一致性、未遵守停写约定的外部程序、跨机器 transport 或完整媒体迁移。不要复制正在写入的单个 `.db` 代替备份。
 

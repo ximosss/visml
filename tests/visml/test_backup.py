@@ -6,12 +6,22 @@ import json
 import os
 import sqlite3
 import stat
+import sys
 import tarfile
 from pathlib import Path
 
 import pytest
 
 from visml import backup
+
+
+def _fd_path(fd: int) -> Path:
+    if sys.platform == "darwin":
+        import fcntl
+
+        raw = fcntl.fcntl(fd, fcntl.F_GETPATH, bytes(1024))
+        return Path(os.fsdecode(raw.split(b"\x00", 1)[0]))
+    return Path(os.readlink(f"/proc/self/fd/{fd}"))
 
 
 @pytest.fixture
@@ -448,7 +458,7 @@ def test_backup_durability_order(source, tmp_path, monkeypatch):
 
     def fsync(fd):
         kind = "directory" if stat.S_ISDIR(os.fstat(fd).st_mode) else "file"
-        events.append((kind, Path(os.readlink(f"/proc/self/fd/{fd}"))))
+        events.append((kind, _fd_path(fd)))
         original_fsync(fd)
 
     def link(src, dst):
@@ -490,7 +500,7 @@ def test_restore_durability_order(tmp_path, monkeypatch):
 
     def fsync(fd):
         kind = "directory" if stat.S_ISDIR(os.fstat(fd).st_mode) else "file"
-        events.append((kind, Path(os.readlink(f"/proc/self/fd/{fd}"))))
+        events.append((kind, _fd_path(fd)))
         original_fsync(fd)
 
     def publish(src, dst):

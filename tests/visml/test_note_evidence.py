@@ -167,7 +167,7 @@ def test_persisted_answer_pending_proposal_and_history(frozen):
         conn.execute("UPDATE metrics SET metrics=?", (json.dumps({"score": 99}),))
     result = ne.save_answer_note(PROJECT, page["thread_id"], identity, "answer.md")
     assert result["saved"] and result["complete"]
-    assert "999" not in result["text"]
+    assert '"value": 99' not in result["text"]
     assert '"value": 0.72' in result["text"]
     assert not notes.safe_path("answer.md").exists()
     assert result["proposal"]

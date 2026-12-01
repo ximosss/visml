@@ -174,12 +174,23 @@ def test_environment(directory: str) -> dict[str, str]:
         for key, value in os.environ.items()
         if not key.startswith(prefixes) and key not in blocked
     }
-    env.update(TRACKIO_DIR=directory, HF_HUB_OFFLINE="1", NO_PROXY="*", no_proxy="*")
+    env.update(
+        TRACKIO_DIR=str(Path(directory).resolve()),
+        HF_HUB_OFFLINE="1",
+        NO_PROXY="*",
+        no_proxy="*",
+    )
+    if os.name != "nt":
+        # Resolve OS temp symlinks (e.g. macOS /var -> /private/var) so strict
+        # symlink-free data-directory checks pass in local test runs.
+        env["TMPDIR"] = str(Path(tempfile.gettempdir()).resolve())
     return env
 
 
 def tests(paths: list[str]) -> None:
-    with tempfile.TemporaryDirectory(prefix="visml-test-") as directory:
+    with tempfile.TemporaryDirectory(
+        prefix="visml-test-", dir=str(Path(tempfile.gettempdir()).resolve())
+    ) as directory:
         run([python(), "-m", "pytest", *paths, "-q"], env=test_environment(directory))
 
 
