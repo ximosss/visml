@@ -39,13 +39,35 @@ function ConnectionDialog({ token, onApply, onDisconnect, onClose }: {
   token: string; onApply: (token: string) => void; onDisconnect: () => void; onClose: () => void;
 }) {
   const [value, setValue] = useState('');
+  const [fileError, setFileError] = useState('');
+  const [fileLoading, setFileLoading] = useState(false);
   return <Dialog title="Connect to Vis-ML" onClose={onClose}>
-    <form className="vm-form" onSubmit={event => { event.preventDefault(); if (value.trim()) onApply(value.trim()); }}>
-      <p>Use the service token from the active Vis-ML data directory. The token stays in this browser tab’s memory.</p>
-      <label>Service token<input type="password" className="wb-input" autoFocus autoComplete="off" value={value}
-        onChange={event => setValue(event.target.value)} /></label>
+    <form className="vm-form" onSubmit={event => { event.preventDefault(); if (!fileLoading && value.trim()) onApply(value.trim()); }}>
+      <p>Choose the <code>service.token</code> file in the active backend data directory, or paste its contents. The token stays in this tab’s memory.</p>
+      <label>Token file<input type="file" className="wb-input" disabled={fileLoading} onChange={async event => {
+        const field = event.currentTarget;
+        const file = field.files?.[0];
+        if (!file) return;
+        setFileError('');
+        setValue('');
+        setFileLoading(true);
+        try {
+          if (file.size > 4096) throw new Error('Select the small service.token text file.');
+          const content = (await file.text()).trim();
+          if (!content || /\s/.test(content)) throw new Error('Select a service.token file containing a single token.');
+          setValue(content);
+        } catch (reason) {
+          setFileError(errorText(reason));
+        } finally {
+          field.value = '';
+          setFileLoading(false);
+        }
+      }} /></label>
+      <label>Service token<input type="password" className="wb-input" autoFocus autoComplete="off" value={value} disabled={fileLoading}
+        onChange={event => { setFileError(''); setValue(event.target.value); }} /></label>
+      {fileError && <RequestError error={fileError} />}
       <div className="vm-actions">
-        <button className="wb-btn wb-btn-primary" disabled={!value.trim()}>Apply</button>
+        <button className="wb-btn wb-btn-primary" disabled={fileLoading || !value.trim()}>Apply</button>
         {token && <button type="button" className="wb-btn" onClick={onDisconnect}>Disconnect</button>}
       </div>
     </form>
@@ -169,7 +191,7 @@ function ProjectShell({ api, project, route, authorized, theme, updateProject, o
       </footer>
     </aside>
     <main className="vm-main" id="main-content">
-      {status === 'unauthorized' && authorized ? <RequestError error="Live authorization failed. Check the service token." retry={onConnect} />
+      {status === 'unauthorized' && authorized ? <RequestError error="Live authorization failed. Use the service.token from the active backend data directory." retry={onConnect} retryLabel="Replace token" />
         : error && <RequestError error={error} retry={refresh} />}
       {status === 'reconnecting' && <div className="wb-banner warn" role="status">Live updates disconnected. Displayed data may be stale.</div>}
       {feedback && <div className={`wb-banner ${feedback.tone === 'error' ? 'error' : ''}`} role="status">

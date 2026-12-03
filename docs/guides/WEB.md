@@ -19,7 +19,7 @@ make dev PORT=18641 DATA_DIR=/absolute/path/to/isolated-data
 VISML_API_TARGET=http://127.0.0.1:18641 make dev-web PORT=18642
 ```
 
-打开页面，点击 **Connect**，粘贴当前数据目录下的 `service.token`。凭证仅保存在浏览器内存中，刷新后需要重新连接。**Connection → Disconnect** 会断开订阅并清除已加载的受保护数据。默认开发目录为 worktree 下的 `.local/data`。已有实验数据可通过显式指定隔离副本查看。
+打开页面，点击 **Connect**，通过 **Token file** 选择当前数据目录下的 `service.token`，或粘贴文件内容，然后点击 **Apply**。凭证仅保存在浏览器内存中，刷新后需要重新连接。**Connection → Disconnect** 会断开订阅并清除已加载的受保护数据。默认开发目录为 worktree 下的 `.local/data`。已有实验数据可通过显式指定隔离副本查看。
 
 ## 主要流程
 

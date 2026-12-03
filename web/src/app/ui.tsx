@@ -19,9 +19,9 @@ export function Empty({ title, children }: { title: string; children?: ReactNode
   return <div className="vm-empty"><h3>{title}</h3>{children}</div>;
 }
 
-export function RequestError({ error, retry }: { error: string; retry?: () => void }) {
+export function RequestError({ error, retry, retryLabel = 'Retry' }: { error: string; retry?: () => void; retryLabel?: string }) {
   return <div className="wb-banner error" role="alert"><span>{error}</span>
-    {retry && <button className="wb-btn wb-btn-sm" onClick={retry}>Retry</button>}
+    {retry && <button className="wb-btn wb-btn-sm" onClick={retry}>{retryLabel}</button>}
   </div>;
 }
 
