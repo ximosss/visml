@@ -2,6 +2,8 @@
 
 定位：**ML 研究笔记本 — 人与 Agent 协作的实验笔记本**。相关需求见 [PRD](../product/PRD.md)，后端状态见 [BACKEND_STATUS](../status/BACKEND_STATUS.md)，运行与浏览器验收见 [WEB](../guides/WEB.md)。
 
+实验工作流和接口映射见 [Notebook 工作区与 W&B API](NOTEBOOK_WORKSPACE_API.md)。
+
 ## 1. 核心原则
 
 1. **研究笔记本隐喻**：不是监控大屏，也不是企业级后台；以暖纸浅色（`#FAF9F7` / `#FFFFFF`）为主战场、同步提供沉静深色，靠留白与清晰字重建立视觉秩序。

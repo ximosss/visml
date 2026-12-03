@@ -2,6 +2,7 @@ import { useEffect, useRef } from 'react';
 import * as echarts from 'echarts';
 import type { MetricPoint } from '../../lib/api';
 import { formatCompactNumber } from '../../lib/colors';
+import { computeOutlierYBounds } from '../../lib/panelBank';
 
 export interface NotebookSeries {
   runId: string;
@@ -9,15 +10,35 @@ export interface NotebookSeries {
   color: string;
   points: MetricPoint[];
   dimmed?: boolean;
+  dashed?: boolean;
+}
+
+export interface NotebookBandSeries {
+  label: string;
+  color: string;
+  points: { x: number; mean: number; std: number | null }[];
+}
+
+export interface ChartRangeMark {
+  range: [number, number];
+  label?: string;
+  color?: string;
 }
 
 interface NotebookChartProps {
   series: NotebookSeries[];
+  bandSeries?: NotebookBandSeries[];
   height?: number;
   theme?: 'light' | 'dark';
   logY?: boolean;
+  ignoreOutliers?: boolean;
+  yMin?: number | null;
+  yMax?: number | null;
+  showLegend?: boolean;
+  enableZoom?: boolean;
   brushRange?: [number, number] | null;
   highlightRange?: [number, number] | null;
+  evidenceRanges?: ChartRangeMark[];
   onBrush?: (range: [number, number]) => void;
   connectGroup?: string;
   xLabel?: string;
@@ -31,11 +52,18 @@ function cssVar(name: string, fallback: string): string {
 
 export function NotebookChart({
   series,
+  bandSeries = [],
   height = 176,
   theme = 'light',
   logY = false,
+  ignoreOutliers = false,
+  yMin = null,
+  yMax = null,
+  showLegend = false,
+  enableZoom = false,
   brushRange = null,
   highlightRange = null,
+  evidenceRanges = [],
   onBrush,
   connectGroup,
   xLabel,
@@ -54,7 +82,9 @@ export function NotebookChart({
       chart.group = connectGroup;
       echarts.connect(connectGroup);
     }
-    const observer = new ResizeObserver(() => chart.resize());
+    const observer = new ResizeObserver(() => {
+      if (!chart.isDisposed()) chart.resize();
+    });
     observer.observe(el);
     return () => {
       observer.disconnect();
@@ -94,11 +124,11 @@ export function NotebookChart({
       zr.off('mousedown', handleDown);
       zr.off('mouseup', handleUp);
     };
-  }, [onBrush, series.length]);
+  }, [onBrush, series.length, bandSeries.length]);
 
   useEffect(() => {
     const chart = chartRef.current;
-    if (!chart) return;
+    if (!chart || chart.isDisposed()) return;
 
     const inkMuted = cssVar('--ink-muted', '#8f8c84');
     const inkPrimary = cssVar('--ink-primary', '#1c1b19');
@@ -107,25 +137,41 @@ export function NotebookChart({
     const gridColor = cssVar('--chart-grid', 'rgba(28,27,25,0.06)');
     const accent = cssVar('--accent', '#2563eb');
 
-    const markAreas: Array<[{ xAxis: number; itemStyle: Record<string, unknown> }, { xAxis: number }]> = [];
+    const markAreas: Array<[{ xAxis: number; name?: string; itemStyle: Record<string, unknown> }, { xAxis: number }]> = [];
     if (brushRange) {
       markAreas.push([
-        { xAxis: brushRange[0], itemStyle: { color: accent, opacity: 0.1 } },
+        { xAxis: brushRange[0], itemStyle: { color: accent, opacity: 0.12 } },
         { xAxis: brushRange[1] },
+      ]);
+    }
+    for (const item of evidenceRanges) {
+      markAreas.push([
+        {
+          xAxis: item.range[0],
+          ...(item.label ? { name: item.label } : {}),
+          itemStyle: { color: item.color ?? '#0f766e', opacity: 0.1 },
+        },
+        { xAxis: item.range[1] },
       ]);
     }
     if (highlightRange) {
       markAreas.push([
-        { xAxis: highlightRange[0], itemStyle: { color: '#d97706', opacity: 0.18 } },
+        { xAxis: highlightRange[0], itemStyle: { color: '#d97706', opacity: 0.22 } },
         { xAxis: highlightRange[1] },
       ]);
     }
 
     const echartsSeries: echarts.SeriesOption[] = [];
+    const legendNames: string[] = [];
+    const allYValues: number[] = [];
+
     series.forEach((item, idx) => {
+      legendNames.push(item.label);
       const validPoints = item.points.filter(
         p => p.y !== null && Number.isFinite(p.y) && (!logY || p.y > 0),
       );
+      for (const p of validPoints) allYValues.push(p.y as number);
+
       const hasRaw = validPoints.some(p => p.raw_y !== undefined && Number.isFinite(p.raw_y));
       if (hasRaw) {
         echartsSeries.push({
@@ -150,11 +196,12 @@ export function NotebookChart({
         showSymbol: validPoints.length <= 2,
         symbolSize: 5,
         smooth: false,
-        animationDuration: 220,
+        animationDuration: 180,
         itemStyle: { color: item.color },
         lineStyle: {
           width: item.dimmed ? 1.25 : 2,
           color: item.color,
+          type: item.dashed ? 'dashed' : 'solid',
           opacity: item.dimmed ? 0.22 : 1,
           cap: 'round',
           join: 'round',
@@ -165,21 +212,120 @@ export function NotebookChart({
         },
         data: validPoints.map(p => [p.x, p.y as number]),
         ...(idx === 0 && markAreas.length > 0
-          ? { markArea: { silent: true, data: markAreas } }
+          ? { markArea: { silent: true, label: { show: false }, data: markAreas } }
           : {}),
       });
     });
+
+    // Optional group replicate mean ± std shaded band series
+    bandSeries.forEach((band, bIdx) => {
+      const valid = band.points.filter(p => Number.isFinite(p.mean) && (!logY || p.mean > 0));
+      if (valid.length === 0) return;
+      for (const p of valid) allYValues.push(p.mean);
+      legendNames.push(band.label);
+      const hasStd = valid.some(p => p.std !== null && Number.isFinite(p.std));
+      if (hasStd && !logY) {
+        const stackKey = `band-${bIdx}`;
+        echartsSeries.push({
+          name: `${band.label} (band-base)`,
+          type: 'line',
+          stack: stackKey,
+          showSymbol: false,
+          silent: true,
+          animation: false,
+          lineStyle: { opacity: 0 },
+          data: valid.map(p => [p.x, p.mean - (p.std ?? 0)]),
+        });
+        echartsSeries.push({
+          name: `${band.label} (±1 std)`,
+          type: 'line',
+          stack: stackKey,
+          showSymbol: false,
+          silent: true,
+          animation: false,
+          lineStyle: { opacity: 0 },
+          areaStyle: { color: band.color, opacity: 0.16 },
+          data: valid.map(p => [p.x, (p.std ?? 0) * 2]),
+        });
+        echartsSeries.push({
+          name: `${band.label} (+std)`,
+          type: 'line',
+          showSymbol: false,
+          silent: true,
+          animation: false,
+          lineStyle: { width: 1, type: 'dashed', color: band.color, opacity: 0.4 },
+          data: valid.map(p => [p.x, p.mean + (p.std ?? 0)]),
+        });
+      }
+      echartsSeries.push({
+        name: band.label,
+        type: 'line',
+        showSymbol: valid.length <= 2,
+        symbolSize: 5,
+        itemStyle: { color: band.color },
+        lineStyle: { width: 2.3, color: band.color },
+        data: valid.map(p => [p.x, p.mean]),
+        ...(series.length === 0 && bIdx === 0 && markAreas.length > 0
+          ? { markArea: { silent: true, label: { show: false }, data: markAreas } }
+          : {}),
+      });
+    });
+
+    const outlierBounds = ignoreOutliers && yMin === null && yMax === null
+      ? computeOutlierYBounds(allYValues, logY)
+      : null;
+
+    const resolvedYMin =
+      yMin !== null && Number.isFinite(yMin) && (!logY || yMin > 0)
+        ? yMin
+        : outlierBounds?.min;
+    const resolvedYMax =
+      yMax !== null && Number.isFinite(yMax) && (!logY || yMax > 0)
+        ? yMax
+        : outlierBounds?.max;
+
+    const bottomPad = (showLegend ? 26 : 0) + (xLabel ? 26 : 20);
 
     chart.setOption(
       {
         animation: true,
         grid: {
-          left: 44,
+          left: 48,
           right: 12,
           top: 12,
-          bottom: xLabel ? 28 : 22,
+          bottom: bottomPad,
           containLabel: false,
         },
+        ...(showLegend && legendNames.length > 0
+          ? {
+              legend: {
+                show: true,
+                bottom: 0,
+                left: 8,
+                right: 8,
+                type: 'scroll',
+                itemWidth: 10,
+                itemHeight: 6,
+                icon: 'roundRect',
+                textStyle: { color: inkMuted, fontSize: 11 },
+                data: legendNames,
+              },
+            }
+          : { legend: { show: false } }),
+        ...(enableZoom
+          ? {
+              dataZoom: [
+                {
+                  type: 'inside',
+                  xAxisIndex: 0,
+                  filterMode: 'none',
+                  zoomOnMouseWheel: true,
+                  moveOnMouseMove: !onBrush,
+                  moveOnMouseWheel: false,
+                },
+              ],
+            }
+          : {}),
         tooltip: {
           trigger: 'axis',
           confine: true,
@@ -202,14 +348,22 @@ export function NotebookChart({
               color?: string;
               value?: [number, number];
             }>;
-            const visible = list.filter(p => p.seriesName && !p.seriesName.endsWith('(raw)') && Array.isArray(p.value));
+            const visible = list.filter(
+              p =>
+                p.seriesName &&
+                !p.seriesName.endsWith('(raw)') &&
+                !p.seriesName.endsWith('(band-base)') &&
+                !p.seriesName.endsWith('(±1 std)') &&
+                !p.seriesName.endsWith('(+std)') &&
+                Array.isArray(p.value),
+            );
             if (visible.length === 0) return '';
             const step = visible[0].value?.[0];
-            const header = `<div style="margin-bottom:4px;color:${inkMuted};font-size:11px;">${xLabel ?? 'step'} ${formatCompactNumber(step, 2)}</div>`;
+            const header = `<div style="margin-bottom:4px;color:${inkMuted};font-size:11px;">${xLabel ?? 'x'} ${formatCompactNumber(step, 2)}</div>`;
             const rows = visible
               .map(p => {
                 const dot = `<span style="display:inline-block;width:7px;height:7px;border-radius:99px;background:${p.color};margin-right:6px;"></span>`;
-                return `<div style="display:flex;justify-content:space-between;gap:14px;line-height:1.6;"><span>${dot}${p.seriesName}</span><span style="font-weight:600;">${formatCompactNumber(p.value?.[1], 4)}</span></div>`;
+                return `<div style="display:flex;justify-content:space-between;gap:14px;line-height:1.6;"><span>${dot}${echarts.format.encodeHTML(p.seriesName ?? '')}</span><span style="font-weight:600;">${formatCompactNumber(p.value?.[1], 4)}</span></div>`;
               })
               .join('');
             return header + rows;
@@ -232,6 +386,8 @@ export function NotebookChart({
           type: logY ? 'log' : 'value',
           scale: true,
           splitNumber: 3,
+          ...(resolvedYMin !== undefined ? { min: resolvedYMin } : {}),
+          ...(resolvedYMax !== undefined ? { max: resolvedYMax } : {}),
           axisLine: { show: false },
           axisTick: { show: false },
           splitLine: { lineStyle: { color: gridColor, width: 1 } },
@@ -246,7 +402,22 @@ export function NotebookChart({
       },
       true,
     );
-  }, [series, theme, logY, brushRange, highlightRange, xLabel]);
+  }, [
+    series,
+    bandSeries,
+    theme,
+    logY,
+    ignoreOutliers,
+    yMin,
+    yMax,
+    showLegend,
+    enableZoom,
+    brushRange,
+    highlightRange,
+    evidenceRanges,
+    xLabel,
+    onBrush,
+  ]);
 
   return (
     <div

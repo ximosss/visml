@@ -1,5 +1,7 @@
 import { useEffect, useState } from 'react';
-import { ArrowUpRight, Check, CheckCircle2, FileText, GitBranch, RotateCcw, Save } from 'lucide-react';
+import {
+  ArrowUpRight, Bot, Check, CheckCircle2, FileText, GitBranch, RotateCcw, Save,
+} from 'lucide-react';
 import type { Api, IdeaStatus, NoteFile, RunGroup } from '../../lib/api';
 import { STAGE_META, type ThoughtBlock } from '../../lib/thoughtBlocks';
 import { runColor, shortRunLabel } from '../../lib/colors';
@@ -13,6 +15,7 @@ import { DiffView } from '../../components/notebook/DiffView';
 
 interface ThoughtBlockPeekProps {
   api: Api;
+  projectId: string;
   block: ThoughtBlock | null;
   allBlocks: ThoughtBlock[];
   groups: RunGroup[];
@@ -20,11 +23,13 @@ interface ThoughtBlockPeekProps {
   onSelectBlock: (cardId: string) => void;
   onChanged: () => void;
   onOpenGroupInRuns: (groupId: string) => void;
+  onOpenMaintenance: (ideaPath: string) => void;
   onVisLink: (href: string) => void;
 }
 
 export function ThoughtBlockPeek({
   api,
+  projectId,
   block,
   allBlocks,
   groups,
@@ -32,12 +37,22 @@ export function ThoughtBlockPeek({
   onSelectBlock,
   onChanged,
   onOpenGroupInRuns,
+  onOpenMaintenance,
   onVisLink,
 }: ThoughtBlockPeekProps) {
   const [note, setNote] = useState<NoteFile | null>(null);
   const [editingBody, setEditingBody] = useState(false);
   const [bodyDraft, setBodyDraft] = useState('');
+
+  // Editable frontmatter properties (PRD I2)
+  const [titleDraft, setTitleDraft] = useState('');
+  const [hypothesisDraft, setHypothesisDraft] = useState('');
   const [conclusionDraft, setConclusionDraft] = useState('');
+  const [parentDraft, setParentDraft] = useState('');
+  const [targetStepsDraft, setTargetStepsDraft] = useState('');
+  const [groupsDraft, setGroupsDraft] = useState<string[]>([]);
+  const [runsTextDraft, setRunsTextDraft] = useState('');
+
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -47,9 +62,17 @@ export function ThoughtBlockPeek({
       setEditingBody(false);
       return;
     }
-    setConclusionDraft(block.card.frontmatter.conclusion ?? '');
+    const fm = block.card.frontmatter;
+    setTitleDraft(fm.title ?? '');
+    setHypothesisDraft(fm.hypothesis ?? '');
+    setConclusionDraft(fm.conclusion ?? '');
+    setParentDraft(fm.parent ?? '');
+    setTargetStepsDraft(fm.target_steps ? String(fm.target_steps) : '');
+    setGroupsDraft(Array.isArray(fm.groups) ? [...fm.groups] : []);
+    setRunsTextDraft(Array.isArray(fm.runs) ? fm.runs.join('\n') : '');
     setError(null);
     setEditingBody(false);
+
     const ctrl = new AbortController();
     api
       .readNote(block.card.path, ctrl.signal)
@@ -83,18 +106,28 @@ export function ThoughtBlockPeek({
     }
   }
 
-  async function handleSaveConclusion() {
+  async function handleSaveProperties() {
     setBusy(true);
     setError(null);
     try {
+      const parsedTarget = targetStepsDraft.trim() ? Number(targetStepsDraft.trim()) : null;
+      const runList = runsTextDraft.split('\n').map(s => s.trim()).filter(Boolean);
       await api.updateIdea({
         path: card.path,
         expected_hash: card.hash,
-        patch: { conclusion: conclusionDraft.trim() },
+        patch: {
+          title: titleDraft.trim() || fm.title,
+          hypothesis: hypothesisDraft.trim(),
+          conclusion: conclusionDraft.trim(),
+          parent: parentDraft || null,
+          groups: groupsDraft,
+          runs: runList,
+          target_steps: parsedTarget !== null && Number.isInteger(parsedTarget) && parsedTarget > 0 ? parsedTarget : null,
+        },
       });
       onChanged();
     } catch (err) {
-      setError(err instanceof Error ? err.message : '保存结论失败');
+      setError(err instanceof Error ? err.message : '保存属性失败');
     } finally {
       setBusy(false);
     }
@@ -130,22 +163,38 @@ export function ThoughtBlockPeek({
     }
   }
 
+  const groupAddressOf = (gid: string) => `vis://${projectId}/group/${encodeURIComponent(gid)}`;
+
   return (
     <Dialog open={true} onOpenChange={open => { if (!open) onClose(); }}>
       <DialogContent className="max-w-4xl">
         <DialogHeader className="py-3.5">
-          <div className="flex items-center gap-2.5 text-xs text-[var(--ink-muted)]">
-            <ThoughtStageGlyph stage={block.stage} size={15} />
-            <span className="font-mono-num font-medium">{block.code}</span>
-            <span>·</span>
-            <span className="font-mono-num">{card.path}</span>
-            {card.cross_project && <Badge variant="accent">来自 {card.source_project}</Badge>}
+          <div className="flex items-center justify-between gap-3">
+            <div className="flex min-w-0 items-center gap-2.5 text-xs text-[var(--ink-muted)]">
+              <ThoughtStageGlyph stage={block.stage} size={15} />
+              <span className="font-mono-num font-medium">{block.code}</span>
+              <span>·</span>
+              <span className="truncate font-mono-num">{card.path}</span>
+              {card.cross_project && <Badge variant="accent">来自 {card.source_project}</Badge>}
+            </div>
+            {!card.cross_project && (
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => {
+                  onClose();
+                  onOpenMaintenance(card.path);
+                }}
+              >
+                <Bot className="h-3.5 w-3.5" />
+                <span>让 Agent 维护</span>
+              </Button>
+            )}
           </div>
           <DialogTitle className="mt-1 text-xl">{fm.title}</DialogTitle>
         </DialogHeader>
 
-        {/* Linear-style Two-Column Detail: Main Thinking & Symphony Activity (Left) + Clean Properties (Right) */}
-        <div className="grid min-h-0 flex-1 grid-cols-1 overflow-y-auto overflow-x-hidden md:grid-cols-[minmax(0,1fr)_248px]">
+        <div className="grid min-h-0 flex-1 grid-cols-1 overflow-y-auto overflow-x-hidden md:grid-cols-[minmax(0,1fr)_272px]">
           {/* Left: Human Thought Content + Sub-blocks + Symphony Review Gate */}
           <div className="min-w-0 space-y-6 px-7 py-6">
             {error && (
@@ -252,7 +301,7 @@ export function ThoughtBlockPeek({
               </section>
             )}
 
-            {/* Sub-blocks (Linear Sub-issues) */}
+            {/* Sub-blocks */}
             {childBlocks.length > 0 && (
               <section className="space-y-2 border-t border-[var(--border-subtle)] pt-5">
                 <div className="text-xs font-medium text-[var(--ink-muted)]">子思维块 ({childBlocks.length})</div>
@@ -287,9 +336,22 @@ export function ThoughtBlockPeek({
                     </span>
                   )}
                 </div>
+                {card.progress.fraction !== null && (
+                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--bg-subtle)]">
+                    <div
+                      className="h-full rounded-full bg-[var(--accent)] transition-all"
+                      style={{ width: `${Math.min(100, Math.round(card.progress.fraction * 100))}%` }}
+                    />
+                  </div>
+                )}
                 <div className="divide-y divide-[var(--border-subtle)] rounded-xl border border-[var(--border-subtle)]">
                   {card.runs.map((run, idx) => (
-                    <div key={run.address} className="flex items-center justify-between gap-3 px-3.5 py-2 text-xs">
+                    <button
+                      key={run.address}
+                      type="button"
+                      onClick={() => onVisLink(run.address)}
+                      className="flex w-full items-center justify-between gap-3 px-3.5 py-2 text-left text-xs hover:bg-[var(--bg-hover)] cursor-pointer"
+                    >
                       <div className="flex min-w-0 items-center gap-2">
                         <span className="h-2 w-2 shrink-0 rounded-full" style={{ background: runColor(run.id, idx) }} />
                         <span className="truncate font-medium">{shortRunLabel(run.name, run.id)}</span>
@@ -298,15 +360,15 @@ export function ThoughtBlockPeek({
                       <span className="shrink-0 font-mono-num text-[var(--ink-muted)]">
                         {run.status} · step {run.last_step ?? 0}
                       </span>
-                    </div>
+                    </button>
                   ))}
                 </div>
               </section>
             )}
           </div>
 
-          {/* Right: Clean Linear Properties Column */}
-          <aside className="min-w-0 space-y-5 border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-5 py-6 text-xs md:border-l md:border-t-0">
+          {/* Right: Full Editable Properties Column (PRD I2) */}
+          <aside className="min-w-0 space-y-4 border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-5 py-6 text-xs md:border-l md:border-t-0">
             <div className="space-y-1.5">
               <div className="text-[var(--ink-muted)]">状态</div>
               <div className="grid grid-cols-2 gap-1">
@@ -332,66 +394,103 @@ export function ThoughtBlockPeek({
               </div>
             </div>
 
-            <div className="space-y-1.5">
-              <div className="text-[var(--ink-muted)]">结论摘要</div>
-              <Input
-                value={conclusionDraft}
-                onChange={e => setConclusionDraft(e.target.value)}
-                placeholder="一句话记录结论…"
-                className="text-xs"
-              />
-              {conclusionDraft.trim() !== (fm.conclusion ?? '').trim() && (
-                <Button size="sm" variant="secondary" disabled={busy} onClick={handleSaveConclusion} className="w-full">
-                  保存结论
-                </Button>
-              )}
-            </div>
+            <div className="space-y-3 border-t border-[var(--border-subtle)] pt-4">
+              <div className="space-y-1">
+                <div className="text-[var(--ink-muted)]">标题</div>
+                <Input value={titleDraft} onChange={e => setTitleDraft(e.target.value)} className="h-8 text-xs" />
+              </div>
 
-            {parentBlock && (
-              <div className="space-y-1.5 border-t border-[var(--border-subtle)] pt-4">
-                <div className="flex items-center gap-1.5 text-[var(--ink-muted)]">
+              <div className="space-y-1">
+                <div className="text-[var(--ink-muted)]">假设</div>
+                <Textarea value={hypothesisDraft} onChange={e => setHypothesisDraft(e.target.value)} className="min-h-[60px] text-xs" />
+              </div>
+
+              <div className="space-y-1">
+                <div className="text-[var(--ink-muted)]">结论摘要</div>
+                <Input value={conclusionDraft} onChange={e => setConclusionDraft(e.target.value)} placeholder="一句话记录结论…" className="h-8 text-xs" />
+              </div>
+
+              <div className="space-y-1">
+                <div className="text-[var(--ink-muted)]">目标步数 (target_steps)</div>
+                <Input value={targetStepsDraft} onChange={e => setTargetStepsDraft(e.target.value)} placeholder="用于计算进度条，如 1000" className="h-8 font-mono-num text-xs" />
+              </div>
+
+              <div className="space-y-1">
+                <div className="flex items-center gap-1 text-[var(--ink-muted)]">
                   <GitBranch className="h-3 w-3" /><span>父思维块</span>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => onSelectBlock(parentBlock.card.id)}
-                  className="flex w-full items-center gap-2 rounded-lg bg-[var(--bg-surface)] px-2.5 py-2 text-left border border-[var(--border-subtle)] hover:border-[var(--border-default)] cursor-pointer"
+                <select
+                  value={parentDraft}
+                  onChange={e => setParentDraft(e.target.value)}
+                  className="h-8 w-full rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 text-xs"
                 >
-                  <ThoughtStageGlyph stage={parentBlock.stage} size={13} />
-                  <span className="truncate font-medium text-[var(--ink-primary)]">{parentBlock.card.frontmatter.title}</span>
-                </button>
+                  <option value="">无（顶层）</option>
+                  {allBlocks.filter(b => b.card.id !== card.id).map(b => (
+                    <option key={b.card.id} value={b.card.id}>{b.code} · {b.card.frontmatter.title}</option>
+                  ))}
+                </select>
+                {parentBlock && (
+                  <button
+                    type="button"
+                    onClick={() => onSelectBlock(parentBlock.card.id)}
+                    className="text-[11px] text-[var(--accent)] hover:underline cursor-pointer"
+                  >
+                    跳转到父块 →
+                  </button>
+                )}
               </div>
-            )}
 
-            <div className="space-y-1.5 border-t border-[var(--border-subtle)] pt-4">
-              <div className="text-[var(--ink-muted)]">关联 Run 组</div>
-              {card.references.filter(r => r.kind === 'group').length === 0 ? (
-                <div className="text-[var(--ink-muted)]">未关联组</div>
-              ) : (
-                <div className="space-y-1">
-                  {card.references
-                    .filter(r => r.kind === 'group')
-                    .map(ref => {
-                      const localGrp = groups.find(g => g.id === ref.id);
+              <div className="space-y-1">
+                <div className="text-[var(--ink-muted)]">关联 Run 组</div>
+                {groups.length === 0 ? (
+                  <div className="text-[var(--ink-muted)]">项目暂无 Run 组</div>
+                ) : (
+                  <div className="max-h-28 space-y-1 overflow-y-auto rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2">
+                    {groups.map(grp => {
+                      const addr = groupAddressOf(grp.id);
+                      const checked = groupsDraft.includes(addr);
                       return (
-                        <button
-                          key={ref.address}
-                          type="button"
-                          onClick={() => {
-                            if (localGrp) {
-                              onClose();
-                              onOpenGroupInRuns(localGrp.id);
-                            }
-                          }}
-                          className="flex w-full items-center justify-between rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-left hover:border-[var(--border-default)] cursor-pointer"
-                        >
-                          <span className="truncate font-medium">{localGrp?.name || ref.id || ref.address}</span>
-                          {localGrp && <ArrowUpRight className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />}
-                        </button>
+                        <div key={grp.id} className="flex items-center justify-between gap-1">
+                          <label className="flex min-w-0 items-center gap-1.5 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={e => {
+                                setGroupsDraft(prev => (e.target.checked ? [...prev, addr] : prev.filter(x => x !== addr)));
+                              }}
+                            />
+                            <span className="truncate">{grp.name}</span>
+                          </label>
+                          {checked && (
+                            <button
+                              type="button"
+                              onClick={() => { onClose(); onOpenGroupInRuns(grp.id); }}
+                              className="text-[var(--accent)] cursor-pointer"
+                              title="在 Runs 打开对比"
+                            >
+                              <ArrowUpRight className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                        </div>
                       );
                     })}
-                </div>
-              )}
+                  </div>
+                )}
+              </div>
+
+              <div className="space-y-1">
+                <div className="text-[var(--ink-muted)]">直接关联 Run 地址（每行一个）</div>
+                <Textarea
+                  value={runsTextDraft}
+                  onChange={e => setRunsTextDraft(e.target.value)}
+                  placeholder="vis://project/run/..."
+                  className="min-h-[56px] font-mono-num text-[11px]"
+                />
+              </div>
+
+              <Button size="sm" variant="secondary" disabled={busy} onClick={() => void handleSaveProperties()} className="w-full">
+                <Save className="h-3.5 w-3.5" />保存属性变更
+              </Button>
             </div>
 
             {card.issues.length > 0 && (

@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import {
-  BookOpen, ChevronDown, FolderKanban, KeyRound, Moon, MoreHorizontal, RefreshCw, Sun, X,
+  BookOpen, ChevronDown, FolderKanban, KeyRound, Moon, MoreHorizontal, Pause, Play, RefreshCw, Sun, X,
 } from 'lucide-react';
 import type { ConnectionStatus, PageRecord, Project, Run } from '../../lib/api';
 import type { LiveSection } from '../../lib/liveRoute';
@@ -21,13 +21,16 @@ interface TopBarProps {
   runs: Run[];
   reviewCount: number;
   connectionStatus: ConnectionStatus;
+  autoRefresh: boolean;
+  pendingUpdates: boolean;
   token: string;
   authError: string | null;
   theme: 'light' | 'dark';
   onToggleTheme: () => void;
+  onToggleAutoRefresh: () => void;
   onSelectProject: (id: string) => void;
   onShowAllProjects: () => void;
-  onNavigate: (section: Exclude<LiveSection, 'research'>) => void;
+  onNavigate: (section: Exclude<LiveSection, 'research' | 'run'>) => void;
   onSelectPage: (pageId: string) => void;
   onClosePage: (page: PageRecord) => void;
   onApplyToken: (token: string) => void;
@@ -49,10 +52,13 @@ export function TopBar({
   runs,
   reviewCount,
   connectionStatus,
+  autoRefresh,
+  pendingUpdates,
   token,
   authError,
   theme,
   onToggleTheme,
+  onToggleAutoRefresh,
   onSelectProject,
   onShowAllProjects,
   onNavigate,
@@ -61,21 +67,24 @@ export function TopBar({
   onApplyToken,
   onRefresh,
 }: TopBarProps) {
-  const [tokenDraft, setTokenDraft] = useState(token);
+  const [tokenDraft, setTokenDraft] = useState('');
+  const [fileError, setFileError] = useState('');
+  const [readingToken, setReadingToken] = useState(false);
   const [statusOpen, setStatusOpen] = useState(false);
 
   const runningRuns = runs.filter(r => r.status === 'running');
   const dotColor =
     connectionStatus === 'live'
-      ? 'var(--status-ok)'
+      ? (autoRefresh ? 'var(--status-ok)' : 'var(--status-warn)')
       : connectionStatus === 'unauthorized'
       ? 'var(--status-err)'
       : 'var(--status-warn)';
 
-  const fixedTabs: { id: Exclude<LiveSection, 'research'>; label: string; badge?: number }[] = [
+  const fixedTabs: { id: Exclude<LiveSection, 'research' | 'run'>; label: string; badge?: number }[] = [
     { id: 'overview', label: 'Overview' },
     { id: 'runs', label: 'Runs' },
     { id: 'idea', label: 'Idea', badge: reviewCount > 0 ? reviewCount : undefined },
+    { id: 'episodes', label: 'Episodes' },
     { id: 'history', label: 'History' },
   ];
 
@@ -118,7 +127,7 @@ export function TopBar({
         <>
           <nav className="flex shrink-0 items-center gap-0.5" aria-label="主导航">
             {fixedTabs.map(tab => {
-              const active = activeSection === tab.id;
+              const active = activeSection === tab.id || (tab.id === 'runs' && activeSection === 'run');
               return (
                 <button
                   key={tab.id}
@@ -221,7 +230,7 @@ export function TopBar({
                 <span className="h-2 w-2 rounded-full" style={{ background: dotColor }} />
                 <span>
                   {connectionStatus === 'live'
-                    ? '实时同步已连接'
+                    ? (autoRefresh ? '实时同步已连接' : '实时刷新已暂停')
                     : connectionStatus === 'unauthorized'
                     ? '需要服务令牌'
                     : connectionStatus === 'reconnecting'
@@ -229,10 +238,29 @@ export function TopBar({
                     : '连接中…'}
                 </span>
               </div>
-              <Button variant="ghost" size="icon-sm" onClick={onRefresh} title="立即刷新">
-                <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.6} />
-              </Button>
+              <div className="flex items-center gap-1">
+                <Button
+                  variant="ghost"
+                  size="icon-sm"
+                  onClick={onToggleAutoRefresh}
+                  title={autoRefresh ? '暂停实时自动刷新' : '恢复实时自动刷新'}
+                >
+                  {autoRefresh ? <Pause className="h-3.5 w-3.5" strokeWidth={1.6} /> : <Play className="h-3.5 w-3.5" strokeWidth={1.6} />}
+                </Button>
+                <Button variant="ghost" size="icon-sm" onClick={onRefresh} title="立即刷新">
+                  <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.6} />
+                </Button>
+              </div>
             </div>
+
+            {!autoRefresh && pendingUpdates && (
+              <div className="flex items-center justify-between rounded-lg px-2.5 py-1.5 text-xs" style={{ background: 'var(--status-warn-soft)', color: 'var(--status-warn)' }}>
+                <span>后台有新写入数据</span>
+                <button type="button" onClick={onToggleAutoRefresh} className="font-medium underline cursor-pointer">
+                  恢复并更新
+                </button>
+              </div>
+            )}
 
             {runningRuns.length > 0 && (
               <div className="space-y-1.5 rounded-lg bg-[var(--bg-subtle)] p-2.5">
@@ -250,7 +278,9 @@ export function TopBar({
               className="space-y-2 border-t border-[var(--border-subtle)] pt-3"
               onSubmit={event => {
                 event.preventDefault();
+                if (readingToken || !tokenDraft.trim()) return;
                 onApplyToken(tokenDraft.trim());
+                setTokenDraft('');
                 setStatusOpen(false);
               }}
             >
@@ -263,15 +293,40 @@ export function TopBar({
                   id="visml-service-token"
                   type="password"
                   value={tokenDraft}
-                  onChange={e => setTokenDraft(e.target.value)}
+                  autoComplete="off"
+                  disabled={readingToken}
+                  onChange={e => { setFileError(''); setTokenDraft(e.target.value); }}
                   placeholder="粘贴 service.token…"
                   className="font-mono-num text-xs"
                 />
-                <Button type="submit" size="sm">应用</Button>
+                <Button type="submit" size="sm" disabled={readingToken || !tokenDraft.trim()}>应用</Button>
               </div>
-              {authError && (
-                <p className="text-xs" style={{ color: 'var(--status-err)' }}>{authError}</p>
-              )}
+              <label className="grid gap-1 text-xs text-[var(--ink-secondary)]">
+                选择 service.token
+                <Input type="file" disabled={readingToken} className="text-xs" onChange={async event => {
+                  const field = event.currentTarget;
+                  const file = field.files?.[0];
+                  if (!file) return;
+                  setFileError('');
+                  setTokenDraft('');
+                  setReadingToken(true);
+                  try {
+                    if (file.size > 4096) throw new Error('请选择当前后端生成的 service.token 文件。');
+                    const next = (await file.text()).trim();
+                    if (!next || /\s/.test(next)) throw new Error('文件应仅包含一条 Service Token。');
+                    setTokenDraft(next);
+                  } catch (error) {
+                    setFileError(error instanceof Error ? error.message : '无法读取文件');
+                  } finally {
+                    field.value = '';
+                    setReadingToken(false);
+                  }
+                }} />
+              </label>
+              {(fileError || authError) && <p role="alert" className="text-xs text-[var(--status-err)]">{fileError || authError}</p>}
+              {token && <Button type="button" variant="ghost" size="sm" onClick={() => {
+                setTokenDraft(''); onApplyToken(''); setStatusOpen(false);
+              }}>断开连接</Button>}
             </form>
           </PopoverContent>
         </Popover>

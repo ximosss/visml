@@ -7,6 +7,14 @@ export const SERIES_PALETTE = [
   '#4f46e5',
   '#059669',
   '#db2777',
+  '#0284c7',
+  '#ea580c',
+  '#9333ea',
+  '#16a34a',
+  '#e11d48',
+  '#0891b2',
+  '#ca8a04',
+  '#64748b',
 ] as const;
 
 export function runColor(runId: string, index = 0): string {
@@ -23,6 +31,7 @@ export function formatCompactNumber(value: number | null | undefined, digits = 3
   if (value === null || value === undefined || !Number.isFinite(value)) return '—';
   const abs = Math.abs(value);
   if (abs === 0) return '0';
+  if (abs >= 1e6) return `${(value / 1e6).toFixed(1)}M`;
   if (abs >= 10000) return `${(value / 1000).toFixed(1)}k`;
   if (abs < 0.001) return value.toExponential(2);
   if (Number.isInteger(value)) return String(value);

@@ -5,11 +5,24 @@ import type {
   ThreadSubscription, Turn, TurnStartRequest,
 } from './researchTypes';
 import type {
-  CardSelectionResult, IdeaCard, IdeaCreateRequest, IdeaSnapshot, IdeaStatus,
-  IdeaUpdateRequest, MetricCardRecord, NoteFile, ProjectPatchRequest, RunGroup,
+  CardSelectionResult, IdeaCard, IdeaCreateRequest, IdeaLineage, IdeaProposalRequest,
+  IdeaSnapshot, IdeaStatus, IdeaUpdateRequest, MaintenanceCompileRequest, MaintenanceSession,
+  MetricCardRecord, NoteFile, NoteProposalCreateRequest, NoteSearchHit, NoteTreeEntry,
+  ProjectPatchRequest, RunGroup, RunGroupSaveRequest,
 } from './ideaTypes';
+import type {
+  AnalysisSaveNoteRequest, AnalysisStatusResult, ArtifactCatalogEntry, CardApplicabilityResult,
+  CardChainResult, CardCitationContent, ChartComment, ChartCommentCreateRequest,
+  ChartCommentPatchRequest, ContextSearchRequest, ContextSearchResult, DiagnosticsReport,
+  EpisodeDetail, EpisodeQueryRequest, EpisodeQueryResult, EpisodeWriteRequest,
+  GroupAggregateRequest, GroupAggregateResult, ImportJobRecord, LayoutRecord, LayoutSaveRequest,
+  NoteVerifyResult, ProjectStateResult, ResolveRequest, ResolveResult, RunArtifactsResult,
+  RunCompareRequest, RunCompareResult, RunConsoleResult, RunQueryRequest, RunResourceRecord,
+  RunSystemLogsResult,
+} from './extendedTypes';
 export type * from './researchTypes';
 export type * from './ideaTypes';
+export type * from './extendedTypes';
 
 export type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue };
 export type JsonObject = { [key: string]: JsonValue };
@@ -348,12 +361,225 @@ export class Api {
     return this.request(`${projectPath(project)}/cards/selection`, signal, { metric_key: metricKey, run_ids: runIds }, 'POST');
   }
 
+  cards(project: string, metricKey?: string, signal?: AbortSignal): Promise<MetricCardRecord[]> {
+    const query = metricKey ? `?metric_key=${encodeURIComponent(metricKey)}` : '';
+    return this.request(`${projectPath(project)}/cards${query}`, signal);
+  }
+
+  proposeCard(project: string, payload: JsonObject, signal?: AbortSignal): Promise<MetricCardRecord> {
+    return this.request(`${projectPath(project)}/cards/proposals`, signal, { payload }, 'POST');
+  }
+
   getCard(project: string, cardId: string, signal?: AbortSignal): Promise<MetricCardRecord> {
     return this.request(`${projectPath(project)}/cards/${encodeURIComponent(cardId)}`, signal);
   }
 
-  cardCitation(project: string, cardId: string, index: number, signal?: AbortSignal): Promise<{ file: string; start_line: number; end_line: number; content: string }> {
+  cardCitation(project: string, cardId: string, index: number, signal?: AbortSignal): Promise<CardCitationContent> {
     return this.request(`${projectPath(project)}/cards/${encodeURIComponent(cardId)}/citations/${index}`, signal);
+  }
+
+  cardApplicability(project: string, cardId: string, runId: string, signal?: AbortSignal): Promise<CardApplicabilityResult> {
+    return this.request(`${projectPath(project)}/cards/${encodeURIComponent(cardId)}/runs/${encodeURIComponent(runId)}`, signal);
+  }
+
+  resolveCardChain(project: string, cardId: string, body: { run_id: string; step?: number | null }, signal?: AbortSignal): Promise<CardChainResult> {
+    return this.request(`${projectPath(project)}/cards/${encodeURIComponent(cardId)}/chain`, signal, body, 'POST');
+  }
+
+  diagnostics(checkStorage = false, signal?: AbortSignal): Promise<DiagnosticsReport> {
+    return this.request(`/diagnostics${checkStorage ? '?check_storage=1' : ''}`, signal);
+  }
+
+  projectInfo(project: string, signal?: AbortSignal): Promise<Project> {
+    return this.request(`${projectPath(project)}`, signal);
+  }
+
+  projectState(project: string, signal?: AbortSignal): Promise<ProjectStateResult> {
+    return this.request(`${projectPath(project)}/state`, signal);
+  }
+
+  queryRuns(project: string, query: RunQueryRequest, signal?: AbortSignal): Promise<RunQueryResult> {
+    return this.request(`${projectPath(project)}/runs/query`, signal, query, 'POST');
+  }
+
+  compareRuns(project: string, body: RunCompareRequest, signal?: AbortSignal): Promise<RunCompareResult> {
+    return this.request(`${projectPath(project)}/runs/compare`, signal, body, 'POST');
+  }
+
+  runSystemLogs(project: string, rid: string, after = 0, limit = 200, signal?: AbortSignal): Promise<RunSystemLogsResult> {
+    return this.request(`${projectPath(project)}/runs/${encodeURIComponent(rid)}/logs?after=${encodeURIComponent(after)}&limit=${encodeURIComponent(limit)}`, signal);
+  }
+
+  runConsole(project: string, rid: string, stream: 'stderr' | 'stdout' = 'stderr', offset = 0, limit = 65536, signal?: AbortSignal): Promise<RunConsoleResult> {
+    return this.request(`${projectPath(project)}/runs/${encodeURIComponent(rid)}/console?stream=${encodeURIComponent(stream)}&offset=${encodeURIComponent(offset)}&limit=${encodeURIComponent(limit)}`, signal);
+  }
+
+  runResources(project: string, rid: string, signal?: AbortSignal): Promise<RunResourceRecord[]> {
+    return this.request(`${projectPath(project)}/runs/${encodeURIComponent(rid)}/resources`, signal);
+  }
+
+  async fetchRunResource(project: string, rid: string, resourceId: string, signal?: AbortSignal): Promise<Blob> {
+    const response = await fetch(
+      `${base}${projectPath(project)}/runs/${encodeURIComponent(rid)}/resources/${encodeURIComponent(resourceId)}`,
+      { headers: { Authorization: `Bearer ${this.token}` }, signal },
+    );
+    if (!response.ok) {
+      throw new ApiError(response.status, 'http_error', response.statusText || 'Resource download failed');
+    }
+    return response.blob();
+  }
+
+  saveGroup(project: string, body: RunGroupSaveRequest, signal?: AbortSignal): Promise<RunGroup> {
+    return this.request(`${projectPath(project)}/groups`, signal, body, 'POST');
+  }
+
+  addGroupRun(project: string, groupId: string, runId: string, signal?: AbortSignal): Promise<RunGroup> {
+    return this.request(`${projectPath(project)}/groups/${encodeURIComponent(groupId)}/runs/${encodeURIComponent(runId)}`, signal, undefined, 'PUT');
+  }
+
+  removeGroupRun(project: string, groupId: string, runId: string, signal?: AbortSignal): Promise<RunGroup> {
+    return this.request(`${projectPath(project)}/groups/${encodeURIComponent(groupId)}/runs/${encodeURIComponent(runId)}`, signal, undefined, 'DELETE');
+  }
+
+  aggregateGroup(project: string, groupId: string, body: GroupAggregateRequest, signal?: AbortSignal): Promise<GroupAggregateResult> {
+    return this.request(`${projectPath(project)}/groups/${encodeURIComponent(groupId)}/aggregate`, signal, body, 'POST');
+  }
+
+  getLayout(project: string, name = 'runs', signal?: AbortSignal): Promise<LayoutRecord> {
+    return this.request(`${projectPath(project)}/layouts/${encodeURIComponent(name)}`, signal);
+  }
+
+  saveLayout(project: string, name: string, body: LayoutSaveRequest, signal?: AbortSignal): Promise<LayoutRecord> {
+    return this.request(`${projectPath(project)}/layouts/${encodeURIComponent(name)}`, signal, body, 'PUT');
+  }
+
+  resolve(body: ResolveRequest, signal?: AbortSignal): Promise<ResolveResult> {
+    return this.request('/resolve', signal, body, 'POST');
+  }
+
+  searchContext(project: string, body: ContextSearchRequest, signal?: AbortSignal): Promise<ContextSearchResult> {
+    return this.request(`${projectPath(project)}/contexts/search`, signal, body, 'POST');
+  }
+
+  contextSnapshot(project: string, id: string, signal?: AbortSignal): Promise<ContextSnapshot> {
+    return this.request(`${projectPath(project)}/contexts/${encodeURIComponent(id)}`, signal);
+  }
+
+  comments(project: string, pageId: string, limit = 100, offset = 0, signal?: AbortSignal): Promise<ChartComment[]> {
+    return this.request(`${projectPath(project)}/pages/${encodeURIComponent(pageId)}/comments?limit=${encodeURIComponent(limit)}&offset=${encodeURIComponent(offset)}`, signal);
+  }
+
+  createComment(project: string, pageId: string, body: ChartCommentCreateRequest, signal?: AbortSignal): Promise<ChartComment> {
+    return this.request(`${projectPath(project)}/pages/${encodeURIComponent(pageId)}/comments`, signal, body, 'POST');
+  }
+
+  updateComment(project: string, commentId: string, body: ChartCommentPatchRequest, signal?: AbortSignal): Promise<ChartComment> {
+    return this.request(`${projectPath(project)}/comments/${encodeURIComponent(commentId)}`, signal, body, 'PATCH');
+  }
+
+  deleteComment(project: string, commentId: string, expectedRevision: number, signal?: AbortSignal): Promise<ChartComment> {
+    return this.request(`${projectPath(project)}/comments/${encodeURIComponent(commentId)}`, signal, { expected_revision: expectedRevision }, 'DELETE');
+  }
+
+  proposeAnalysis(project: string, payload: JsonObject, signal?: AbortSignal): Promise<{ id: string; payload: JsonObject }> {
+    return this.request(`${projectPath(project)}/analyses/proposals`, signal, { payload }, 'POST');
+  }
+
+  analysisStatus(project: string, analysisId: string, signal?: AbortSignal): Promise<AnalysisStatusResult> {
+    return this.request(`${projectPath(project)}/analyses/${encodeURIComponent(analysisId)}`, signal);
+  }
+
+  saveAnalysisNote(project: string, analysisId: string, body: AnalysisSaveNoteRequest, signal?: AbortSignal): Promise<SaveAnswerResult> {
+    return this.request(`${projectPath(project)}/analyses/${encodeURIComponent(analysisId)}/note`, signal, body, 'POST');
+  }
+
+  listNotes(project?: string, signal?: AbortSignal): Promise<NoteFile[]> {
+    const query = project ? `?project=${encodeURIComponent(project)}` : '';
+    return this.request(`/notes${query}`, signal);
+  }
+
+  notesTree(project: string, signal?: AbortSignal): Promise<NoteTreeEntry[]> {
+    return this.request(`${projectPath(project)}/notes/tree`, signal);
+  }
+
+  searchNotes(project: string, q: string, limit = 100, signal?: AbortSignal): Promise<NoteSearchHit[]> {
+    return this.request(`${projectPath(project)}/notes/search?q=${encodeURIComponent(q)}&limit=${encodeURIComponent(limit)}`, signal);
+  }
+
+  verifyNote(project: string, path: string, requests?: JsonObject[] | null, signal?: AbortSignal): Promise<NoteVerifyResult> {
+    return this.request(`${projectPath(project)}/notes/verify`, signal, { path, ...(requests !== undefined ? { requests } : {}) }, 'POST');
+  }
+
+  proposeNoteChange(body: NoteProposalCreateRequest, signal?: AbortSignal): Promise<NoteProposal> {
+    return this.request('/note-changes', signal, body, 'POST');
+  }
+
+  revertNoteChange(id: string, signal?: AbortSignal): Promise<NoteProposal> {
+    return this.request(`/note-changes/${encodeURIComponent(id)}/revert`, signal, {}, 'POST');
+  }
+
+  ideaLineage(project: string, signal?: AbortSignal): Promise<IdeaLineage> {
+    return this.request(`${projectPath(project)}/ideas/lineage`, signal);
+  }
+
+  proposeIdeaUpdate(project: string, body: IdeaProposalRequest, signal?: AbortSignal): Promise<NoteProposal> {
+    return this.request(`${projectPath(project)}/ideas/proposals`, signal, body, 'POST');
+  }
+
+  maintenanceSessions(project: string, signal?: AbortSignal): Promise<MaintenanceSession[]> {
+    return this.request(`${projectPath(project)}/maintenance`, signal);
+  }
+
+  createMaintenanceSession(project: string, body: { title?: string; idea_path?: string | null }, signal?: AbortSignal): Promise<MaintenanceSession> {
+    return this.request(`${projectPath(project)}/maintenance`, signal, body, 'POST');
+  }
+
+  getMaintenanceSession(project: string, id: string, signal?: AbortSignal): Promise<MaintenanceSession> {
+    return this.request(`${projectPath(project)}/maintenance/${encodeURIComponent(id)}`, signal);
+  }
+
+  patchMaintenanceSession(project: string, id: string, body: { expected_revision: number; status: 'open' | 'closed' }, signal?: AbortSignal): Promise<MaintenanceSession> {
+    return this.request(`${projectPath(project)}/maintenance/${encodeURIComponent(id)}`, signal, body, 'PATCH');
+  }
+
+  compileMaintenanceContext(project: string, body: MaintenanceCompileRequest, signal?: AbortSignal): Promise<ContextSnapshot> {
+    return this.request(`${projectPath(project)}/maintenance/contexts/compile`, signal, body, 'POST');
+  }
+
+  queryEpisodes(project: string, body: EpisodeQueryRequest, signal?: AbortSignal): Promise<EpisodeQueryResult> {
+    return this.request(`${projectPath(project)}/episodes/query`, signal, body, 'POST');
+  }
+
+  getEpisode(project: string, episodeId: string, signal?: AbortSignal): Promise<EpisodeDetail> {
+    return this.request(`${projectPath(project)}/episodes/${encodeURIComponent(episodeId)}`, signal);
+  }
+
+  getRunEpisode(project: string, runId: string, episodeId: string, signal?: AbortSignal): Promise<EpisodeDetail> {
+    return this.request(`${projectPath(project)}/runs/${encodeURIComponent(runId)}/episodes/${encodeURIComponent(episodeId)}`, signal);
+  }
+
+  recordEpisode(project: string, runId: string, body: EpisodeWriteRequest, signal?: AbortSignal): Promise<EpisodeDetail> {
+    return this.request(`${projectPath(project)}/runs/${encodeURIComponent(runId)}/episodes`, signal, body, 'POST');
+  }
+
+  importJobs(project: string, signal?: AbortSignal): Promise<ImportJobRecord[]> {
+    return this.request(`${projectPath(project)}/imports`, signal);
+  }
+
+  getImportJob(project: string, jobId: string, signal?: AbortSignal): Promise<ImportJobRecord> {
+    return this.request(`${projectPath(project)}/imports/${encodeURIComponent(jobId)}`, signal);
+  }
+
+  cancelImportJob(project: string, jobId: string, signal?: AbortSignal): Promise<ImportJobRecord> {
+    return this.request(`${projectPath(project)}/imports/${encodeURIComponent(jobId)}/cancel`, signal, {}, 'POST');
+  }
+
+  artifacts(project: string, signal?: AbortSignal): Promise<ArtifactCatalogEntry[]> {
+    return this.request(`${projectPath(project)}/artifacts`, signal);
+  }
+
+  runArtifacts(project: string, runId: string, signal?: AbortSignal): Promise<RunArtifactsResult> {
+    return this.request(`${projectPath(project)}/runs/${encodeURIComponent(runId)}/artifacts`, signal);
   }
 
   subscribe(project: string, onChange: () => void, onStatus: (status: ConnectionStatus) => void, options?: ThreadSubscription): () => void {

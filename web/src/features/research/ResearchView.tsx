@@ -1,27 +1,30 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ArrowUp, Bookmark, ChevronDown, ChevronRight, Eye, Paperclip, ShieldAlert, SlidersHorizontal, Square, X,
+  AlertTriangle, ArrowUp, AtSign, Eye, Paperclip, RefreshCw, SlidersHorizontal, Square, X,
 } from 'lucide-react';
-import type {
-  AgentProfile, Api, ContextSnapshot, MetricCardRecord, MetricQueryResult,
-  PageRecord, PermissionOption, Run, SaveAnswerResult, ThreadEvent, XAxis,
-} from '../../lib/api';
 import {
-  contiguousSeq, errorText, isActive, reconcileEvents, turnStates,
+  ApiError, type AgentProfile, type Api, type ContextSearchItem, type ContextSnapshot,
+  type JsonObject, type MetricQueryResult, type PageRecord, type Run,
+  type SaveAnswerResult, type ThreadEvent, type XAxis,
+} from '../../lib/api';
+import { projectAcpTurns } from '../../lib/acpTurns';
+import {
+  boundsValid, contiguousSeq, errorText, isActive, reconcileEvents, uncertainSend,
 } from '../../lib/researchState';
 import { formatCompactNumber, runColor, shortRunLabel } from '../../lib/colors';
 import { cn } from '../../lib/cn';
 import { Badge } from '../../components/ui/badge';
 import { Button } from '../../components/ui/button';
-import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '../../components/ui/collapsible';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '../../components/ui/dialog';
-import { Input } from '../../components/ui/input';
+import { Input, Textarea } from '../../components/ui/input';
 import { Popover, PopoverContent, PopoverTrigger } from '../../components/ui/popover';
 import { Slider } from '../../components/ui/slider';
-import { Tabs, TabsContent, TabsList, TabsTrigger } from '../../components/ui/tabs';
-import { NotebookChart, type NotebookSeries } from '../../components/notebook/NotebookChart';
-import { MarkdownView } from '../../components/notebook/MarkdownView';
+import { Tabs, TabsList, TabsTrigger } from '../../components/ui/tabs';
+import { NotebookChart, type ChartRangeMark, type NotebookSeries } from '../../components/notebook/NotebookChart';
 import { DiffView } from '../../components/notebook/DiffView';
+import { MetricCardPanel } from './MetricCardPanel';
+import { AnalysisAndCommentsPanel } from './AnalysisAndCommentsPanel';
+import { AcpTurnThread } from './AcpTurnThread';
 
 interface ResearchViewProps {
   api: Api;
@@ -32,90 +35,16 @@ interface ResearchViewProps {
   theme: 'light' | 'dark';
   onPageUpdated: (page: PageRecord) => void;
   onProposalCreated: () => void;
+  onVisLink?: (href: string) => void;
+  onOpenEpisodes?: (runId: string, step?: number | null) => void;
 }
 
-interface TurnViewModel {
-  id: string;
-  status: string;
-  userText: string;
-  agentText: string;
-  tools: { id: string; title: string; status?: string; detail?: string }[];
-  permissions: {
-    id: string;
-    title: string;
-    options: PermissionOption[];
-    resolved?: string | null;
-  }[];
-  error?: string;
-}
-
-function projectTurns(events: ThreadEvent[]): TurnViewModel[] {
-  const states = turnStates(events);
-  const order: string[] = [];
-  const byTurn = new Map<string, TurnViewModel>();
-
-  const ensure = (turnId: string): TurnViewModel => {
-    let item = byTurn.get(turnId);
-    if (!item) {
-      item = {
-        id: turnId,
-        status: states.get(turnId) ?? 'running',
-        userText: '',
-        agentText: '',
-        tools: [],
-        permissions: [],
-      };
-      byTurn.set(turnId, item);
-      order.push(turnId);
-    }
-    return item;
-  };
-
-  for (const ev of events) {
-    if (!ev.turn_id) continue;
-    const item = ensure(ev.turn_id);
-    const p = ev.payload;
-
-    if (ev.type === 'user.message' && typeof p.message === 'string') {
-      item.userText = p.message;
-    } else if (ev.type === 'agent.chunk' && typeof p.text === 'string') {
-      item.agentText += p.text;
-    } else if (ev.type === 'agent.message' && typeof p.text === 'string' && !item.agentText) {
-      item.agentText = p.text;
-    } else if (ev.type === 'tool.call' || ev.type === 'tool.update') {
-      const toolId = String(p.tool_call_id ?? p.id ?? ev.seq);
-      const title = String(p.title ?? p.name ?? p.command ?? '工具调用');
-      const status = typeof p.status === 'string' ? p.status : undefined;
-      const detail = typeof p.output === 'string' ? p.output : typeof p.raw_input === 'string' ? p.raw_input : undefined;
-      const existing = item.tools.find(t => t.id === toolId);
-      if (existing) {
-        if (title) existing.title = title;
-        if (status) existing.status = status;
-        if (detail) existing.detail = detail;
-      } else {
-        item.tools.push({ id: toolId, title, status, detail });
-      }
-    } else if (ev.type === 'permission.requested') {
-      const permId = String(p.id ?? p.permission_id ?? ev.seq);
-      const title = String(p.title ?? p.tool_title ?? '请求执行操作');
-      const rawOpts = Array.isArray(p.options) ? (p.options as unknown as PermissionOption[]) : [];
-      if (!item.permissions.some(x => x.id === permId)) {
-        item.permissions.push({ id: permId, title, options: rawOpts });
-      }
-    } else if (ev.type === 'permission.resolved') {
-      const permId = String(p.id ?? p.permission_id ?? '');
-      const match = item.permissions.find(x => x.id === permId);
-      if (match) match.resolved = typeof p.decision === 'string' ? p.decision : 'resolved';
-    } else if (ev.type === 'turn.failed') {
-      item.error = typeof p.error === 'string' ? p.error : '回合执行失败';
-    }
-  }
-
-  return order.map(id => byTurn.get(id)!);
-}
+const REMOVABLE_CONTEXTS = ['code', 'brief', 'card', 'notes', 'ideas', 'comments'] as const;
 
 function makeRequestKey(): string {
-  return `req_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 9)}`;
+  return typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+    ? crypto.randomUUID()
+    : `req_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 9)}`;
 }
 
 export function ResearchView({
@@ -127,36 +56,54 @@ export function ResearchView({
   theme,
   onPageUpdated,
   onProposalCreated,
+  onVisLink,
+  onOpenEpisodes,
 }: ResearchViewProps) {
   const [page, setPage] = useState<PageRecord | null>(null);
   const [pageError, setPageError] = useState<string | null>(null);
+  const [externalChanged, setExternalChanged] = useState(false);
   const [metricData, setMetricData] = useState<MetricQueryResult | null>(null);
-  const [metricCard, setMetricCard] = useState<MetricCardRecord | null>(null);
-  const [cardOpen, setCardOpen] = useState(false);
 
-  // View controls (synced with persisted page.view)
+  // View controls (synced with persisted page.view via CAS)
   const [smooth, setSmooth] = useState(0);
   const [xAxis, setXAxis] = useState<XAxis>('defined');
+  const [logY, setLogY] = useState(false);
+  const [showLegend, setShowLegend] = useState(true);
   const [selection, setSelection] = useState<[number, number] | null>(null);
+  const [boundsDraft, setBoundsDraft] = useState<[string, string]>(['', '']);
   const [highlightRange, setHighlightRange] = useState<[number, number] | null>(null);
+  const [evidenceRanges, setEvidenceRanges] = useState<ChartRangeMark[]>([]);
   const [savingView, setSavingView] = useState(false);
 
-  // Agent & conversation state
+  // Agent, context (@ references + removed), and conversation state
   const [agents, setAgents] = useState<AgentProfile[]>([]);
   const [selectedAgent, setSelectedAgent] = useState('');
   const [events, setEvents] = useState<ThreadEvent[]>([]);
   const [draft, setDraft] = useState('');
+  const [references, setReferences] = useState<{ address: string; title: string; kind: string }[]>([]);
+  const [removed, setRemoved] = useState<string[]>([]);
   const [snapshot, setSnapshot] = useState<ContextSnapshot | null>(null);
+  const [staleSnapshot, setStaleSnapshot] = useState(false);
   const [requestKey, setRequestKey] = useState<string>(makeRequestKey);
+  const [sendPending, setSendPending] = useState(false);
   const [compiling, setCompiling] = useState(false);
   const [sending, setSending] = useState(false);
   const [chatError, setChatError] = useState<string | null>(null);
   const [promptPeekOpen, setPromptPeekOpen] = useState(false);
   const [promptBranch, setPromptBranch] = useState<'native' | 'fallback'>('native');
+  const [overflowPreview, setOverflowPreview] = useState<{ address: string; data: unknown } | null>(null);
 
-  // Save answer to note proposal dialog
+  // @ Context search popover state (PRD C2 / C3)
+  const [atOpen, setAtOpen] = useState(false);
+  const [atQuery, setAtQuery] = useState('');
+  const [atResults, setAtResults] = useState<ContextSearchItem[]>([]);
+  const [atLoading, setAtLoading] = useState(false);
+
+  // Save answer to note proposal dialog (strict numeric verification, PRD I6)
   const [saveTurnId, setSaveTurnId] = useState<string | null>(null);
   const [savePath, setSavePath] = useState(`projects/${projectId}/notes/research-summary.md`);
+  const [saveBindings, setSaveBindings] = useState('[]');
+  const [allowUnverified, setAllowUnverified] = useState(false);
   const [saveResult, setSaveResult] = useState<SaveAnswerResult | null>(null);
   const [saveBusy, setSaveBusy] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
@@ -164,21 +111,35 @@ export function ResearchView({
   const chatEndRef = useRef<HTMLDivElement>(null);
   const onPageUpdatedRef = useRef(onPageUpdated);
   onPageUpdatedRef.current = onPageUpdated;
+  const pageRef = useRef<PageRecord | null>(null);
+  const eventsRef = useRef<ThreadEvent[]>([]);
+  const snapshotRef = useRef<ContextSnapshot | null>(null);
 
   const runMap = useMemo(() => {
-    const map = new Map<string, { label: string; color: string }>();
-    runs.forEach((r, idx) => map.set(r.id, { label: shortRunLabel(r.name, r.id), color: runColor(r.id, idx) }));
+    const map = new Map<string, { label: string; color: string; run: Run }>();
+    runs.forEach((r, idx) => map.set(r.id, { label: shortRunLabel(r.name, r.id), color: runColor(r.id, idx), run: r }));
     return map;
   }, [runs]);
+
+  const invalidateSnapshot = useCallback(() => {
+    if (sendPending) return;
+    setSnapshot(null);
+    snapshotRef.current = null;
+    setStaleSnapshot(false);
+  }, [sendPending]);
 
   // 1. Load persisted page record
   const loadPage = useCallback(async (signal?: AbortSignal) => {
     try {
       const record = await api.page(projectId, pageId, signal);
+      pageRef.current = record;
       setPage(record);
       setSmooth(record.view.smooth ?? 0);
       setXAxis(record.view.x_axis ?? 'defined');
-      setSelection(record.view.selection ?? record.view.range ?? null);
+      const sel = record.view.selection ?? record.view.range ?? null;
+      setSelection(sel);
+      setBoundsDraft(sel ? [String(sel[0]), String(sel[1])] : ['', '']);
+      setExternalChanged(false);
       setPageError(null);
       onPageUpdatedRef.current(record);
     } catch (err) {
@@ -189,10 +150,16 @@ export function ResearchView({
 
   useEffect(() => {
     const ctrl = new AbortController();
+    pageRef.current = null;
+    eventsRef.current = [];
+    snapshotRef.current = null;
     setPage(null);
     setEvents([]);
     setSnapshot(null);
-    setMetricCard(null);
+    setStaleSnapshot(false);
+    setSendPending(false);
+    setExternalChanged(false);
+    setEvidenceRanges([]);
     void loadPage(ctrl.signal);
     return () => ctrl.abort();
   }, [loadPage]);
@@ -223,7 +190,7 @@ export function ResearchView({
           run_ids: page.runs,
           metric_keys: [page.metric_key],
           x_axis: xAxis,
-          max_points: 500,
+          max_points: 1000,
           smooth,
           range: null,
         },
@@ -237,62 +204,136 @@ export function ResearchView({
     return () => ctrl.abort();
   }, [api, projectId, page?.metric_key, pageRunsKey, xAxis, smooth, revision]);
 
-  // 4. Load applicable Metric Card (for the collapsed-by-default card drawer)
+  // 4. Load & subscribe to thread events via HTTP catch-up loop + WS (matches ResearchPage durability)
+  const threadId = page?.thread_id;
   useEffect(() => {
-    if (!page || page.runs.length === 0) return;
+    if (!threadId) return;
+    let stopped = false;
+    let syncing = false;
+    let again = false;
     const ctrl = new AbortController();
-    api
-      .cardSelection(projectId, page.metric_key, page.runs, ctrl.signal)
-      .then(sel => {
-        const cardId = Object.values(sel.runs).find(r => r.card_id)?.card_id;
-        if (!cardId) return null;
-        return api.getCard(projectId, cardId, ctrl.signal);
-      })
-      .then(card => {
-        if (card) setMetricCard(card);
-      })
-      .catch(() => { /* Metric card is optional until generated. */ });
-    return () => ctrl.abort();
-  }, [api, projectId, page?.metric_key, pageRunsKey]);
 
-  // 5. Load & subscribe to thread events via HTTP catch-up + WS
+    function merge(batch: ThreadEvent[]) {
+      if (stopped) return;
+      eventsRef.current = reconcileEvents(eventsRef.current, batch, threadId!);
+      setEvents(eventsRef.current);
+    }
+
+    async function catchup() {
+      if (syncing) {
+        again = true;
+        return;
+      }
+      syncing = true;
+      try {
+        do {
+          again = false;
+          let batch: ThreadEvent[];
+          do {
+            const after = contiguousSeq(eventsRef.current);
+            batch = await api.events(projectId, threadId!, after, ctrl.signal);
+            if (stopped) return;
+            merge(batch);
+            if (batch.length > 0 && contiguousSeq(eventsRef.current) === after) {
+              break;
+            }
+          } while (batch.length === 500);
+        } while (again && !stopped);
+
+        const latest = await api.page(projectId, pageId, ctrl.signal);
+        if (!stopped && pageRef.current && latest.revision !== pageRef.current.revision) {
+          pageRef.current = latest;
+          setPage(latest);
+          setExternalChanged(true);
+          if (snapshotRef.current && latest.revision !== snapshotRef.current.payload.page_revision) {
+            setStaleSnapshot(true);
+          }
+        }
+      } catch (err) {
+        if (!stopped && !(err instanceof Error && err.name === 'AbortError')) {
+          setChatError(errorText(err));
+        }
+      } finally {
+        syncing = false;
+      }
+    }
+
+    const unsub = api.subscribe(
+      projectId,
+      () => { void catchup(); },
+      status => { if (status !== 'unauthorized') void catchup(); },
+      {
+        threadId,
+        after: contiguousSeq(eventsRef.current),
+        onEvent: incoming => {
+          merge([incoming]);
+          void catchup();
+        },
+      },
+    );
+
+    void catchup();
+    const timer = setInterval(() => { void catchup(); }, 4000);
+    return () => {
+      stopped = true;
+      ctrl.abort();
+      clearInterval(timer);
+      unsub();
+    };
+  }, [api, projectId, pageId, threadId]);
+
+  // 5. @ Context search (PRD C2 / C3)
   useEffect(() => {
-    if (!page) return;
+    if (!atOpen) return;
     const ctrl = new AbortController();
-    let unsub: (() => void) | undefined;
+    setAtLoading(true);
     api
-      .events(projectId, page.thread_id, 0, ctrl.signal)
-      .then(initial => {
-        setEvents(reconcileEvents([], initial, page.thread_id));
-        const after = contiguousSeq(initial);
-        unsub = api.subscribe(
-          projectId,
-          () => { /* Project changes handled by shell */ },
-          () => { /* Status handled by shell */ },
-          {
-            threadId: page.thread_id,
-            after,
-            onEvent: incoming => {
-              setEvents(prev => reconcileEvents(prev, [incoming], page.thread_id));
-            },
-          },
-        );
-      })
+      .searchContext(projectId, { query: atQuery, limit: 40 }, ctrl.signal)
+      .then(res => setAtResults(res.items))
       .catch(err => {
         if (err instanceof Error && err.name === 'AbortError') return;
-        setChatError(errorText(err));
+        setAtResults([]);
+      })
+      .finally(() => {
+        if (!ctrl.signal.aborted) setAtLoading(false);
       });
-    return () => {
-      ctrl.abort();
-      unsub?.();
-    };
-  }, [api, projectId, page?.thread_id]);
+    return () => ctrl.abort();
+  }, [api, projectId, atOpen, atQuery]);
+
+  // Code version warnings across runs on this page (PRD M9)
+  const versionWarnings = useMemo(() => {
+    if (!page) return [];
+    const warns: string[] = [];
+    const commits = new Set<string>();
+    for (const rid of page.runs) {
+      const r = runMap.get(rid)?.run;
+      if (!r) continue;
+      const prov = r.provenance ?? {};
+      const commit = typeof prov.commit === 'string' ? prov.commit : null;
+      if (!commit) {
+        warns.push(`${shortRunLabel(r.name, r.id)}: 缺少 Git 版本信息`);
+      } else {
+        commits.add(commit);
+        if (prov.dirty === true) {
+          warns.push(`${shortRunLabel(r.name, r.id)}: 存在未提交改动 (${commit.slice(0, 8)} dirty)`);
+        }
+      }
+    }
+    if (commits.size > 1) {
+      warns.push(`当前对比的 Runs 来自 ${commits.size} 个不同 Git commit，请核对指标口径一致性`);
+    }
+    return warns;
+  }, [page, runMap]);
 
   // Persist view changes via CAS PATCH
   async function persistView(next: { smooth?: number; x_axis?: XAxis; selection?: [number, number] | null }) {
     if (!page) return;
+    if (externalChanged) {
+      setPageError('页面已被外部修改，请先点击「重新加载页面」再保存视图。');
+      return;
+    }
     setSavingView(true);
-    setSnapshot(null); // Editing view invalidates compiled frozen snapshot
+    invalidateSnapshot();
     try {
       const updated = await api.patchPage(projectId, page.id, {
         expected_revision: page.revision,
@@ -303,8 +344,10 @@ export function ResearchView({
           selection: next.selection !== undefined ? next.selection : selection,
         },
       });
+      pageRef.current = updated;
       setPage(updated);
       onPageUpdated(updated);
+      setPageError(null);
     } catch (err) {
       setPageError(errorText(err));
     } finally {
@@ -312,9 +355,29 @@ export function ResearchView({
     }
   }
 
+  function applyBoundsDraft() {
+    const [a, b] = boundsDraft;
+    if (!a.trim() && !b.trim()) {
+      setSelection(null);
+      void persistView({ selection: null });
+      return;
+    }
+    if (!boundsValid(a, b)) {
+      setPageError('选区起止必须为有序的有限数值（起 ≤ 止）。');
+      return;
+    }
+    const range: [number, number] = [Number(a), Number(b)];
+    setSelection(range);
+    void persistView({ selection: range });
+  }
+
   async function compileSnapshot(messageText: string): Promise<ContextSnapshot | null> {
     if (!page || !selectedAgent) {
       setChatError('请先在服务端配置至少一个可用的 Agent Profile');
+      return null;
+    }
+    if (externalChanged) {
+      setChatError('页面已被外部修改，请先重新加载页面再编译上下文。');
       return null;
     }
     setCompiling(true);
@@ -324,8 +387,17 @@ export function ResearchView({
         page_id: page.id,
         message: messageText,
         agent: selectedAgent,
+        references: references.map(r => r.address),
+        removed,
       });
+      const latest = await api.page(projectId, pageId);
+      pageRef.current = latest;
+      setPage(latest);
       setSnapshot(snap);
+      snapshotRef.current = snap;
+      const changed = latest.revision !== snap.payload.page_revision;
+      setStaleSnapshot(changed);
+      setExternalChanged(changed);
       setRequestKey(makeRequestKey());
       return snap;
     } catch (err) {
@@ -336,34 +408,69 @@ export function ResearchView({
     }
   }
 
-  async function handleSend(event: React.FormEvent) {
-    event.preventDefault();
+  async function sendFrozenSnapshot(snap: ContextSnapshot, key: string) {
     if (!page) return;
-    const text = draft.trim();
-    if (!text) return;
-    setChatError(null);
-
-    let snap = snapshot;
-    if (!snap || snap.payload.message !== text || snap.payload.agent !== selectedAgent) {
-      snap = await compileSnapshot(text);
-    }
-    if (!snap) return;
-
     setSending(true);
+    setChatError(null);
+    let attemptedStart = false;
     try {
+      // Pre-send CAS freshness verification (prevents sending stale frozen preview)
+      const latest = await api.page(projectId, pageId);
+      pageRef.current = latest;
+      setPage(latest);
+      if (latest.revision !== snap.payload.page_revision || latest.status !== 'open') {
+        setStaleSnapshot(true);
+        setExternalChanged(true);
+        throw new Error('页面状态已在外部变更，请重新编译并预览上下文后再发送。');
+      }
+      attemptedStart = true;
       await api.startTurn(projectId, page.thread_id, {
         snapshot_id: snap.id,
-        request_key: requestKey,
+        request_key: key,
       });
+      setSendPending(false);
       setDraft('');
       setSnapshot(null);
+      snapshotRef.current = null;
+      setStaleSnapshot(false);
       setRequestKey(makeRequestKey());
       setTimeout(() => chatEndRef.current?.scrollIntoView({ behavior: 'smooth' }), 60);
     } catch (err) {
+      if (uncertainSend(attemptedStart, err instanceof ApiError ? err.status : undefined)) {
+        setSendPending(true);
+      } else {
+        setSendPending(false);
+        if (err instanceof ApiError && err.status === 409) setStaleSnapshot(true);
+      }
       setChatError(errorText(err));
     } finally {
       setSending(false);
     }
+  }
+
+  async function handleSend(event: React.FormEvent) {
+    event.preventDefault();
+    if (!page) return;
+    if (sendPending && snapshot) {
+      await sendFrozenSnapshot(snapshot, requestKey);
+      return;
+    }
+    const text = draft.trim();
+    if (!text) return;
+    let snap = snapshot;
+    const refsKey = references.map(r => r.address).join('\0');
+    const snapRefs = (snap?.payload.references ?? []).map(r => String(r.requested_address ?? r.address ?? '')).join('\0');
+    if (
+      !snap
+      || staleSnapshot
+      || snap.payload.message !== text
+      || snap.payload.agent !== selectedAgent
+      || snapRefs !== refsKey
+    ) {
+      snap = await compileSnapshot(text);
+    }
+    if (!snap) return;
+    await sendFrozenSnapshot(snap, requestKey);
   }
 
   async function handleCancelTurn(turnId: string) {
@@ -389,11 +496,17 @@ export function ResearchView({
     setSaveBusy(true);
     setSaveError(null);
     try {
+      const parsed: unknown = JSON.parse(saveBindings);
+      if (!Array.isArray(parsed) || parsed.some(x => !x || typeof x !== 'object' || Array.isArray(x))) {
+        throw new Error('Bindings 必须是 JSON 对象数组，例如 [{"ordinal": 0, "run_id": "...", "metric_key": "...", "statistic": "mean"}]');
+      }
       const res = await api.saveAnswer(projectId, page.thread_id, saveTurnId, {
         path: savePath.trim(),
+        bindings: parsed as JsonObject[],
         preview: previewOnly,
-        require_complete: false,
-        allow_unverified: !previewOnly,
+        require_complete: !allowUnverified,
+        allow_unverified: allowUnverified,
+        allow_partial: allowUnverified,
       });
       setSaveResult(res);
       if (res.saved) onProposalCreated();
@@ -404,7 +517,18 @@ export function ResearchView({
     }
   }
 
-  const turns = useMemo(() => projectTurns(events), [events]);
+  async function handleResolveOverflow(blockIndex: string) {
+    if (!snapshot) return;
+    const address = `vis://${projectId}/context/${encodeURIComponent(snapshot.id)}/block/${blockIndex}`;
+    try {
+      const resolved = await api.resolve({ address });
+      setOverflowPreview({ address, data: resolved.data });
+    } catch (err) {
+      setChatError(errorText(err));
+    }
+  }
+
+  const turns = useMemo(() => projectAcpTurns(events), [events]);
   const activeTurn = useMemo(() => turns.find(t => isActive(t.status)) ?? null, [turns]);
   const chartSeries: NotebookSeries[] = useMemo(() => {
     if (!metricData) return [];
@@ -428,10 +552,11 @@ export function ResearchView({
   }
 
   const shortTitle = page.metric_key.split('/').slice(-2).join(' / ');
+  const overflowKeys = snapshot ? Object.keys(snapshot.payload.overflow_blocks ?? {}) : [];
 
   return (
     <div className="flex min-h-0 flex-1 overflow-hidden">
-      {/* LEFT COLUMN: Sticky Brushable Chart + Editorial Summary + Collapsed Metric Card */}
+      {/* LEFT COLUMN: Sticky Brushable Chart + Trend Judgment + Metric Card + Comments */}
       <div className="flex w-[56%] min-w-[420px] flex-col overflow-hidden border-r border-[var(--border-subtle)] bg-[var(--bg-surface)]">
         {/* Quiet Header */}
         <div className="flex shrink-0 items-center justify-between gap-3 px-7 pb-3 pt-5">
@@ -439,27 +564,23 @@ export function ResearchView({
             <h1 className="truncate text-[17px] font-semibold tracking-tight" title={page.metric_key}>
               {shortTitle}
             </h1>
-            <div className="hidden items-center gap-2.5 text-xs text-[var(--ink-secondary)] lg:flex">
-              {page.runs.map(id => {
-                const meta = runMap.get(id);
-                return (
-                  <span key={id} className="inline-flex items-center gap-1.5">
-                    <span className="h-2 w-2 rounded-full" style={{ background: meta?.color ?? runColor(id) }} />
-                    <span className="max-w-[110px] truncate">{meta?.label ?? id}</span>
-                  </span>
-                );
-              })}
-            </div>
+            <span className="shrink-0 font-mono-num text-[11px] text-[var(--ink-muted)]">rev {page.revision}</span>
           </div>
 
           <div className="flex shrink-0 items-center gap-1">
+            {externalChanged && (
+              <Button size="sm" variant="outline" onClick={() => void loadPage()}>
+                <RefreshCw className="h-3.5 w-3.5" />
+                <span>重新加载页面</span>
+              </Button>
+            )}
             <Popover>
               <PopoverTrigger asChild>
                 <Button variant="ghost" size="icon-sm" title="图表视图选项">
                   <SlidersHorizontal className="h-3.5 w-3.5" strokeWidth={1.6} />
                 </Button>
               </PopoverTrigger>
-              <PopoverContent className="w-64 space-y-3.5 text-xs">
+              <PopoverContent className="w-72 space-y-3.5 text-xs">
                 <div className="space-y-1.5">
                   <div className="flex justify-between">
                     <span className="text-[var(--ink-secondary)]">EMA 平滑</span>
@@ -483,7 +604,9 @@ export function ResearchView({
                         type="button"
                         onClick={() => {
                           setXAxis(axis);
-                          void persistView({ x_axis: axis });
+                          setSelection(null);
+                          setBoundsDraft(['', '']);
+                          void persistView({ x_axis: axis, selection: null });
                         }}
                         className={cn(
                           'rounded-md px-2 py-1 font-mono-num text-xs cursor-pointer',
@@ -497,6 +620,33 @@ export function ResearchView({
                     ))}
                   </div>
                 </div>
+                <div className="flex items-center justify-between border-t border-[var(--border-subtle)] pt-3">
+                  <span className="text-[var(--ink-secondary)]">对数纵轴 (Log Y)</span>
+                  <input type="checkbox" checked={logY} onChange={e => setLogY(e.target.checked)} className="h-3.5 w-3.5 accent-[var(--accent)]" />
+                </div>
+                <div className="flex items-center justify-between">
+                  <span className="text-[var(--ink-secondary)]">显示图例</span>
+                  <input type="checkbox" checked={showLegend} onChange={e => setShowLegend(e.target.checked)} className="h-3.5 w-3.5 accent-[var(--accent)]" />
+                </div>
+                <div className="space-y-1.5 border-t border-[var(--border-subtle)] pt-3">
+                  <div className="text-[var(--ink-secondary)]">精确选区 ({xAxis})</div>
+                  <div className="flex items-center gap-1.5">
+                    <Input
+                      value={boundsDraft[0]}
+                      onChange={e => setBoundsDraft([e.target.value, boundsDraft[1]])}
+                      placeholder="起"
+                      className="h-7 font-mono-num text-xs"
+                    />
+                    <span>–</span>
+                    <Input
+                      value={boundsDraft[1]}
+                      onChange={e => setBoundsDraft([boundsDraft[0], e.target.value])}
+                      placeholder="止"
+                      className="h-7 font-mono-num text-xs"
+                    />
+                    <Button size="sm" variant="secondary" onClick={applyBoundsDraft}>应用</Button>
+                  </div>
+                </div>
               </PopoverContent>
             </Popover>
           </div>
@@ -507,12 +657,17 @@ export function ResearchView({
           <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-2.5">
             <NotebookChart
               series={chartSeries}
-              height={210}
+              height={224}
               theme={theme}
+              logY={logY}
+              showLegend={showLegend}
+              enableZoom
               brushRange={selection}
               highlightRange={highlightRange}
+              evidenceRanges={evidenceRanges}
               onBrush={range => {
                 setSelection(range);
+                setBoundsDraft([String(range[0]), String(range[1])]);
                 void persistView({ selection: range });
               }}
               xLabel={xAxis}
@@ -523,12 +678,13 @@ export function ResearchView({
             {selection ? (
               <div className="flex items-center gap-2">
                 <span className="font-mono-num" style={{ color: 'var(--accent)' }}>
-                  已刷选 {selection[0]}..{selection[1]}
+                  已刷选 {selection[0]}..{selection[1]} ({xAxis})
                 </span>
                 <button
                   type="button"
                   onClick={() => {
                     setSelection(null);
+                    setBoundsDraft(['', '']);
                     void persistView({ selection: null });
                   }}
                   className="text-[var(--ink-muted)] hover:text-[var(--ink-primary)] cursor-pointer"
@@ -537,7 +693,7 @@ export function ResearchView({
                 </button>
               </div>
             ) : (
-              <span className="text-[var(--ink-muted)]">在曲线上拖选区间，即可作为右侧提问焦点</span>
+              <span className="text-[var(--ink-muted)]">在曲线上拖选区间或滚轮缩放，选区自动进入右侧上下文</span>
             )}
             {savingView && <span className="text-[var(--ink-muted)]">保存视图中…</span>}
           </div>
@@ -545,17 +701,35 @@ export function ResearchView({
 
         {/* Scrollable Editorial Body */}
         <div className="flex-1 space-y-6 overflow-y-auto px-7 py-6">
+          {externalChanged && (
+            <div className="flex items-center justify-between gap-2 rounded-xl px-3.5 py-2.5 text-xs" style={{ background: 'var(--status-warn-soft)', color: 'var(--status-warn)' }}>
+              <span>检测到页面被外部修改（revision 变更），旧上下文预览已失效，请重新加载。</span>
+              <Button size="sm" variant="outline" onClick={() => void loadPage()}>重新加载</Button>
+            </div>
+          )}
+
           {pageError && (
             <div className="rounded-xl px-3.5 py-2.5 text-xs" style={{ background: 'var(--status-err-soft)', color: 'var(--status-err)' }}>
               {pageError}
             </div>
           )}
 
-          {/* Clean Statistics Summary (Editorial rhythm, no boxed clutter) */}
+          {/* Code Version Warnings (PRD M9) */}
+          {versionWarnings.length > 0 && (
+            <div className="space-y-1 rounded-xl p-3 text-xs" style={{ background: 'var(--status-warn-soft)', color: 'var(--status-warn)' }}>
+              <div className="flex items-center gap-1.5 font-medium">
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                <span>代码版本提示</span>
+              </div>
+              {versionWarnings.map((w, i) => <div key={i}>• {w}</div>)}
+            </div>
+          )}
+
+          {/* Clean Statistics Summary */}
           {metricData && metricData.series.length > 0 && (
             <section className="space-y-2.5">
               <div className="flex items-center justify-between text-xs text-[var(--ink-muted)]">
-                <span>数据摘要</span>
+                <span>数据摘要（未平滑原始观测统计）</span>
                 <span className="font-mono-num">{page.metric_key}</span>
               </div>
               <div className="divide-y divide-[var(--border-subtle)] rounded-xl border border-[var(--border-subtle)]">
@@ -585,168 +759,48 @@ export function ResearchView({
             </section>
           )}
 
-          {/* Collapsed-by-default Metric Card (L2/L3 on user demand) */}
-          <Collapsible open={cardOpen} onOpenChange={setCardOpen} className="border-t border-[var(--border-subtle)] pt-5">
-            <CollapsibleTrigger asChild>
-              <button type="button" className="flex w-full items-center justify-between py-1 text-left cursor-pointer">
-                <div className="flex items-center gap-2">
-                  {cardOpen ? <ChevronDown className="h-4 w-4 text-[var(--ink-muted)]" /> : <ChevronRight className="h-4 w-4 text-[var(--ink-muted)]" />}
-                  <span className="text-[14px] font-medium">指标卡 · 定义、源码与发生链路</span>
-                </div>
-                <span className="text-xs text-[var(--ink-muted)]">
-                  {metricCard ? (cardOpen ? '收起' : '按需展开') : '尚未生成'}
-                </span>
-              </button>
-            </CollapsibleTrigger>
+          {/* Trend Judgment / Analyses + Chart Comments (PRD M6, M7, M11) */}
+          <AnalysisAndCommentsPanel
+            api={api}
+            projectId={projectId}
+            pageId={page.id}
+            metricKey={page.metric_key}
+            runIds={page.runs}
+            analyses={page.analyses ?? []}
+            selection={selection}
+            revision={revision}
+            onHighlightRange={setHighlightRange}
+            onEvidenceRanges={setEvidenceRanges}
+            onProposalCreated={onProposalCreated}
+          />
 
-            <CollapsibleContent className="mt-4">
-              {metricCard ? (
-                <Tabs defaultValue="definition" className="space-y-3">
-                  <TabsList>
-                    <TabsTrigger value="definition">定义与意义</TabsTrigger>
-                    <TabsTrigger value="code">定义代码</TabsTrigger>
-                    <TabsTrigger value="chain">发生链路</TabsTrigger>
-                    <TabsTrigger value="reading">读图指南</TabsTrigger>
-                  </TabsList>
-                  <TabsContent value="definition">
-                    <MarkdownView content={String(metricCard.sections.definition ?? '暂无内容')} />
-                  </TabsContent>
-                  <TabsContent value="code" className="space-y-3">
-                    {metricCard.sections.code ? <MarkdownView content={String(metricCard.sections.code)} /> : null}
-                    {metricCard.citations.map((cit, idx) => (
-                      <div key={idx} className="rounded-xl border border-[var(--border-subtle)] bg-[var(--code-bg)] px-3.5 py-2.5 font-mono-num text-xs">
-                        {cit.file}:{cit.start_line}–{cit.end_line}
-                      </div>
-                    ))}
-                  </TabsContent>
-                  <TabsContent value="chain">
-                    <MarkdownView content={String(metricCard.sections.chain ?? '暂无发生链路描述')} />
-                  </TabsContent>
-                  <TabsContent value="reading">
-                    <MarkdownView content={String(metricCard.sections.reading ?? '暂无读图说明')} />
-                  </TabsContent>
-                </Tabs>
-              ) : (
-                <p className="text-xs leading-relaxed text-[var(--ink-muted)]">
-                  该指标尚未生成指标卡。可在右侧直接向 Agent 提问“请读代码并为该指标生成指标卡”，经历史源码校验后会自动关联到此页面。
-                </p>
-              )}
-            </CollapsibleContent>
-          </Collapsible>
+          {/* Metric Card + Citation Source Viewer + Structured Chain (PRD M1, M3, M10, M12) */}
+          <MetricCardPanel
+            api={api}
+            projectId={projectId}
+            metricKey={page.metric_key}
+            runIds={page.runs}
+            onVisLink={onVisLink}
+            onOpenEpisodes={onOpenEpisodes}
+          />
         </div>
       </div>
 
       {/* RIGHT COLUMN: Calm Collaborative Agent Notebook */}
       <div className="flex min-w-[340px] flex-1 flex-col overflow-hidden bg-[var(--bg-canvas)]">
-        <div className="flex-1 space-y-6 overflow-y-auto px-7 py-6">
-          {turns.length === 0 ? (
-            <div className="mx-auto max-w-md py-16 text-center space-y-2">
-              <p className="text-[14px] font-medium text-[var(--ink-primary)]">对着左侧曲线直接提问</p>
-              <p className="text-xs leading-relaxed text-[var(--ink-muted)]">
-                提问前会自动冻结当前曲线的精确统计、选区与项目目标。发送前可随时点左下角「上下文」预览完整发送文本。
-              </p>
-            </div>
-          ) : (
-            turns.map(turn => (
-              <div key={turn.id} className="space-y-4">
-                {turn.userText && (
-                  <div className="flex justify-end">
-                    <div className="max-w-[86%] rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-2.5 text-[14px] leading-relaxed" style={{ boxShadow: 'var(--shadow-card)' }}>
-                      {turn.userText}
-                    </div>
-                  </div>
-                )}
-
-                <div className="max-w-[62ch] space-y-3">
-                  {/* Quiet collapsed tool traces */}
-                  {turn.tools.length > 0 && (
-                    <Collapsible>
-                      <CollapsibleTrigger asChild>
-                        <button type="button" className="inline-flex items-center gap-1.5 text-xs text-[var(--ink-muted)] hover:text-[var(--ink-primary)] cursor-pointer">
-                          <span>已执行 {turn.tools.length} 项数据核查</span>
-                          <ChevronDown className="h-3 w-3" />
-                        </button>
-                      </CollapsibleTrigger>
-                      <CollapsibleContent className="mt-2 space-y-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3 font-mono-num text-xs">
-                        {turn.tools.map(t => (
-                          <div key={t.id}>
-                            <div className="text-[var(--ink-primary)]">{t.title}</div>
-                            {t.detail && <div className="mt-0.5 truncate text-[var(--ink-muted)]">{t.detail}</div>}
-                          </div>
-                        ))}
-                      </CollapsibleContent>
-                    </Collapsible>
-                  )}
-
-                  {/* Inline ACP Permission Requests */}
-                  {turn.permissions.map(perm => (
-                    <div
-                      key={perm.id}
-                      className="space-y-2.5 rounded-xl border p-3.5 text-xs"
-                      style={{ background: 'var(--status-warn-soft)', borderColor: 'transparent' }}
-                    >
-                      <div className="flex items-center gap-2 font-medium" style={{ color: 'var(--status-warn)' }}>
-                        <ShieldAlert className="h-4 w-4 shrink-0" />
-                        <span>Agent 请求授权：{perm.title}</span>
-                      </div>
-                      {perm.resolved ? (
-                        <div className="font-mono-num text-[var(--ink-secondary)]">已处理：{perm.resolved}</div>
-                      ) : (
-                        <div className="flex flex-wrap gap-1.5">
-                          {perm.options.map(opt => (
-                            <Button
-                              key={opt.optionId}
-                              size="sm"
-                              variant={opt.kind.includes('allow') ? 'default' : 'outline'}
-                              onClick={() => void handlePermission(perm.id, opt.optionId)}
-                            >
-                              {opt.name}
-                            </Button>
-                          ))}
-                          <Button size="sm" variant="ghost" onClick={() => void handlePermission(perm.id, null)}>
-                            拒绝
-                          </Button>
-                        </div>
-                      )}
-                    </div>
-                  ))}
-
-                  {turn.agentText && (
-                    <div className="group space-y-2">
-                      <MarkdownView content={turn.agentText} />
-                      {turn.status === 'completed' && (
-                        <div className="opacity-0 transition-opacity group-hover:opacity-100">
-                          <Button
-                            size="sm"
-                            variant="ghost"
-                            onClick={() => {
-                              setSaveTurnId(turn.id);
-                              setSaveResult(null);
-                              setSaveError(null);
-                            }}
-                          >
-                            <Bookmark className="h-3.5 w-3.5" strokeWidth={1.6} />
-                            <span>存为笔记提案</span>
-                          </Button>
-                        </div>
-                      )}
-                    </div>
-                  )}
-
-                  {isActive(turn.status) && (
-                    <div className="flex items-center gap-2 text-xs text-[var(--ink-muted)]">
-                      <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-[var(--accent)]" />
-                      <span>{turn.status === 'waiting_permission' ? '等待你的授权…' : '正在思考与查询数据…'}</span>
-                    </div>
-                  )}
-
-                  {turn.error && (
-                    <p className="text-xs" style={{ color: 'var(--status-err)' }}>{turn.error}</p>
-                  )}
-                </div>
-              </div>
-            ))
-          )}
+        <div className="flex-1 overflow-y-auto px-7 py-6">
+          <AcpTurnThread
+            turns={turns}
+            onPermission={handlePermission}
+            onSaveAnswer={tid => {
+              setSaveTurnId(tid);
+              setSaveBindings('[]');
+              setAllowUnverified(false);
+              setSaveResult(null);
+              setSaveError(null);
+            }}
+            onVisLink={onVisLink}
+          />
           <div ref={chatEndRef} />
         </div>
 
@@ -758,38 +812,74 @@ export function ResearchView({
             </div>
           )}
 
+          {sendPending && (
+            <div className="mb-2 flex items-center justify-between gap-2 rounded-xl px-3.5 py-2 text-xs" style={{ background: 'var(--status-warn-soft)', color: 'var(--status-warn)' }}>
+              <span>发送结果不确定，已锁定编辑。请重试同一冻结请求（不会创建重复回合）。</span>
+              <Button size="sm" variant="outline" disabled={sending} onClick={() => snapshot && void sendFrozenSnapshot(snapshot, requestKey)}>
+                重试原发送
+              </Button>
+            </div>
+          )}
+
           <form
             onSubmit={handleSend}
             className="space-y-2.5 rounded-2xl border border-[var(--border-default)] bg-[var(--bg-surface)] p-3 transition-colors focus-within:border-[var(--border-strong)]"
             style={{ boxShadow: 'var(--shadow-card)' }}
           >
-            {selection && (
-              <div className="flex items-center gap-1.5">
-                <span
-                  className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-mono-num text-xs"
-                  style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
-                >
-                  @选区 {selection[0]}..{selection[1]}
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setSelection(null);
-                      void persistView({ selection: null });
-                    }}
-                    className="cursor-pointer hover:opacity-70"
+            {/* Active selection + @ referenced context chips (PRD C2 / C3 / C6) */}
+            {(selection || references.length > 0) && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                {selection && (
+                  <span
+                    className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-mono-num text-xs"
+                    style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
                   >
-                    <X className="h-3 w-3" />
-                  </button>
-                </span>
+                    @选区 {selection[0]}..{selection[1]}
+                    <button
+                      type="button"
+                      disabled={sendPending}
+                      onClick={() => {
+                        setSelection(null);
+                        setBoundsDraft(['', '']);
+                        void persistView({ selection: null });
+                      }}
+                      className="cursor-pointer hover:opacity-70"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </span>
+                )}
+                {references.map(ref => (
+                  <span
+                    key={ref.address}
+                    className="inline-flex max-w-[240px] items-center gap-1 rounded-md bg-[var(--bg-subtle)] px-2 py-0.5 text-xs text-[var(--ink-secondary)]"
+                    title={ref.address}
+                  >
+                    <span className="font-mono-num text-[10px] uppercase text-[var(--ink-muted)]">{ref.kind}</span>
+                    <span className="truncate">{ref.title}</span>
+                    <button
+                      type="button"
+                      disabled={sendPending}
+                      onClick={() => {
+                        setReferences(prev => prev.filter(x => x.address !== ref.address));
+                        invalidateSnapshot();
+                      }}
+                      className="cursor-pointer hover:text-[var(--ink-primary)]"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </span>
+                ))}
               </div>
             )}
 
             <textarea
               rows={2}
               value={draft}
+              disabled={sendPending}
               onChange={e => {
                 setDraft(e.target.value);
-                setSnapshot(null);
+                invalidateSnapshot();
               }}
               onKeyDown={e => {
                 if (e.key === 'Enter' && !e.shiftKey) {
@@ -800,13 +890,63 @@ export function ResearchView({
               placeholder={
                 agents.length === 0
                   ? '服务端未配置 Agent profile（可用 vis serve --agent-profiles 启用）'
-                  : '基于左侧曲线提问…（Enter 发送，Shift+Enter 换行）'
+                  : '基于左侧曲线提问…（支持点下方 @ 引用其他对象，Enter 发送）'
               }
-              className="w-full resize-none bg-transparent px-1 text-[14px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:outline-none"
+              className="w-full resize-none bg-transparent px-1 text-[14px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:outline-none disabled:opacity-60"
             />
 
             <div className="flex items-center justify-between pt-1">
-              <div className="flex items-center gap-1">
+              <div className="flex flex-wrap items-center gap-1">
+                {/* @ Context Search Picker (PRD C2 & C3) */}
+                <Popover open={atOpen} onOpenChange={setAtOpen}>
+                  <PopoverTrigger asChild>
+                    <Button type="button" variant="ghost" size="sm" disabled={sendPending}>
+                      <AtSign className="h-3.5 w-3.5" strokeWidth={1.6} />
+                      <span>引用</span>
+                    </Button>
+                  </PopoverTrigger>
+                  <PopoverContent align="start" className="w-80 space-y-2.5 text-xs">
+                    <Input
+                      value={atQuery}
+                      onChange={e => setAtQuery(e.target.value)}
+                      placeholder="搜索 run / 组 / 指标 / 笔记 / 想法 / 代码 / episode / 对话…"
+                      className="h-8 text-xs"
+                      autoFocus
+                    />
+                    <div className="max-h-64 space-y-1 overflow-y-auto">
+                      {atLoading ? (
+                        <div className="py-4 text-center text-[var(--ink-muted)]">搜索中…</div>
+                      ) : atResults.length === 0 ? (
+                        <div className="py-4 text-center text-[var(--ink-muted)]">没有匹配项</div>
+                      ) : (
+                        atResults.map(item => {
+                          const exists = references.some(r => r.address === item.address);
+                          return (
+                            <button
+                              key={item.address}
+                              type="button"
+                              disabled={exists}
+                              onClick={() => {
+                                setReferences(prev => [...prev, { address: item.address, title: item.title, kind: item.kind }]);
+                                invalidateSnapshot();
+                                setAtOpen(false);
+                              }}
+                              className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left transition-colors hover:bg-[var(--bg-hover)] disabled:opacity-45 cursor-pointer"
+                            >
+                              <div className="min-w-0">
+                                <div className="truncate font-medium text-[var(--ink-primary)]">{item.title}</div>
+                                <div className="truncate font-mono-num text-[10px] text-[var(--ink-muted)]">{item.address}</div>
+                              </div>
+                              <Badge variant="neutral">{item.kind}</Badge>
+                            </button>
+                          );
+                        })
+                      )}
+                    </div>
+                  </PopoverContent>
+                </Popover>
+
+                {/* Context Controls & Preview */}
                 <Popover>
                   <PopoverTrigger asChild>
                     <Button type="button" variant="ghost" size="sm">
@@ -816,12 +956,12 @@ export function ResearchView({
                   </PopoverTrigger>
                   <PopoverContent align="start" className="w-80 space-y-3 text-xs">
                     <div className="flex items-center justify-between">
-                      <span className="font-medium text-[var(--ink-primary)]">自动组装的默认上下文</span>
+                      <span className="font-medium text-[var(--ink-primary)]">默认上下文与裁剪</span>
                       <Button
                         type="button"
                         size="sm"
                         variant="ghost"
-                        disabled={compiling || !selectedAgent}
+                        disabled={compiling || !selectedAgent || sendPending}
                         onClick={async () => {
                           const s = await compileSnapshot(draft.trim() || '预览当前上下文');
                           if (s) setPromptPeekOpen(true);
@@ -835,7 +975,25 @@ export function ResearchView({
                       <div>• 指标：{page.metric_key}</div>
                       <div>• Runs：{page.runs.length} 个（含精确原始统计）</div>
                       <div>• 视图：{xAxis} · EMA {smooth.toFixed(2)}{selection ? ` · 选区 ${selection[0]}..${selection[1]}` : ''}</div>
-                      <div>• 关联的指标卡、项目目标与相关笔记标题</div>
+                    </div>
+                    <div className="space-y-1.5 border-t border-[var(--border-subtle)] pt-2.5">
+                      <div className="text-[var(--ink-muted)]">可选移除的默认块：</div>
+                      <div className="grid grid-cols-3 gap-1.5">
+                        {REMOVABLE_CONTEXTS.map(kind => (
+                          <label key={kind} className="flex items-center gap-1.5 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              disabled={sendPending}
+                              checked={removed.includes(kind)}
+                              onChange={e => {
+                                setRemoved(prev => (e.target.checked ? [...prev, kind] : prev.filter(x => x !== kind)));
+                                invalidateSnapshot();
+                              }}
+                            />
+                            <span className="font-mono-num">{kind}</span>
+                          </label>
+                        ))}
+                      </div>
                     </div>
                   </PopoverContent>
                 </Popover>
@@ -843,9 +1001,10 @@ export function ResearchView({
                 {agents.length > 0 && (
                   <select
                     value={selectedAgent}
+                    disabled={sendPending}
                     onChange={e => {
                       setSelectedAgent(e.target.value);
-                      setSnapshot(null);
+                      invalidateSnapshot();
                     }}
                     className="h-7 rounded-lg bg-transparent px-2 text-xs text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] focus:outline-none cursor-pointer"
                     aria-label="选择 Agent"
@@ -864,7 +1023,12 @@ export function ResearchView({
                   <Square className="h-3.5 w-3.5 fill-current" />
                 </Button>
               ) : (
-                <Button type="submit" size="icon" disabled={sending || compiling || !draft.trim() || !selectedAgent} title="发送">
+                <Button
+                  type="submit"
+                  size="icon"
+                  disabled={sending || compiling || (!sendPending && !draft.trim()) || !selectedAgent || externalChanged}
+                  title={sendPending ? '重试冻结发送' : '发送'}
+                >
                   <ArrowUp className="h-4 w-4" strokeWidth={1.8} />
                 </Button>
               )}
@@ -873,25 +1037,58 @@ export function ResearchView({
         </div>
       </div>
 
-      {/* Frozen Prompt Preview Center Peek (v2 & v3 native/fallback) */}
+      {/* Frozen Prompt Preview Center Peek (PRD C4: exact text, budget, overflow blocks, v3 branches) */}
       <Dialog open={promptPeekOpen && snapshot !== null} onOpenChange={setPromptPeekOpen}>
-        <DialogContent className="max-w-2xl">
+        <DialogContent className="max-w-3xl">
           <DialogHeader>
             <DialogTitle>冻结发送内容预览</DialogTitle>
             <DialogDescription className="font-mono-num">
-              snapshot {snapshot?.id} · sha256 {snapshot?.payload.prompt_hash.slice(0, 14)}
+              snapshot {snapshot?.id} · rev {snapshot?.payload.page_revision} · sha256 {snapshot?.payload.prompt_hash.slice(0, 14)}
             </DialogDescription>
           </DialogHeader>
           {snapshot && (
-            <div className="flex-1 space-y-3 overflow-y-auto p-6">
-              {snapshot.payload.continuation_plan && (
-                <Tabs value={promptBranch} onValueChange={v => setPromptBranch(v as 'native' | 'fallback')}>
-                  <TabsList>
-                    <TabsTrigger value="native">native (load_session)</TabsTrigger>
-                    <TabsTrigger value="fallback">fallback (冻结摘录)</TabsTrigger>
-                  </TabsList>
-                </Tabs>
+            <div className="flex-1 space-y-4 overflow-y-auto p-6 text-xs">
+              <div className="flex flex-wrap items-center gap-3 rounded-xl bg-[var(--bg-subtle)] px-3.5 py-2.5 font-mono-num text-[var(--ink-secondary)]">
+                <span>actual: {snapshot.payload.budget.actual_bytes} B / {snapshot.payload.budget.max_total_bytes} B</span>
+                <span>prompt: {snapshot.payload.budget.prompt_bytes} B</span>
+                <span>render: v{snapshot.payload.render_version}</span>
+                {staleSnapshot && <Badge variant="warn">已过期</Badge>}
+              </div>
+
+              {overflowKeys.length > 0 && (
+                <div className="space-y-1.5 rounded-xl border border-[var(--border-subtle)] p-3">
+                  <div className="font-medium text-[var(--ink-primary)]">超预算转为地址的上下文块（点击可经 /resolve 核验）</div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {overflowKeys.map(k => (
+                      <Button key={k} size="sm" variant="outline" onClick={() => void handleResolveOverflow(k)}>
+                        block #{k}
+                      </Button>
+                    ))}
+                  </div>
+                  {overflowPreview && (
+                    <pre className="mt-2 max-h-40 overflow-auto whitespace-pre-wrap rounded-lg bg-[var(--code-bg)] p-2.5 font-mono-num text-[11px]">
+                      {overflowPreview.address}{'\n'}{JSON.stringify(overflowPreview.data, null, 2)}
+                    </pre>
+                  )}
+                </div>
               )}
+
+              {snapshot.payload.continuation_plan && (
+                <div className="space-y-2">
+                  <p className="text-[var(--ink-muted)]">{snapshot.payload.continuation_plan.memory_boundary}</p>
+                  <Tabs value={promptBranch} onValueChange={v => setPromptBranch(v as 'native' | 'fallback')}>
+                    <TabsList>
+                      <TabsTrigger value="native">
+                        native (sha {snapshot.payload.continuation_plan.native.prompt_hash.slice(0, 10)})
+                      </TabsTrigger>
+                      <TabsTrigger value="fallback">
+                        fallback (sha {snapshot.payload.continuation_plan.fallback.prompt_hash.slice(0, 10)})
+                      </TabsTrigger>
+                    </TabsList>
+                  </Tabs>
+                </div>
+              )}
+
               <pre className="whitespace-pre-wrap rounded-xl border border-[var(--border-subtle)] bg-[var(--code-bg)] p-4 font-mono-num text-xs leading-relaxed">
                 {snapshot.payload.continuation_plan
                   ? promptBranch === 'native'
@@ -904,18 +1101,53 @@ export function ResearchView({
         </DialogContent>
       </Dialog>
 
-      {/* Save Answer as Verified Note Proposal Dialog */}
+      {/* Save Answer as Verified Note Proposal Dialog (Strict Bindings, PRD I6) */}
       <Dialog open={saveTurnId !== null} onOpenChange={open => { if (!open) setSaveTurnId(null); }}>
         <DialogContent className="max-w-2xl">
           <DialogHeader>
             <DialogTitle>存为笔记提案（带冻结数值核验）</DialogTitle>
-            <DialogDescription>创建待审核提案，不会自动覆写人类笔记。</DialogDescription>
+            <DialogDescription>
+              默认要求严格核对回答中的阿拉伯数字并绑定冻结证据地址；仅创建待审提案，绝不自动应用。
+            </DialogDescription>
           </DialogHeader>
           <div className="flex-1 space-y-4 overflow-y-auto p-6">
             <div className="space-y-1.5">
               <label className="text-xs font-medium text-[var(--ink-secondary)]">目标笔记路径</label>
-              <Input value={savePath} onChange={e => setSavePath(e.target.value)} className="font-mono-num text-xs" />
+              <Input
+                value={savePath}
+                onChange={e => {
+                  setSavePath(e.target.value);
+                  setSaveResult(null);
+                }}
+                className="font-mono-num text-xs"
+              />
             </div>
+
+            <div className="space-y-1.5">
+              <label className="text-xs font-medium text-[var(--ink-secondary)]">
+                显式数值绑定 JSON（先点「核验预览」查看 report.tokens 的 ordinal 与候选）
+              </label>
+              <Textarea
+                value={saveBindings}
+                onChange={e => {
+                  setSaveBindings(e.target.value);
+                  setSaveResult(null);
+                }}
+                className="min-h-[84px] font-mono-num text-xs"
+              />
+            </div>
+
+            <label className="flex items-center gap-2 text-xs text-[var(--ink-secondary)] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={allowUnverified}
+                onChange={e => {
+                  setAllowUnverified(e.target.checked);
+                  setSaveResult(null);
+                }}
+              />
+              <span>显式放行未核验/歧义数值（提案中将附带完整核验警告回执）</span>
+            </label>
 
             {saveError && (
               <div className="rounded-xl px-3.5 py-2 text-xs" style={{ background: 'var(--status-err-soft)', color: 'var(--status-err)' }}>
@@ -925,14 +1157,25 @@ export function ResearchView({
 
             {saveResult && (
               <div className="space-y-3">
-                <div className="flex items-center gap-2 text-xs">
-                  <Badge variant={saveResult.saved ? 'ok' : 'warn'}>
-                    {saveResult.saved ? '已创建待审提案' : saveResult.complete ? '核验通过，可提交提案' : '存在待核对数值'}
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <Badge variant={saveResult.saved ? 'ok' : saveResult.complete ? 'ok' : 'warn'}>
+                    {saveResult.saved
+                      ? '已创建待审提案（未自动应用）'
+                      : saveResult.complete
+                      ? '严格核验通过，可提交提案'
+                      : '存在歧义或未匹配数值，请补充 bindings 后重试'}
                   </Badge>
                   <span className="font-mono-num text-[var(--ink-muted)]">
-                    冻结候选数：{saveResult.report.frozen_candidate_count}
+                    冻结候选数：{saveResult.report.frozen_candidate_count} · tokens: {saveResult.report.tokens.length}
                   </span>
                 </div>
+
+                {saveResult.report.tokens.length > 0 && (
+                  <pre className="max-h-48 overflow-auto whitespace-pre-wrap rounded-xl border border-[var(--border-subtle)] bg-[var(--code-bg)] p-3 font-mono-num text-[11px]">
+                    {JSON.stringify(saveResult.report.tokens, null, 2)}
+                  </pre>
+                )}
+
                 {saveResult.proposal && (
                   <div className="overflow-hidden rounded-xl border border-[var(--border-subtle)]">
                     <DiffView diff={saveResult.proposal.diff} />
@@ -942,10 +1185,14 @@ export function ResearchView({
             )}
 
             <div className="flex justify-end gap-2 pt-2">
-              <Button variant="outline" size="sm" disabled={saveBusy} onClick={() => void handleSaveAnswer(true)}>
+              <Button variant="outline" size="sm" disabled={saveBusy || !savePath.trim()} onClick={() => void handleSaveAnswer(true)}>
                 核验预览
               </Button>
-              <Button size="sm" disabled={saveBusy} onClick={() => void handleSaveAnswer(false)}>
+              <Button
+                size="sm"
+                disabled={saveBusy || !savePath.trim() || (!allowUnverified && !saveResult?.complete)}
+                onClick={() => void handleSaveAnswer(false)}
+              >
                 创建待审提案
               </Button>
             </div>

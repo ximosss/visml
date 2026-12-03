@@ -1,0 +1,537 @@
+import type { JsonObject, JsonValue, MetricQueryResult, XAxis } from './api';
+import type { NoteProposal } from './researchTypes';
+
+export interface RunFilter {
+  field: string;
+  op: 'eq' | 'ne' | 'gt' | 'gte' | 'lt' | 'lte' | 'in' | 'contains' | 'exists';
+  value?: JsonValue;
+}
+
+export interface RunQueryRequest {
+  filters?: RunFilter[];
+  sort_by?: string;
+  descending?: boolean;
+  offset?: number;
+  limit?: number;
+  group_id?: string | null;
+  group_by?: string | null;
+}
+
+export interface RunSystemLogItem {
+  id: number;
+  timestamp: string;
+  data: Record<string, JsonValue>;
+}
+
+export interface RunSystemLogsResult {
+  items: RunSystemLogItem[];
+  next_cursor: number | null;
+}
+
+export interface RunConsoleResult {
+  text: string;
+  next_offset: number;
+  available: boolean;
+}
+
+export interface RunResourceRecord {
+  id: string;
+  manifest_id?: string;
+  kind?: string;
+  name?: string;
+  status: string;
+  sha256?: string;
+  size_bytes?: number;
+  managed_path?: string;
+  source?: string;
+  record_id?: number | null;
+  step?: number | null;
+  content_type?: string;
+  [key: string]: JsonValue | undefined;
+}
+
+export interface RunCompareRequest {
+  left_run_id: string;
+  right_run_id: string;
+  metric_keys: string[];
+  x_axis?: 'step' | 'timestamp' | 'defined';
+  max_points?: number;
+  include_code?: boolean;
+  max_diff_bytes?: number;
+}
+
+export interface RunCompareMetricStats {
+  n: number;
+  mean: number | null;
+  std: number | null;
+  min: number | null;
+  max: number | null;
+  raw_observations?: number;
+  invalid_or_missing_axis?: number;
+}
+
+export interface RunCompareMetricItem {
+  metric_key: string;
+  definition_status: 'same' | 'different' | 'unknown';
+  left_definition: { status: string; value: JsonValue };
+  right_definition: { status: string; value: JsonValue };
+  left: RunCompareMetricStats;
+  right: RunCompareMetricStats;
+  common_x_count?: number;
+  truncated?: boolean;
+  delta_points: { x: number; left: number; right: number; delta: number }[];
+  stored_summary: {
+    left_present: boolean;
+    right_present: boolean;
+    left: JsonValue;
+    right: JsonValue;
+    delta: number | null;
+  };
+}
+
+export interface RunCompareResult {
+  left: { id: string; version_flags: string[]; provenance: JsonObject; config: JsonObject };
+  right: { id: string; version_flags: string[]; provenance: JsonObject; config: JsonObject };
+  config_diff: {
+    key: string;
+    left_present: boolean;
+    right_present: boolean;
+    left: JsonValue;
+    right: JsonValue;
+  }[];
+  metrics: RunCompareMetricItem[];
+  code: {
+    status: string;
+    left_flags: string[];
+    right_flags: string[];
+    commits?: string[];
+    diff?: string;
+    truncated?: boolean;
+    historical_only?: boolean;
+  };
+  x_axis: string;
+  alignment: string;
+  limits: JsonObject;
+}
+
+export interface GroupAggregateRequest {
+  metric_keys: string[];
+  x_axis?: 'step' | 'timestamp' | 'defined';
+  max_points?: number;
+}
+
+export interface GroupAggregatePoint {
+  x: number;
+  n: number;
+  mean: number | null;
+  std: number | null;
+  min: number | null;
+  max: number | null;
+}
+
+export interface GroupAggregateResult {
+  group_id: string;
+  replicate_key: string;
+  replicates: { value: JsonValue; run_id: string }[];
+  metrics: {
+    metric_key: string;
+    common_x_count: number;
+    truncated: boolean;
+    points: GroupAggregatePoint[];
+    stored_summary: {
+      n: number;
+      mean: number | null;
+      std: number | null;
+      min: number | null;
+      max: number | null;
+      missing_or_nonnumeric: number;
+      semantics: string;
+    };
+  }[];
+  x_axis: string;
+  alignment: string;
+  warnings: string[];
+}
+
+export interface LayoutPanel {
+  id: string;
+  metric_keys: string[];
+  title?: string;
+  pinned?: boolean;
+  x_axis?: XAxis;
+  smooth?: number;
+  log_y?: boolean;
+}
+
+export interface LayoutPayload {
+  panels: LayoutPanel[];
+  collapsed_sections?: string[];
+  global_smooth?: number;
+  filter_regex?: string;
+}
+
+export interface LayoutRecord {
+  id: string;
+  revision: number;
+  updated_at: number | null;
+  generated: boolean;
+  payload: LayoutPayload;
+  new_metrics: string[];
+  missing_metrics: string[];
+}
+
+export interface LayoutSaveRequest {
+  payload: LayoutPayload;
+  expected_revision: number;
+}
+
+export interface ChartComment {
+  id: string;
+  page_id: string;
+  target: string;
+  body: string;
+  author: string;
+  revision: number;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface ChartCommentCreateRequest {
+  target: string;
+  body: string;
+}
+
+export interface ChartCommentPatchRequest {
+  expected_revision: number;
+  body: string;
+}
+
+export interface NoteVerifyReferenceResult {
+  address: string;
+  expected: number | null;
+  statistic: string | null;
+  status: 'match' | 'mismatch' | 'unverifiable' | string;
+  actual: number | null;
+  revision: Record<string, number> | null;
+  reason: string | null;
+}
+
+export interface NoteVerifyResult {
+  path: string;
+  note_hash: string;
+  results: NoteVerifyReferenceResult[];
+}
+
+export type ContextSearchKind =
+  | 'run'
+  | 'group'
+  | 'metric'
+  | 'note'
+  | 'idea'
+  | 'config'
+  | 'code'
+  | 'episode'
+  | 'thread';
+
+export interface ContextSearchRequest {
+  query?: string;
+  kinds?: ContextSearchKind[] | null;
+  limit?: number;
+}
+
+export interface ContextSearchItem {
+  kind: ContextSearchKind;
+  title: string;
+  address: string;
+  run_id?: string;
+  step?: number;
+  path?: string;
+  hash?: string;
+  commit?: string;
+  source_project?: string;
+}
+
+export interface ContextSearchResult {
+  items: ContextSearchItem[];
+  total: number;
+  revision: string;
+  index_mode: string;
+  total_is_lower_bound: boolean;
+}
+
+export interface AnalysisEvidenceItem {
+  run_id: string;
+  metric_key?: string;
+  range?: [number, number] | null;
+  step?: number | null;
+  revision?: number;
+  claim?: string;
+  value?: JsonValue;
+  address?: string;
+  [key: string]: JsonValue | undefined;
+}
+
+export interface AnalysisPayload {
+  page_id?: string;
+  snapshot_id?: string;
+  conclusion?: string;
+  summary?: string;
+  evidence?: AnalysisEvidenceItem[];
+  uncertainties?: string[];
+  uncertainty?: string | string[];
+  next_checks?: string[];
+  suggestions?: string[];
+  [key: string]: unknown;
+}
+
+export interface AnalysisStatusResult {
+  id: string;
+  stale: boolean;
+  reasons: string[];
+  data_changes: Record<string, {
+    before: { last_step: number | null; row_count: number; revision: number };
+    after: { last_step: number | null; row_count: number; revision: number } | null;
+    added_rows: number | null;
+    added_steps: number | null;
+    step_semantics: string;
+  }>;
+  snapshot_id: string;
+  payload: AnalysisPayload;
+}
+
+export interface AnalysisSaveNoteRequest {
+  path: string;
+  bindings?: JsonObject[];
+  preview?: boolean;
+  require_complete?: boolean;
+  allow_unverified?: boolean;
+}
+
+export interface CardCitationContent {
+  file: string;
+  commit: string;
+  start_line: number;
+  end_line: number;
+  text: string;
+  blob_hash: string;
+  [key: string]: JsonValue | undefined;
+}
+
+export interface CardApplicabilityResult {
+  status: string;
+  reason?: string;
+  changed_files?: string[];
+  [key: string]: JsonValue | undefined;
+}
+
+export interface CardChainResolvedNode {
+  id: string;
+  kind: 'metric' | 'code' | 'episodes';
+  label: string;
+  status: 'resolved' | 'unavailable';
+  reason?: string;
+  address?: string;
+  metric_key?: string;
+  citation_index?: number;
+  data?: JsonValue;
+}
+
+export interface CardChainResult {
+  card_id: string;
+  run_id?: string;
+  step?: number | null;
+  status?: string;
+  nodes: CardChainResolvedNode[];
+  edges: { from: string; to: string }[];
+  applicability?: CardApplicabilityResult;
+  caveat?: string;
+}
+
+export type EpisodeStatus = 'normal' | 'error' | 'timeout' | 'truncated';
+
+export interface EpisodeSummary {
+  id: string;
+  run_id: string;
+  step: number;
+  split: string;
+  sample_id: string;
+  sampling_group: string | null;
+  sample_index: number;
+  reward: number | null;
+  reward_components: Record<string, number>;
+  status: EpisodeStatus;
+  num_turns: number;
+  num_tokens: number;
+  created_at: number;
+  address?: string;
+}
+
+export interface EpisodeMessage {
+  turn: number;
+  role: string;
+  content: string;
+  [key: string]: JsonValue | undefined;
+}
+
+export interface EpisodeToolEvent {
+  turn: number;
+  call_id?: string;
+  name?: string;
+  kind?: string;
+  input?: JsonValue;
+  output?: JsonValue;
+  arguments?: JsonValue;
+  result?: JsonValue;
+  status?: string;
+  [key: string]: JsonValue | undefined;
+}
+
+export interface EpisodeDetail extends EpisodeSummary {
+  messages: EpisodeMessage[];
+  tool_events: EpisodeToolEvent[];
+  tokens: string[];
+  streams: Record<string, number[]>;
+}
+
+export interface EpisodeQueryRequest {
+  run_id?: string | null;
+  run_ids?: string[] | null;
+  step?: number | null;
+  step_min?: number | null;
+  step_max?: number | null;
+  sample_id?: string | null;
+  split?: string | null;
+  sampling_group?: string | null;
+  status?: EpisodeStatus | null;
+  reward_min?: number | null;
+  reward_max?: number | null;
+  sort_by?: 'step' | 'reward' | 'created_at' | 'num_turns' | 'num_tokens';
+  descending?: boolean;
+  limit?: number;
+  offset?: number;
+}
+
+export interface EpisodeQueryResult {
+  items: EpisodeSummary[];
+  total: number;
+  limit: number;
+  offset: number;
+}
+
+export interface EpisodeWriteRequest {
+  step: number;
+  sample_id: string;
+  episode_id?: string | null;
+  split?: string;
+  sampling_group?: string | null;
+  sample_index?: number;
+  reward?: number | null;
+  reward_components?: Record<string, number>;
+  status?: EpisodeStatus;
+  num_turns?: number | null;
+  num_tokens?: number | null;
+  messages?: EpisodeMessage[] | null;
+  tool_events?: EpisodeToolEvent[] | null;
+  tokens?: string[] | null;
+  streams?: Record<string, number[]>;
+}
+
+export interface ArtifactMovedProducer {
+  name: string;
+  version: number;
+  target_project: string;
+  target_run_id: string;
+  address: string;
+  [key: string]: JsonValue | undefined;
+}
+
+export interface ArtifactCatalogEntry {
+  name: string;
+  type: string;
+  description: string | null;
+  num_versions: number;
+  latest_version: number | null;
+  size_bytes: number | null;
+  aliases: string[];
+  created_at: string | null;
+  moved_producers?: ArtifactMovedProducer[];
+}
+
+export interface RunArtifactLink {
+  name: string;
+  type: string;
+  version: number;
+  project?: string;
+  aliases?: string[];
+  size_bytes?: number | null;
+  [key: string]: JsonValue | undefined;
+}
+
+export interface RunArtifactsResult {
+  input: RunArtifactLink[];
+  output: RunArtifactLink[];
+}
+
+export interface ImportJobRecord {
+  id: string;
+  project?: string;
+  run_id?: string;
+  source?: string;
+  status: string;
+  imported_rows?: number;
+  total_rows?: number | null;
+  error?: string | null;
+  created_at?: number;
+  updated_at?: number;
+  [key: string]: JsonValue | undefined;
+}
+
+export interface DiagnosticsReport {
+  data_dir: string;
+  exists: boolean;
+  healthy?: boolean;
+  service?: string;
+  move_state?: string;
+  action?: string;
+  disk?: { total: number; used: number; free: number };
+  inbox?: { files: number; bytes: number; truncated: boolean; symlinks_skipped: number };
+  databases?: {
+    project?: string;
+    path?: string;
+    size_bytes?: number;
+    integrity?: string;
+    [key: string]: unknown;
+  }[];
+  [key: string]: unknown;
+}
+
+export interface ResolveRequest {
+  address: string;
+  run_ids?: string[] | null;
+  max_points?: number;
+}
+
+export interface ResolveResult {
+  address: string;
+  requested_address?: string;
+  project: string;
+  kind: string;
+  id?: string;
+  run_id?: string;
+  metric_key?: string;
+  selector?: string | null;
+  commit?: string;
+  file?: string;
+  key?: string;
+  index?: number;
+  redirects?: JsonObject[];
+  data: JsonValue | MetricQueryResult;
+}
+
+export interface ProjectStateResult {
+  project: string;
+  revision: string;
+  [key: string]: JsonValue | undefined;
+}
+
+export type RevertProposalResult = NoteProposal;
