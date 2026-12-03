@@ -137,7 +137,7 @@ shared 的规范是：primary 拥有 canonical 配置/名称；其他 producer �
 
 本轮本地后端已通过正式门禁，验收范围见第 11 节。下列边界仍明确保留，不用“后端完成”冒充所有未来功能或人工集成均已通过：
 
-1. Runs / Overview（第 12 节）及真实指标研究/agent/待审笔记提案/History 闭环（第 13 节）已完成本轮接线。继续接 Idea、Episode/token 查看器、指标卡/评论/提案审批等界面；当前前端不支持元数据编辑、完整 run 表格列配置、Registry 或全部 PRD 图表交互。
+1. 当前前端覆盖项目、实验表、指标工作区、研究、Idea、笔记审批、Episode 和产物目录，见[前端指南](../guides/WEB.md)。待补界面包括指标卡提案编辑、维护会话、可交互的 episode 配对比较和跨项目 Registry。
 2. 其余目标 CLI 的实际安装、登录和真实回合验收；默认 CI 只用真实 stdio 协议端测通多 profile/native load/fallback，不依赖云凭证。断网期间没有重新跑云端 agent。
 3. W&B 媒体/日志/产物自动下载与上游 Registry 整体迁移未做；本轮资源迁移要求显式本地 manifest，产物只登记引用，不复制 checkpoint。
 4. 长期云端/真实训练 soak、GPU、断电/磁盘满、非合作 writer 故障验证；本轮已有有界取消/队列 stress 和逐发布边界的真实进程死亡恢复测试，不等于上述全部情况。

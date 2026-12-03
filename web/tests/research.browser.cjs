@@ -26,25 +26,26 @@ async function main() {
     const errors = [];
     page.on('pageerror', error => errors.push(error.message));
     async function authenticate() {
+      await page.getByRole('button', { name: 'Connect', exact: true }).click();
       await page.getByLabel('Service token', { exact: true }).fill(token);
       await page.getByRole('button', { name: 'Apply', exact: true }).click();
     }
     await page.goto(`${origin}/#/p/${project}/runs`);
     await authenticate();
-    await page.getByLabel(`Compare ${run}`, { exact: true }).waitFor({ timeout: 120000 });
-    await page.getByRole('button', { name: 'Clear selection', exact: true }).click();
-    await page.getByLabel(`Compare ${run}`, { exact: true }).check();
-    await page.getByLabel('Search catalog', { exact: false }).fill(metric);
-    await page.getByLabel('Metric', { exact: true }).selectOption(metric);
+    await page.getByLabel('Search runs', { exact: true }).fill(run);
+    await page.getByLabel(`Plot ${run}`, { exact: true }).waitFor({ timeout: 120000 });
+    await page.getByRole('button', { name: 'Clear', exact: true }).click();
+    await page.getByLabel(`Plot ${run}`, { exact: true }).check();
+    await page.getByLabel('Search panels').fill(metric);
+    await page.getByRole('button', { name: `Inspect ${metric}`, exact: true }).click();
     await page.getByLabel('Range from', { exact: true }).fill('300');
     await page.getByLabel('Range to', { exact: true }).fill('450');
     await page.getByRole('button', { name: 'Apply range', exact: true }).click();
-    await page.getByRole('cell', { name: '8 / 8 / 8', exact: true }).waitFor({ timeout: 120000 });
+    await page.getByRole('cell', { name: '8 / 8', exact: true }).waitFor({ timeout: 120000 });
     await page.getByRole('button', { name: 'Open research page', exact: true }).click();
-    await page.waitForFunction(() => globalThis.location.hash.includes('/page/') || globalThis.document.querySelector('[aria-label="Existing research history"]'));
-    if (await page.getByRole('dialog', { name: 'Existing research history' }).count()) {
-      await page.getByRole('button', { name: 'Create separate page', exact: true }).click();
-    }
+    await page.waitForFunction(() => globalThis.location.hash.includes('/page/') || [...globalThis.document.querySelectorAll('dialog button')].some(button => button.textContent === 'Start a new thread'));
+    const newThread = page.getByRole('button', { name: 'Start a new thread', exact: true });
+    if (await newThread.isVisible()) await newThread.click();
     await page.getByRole('heading', { name: 'Ask about this metric', exact: true }).waitFor();
     const pageId = decodeURIComponent((await page.evaluate(() => globalThis.location.hash)).split('/page/')[1]);
     const getPage = () => page.request.get(`${api}/pages/${pageId}`, { headers }).then(response => response.json());
@@ -124,7 +125,7 @@ async function main() {
     await page.getByRole('button', { name: 'Close page', exact: true }).click();
     await page.getByRole('button', { name: 'Confirm close', exact: true }).click();
     await page.getByRole('button', { name: 'Restore page', exact: true }).waitFor();
-    await page.getByRole('link', { name: 'History', exact: true }).click();
+    await page.getByRole('link', { name: 'Research history', exact: true }).click();
     await page.locator(`[data-page-id="${pageId}"]`).getByRole('button', { name: 'Restore', exact: true }).click();
     await page.getByRole('button', { name: 'Confirm restore', exact: true }).click();
     await page.getByRole('heading', { name: `Turn ${started.id}`, exact: true }).waitFor();

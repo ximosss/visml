@@ -2,7 +2,7 @@
 
 本地优先的实验记录与研究工作区：记录指标和代码来源、比较 run、冻结分析上下文，通过 agent 解读并将结论沉淀为可审核的笔记。
 
-后端基于 **Trackio fork**，保留 Python 包名 `trackio`。已有真实记录、查询、Codex ACP 与证据/笔记链路；**`web/` 的 Runs / Overview、指标研究页与 History 已接真实 API/WS，支持显式启用真实 agent 并保存待审笔记提案；Idea / Episode 等尚未接线**。不提供特定训练框架适配，不宣称完整替代 W&B。
+后端基于 **Trackio fork**，保留 Python 包名 `trackio`。已有真实记录、查询、Codex ACP 与证据/笔记链路；**`web/` 提供真实数据工作台，覆盖项目、run 对比、指标面板、资源与 Episodes、Idea 和笔记审批，并支持带冻结证据的研究线程。**
 
 ## 开始开发
 

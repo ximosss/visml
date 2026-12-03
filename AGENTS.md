@@ -34,5 +34,5 @@ make format           # 格式化自有 Python，不自动 stage
 - 本机 W&B 与 bird 实验仓库只读：不重启容器、不改源数据、不打印 API key、不安装/更改外部训练环境。
 - 默认测试不得需要 GPU、真实 agent 登录或云凭证；这些单列为人工集成验收，不混入默认 CI。
 - 自有文档只在 `docs/` 的分类路径维护，不在根目录放重复版本；移动时修复本地链接并通过文档检查。上游材料用途/归档边界见 [清单](docs/upstream/README.md)，不能把核心 fork 当备份删除。
-- `web/` 默认入口的 Runs / Overview / 指标研究页 / History 使用真实 API/WS；真实 agent 需显式配置 profile，笔记只提案不自动应用。Idea / Episode 查看器等仍未接线，旧 demo store/脚本 agent 不进入默认入口。浏览器/云端 agent 与真实数据验收单列，不混入默认 CI。
+- `web/` 默认入口的实验工作台、指标研究页、Idea、笔记审批和 Episode 查看器使用真实 API/WS；真实 agent 需显式配置 profile，应用笔记提案须经用户在界面中确认。旧 demo store 和脚本 agent 不进入默认入口。浏览器/云端 agent 与真实数据验收单列，不混入默认 CI。
 - 上游发布/云自动化已归档禁用；不运行其发布脚本，不自动打标签/发布。fork 版本和发布规则见 [RELEASE](docs/development/RELEASE.md)。

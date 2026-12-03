@@ -6,6 +6,8 @@ import type { Api, ConnectionStatus, JsonObject, JsonValue, MetricQueryResult, X
 import type { AgentProfile, ContextSnapshot, NoteProposal, PageRecord, PageView, SaveAnswerResult, ThreadEvent } from './lib/researchTypes';
 import { boundsApplied, boundsValid, contiguousSeq, errorText, isActive, reconcileEvents, turnStates, uncertainSend } from './lib/researchState';
 import './research.css';
+import { ChartComments } from './features/ideas/ChartComments';
+import { MetricDefinition } from './features/ideas/MetricDefinition';
 
 export interface ResearchPageProps {
   api: Api;
@@ -14,6 +16,7 @@ export interface ResearchPageProps {
   authenticated: boolean;
   onNavigate: (pageId?: string) => void;
   onChanged?: () => void;
+  theme?: 'dark' | 'light';
 }
 const pretty = (value: unknown) => JSON.stringify(value, null, 2);
 const colors = ['#5b8def', '#d9a441', '#6ac59a', '#cb87ce', '#eb8979'];
@@ -113,7 +116,7 @@ function Permission({ event, resolved, active, decide }: { event: ThreadEvent; r
 export function ResearchPage(props: ResearchPageProps) {
   return <ResearchSession key={`${props.projectId}/${props.pageId}/${props.authenticated}`} {...props} />;
 }
-function ResearchSession({ api, projectId, pageId, authenticated, onNavigate, onChanged }: ResearchPageProps) {
+function ResearchSession({ api, projectId, pageId, authenticated, onNavigate, onChanged, theme }: ResearchPageProps) {
   const [page, setPage] = useState<PageRecord | null>(null);
   const [view, setView] = useState<PageView>({});
   const [profiles, setProfiles] = useState<AgentProfile[]>([]);
@@ -323,11 +326,13 @@ function ResearchSession({ api, projectId, pageId, authenticated, onNavigate, on
         <p>From/To are {view.x_axis ?? 'step'} coordinates. Defined-axis 300–450 is not a storage-step address. Axis changes clear old bounds. {dirtyView ? 'Unsaved view — preview saves it first.' : 'Saved view.'}</p>
         {metricLoading && <p role="status">Updating current metric view; previous successful data stays visible until the request completes.</p>}
         {metricError && <p role="alert" className="research-error">{metricError} The last successful chart, if shown, may be stale.</p>}
-        <Chart series={series} smooth={0} height={290} selection={view.selection ? { from: view.selection[0], to: view.selection[1] } : null} onSelect={!locked && page.status === 'open' ? (from, to) => editView({ ...view, selection: [from, to] }) : undefined} />
+        <Chart theme={theme} series={series} smooth={0} height={290} selection={view.selection ? { from: view.selection[0], to: view.selection[1] } : null} onSelect={!locked && page.status === 'open' ? (from, to) => editView({ ...view, selection: [from, to] }) : undefined} />
         <p>Smoothing is computed by the server over complete source observations before sampling. Frozen evidence and statistics use unsmoothed values, not the plotted EMA.</p>
         {metric && !series.some(s => s.data.length) && <p>No finite points returned for this metric, axis and chart range.</p>}
         {metric && <Details title="Live metric query statistics and axis definitions" value={{ x_axis: metric.x_axis, axis_definitions: metric.axis_definitions, series: metric.series.map(s => ({ run_id: s.run_id, count: s.statistics.count, mean: s.statistics.mean, original_count: s.original_count, downsampled: s.downsampled })) }} />}
       </section>
+      <MetricDefinition api={api} projectId={projectId} page={page} />
+      <ChartComments key={page.id} api={api} projectId={projectId} page={page} />
       <section className="research-panel"><h3>Persistent thread</h3>{syncError && <p role="alert" className="research-error">Catch-up: {syncError}</p>}
         {!events.length && <p>No persisted events loaded.</p>}
         {[...states].map(([turnId, status]) => <article className="research-turn" key={turnId}><header><h4>Turn {turnId}</h4><span>{status}</span>{isActive(status) && <button onClick={async () => { try { const result = await api.cancelTurn(projectId, page.thread_id, turnId); if (alive.current) setLocalTurn({ id: turnId, status: result.status }); } catch (e) { if (alive.current) setError(errorText(e)); } }}>Cancel active turn</button>}</header>
