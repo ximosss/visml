@@ -13,6 +13,7 @@ import {
 } from '../../lib/researchState';
 import { formatCompactNumber, runColor, shortRunLabel } from '../../lib/colors';
 import { cn } from '../../lib/cn';
+import { useI18n } from '../../lib/i18n';
 import { Badge } from '../../components/ui/badge';
 import { Button } from '../../components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '../../components/ui/dialog';
@@ -59,6 +60,9 @@ export function ResearchView({
   onVisLink,
   onOpenEpisodes,
 }: ResearchViewProps) {
+  const { locale } = useI18n();
+  const zh = locale === 'zh-CN';
+
   const [page, setPage] = useState<PageRecord | null>(null);
   const [pageError, setPageError] = useState<string | null>(null);
   const [externalChanged, setExternalChanged] = useState(false);
@@ -311,25 +315,33 @@ export function ResearchView({
       const prov = r.provenance ?? {};
       const commit = typeof prov.commit === 'string' ? prov.commit : null;
       if (!commit) {
-        warns.push(`${shortRunLabel(r.name, r.id)}: 缺少 Git 版本信息`);
+        warns.push(zh
+          ? `${shortRunLabel(r.name, r.id)}：缺少代码版本信息`
+          : `${shortRunLabel(r.name, r.id)}: missing Git commit metadata`);
       } else {
         commits.add(commit);
         if (prov.dirty === true) {
-          warns.push(`${shortRunLabel(r.name, r.id)}: 存在未提交改动 (${commit.slice(0, 8)} dirty)`);
+          warns.push(zh
+            ? `${shortRunLabel(r.name, r.id)}：存在未提交改动（${commit.slice(0, 8)}）`
+            : `${shortRunLabel(r.name, r.id)}: uncommitted changes (${commit.slice(0, 8)} dirty)`);
         }
       }
     }
     if (commits.size > 1) {
-      warns.push(`当前对比的 Runs 来自 ${commits.size} 个不同 Git commit，请核对指标口径一致性`);
+      warns.push(zh
+        ? `当前对比的实验来自 ${commits.size} 个不同代码提交，请核对指标口径一致性`
+        : `Compared runs come from ${commits.size} different Git commits; verify metric definitions match.`);
     }
     return warns;
-  }, [page, runMap]);
+  }, [page, runMap, zh]);
 
   // Persist view changes via CAS PATCH
   async function persistView(next: { smooth?: number; x_axis?: XAxis; selection?: [number, number] | null }) {
     if (!page) return;
     if (externalChanged) {
-      setPageError('页面已被外部修改，请先点击「重新加载页面」再保存视图。');
+      setPageError(zh
+        ? '页面已被外部修改，请先点击「重新加载页面」再保存视图。'
+        : 'Page was modified externally. Click "Reload page" before saving view changes.');
       return;
     }
     setSavingView(true);
@@ -363,7 +375,7 @@ export function ResearchView({
       return;
     }
     if (!boundsValid(a, b)) {
-      setPageError('选区起止必须为有序的有限数值（起 ≤ 止）。');
+      setPageError(zh ? '选区起止必须为有序的有限数值（起 ≤ 止）。' : 'Selection bounds must be ordered finite numbers (start ≤ end).');
       return;
     }
     const range: [number, number] = [Number(a), Number(b)];
@@ -373,11 +385,11 @@ export function ResearchView({
 
   async function compileSnapshot(messageText: string): Promise<ContextSnapshot | null> {
     if (!page || !selectedAgent) {
-      setChatError('请先在服务端配置至少一个可用的 Agent Profile');
+      setChatError(zh ? '请先在服务端配置至少一个可用的助手配置' : 'Configure at least one available agent profile on the server first.');
       return null;
     }
     if (externalChanged) {
-      setChatError('页面已被外部修改，请先重新加载页面再编译上下文。');
+      setChatError(zh ? '页面已被外部修改，请先重新加载页面再编译上下文。' : 'Page was modified externally. Reload the page before compiling context.');
       return null;
     }
     setCompiling(true);
@@ -421,7 +433,9 @@ export function ResearchView({
       if (latest.revision !== snap.payload.page_revision || latest.status !== 'open') {
         setStaleSnapshot(true);
         setExternalChanged(true);
-        throw new Error('页面状态已在外部变更，请重新编译并预览上下文后再发送。');
+        throw new Error(zh
+          ? '页面状态已在外部变更，请重新编译并预览上下文后再发送。'
+          : 'Page state changed externally. Recompile and preview context before sending.');
       }
       attemptedStart = true;
       await api.startTurn(projectId, page.thread_id, {
@@ -498,7 +512,9 @@ export function ResearchView({
     try {
       const parsed: unknown = JSON.parse(saveBindings);
       if (!Array.isArray(parsed) || parsed.some(x => !x || typeof x !== 'object' || Array.isArray(x))) {
-        throw new Error('Bindings 必须是 JSON 对象数组，例如 [{"ordinal": 0, "run_id": "...", "metric_key": "...", "statistic": "mean"}]');
+        throw new Error(zh
+          ? '数值绑定必须是对象数组格式，例如 [{"ordinal": 0, "run_id": "...", "metric_key": "...", "statistic": "mean"}]'
+          : 'Bindings must be a JSON array of objects, e.g. [{"ordinal": 0, "run_id": "...", "metric_key": "...", "statistic": "mean"}]');
       }
       const res = await api.saveAnswer(projectId, page.thread_id, saveTurnId, {
         path: savePath.trim(),
@@ -546,13 +562,35 @@ export function ResearchView({
   if (!page) {
     return (
       <div className="flex flex-1 items-center justify-center p-8 text-sm text-[var(--ink-muted)]">
-        {pageError ? <span style={{ color: 'var(--status-err)' }}>{pageError}</span> : '正在加载研究页…'}
+        {pageError ? <span style={{ color: 'var(--status-err)' }}>{pageError}</span> : (zh ? '正在加载研究页…' : 'Loading research page…')}
       </div>
     );
   }
 
   const shortTitle = page.metric_key.split('/').slice(-2).join(' / ');
   const overflowKeys = snapshot ? Object.keys(snapshot.payload.overflow_blocks ?? {}) : [];
+  const xAxisLabel = (axis: XAxis) => {
+    if (axis === 'timestamp') return zh ? '时间' : 'time';
+    if (axis === 'record') return zh ? '记录' : 'record';
+    if (axis === 'step') return zh ? '步数' : 'step';
+    return zh ? '默认' : 'defined';
+  };
+  const chartXLabel = xAxis === 'timestamp'
+    ? (zh ? '时间' : 'time')
+    : xAxis === 'record'
+    ? (zh ? '记录' : 'record')
+    : (zh ? '步数' : 'step');
+  const contextKindLabel = (kind: (typeof REMOVABLE_CONTEXTS)[number]) => {
+    if (!zh) return kind;
+    switch (kind) {
+      case 'code': return '代码';
+      case 'brief': return '简介';
+      case 'card': return '指标卡';
+      case 'notes': return '笔记';
+      case 'ideas': return '想法';
+      case 'comments': return '评论';
+    }
+  };
 
   return (
     <div className="flex min-h-0 flex-1 overflow-hidden">
@@ -564,26 +602,28 @@ export function ResearchView({
             <h1 className="truncate text-[17px] font-semibold tracking-tight" title={page.metric_key}>
               {shortTitle}
             </h1>
-            <span className="shrink-0 font-mono-num text-[11px] text-[var(--ink-muted)]">rev {page.revision}</span>
+            <span className="shrink-0 font-mono-num text-[11px] text-[var(--ink-muted)]">
+              {zh ? `版本 ${page.revision}` : `rev ${page.revision}`}
+            </span>
           </div>
 
           <div className="flex shrink-0 items-center gap-1">
             {externalChanged && (
               <Button size="sm" variant="outline" onClick={() => void loadPage()}>
                 <RefreshCw className="h-3.5 w-3.5" />
-                <span>重新加载页面</span>
+                <span>{zh ? '重新加载页面' : 'Reload page'}</span>
               </Button>
             )}
             <Popover>
               <PopoverTrigger asChild>
-                <Button variant="ghost" size="icon-sm" title="图表视图选项">
+                <Button variant="ghost" size="icon-sm" title={zh ? '图表视图选项' : 'Chart view options'}>
                   <SlidersHorizontal className="h-3.5 w-3.5" strokeWidth={1.6} />
                 </Button>
               </PopoverTrigger>
               <PopoverContent className="w-72 space-y-3.5 text-xs">
                 <div className="space-y-1.5">
                   <div className="flex justify-between">
-                    <span className="text-[var(--ink-secondary)]">EMA 平滑</span>
+                    <span className="text-[var(--ink-secondary)]">{zh ? '平滑系数' : 'EMA smoothing'}</span>
                     <span className="font-mono-num">{smooth.toFixed(2)}</span>
                   </div>
                   <Slider
@@ -596,7 +636,7 @@ export function ResearchView({
                   />
                 </div>
                 <div className="space-y-1.5 border-t border-[var(--border-subtle)] pt-3">
-                  <div className="text-[var(--ink-secondary)]">横轴</div>
+                  <div className="text-[var(--ink-secondary)]">{zh ? '横轴' : 'X axis'}</div>
                   <div className="grid grid-cols-2 gap-1">
                     {(['defined', 'step', 'record', 'timestamp'] as XAxis[]).map(axis => (
                       <button
@@ -615,36 +655,40 @@ export function ResearchView({
                             : 'text-[var(--ink-muted)] hover:bg-[var(--bg-hover)]',
                         )}
                       >
-                        {axis}
+                        {xAxisLabel(axis)}
                       </button>
                     ))}
                   </div>
                 </div>
                 <div className="flex items-center justify-between border-t border-[var(--border-subtle)] pt-3">
-                  <span className="text-[var(--ink-secondary)]">对数纵轴 (Log Y)</span>
+                  <span className="text-[var(--ink-secondary)]">{zh ? '对数纵轴' : 'Log Y axis'}</span>
                   <input type="checkbox" checked={logY} onChange={e => setLogY(e.target.checked)} className="h-3.5 w-3.5 accent-[var(--accent)]" />
                 </div>
                 <div className="flex items-center justify-between">
-                  <span className="text-[var(--ink-secondary)]">显示图例</span>
+                  <span className="text-[var(--ink-secondary)]">{zh ? '显示图例' : 'Show legend'}</span>
                   <input type="checkbox" checked={showLegend} onChange={e => setShowLegend(e.target.checked)} className="h-3.5 w-3.5 accent-[var(--accent)]" />
                 </div>
                 <div className="space-y-1.5 border-t border-[var(--border-subtle)] pt-3">
-                  <div className="text-[var(--ink-secondary)]">精确选区 ({xAxis})</div>
+                  <div className="text-[var(--ink-secondary)]">
+                    {zh ? `精确选区（${xAxisLabel(xAxis)}）` : `Exact range (${xAxisLabel(xAxis)})`}
+                  </div>
                   <div className="flex items-center gap-1.5">
                     <Input
                       value={boundsDraft[0]}
                       onChange={e => setBoundsDraft([e.target.value, boundsDraft[1]])}
-                      placeholder="起"
+                      placeholder={zh ? '起' : 'Start'}
                       className="h-7 font-mono-num text-xs"
                     />
                     <span>–</span>
                     <Input
                       value={boundsDraft[1]}
                       onChange={e => setBoundsDraft([boundsDraft[0], e.target.value])}
-                      placeholder="止"
+                      placeholder={zh ? '止' : 'End'}
                       className="h-7 font-mono-num text-xs"
                     />
-                    <Button size="sm" variant="secondary" onClick={applyBoundsDraft}>应用</Button>
+                    <Button size="sm" variant="secondary" onClick={applyBoundsDraft}>
+                      {zh ? '应用' : 'Apply'}
+                    </Button>
                   </div>
                 </div>
               </PopoverContent>
@@ -670,7 +714,7 @@ export function ResearchView({
                 setBoundsDraft([String(range[0]), String(range[1])]);
                 void persistView({ selection: range });
               }}
-              xLabel={xAxis}
+              xLabel={chartXLabel}
             />
           </div>
 
@@ -678,7 +722,9 @@ export function ResearchView({
             {selection ? (
               <div className="flex items-center gap-2">
                 <span className="font-mono-num" style={{ color: 'var(--accent)' }}>
-                  已刷选 {selection[0]}..{selection[1]} ({xAxis})
+                  {zh
+                    ? `已刷选 ${selection[0]}..${selection[1]}（${xAxisLabel(xAxis)}）`
+                    : `Brushed ${selection[0]}..${selection[1]} (${xAxisLabel(xAxis)})`}
                 </span>
                 <button
                   type="button"
@@ -689,13 +735,17 @@ export function ResearchView({
                   }}
                   className="text-[var(--ink-muted)] hover:text-[var(--ink-primary)] cursor-pointer"
                 >
-                  清除
+                  {zh ? '清除' : 'Clear'}
                 </button>
               </div>
             ) : (
-              <span className="text-[var(--ink-muted)]">在曲线上拖选区间或滚轮缩放，选区自动进入右侧上下文</span>
+              <span className="text-[var(--ink-muted)]">
+                {zh
+                  ? '在曲线上拖选区间或滚轮缩放，选区自动进入右侧上下文'
+                  : 'Drag across the chart to brush a range or scroll to zoom; selection attaches to the prompt context'}
+              </span>
             )}
-            {savingView && <span className="text-[var(--ink-muted)]">保存视图中…</span>}
+            {savingView && <span className="text-[var(--ink-muted)]">{zh ? '保存视图中…' : 'Saving view…'}</span>}
           </div>
         </div>
 
@@ -703,8 +753,14 @@ export function ResearchView({
         <div className="flex-1 space-y-6 overflow-y-auto px-7 py-6">
           {externalChanged && (
             <div className="flex items-center justify-between gap-2 rounded-xl px-3.5 py-2.5 text-xs" style={{ background: 'var(--status-warn-soft)', color: 'var(--status-warn)' }}>
-              <span>检测到页面被外部修改（revision 变更），旧上下文预览已失效，请重新加载。</span>
-              <Button size="sm" variant="outline" onClick={() => void loadPage()}>重新加载</Button>
+              <span>
+                {zh
+                  ? '检测到页面被外部修改（版本变更），旧上下文预览已失效，请重新加载。'
+                  : 'Page was modified externally (revision changed). Previous context preview is stale; please reload.'}
+              </span>
+              <Button size="sm" variant="outline" onClick={() => void loadPage()}>
+                {zh ? '重新加载' : 'Reload'}
+              </Button>
             </div>
           )}
 
@@ -719,7 +775,7 @@ export function ResearchView({
             <div className="space-y-1 rounded-xl p-3 text-xs" style={{ background: 'var(--status-warn-soft)', color: 'var(--status-warn)' }}>
               <div className="flex items-center gap-1.5 font-medium">
                 <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-                <span>代码版本提示</span>
+                <span>{zh ? '代码版本提示' : 'Code version warnings'}</span>
               </div>
               {versionWarnings.map((w, i) => <div key={i}>• {w}</div>)}
             </div>
@@ -729,7 +785,7 @@ export function ResearchView({
           {metricData && metricData.series.length > 0 && (
             <section className="space-y-2.5">
               <div className="flex items-center justify-between text-xs text-[var(--ink-muted)]">
-                <span>数据摘要（未平滑原始观测统计）</span>
+                <span>{zh ? '数据摘要（未平滑原始观测统计）' : 'Summary statistics (unsmoothed raw observations)'}</span>
                 <span className="font-mono-num">{page.metric_key}</span>
               </div>
               <div className="divide-y divide-[var(--border-subtle)] rounded-xl border border-[var(--border-subtle)]">
@@ -747,10 +803,10 @@ export function ResearchView({
                         <span className="truncate font-medium text-[var(--ink-primary)]">{meta?.label ?? s.run_id}</span>
                       </div>
                       <div className="flex shrink-0 items-center gap-4 font-mono-num text-[var(--ink-secondary)]">
-                        <span>mean <b className="text-[var(--ink-primary)]">{formatCompactNumber(s.statistics.mean, 4)}</b></span>
-                        <span>min {formatCompactNumber(s.statistics.min, 3)}</span>
-                        <span>max {formatCompactNumber(s.statistics.max, 3)}</span>
-                        <span className="text-[var(--ink-muted)]">{s.original_count} pts</span>
+                        <span>{zh ? '均值' : 'mean'} <b className="text-[var(--ink-primary)]">{formatCompactNumber(s.statistics.mean, 4)}</b></span>
+                        <span>{zh ? '最小' : 'min'} {formatCompactNumber(s.statistics.min, 3)}</span>
+                        <span>{zh ? '最大' : 'max'} {formatCompactNumber(s.statistics.max, 3)}</span>
+                        <span className="text-[var(--ink-muted)]">{zh ? `${s.original_count} 个点` : `${s.original_count} pts`}</span>
                       </div>
                     </div>
                   );
@@ -814,9 +870,13 @@ export function ResearchView({
 
           {sendPending && (
             <div className="mb-2 flex items-center justify-between gap-2 rounded-xl px-3.5 py-2 text-xs" style={{ background: 'var(--status-warn-soft)', color: 'var(--status-warn)' }}>
-              <span>发送结果不确定，已锁定编辑。请重试同一冻结请求（不会创建重复回合）。</span>
+              <span>
+                {zh
+                  ? '发送结果不确定，已锁定编辑。请重试同一冻结请求（不会创建重复回合）。'
+                  : 'Send outcome uncertain; editing is locked. Retry the same frozen request (will not create duplicate turns).'}
+              </span>
               <Button size="sm" variant="outline" disabled={sending} onClick={() => snapshot && void sendFrozenSnapshot(snapshot, requestKey)}>
-                重试原发送
+                {zh ? '重试原发送' : 'Retry send'}
               </Button>
             </div>
           )}
@@ -834,7 +894,7 @@ export function ResearchView({
                     className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-mono-num text-xs"
                     style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
                   >
-                    @选区 {selection[0]}..{selection[1]}
+                    {zh ? `@选区 ${selection[0]}..${selection[1]}` : `@range ${selection[0]}..${selection[1]}`}
                     <button
                       type="button"
                       disabled={sendPending}
@@ -889,8 +949,8 @@ export function ResearchView({
               }}
               placeholder={
                 agents.length === 0
-                  ? '服务端未配置 Agent profile（可用 vis serve --agent-profiles 启用）'
-                  : '基于左侧曲线提问…（支持点下方 @ 引用其他对象，Enter 发送）'
+                  ? (zh ? '服务端未配置助手配置（可通过启动参数启用）' : 'No agent profiles configured on server (enable via vis serve --agent-profiles)')
+                  : (zh ? '基于左侧曲线提问…（可点击下方引用按钮添加对象，按回车发送）' : 'Ask about the chart on the left… (click Reference below to attach context, Enter to send)')
               }
               className="w-full resize-none bg-transparent px-1 text-[14px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:outline-none disabled:opacity-60"
             />
@@ -902,22 +962,22 @@ export function ResearchView({
                   <PopoverTrigger asChild>
                     <Button type="button" variant="ghost" size="sm" disabled={sendPending}>
                       <AtSign className="h-3.5 w-3.5" strokeWidth={1.6} />
-                      <span>引用</span>
+                      <span>{zh ? '引用' : 'Reference'}</span>
                     </Button>
                   </PopoverTrigger>
                   <PopoverContent align="start" className="w-80 space-y-2.5 text-xs">
                     <Input
                       value={atQuery}
                       onChange={e => setAtQuery(e.target.value)}
-                      placeholder="搜索 run / 组 / 指标 / 笔记 / 想法 / 代码 / episode / 对话…"
+                      placeholder={zh ? '搜索实验 / 分组 / 指标 / 笔记 / 想法 / 代码 / 轨迹 / 对话…' : 'Search runs, groups, metrics, notes, ideas, code, episodes, threads…'}
                       className="h-8 text-xs"
                       autoFocus
                     />
                     <div className="max-h-64 space-y-1 overflow-y-auto">
                       {atLoading ? (
-                        <div className="py-4 text-center text-[var(--ink-muted)]">搜索中…</div>
+                        <div className="py-4 text-center text-[var(--ink-muted)]">{zh ? '搜索中…' : 'Searching…'}</div>
                       ) : atResults.length === 0 ? (
-                        <div className="py-4 text-center text-[var(--ink-muted)]">没有匹配项</div>
+                        <div className="py-4 text-center text-[var(--ink-muted)]">{zh ? '没有匹配项' : 'No matches found'}</div>
                       ) : (
                         atResults.map(item => {
                           const exists = references.some(r => r.address === item.address);
@@ -951,33 +1011,45 @@ export function ResearchView({
                   <PopoverTrigger asChild>
                     <Button type="button" variant="ghost" size="sm">
                       <Paperclip className="h-3.5 w-3.5" strokeWidth={1.6} />
-                      <span>上下文</span>
+                      <span>{zh ? '上下文' : 'Context'}</span>
                     </Button>
                   </PopoverTrigger>
                   <PopoverContent align="start" className="w-80 space-y-3 text-xs">
                     <div className="flex items-center justify-between">
-                      <span className="font-medium text-[var(--ink-primary)]">默认上下文与裁剪</span>
+                      <span className="font-medium text-[var(--ink-primary)]">
+                        {zh ? '默认上下文与裁剪' : 'Default context & pruning'}
+                      </span>
                       <Button
                         type="button"
                         size="sm"
                         variant="ghost"
                         disabled={compiling || !selectedAgent || sendPending}
                         onClick={async () => {
-                          const s = await compileSnapshot(draft.trim() || '预览当前上下文');
+                          const s = await compileSnapshot(draft.trim() || (zh ? '预览当前上下文' : 'Preview current context'));
                           if (s) setPromptPeekOpen(true);
                         }}
                       >
                         <Eye className="h-3.5 w-3.5" />
-                        <span>{compiling ? '编译中…' : '预览发送文本'}</span>
+                        <span>{compiling ? (zh ? '编译中…' : 'Compiling…') : (zh ? '预览发送文本' : 'Preview prompt')}</span>
                       </Button>
                     </div>
                     <div className="space-y-1 text-[var(--ink-secondary)]">
-                      <div>• 指标：{page.metric_key}</div>
-                      <div>• Runs：{page.runs.length} 个（含精确原始统计）</div>
-                      <div>• 视图：{xAxis} · EMA {smooth.toFixed(2)}{selection ? ` · 选区 ${selection[0]}..${selection[1]}` : ''}</div>
+                      <div>• {zh ? '指标' : 'Metric'}: {page.metric_key}</div>
+                      <div>
+                        • {zh
+                          ? `实验：${page.runs.length} 个（含精确原始统计）`
+                          : `Runs: ${page.runs.length} (with exact raw statistics)`}
+                      </div>
+                      <div>
+                        • {zh
+                          ? `视图：${xAxisLabel(xAxis)} · 平滑 ${smooth.toFixed(2)}${selection ? ` · 选区 ${selection[0]}..${selection[1]}` : ''}`
+                          : `View: ${xAxisLabel(xAxis)} · EMA ${smooth.toFixed(2)}${selection ? ` · range ${selection[0]}..${selection[1]}` : ''}`}
+                      </div>
                     </div>
                     <div className="space-y-1.5 border-t border-[var(--border-subtle)] pt-2.5">
-                      <div className="text-[var(--ink-muted)]">可选移除的默认块：</div>
+                      <div className="text-[var(--ink-muted)]">
+                        {zh ? '可选移除的默认块：' : 'Optional blocks to exclude:'}
+                      </div>
                       <div className="grid grid-cols-3 gap-1.5">
                         {REMOVABLE_CONTEXTS.map(kind => (
                           <label key={kind} className="flex items-center gap-1.5 cursor-pointer">
@@ -990,7 +1062,7 @@ export function ResearchView({
                                 invalidateSnapshot();
                               }}
                             />
-                            <span className="font-mono-num">{kind}</span>
+                            <span className="font-mono-num">{contextKindLabel(kind)}</span>
                           </label>
                         ))}
                       </div>
@@ -1007,11 +1079,11 @@ export function ResearchView({
                       invalidateSnapshot();
                     }}
                     className="h-7 rounded-lg bg-transparent px-2 text-xs text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] focus:outline-none cursor-pointer"
-                    aria-label="选择 Agent"
+                    aria-label={zh ? '选择助手' : 'Select agent'}
                   >
                     {agents.map(a => (
                       <option key={a.id} value={a.id} disabled={!a.enabled || !a.available}>
-                        {a.label}{!a.available ? ' (不可用)' : ''}
+                        {a.label}{!a.available ? (zh ? '（不可用）' : ' (unavailable)') : ''}
                       </option>
                     ))}
                   </select>
@@ -1019,7 +1091,7 @@ export function ResearchView({
               </div>
 
               {activeTurn ? (
-                <Button type="button" size="icon" variant="destructive" onClick={() => void handleCancelTurn(activeTurn.id)} title="停止生成">
+                <Button type="button" size="icon" variant="destructive" onClick={() => void handleCancelTurn(activeTurn.id)} title={zh ? '停止生成' : 'Stop generation'}>
                   <Square className="h-3.5 w-3.5 fill-current" />
                 </Button>
               ) : (
@@ -1027,7 +1099,7 @@ export function ResearchView({
                   type="submit"
                   size="icon"
                   disabled={sending || compiling || (!sendPending && !draft.trim()) || !selectedAgent || externalChanged}
-                  title={sendPending ? '重试冻结发送' : '发送'}
+                  title={sendPending ? (zh ? '重试冻结发送' : 'Retry frozen send') : (zh ? '发送' : 'Send')}
                 >
                   <ArrowUp className="h-4 w-4" strokeWidth={1.8} />
                 </Button>
@@ -1041,27 +1113,35 @@ export function ResearchView({
       <Dialog open={promptPeekOpen && snapshot !== null} onOpenChange={setPromptPeekOpen}>
         <DialogContent className="max-w-3xl">
           <DialogHeader>
-            <DialogTitle>冻结发送内容预览</DialogTitle>
+            <DialogTitle>{zh ? '冻结发送内容预览' : 'Frozen prompt preview'}</DialogTitle>
             <DialogDescription className="font-mono-num">
-              snapshot {snapshot?.id} · rev {snapshot?.payload.page_revision} · sha256 {snapshot?.payload.prompt_hash.slice(0, 14)}
+              {zh
+                ? `快照 ${snapshot?.id} · 版本 ${snapshot?.payload.page_revision} · 摘要 ${snapshot?.payload.prompt_hash.slice(0, 14)}`
+                : `snapshot ${snapshot?.id} · rev ${snapshot?.payload.page_revision} · sha256 ${snapshot?.payload.prompt_hash.slice(0, 14)}`}
             </DialogDescription>
           </DialogHeader>
           {snapshot && (
             <div className="flex-1 space-y-4 overflow-y-auto p-6 text-xs">
               <div className="flex flex-wrap items-center gap-3 rounded-xl bg-[var(--bg-subtle)] px-3.5 py-2.5 font-mono-num text-[var(--ink-secondary)]">
-                <span>actual: {snapshot.payload.budget.actual_bytes} B / {snapshot.payload.budget.max_total_bytes} B</span>
-                <span>prompt: {snapshot.payload.budget.prompt_bytes} B</span>
-                <span>render: v{snapshot.payload.render_version}</span>
-                {staleSnapshot && <Badge variant="warn">已过期</Badge>}
+                <span>
+                  {zh ? '实际' : 'actual'}: {snapshot.payload.budget.actual_bytes} B / {snapshot.payload.budget.max_total_bytes} B
+                </span>
+                <span>{zh ? '提示词' : 'prompt'}: {snapshot.payload.budget.prompt_bytes} B</span>
+                <span>{zh ? '渲染版本' : 'render'}: v{snapshot.payload.render_version}</span>
+                {staleSnapshot && <Badge variant="warn">{zh ? '已过期' : 'Stale'}</Badge>}
               </div>
 
               {overflowKeys.length > 0 && (
                 <div className="space-y-1.5 rounded-xl border border-[var(--border-subtle)] p-3">
-                  <div className="font-medium text-[var(--ink-primary)]">超预算转为地址的上下文块（点击可经 /resolve 核验）</div>
+                  <div className="font-medium text-[var(--ink-primary)]">
+                    {zh
+                      ? '超预算转为地址的上下文块（点击可解析核验）'
+                      : 'Overflow context blocks converted to addresses (click to resolve & verify)'}
+                  </div>
                   <div className="flex flex-wrap gap-1.5">
                     {overflowKeys.map(k => (
                       <Button key={k} size="sm" variant="outline" onClick={() => void handleResolveOverflow(k)}>
-                        block #{k}
+                        {zh ? `分块 #${k}` : `block #${k}`}
                       </Button>
                     ))}
                   </div>
@@ -1079,10 +1159,14 @@ export function ResearchView({
                   <Tabs value={promptBranch} onValueChange={v => setPromptBranch(v as 'native' | 'fallback')}>
                     <TabsList>
                       <TabsTrigger value="native">
-                        native (sha {snapshot.payload.continuation_plan.native.prompt_hash.slice(0, 10)})
+                        {zh
+                          ? `原生续接（${snapshot.payload.continuation_plan.native.prompt_hash.slice(0, 10)}）`
+                          : `native (sha ${snapshot.payload.continuation_plan.native.prompt_hash.slice(0, 10)})`}
                       </TabsTrigger>
                       <TabsTrigger value="fallback">
-                        fallback (sha {snapshot.payload.continuation_plan.fallback.prompt_hash.slice(0, 10)})
+                        {zh
+                          ? `摘要回退（${snapshot.payload.continuation_plan.fallback.prompt_hash.slice(0, 10)}）`
+                          : `fallback (sha ${snapshot.payload.continuation_plan.fallback.prompt_hash.slice(0, 10)})`}
                       </TabsTrigger>
                     </TabsList>
                   </Tabs>
@@ -1105,14 +1189,18 @@ export function ResearchView({
       <Dialog open={saveTurnId !== null} onOpenChange={open => { if (!open) setSaveTurnId(null); }}>
         <DialogContent className="max-w-2xl">
           <DialogHeader>
-            <DialogTitle>存为笔记提案（带冻结数值核验）</DialogTitle>
+            <DialogTitle>{zh ? '存为笔记提案（带冻结数值核验）' : 'Save as note proposal (frozen numeric verification)'}</DialogTitle>
             <DialogDescription>
-              默认要求严格核对回答中的阿拉伯数字并绑定冻结证据地址；仅创建待审提案，绝不自动应用。
+              {zh
+                ? '默认要求严格核对回答中的数字并绑定冻结证据地址；仅创建待审提案，绝不自动应用。'
+                : 'Strictly verifies numbers in the answer against frozen evidence addresses by default; creates a pending proposal only and never auto-applies.'}
             </DialogDescription>
           </DialogHeader>
           <div className="flex-1 space-y-4 overflow-y-auto p-6">
             <div className="space-y-1.5">
-              <label className="text-xs font-medium text-[var(--ink-secondary)]">目标笔记路径</label>
+              <label className="text-xs font-medium text-[var(--ink-secondary)]">
+                {zh ? '目标笔记路径' : 'Target note path'}
+              </label>
               <Input
                 value={savePath}
                 onChange={e => {
@@ -1125,7 +1213,9 @@ export function ResearchView({
 
             <div className="space-y-1.5">
               <label className="text-xs font-medium text-[var(--ink-secondary)]">
-                显式数值绑定 JSON（先点「核验预览」查看 report.tokens 的 ordinal 与候选）
+                {zh
+                  ? '显式数值绑定（先点「核验预览」查看各数值序号与候选项）'
+                  : 'Explicit numeric bindings JSON (click "Preview verification" first to inspect token ordinals and candidates)'}
               </label>
               <Textarea
                 value={saveBindings}
@@ -1146,7 +1236,11 @@ export function ResearchView({
                   setSaveResult(null);
                 }}
               />
-              <span>显式放行未核验/歧义数值（提案中将附带完整核验警告回执）</span>
+              <span>
+                {zh
+                  ? '显式放行未核验或歧义数值（提案中将附带完整核验警告回执）'
+                  : 'Explicitly allow unverified or ambiguous numbers (proposal will include full verification warnings)'}
+              </span>
             </label>
 
             {saveError && (
@@ -1160,13 +1254,15 @@ export function ResearchView({
                 <div className="flex flex-wrap items-center gap-2 text-xs">
                   <Badge variant={saveResult.saved ? 'ok' : saveResult.complete ? 'ok' : 'warn'}>
                     {saveResult.saved
-                      ? '已创建待审提案（未自动应用）'
+                      ? (zh ? '已创建待审提案（未自动应用）' : 'Pending proposal created (not auto-applied)')
                       : saveResult.complete
-                      ? '严格核验通过，可提交提案'
-                      : '存在歧义或未匹配数值，请补充 bindings 后重试'}
+                      ? (zh ? '严格核验通过，可提交提案' : 'Strict verification passed; ready to submit')
+                      : (zh ? '存在歧义或未匹配数值，请补充数值绑定后重试' : 'Ambiguous or unmatched numbers; add bindings and retry')}
                   </Badge>
                   <span className="font-mono-num text-[var(--ink-muted)]">
-                    冻结候选数：{saveResult.report.frozen_candidate_count} · tokens: {saveResult.report.tokens.length}
+                    {zh
+                      ? `冻结候选数：${saveResult.report.frozen_candidate_count} · 数值项：${saveResult.report.tokens.length}`
+                      : `Frozen candidates: ${saveResult.report.frozen_candidate_count} · tokens: ${saveResult.report.tokens.length}`}
                   </span>
                 </div>
 
@@ -1186,14 +1282,14 @@ export function ResearchView({
 
             <div className="flex justify-end gap-2 pt-2">
               <Button variant="outline" size="sm" disabled={saveBusy || !savePath.trim()} onClick={() => void handleSaveAnswer(true)}>
-                核验预览
+                {zh ? '核验预览' : 'Preview verification'}
               </Button>
               <Button
                 size="sm"
                 disabled={saveBusy || !savePath.trim() || (!allowUnverified && !saveResult?.complete)}
                 onClick={() => void handleSaveAnswer(false)}
               >
-                创建待审提案
+                {zh ? '创建待审提案' : 'Create proposal'}
               </Button>
             </div>
           </div>

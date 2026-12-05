@@ -1,10 +1,11 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDown, ArrowUp, ArrowUpDown, Columns3, Download, Filter, FolderPlus, GitCompare, Plus, X,
 } from 'lucide-react';
 import type { Api, Run, RunFilter, RunGroup } from '../../lib/api';
 import { formatCompactNumber, runColor, shortRunLabel } from '../../lib/colors';
 import { extractRunColumns, resolveRunField, runsToCsv } from '../../lib/panelBank';
+import { useI18n } from '../../lib/i18n';
 import { Badge } from '../../components/ui/badge';
 import { Button } from '../../components/ui/button';
 import { Input } from '../../components/ui/input';
@@ -50,6 +51,11 @@ export function RunTable({
   onCompareSelected,
   onGroupsChanged,
 }: RunTableProps) {
+  const { locale } = useI18n();
+  const zh = locale === 'zh-CN';
+  const zhRef = useRef(zh);
+  zhRef.current = zh;
+
   const [sortCol, setSortCol] = useState<string>('name');
   const [sortDir, setSortDir] = useState<SortDir>('desc');
   const [selectedConfigs, setSelectedConfigs] = useState<string[] | null>(null);
@@ -115,7 +121,7 @@ export function RunTable({
         else setResult({ key: requestKey, rows: response.items, groups: response.groups, total: response.total });
       })
       .catch(err => {
-        if (!ctrl.signal.aborted) setQueryError(err instanceof Error ? err.message : 'Run 查询失败');
+        if (!ctrl.signal.aborted) setQueryError(err instanceof Error ? err.message : (zhRef.current ? '查询实验失败' : 'Failed to query runs'));
       });
     return () => ctrl.abort();
   }, [api, projectId, query, queryKey, pageIndex, requestKey, retry, revision]);
@@ -188,7 +194,7 @@ export function RunTable({
       setBulkGroupId('');
       onGroupsChanged?.();
     } catch (err) {
-      setQueryError(err instanceof Error ? err.message : '批量加入组失败');
+      setQueryError(err instanceof Error ? err.message : (zhRef.current ? '批量加入分组失败' : 'Failed to add runs to group'));
     } finally {
       setBulkBusy(false);
     }
@@ -216,7 +222,11 @@ export function RunTable({
           <PopoverTrigger asChild>
             <Button size="sm" variant="outline" className="h-7 px-2 text-xs">
               <Columns3 className="h-3.5 w-3.5" />
-              <span>列 ({activeConfigCols.length + activeSummaryCols.length})</span>
+              <span>
+                {zh
+                  ? `列 (${activeConfigCols.length + activeSummaryCols.length})`
+                  : `Columns (${activeConfigCols.length + activeSummaryCols.length})`}
+              </span>
             </Button>
           </PopoverTrigger>
           <PopoverContent align="start" className="w-80 space-y-3 text-xs">
@@ -224,7 +234,7 @@ export function RunTable({
               <Input
                 value={colSearch}
                 onChange={e => setColSearch(e.target.value)}
-                placeholder="搜索列名…"
+                placeholder={zh ? '搜索列名…' : 'Search columns…'}
                 className="h-7 text-xs"
               />
               <Button
@@ -232,7 +242,7 @@ export function RunTable({
                 variant="ghost"
                 onClick={() => { setSelectedConfigs(null); setSelectedSummaries(null); }}
               >
-                默认
+                {zh ? '默认' : 'Default'}
               </Button>
             </div>
             <label className="flex items-center gap-2 cursor-pointer text-[var(--ink-secondary)]">
@@ -242,10 +252,12 @@ export function RunTable({
                 onChange={e => setDiffOnlyConfig(e.target.checked)}
                 className="accent-[var(--accent)]"
               />
-              <span>仅显示不同 Run 有差异的 Config 列</span>
+              <span>{zh ? '仅显示存在差异的配置列' : 'Only show differing config columns'}</span>
             </label>
             <div className="space-y-1 border-t border-[var(--border-subtle)] pt-2">
-              <div className="font-medium text-[var(--ink-muted)]">Config 列 ({configCols.length})</div>
+              <div className="font-medium text-[var(--ink-muted)]">
+                {zh ? `配置列 (${configCols.length})` : `Config Columns (${configCols.length})`}
+              </div>
               <div className="max-h-36 space-y-1 overflow-y-auto">
                 {configCols
                   .filter(c => (!diffOnlyConfig || c.differs) && c.key.toLowerCase().includes(colSearch.toLowerCase()))
@@ -266,14 +278,16 @@ export function RunTable({
                           />
                           <span className="truncate font-mono-num">{col.key}</span>
                         </span>
-                        {col.differs && <Badge variant="neutral">diff</Badge>}
+                        {col.differs && <Badge variant="neutral">{zh ? '差异' : 'diff'}</Badge>}
                       </label>
                     );
                   })}
               </div>
             </div>
             <div className="space-y-1 border-t border-[var(--border-subtle)] pt-2">
-              <div className="font-medium text-[var(--ink-muted)]">Summary 指标列 ({summaryCols.length})</div>
+              <div className="font-medium text-[var(--ink-muted)]">
+                {zh ? `摘要指标列 (${summaryCols.length})` : `Summary Metrics (${summaryCols.length})`}
+              </div>
               <div className="max-h-40 space-y-1 overflow-y-auto">
                 {summaryCols
                   .filter(c => c.key.toLowerCase().includes(colSearch.toLowerCase()))
@@ -305,7 +319,11 @@ export function RunTable({
           <PopoverTrigger asChild>
             <Button size="sm" variant={filters.length > 0 ? 'secondary' : 'outline'} className="h-7 px-2 text-xs">
               <Filter className="h-3.5 w-3.5" />
-              <span>筛选{filters.length > 0 ? ` (${filters.length})` : ''}</span>
+              <span>
+                {zh
+                  ? `筛选${filters.length > 0 ? ` (${filters.length})` : ''}`
+                  : `Filter${filters.length > 0 ? ` (${filters.length})` : ''}`}
+              </span>
             </Button>
           </PopoverTrigger>
           <PopoverContent align="start" className="w-80 space-y-2.5 text-xs">
@@ -314,12 +332,12 @@ export function RunTable({
               onChange={e => setFilterField(e.target.value)}
               className="h-8 w-full rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 font-mono-num text-xs"
             >
-              <option value="">选择字段…</option>
-              <option value="name">name</option>
-              <option value="status">status</option>
-              <option value="source">source</option>
-              <option value="row_count">row_count</option>
-              <option value="last_step">last_step</option>
+              <option value="">{zh ? '选择字段…' : 'Select field…'}</option>
+              <option value="name">{zh ? '名称' : 'name'}</option>
+              <option value="status">{zh ? '状态' : 'status'}</option>
+              <option value="source">{zh ? '来源' : 'source'}</option>
+              <option value="row_count">{zh ? '记录行数' : 'row_count'}</option>
+              <option value="last_step">{zh ? '最新步数' : 'last_step'}</option>
               {configCols.slice(0, 80).map(c => <option key={c.path} value={c.path}>{c.path}</option>)}
               {summaryCols.slice(0, 80).map(c => <option key={c.path} value={c.path}>{c.path}</option>)}
             </select>
@@ -329,20 +347,20 @@ export function RunTable({
                 onChange={e => setFilterOp(e.target.value as RunFilter['op'])}
                 className="h-8 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 font-mono-num text-xs"
               >
-                <option value="contains">contains</option>
+                <option value="contains">{zh ? '包含' : 'contains'}</option>
                 <option value="eq">=</option>
                 <option value="ne">!=</option>
                 <option value="gt">&gt;</option>
                 <option value="gte">&gt;=</option>
                 <option value="lt">&lt;</option>
                 <option value="lte">&lt;=</option>
-                <option value="exists">exists</option>
+                <option value="exists">{zh ? '存在' : 'exists'}</option>
               </select>
               <Input
                 value={filterValue}
                 onChange={e => setFilterValue(e.target.value)}
                 onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); addFilterRule(); } }}
-                placeholder={filterOp === 'exists' ? 'true / false' : '值…'}
+                placeholder={filterOp === 'exists' ? 'true / false' : (zh ? '值…' : 'Value…')}
                 className="h-8 font-mono-num text-xs"
               />
               <Button size="sm" onClick={addFilterRule} disabled={!filterField}>
@@ -359,7 +377,9 @@ export function RunTable({
                     </button>
                   </div>
                 ))}
-                <Button size="sm" variant="ghost" onClick={() => setFilters([])}>清除全部条件</Button>
+                <Button size="sm" variant="ghost" onClick={() => setFilters([])}>
+                  {zh ? '清除全部条件' : 'Clear all filters'}
+                </Button>
               </div>
             )}
           </PopoverContent>
@@ -369,15 +389,26 @@ export function RunTable({
           value={groupByKey}
           onChange={e => setGroupByKey(e.target.value)}
           className="h-7 max-w-[150px] rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 text-xs text-[var(--ink-secondary)]"
-          title="按配置项分组"
+          title={zh ? '按配置项分组' : 'Group by config field'}
         >
-          <option value="">不分组</option>
-          {configCols.slice(0, 60).map(c => <option key={c.key} value={c.key}>按 {c.key} 分组</option>)}
+          <option value="">{zh ? '不分组' : 'No grouping'}</option>
+          {configCols.slice(0, 60).map(c => (
+            <option key={c.key} value={c.key}>
+              {zh ? `按 ${c.key} 分组` : `Group by ${c.key}`}
+            </option>
+          ))}
         </select>
 
-        <Button size="sm" variant="ghost" className="h-7 px-2 text-xs" onClick={handleExportCsv} disabled={sortedRuns.length === 0} title="导出当前页为 CSV">
+        <Button
+          size="sm"
+          variant="ghost"
+          className="h-7 px-2 text-xs"
+          onClick={handleExportCsv}
+          disabled={sortedRuns.length === 0}
+          title={zh ? '导出当前页为表格文件' : 'Export current page to CSV'}
+        >
           <Download className="h-3.5 w-3.5" />
-          {fullWidth && <span>导出 CSV</span>}
+          {fullWidth && <span>{zh ? '导出表格' : 'Export CSV'}</span>}
         </Button>
 
         {selectedOrdered.length >= 2 && onCompareSelected && (
@@ -388,7 +419,7 @@ export function RunTable({
             onClick={() => onCompareSelected(selectedOrdered[0].id, selectedOrdered[1].id)}
           >
             <GitCompare className="h-3.5 w-3.5" />
-            <span>对比前 2 个</span>
+            <span>{zh ? '对比前 2 个' : 'Compare first 2'}</span>
           </Button>
         )}
 
@@ -399,11 +430,13 @@ export function RunTable({
               onChange={e => setBulkGroupId(e.target.value)}
               className="h-7 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 text-xs"
             >
-              <option value="">将已选 {selectedIds.size} 个加入组…</option>
+              <option value="">
+                {zh ? `将已选 ${selectedIds.size} 个加入分组…` : `Add ${selectedIds.size} selected to group…`}
+              </option>
               {groups.map(g => <option key={g.id} value={g.id}>{g.name}</option>)}
             </select>
             <Button size="sm" variant="outline" disabled={!bulkGroupId || bulkBusy} onClick={() => void handleBulkAddGroup()}>
-              <FolderPlus className="h-3.5 w-3.5" />加入
+              <FolderPlus className="h-3.5 w-3.5" />{zh ? '加入' : 'Add'}
             </Button>
           </div>
         )}
@@ -429,13 +462,23 @@ export function RunTable({
       {queryError && (
         <div className="rounded-lg px-2.5 py-1.5 text-xs" style={{ background: 'var(--status-err-soft)', color: 'var(--status-err)' }}>
           <span role="alert">{queryError}</span>
-          <Button size="sm" variant="ghost" onClick={() => setRetry(value => value + 1)}>重试</Button>
+          <Button size="sm" variant="ghost" onClick={() => setRetry(value => value + 1)}>
+            {zh ? '重试' : 'Retry'}
+          </Button>
         </div>
       )}
 
       <div className={fullWidth ? 'min-h-0 flex-1 overflow-auto rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]' : 'overflow-x-auto'}>
-        {!visible && !queryError && <p className="p-3 text-xs text-[var(--ink-muted)]" role="status">正在读取 Run…</p>}
-        {visible && !total && <p className="p-3 text-xs text-[var(--ink-muted)]">没有符合条件的 Run</p>}
+        {!visible && !queryError && (
+          <p className="p-3 text-xs text-[var(--ink-muted)]" role="status">
+            {zh ? '正在加载实验…' : 'Loading runs…'}
+          </p>
+        )}
+        {visible && !total && (
+          <p className="p-3 text-xs text-[var(--ink-muted)]">
+            {zh ? '没有符合条件的实验' : 'No matching runs'}
+          </p>
+        )}
         <Table>
           <TableHeader>
             <TableRow className="hover:bg-transparent">
@@ -445,7 +488,7 @@ export function RunTable({
                     <input
                       type="checkbox"
                       checked={allSelected}
-                      aria-label="全选或取消全选当前列表 Run"
+                      aria-label={zh ? '全选或取消全选当前列表实验' : 'Select or deselect all runs in current list'}
                       onChange={e =>
                         onSetSelectedIds(
                           e.target.checked
@@ -457,14 +500,14 @@ export function RunTable({
                     />
                   )}
                   <button type="button" onClick={() => toggleSort('name')} className="inline-flex items-center gap-1 hover:text-[var(--ink-primary)] cursor-pointer">
-                    <span>Run</span>
+                    <span>{zh ? '实验' : 'Run'}</span>
                     {renderSortIcon('name')}
                   </button>
                 </div>
               </TableHead>
               <TableHead className="whitespace-nowrap">
                 <button type="button" onClick={() => toggleSort('step')} className="inline-flex items-center gap-1 hover:text-[var(--ink-primary)] cursor-pointer">
-                  <span>Step</span>
+                  <span>{zh ? '步数' : 'Step'}</span>
                   {renderSortIcon('step')}
                 </button>
               </TableHead>
@@ -472,11 +515,11 @@ export function RunTable({
                 <>
                   <TableHead className="whitespace-nowrap">
                     <button type="button" onClick={() => toggleSort('rows')} className="inline-flex items-center gap-1 hover:text-[var(--ink-primary)] cursor-pointer">
-                      <span>Rows</span>
+                      <span>{zh ? '行数' : 'Rows'}</span>
                       {renderSortIcon('rows')}
                     </button>
                   </TableHead>
-                  <TableHead className="whitespace-nowrap">来源 / 组</TableHead>
+                  <TableHead className="whitespace-nowrap">{zh ? '来源 / 分组' : 'Source / Groups'}</TableHead>
                 </>
               )}
               {activeConfigCols.map(key => (
@@ -519,10 +562,18 @@ export function RunTable({
         </Table>
       </div>
       {total > 0 && <div className="flex flex-wrap items-center justify-between gap-1 px-1 text-xs text-[var(--ink-muted)]">
-        <span role="status">{pageIndex * PAGE_SIZE + 1}–{Math.min((pageIndex + 1) * PAGE_SIZE, total)} / {total} 个 Run</span>
+        <span role="status">
+          {zh
+            ? `${pageIndex * PAGE_SIZE + 1}–${Math.min((pageIndex + 1) * PAGE_SIZE, total)} / 共 ${total} 个实验`
+            : `${pageIndex * PAGE_SIZE + 1}–${Math.min((pageIndex + 1) * PAGE_SIZE, total)} of ${total} runs`}
+        </span>
         <div className="flex gap-1">
-          <Button size="sm" variant="ghost" disabled={pageIndex === 0} onClick={() => setPage({ key: queryKey, index: pageIndex - 1 })}>上一页</Button>
-          <Button size="sm" variant="ghost" disabled={(pageIndex + 1) * PAGE_SIZE >= total} onClick={() => setPage({ key: queryKey, index: pageIndex + 1 })}>下一页</Button>
+          <Button size="sm" variant="ghost" disabled={pageIndex === 0} onClick={() => setPage({ key: queryKey, index: pageIndex - 1 })}>
+            {zh ? '上一页' : 'Previous'}
+          </Button>
+          <Button size="sm" variant="ghost" disabled={(pageIndex + 1) * PAGE_SIZE >= total} onClick={() => setPage({ key: queryKey, index: pageIndex + 1 })}>
+            {zh ? '下一页' : 'Next'}
+          </Button>
         </div>
       </div>}
     </div>
@@ -556,6 +607,8 @@ function GroupRows({
   onInspectRun: (id: string) => void;
   onHoverRun: (id: string | null) => void;
 }) {
+  const { locale } = useI18n();
+  const zh = locale === 'zh-CN';
   return (
     <>
       {groupLabel && (
@@ -580,7 +633,7 @@ function GroupRows({
                   type="checkbox"
                   checked={checked}
                   onChange={() => onToggleRun(run.id)}
-                  aria-label={`选择 ${run.name || run.id}`}
+                  aria-label={zh ? `选择 ${run.name || run.id}` : `Select ${run.name || run.id}`}
                   className="h-3.5 w-3.5 cursor-pointer accent-[var(--accent)]"
                 />
                 <span

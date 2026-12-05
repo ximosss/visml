@@ -157,6 +157,7 @@ export interface LayoutPanel {
   id: string;
   metric_keys: string[];
   title?: string;
+  section?: string;
   pinned?: boolean;
   x_axis?: XAxis;
   smooth?: number;
@@ -166,6 +167,8 @@ export interface LayoutPanel {
 export interface LayoutPayload {
   panels: LayoutPanel[];
   collapsed_sections?: string[];
+  section_order?: string[];
+  pinned_sections?: string[];
   global_smooth?: number;
   filter_regex?: string;
 }

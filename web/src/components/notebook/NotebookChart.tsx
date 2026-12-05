@@ -284,14 +284,14 @@ export function NotebookChart({
         ? yMax
         : outlierBounds?.max;
 
-    const bottomPad = (showLegend ? 26 : 0) + (xLabel ? 26 : 20);
+    const bottomPad = (showLegend && legendNames.length > 0 ? 28 : 0) + (xLabel ? 36 : 22);
 
     chart.setOption(
       {
         animation: true,
         grid: {
-          left: 48,
-          right: 12,
+          left: 52,
+          right: 14,
           top: 12,
           bottom: bottomPad,
           containLabel: false,
@@ -300,13 +300,13 @@ export function NotebookChart({
           ? {
               legend: {
                 show: true,
-                bottom: 0,
-                left: 8,
-                right: 8,
+                bottom: 2,
+                left: 'center',
                 type: 'scroll',
-                itemWidth: 10,
-                itemHeight: 6,
-                icon: 'roundRect',
+                itemWidth: 8,
+                itemHeight: 8,
+                itemGap: 12,
+                icon: 'circle',
                 textStyle: { color: inkMuted, fontSize: 11 },
                 data: legendNames,
               },
@@ -372,6 +372,18 @@ export function NotebookChart({
         xAxis: {
           type: 'value',
           scale: true,
+          ...(xLabel
+            ? {
+                name: xLabel,
+                nameLocation: 'middle',
+                nameGap: 20,
+                nameTextStyle: {
+                  color: inkMuted,
+                  fontSize: 11,
+                  fontWeight: 500,
+                },
+              }
+            : {}),
           axisLine: { show: false },
           axisTick: { show: false },
           splitLine: { show: false },

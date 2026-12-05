@@ -16,8 +16,16 @@ export function notebookPanelsForSave(record: LayoutRecord, catalog: Metric[],
   const panels = [...pinned];
   const saved = splitNotebookPanels(record.payload.panels).automatic;
   const assigned = new Set<string>();
-  const edited = [...overrides.values()].filter(panel => panel.x_axis || panel.title || panel.smooth !== undefined || panel.log_y !== undefined);
-  for (const key of [...edited.map(panel => panel.metric_keys[0]), ...saved.keys(), ...catalog.filter(metric => metric.numeric).map(metric => metric.key)]) {
+  const edited = [...overrides.values()].filter(
+    panel => panel.x_axis || panel.title || panel.section || panel.smooth !== undefined || panel.log_y !== undefined,
+  );
+  // Prioritize explicitly edited panels within the 500-panel cap, then preserve override ordering.
+  for (const key of [
+    ...edited.map(panel => panel.metric_keys[0]),
+    ...overrides.keys(),
+    ...saved.keys(),
+    ...catalog.filter(metric => metric.numeric).map(metric => metric.key),
+  ]) {
     if (assigned.has(key) || panels.length >= 500) continue;
     assigned.add(key);
     panels.push(overrides.get(key) ?? saved.get(key) ?? { id: allocateId(), metric_keys: [key] });

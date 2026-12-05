@@ -3,6 +3,7 @@ import * as echarts from 'echarts';
 import type { Run, RunSystemLogItem } from '../../lib/api';
 import { formatCompactNumber, shortRunLabel } from '../../lib/colors';
 import { resolveRunField } from '../../lib/panelBank';
+import { useI18n } from '../../lib/i18n';
 
 function cssVar(name: string, fallback: string): string {
   if (typeof window === 'undefined') return fallback;
@@ -330,6 +331,9 @@ export const DeltaLineChart = memo(function DeltaLineChart({
   height?: number;
   theme?: 'light' | 'dark';
 }) {
+  const { locale } = useI18n();
+  const zh = locale === 'zh-CN';
+
   const option = useMemo<echarts.EChartsOption>(() => {
     void theme;
     const inkMuted = cssVar('--ink-muted', '#8f8c84');
@@ -371,7 +375,10 @@ export const DeltaLineChart = memo(function DeltaLineChart({
           const idx = list[0]?.dataIndex;
           if (idx === undefined || !points[idx]) return '';
           const pt = points[idx];
-          return `<b>x: ${formatCompactNumber(pt.x, 2)}</b><br/>Left: ${formatCompactNumber(pt.left, 5)}<br/>Right: ${formatCompactNumber(pt.right, 5)}<br/>Δ (R−L): <b>${pt.delta >= 0 ? '+' : ''}${formatCompactNumber(pt.delta, 5)}</b>`;
+          const leftLabel = zh ? '左侧' : 'Left';
+          const rightLabel = zh ? '右侧' : 'Right';
+          const deltaLabel = zh ? '差值（右−左）' : 'Δ (R−L)';
+          return `<b>x: ${formatCompactNumber(pt.x, 2)}</b><br/>${leftLabel}: ${formatCompactNumber(pt.left, 5)}<br/>${rightLabel}: ${formatCompactNumber(pt.right, 5)}<br/>${deltaLabel}: <b>${pt.delta >= 0 ? '+' : ''}${formatCompactNumber(pt.delta, 5)}</b>`;
         },
       },
       series: [
@@ -391,7 +398,7 @@ export const DeltaLineChart = memo(function DeltaLineChart({
         },
       ],
     };
-  }, [points, theme]);
+  }, [points, theme, zh]);
 
   return useNotebookEChart(option, height);
 });
@@ -404,6 +411,9 @@ export const SystemMetricsGrid = memo(function SystemMetricsGrid({
   items: RunSystemLogItem[];
   theme?: 'light' | 'dark';
 }) {
+  const { locale } = useI18n();
+  const zh = locale === 'zh-CN';
+
   const seriesEntries = useMemo(() => {
     const byKey = new Map<string, [number, number][]>();
     items.forEach((entry, idx) => {
@@ -430,7 +440,11 @@ export const SystemMetricsGrid = memo(function SystemMetricsGrid({
   }, [items]);
 
   if (seriesEntries.length === 0) {
-    return <p className="py-4 text-xs text-[var(--ink-muted)]">暂无数值型系统指标采样。</p>;
+    return (
+      <p className="py-4 text-xs text-[var(--ink-muted)]">
+        {zh ? '暂无数值型系统指标采样。' : 'No numeric system metric samples yet.'}
+      </p>
+    );
   }
 
   return (

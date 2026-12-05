@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowRight, Box, Code2, Database, ExternalLink, FileCode2, GitBranch,
   GitCommit, GitCompare, Search, Terminal, X,
@@ -12,6 +12,7 @@ import {
 } from '../../lib/artifacts';
 import { runColor, shortRunLabel } from '../../lib/colors';
 import { cn } from '../../lib/cn';
+import { useI18n } from '../../lib/i18n';
 import { Badge } from '../../components/ui/badge';
 import { Button } from '../../components/ui/button';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '../../components/ui/table';
@@ -41,6 +42,11 @@ export function ArtifactsView({
   onInspectRun,
   onVisLink,
 }: ArtifactsViewProps) {
+  const { locale } = useI18n();
+  const zh = locale === 'zh-CN';
+  const zhRef = useRef(zh);
+  zhRef.current = zh;
+
   const [artifacts, setArtifacts] = useState<ArtifactCatalogEntry[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -73,7 +79,7 @@ export function ArtifactsView({
       })
       .catch(err => {
         if (err instanceof Error && err.name === 'AbortError') return;
-        setError(err instanceof Error ? err.message : '加载 Artifacts 列表失败');
+        setError(err instanceof Error ? err.message : (zhRef.current ? '加载产物列表失败' : 'Failed to load artifacts'));
       })
       .finally(() => {
         if (!ctrl.signal.aborted) setLoading(false);
@@ -188,17 +194,17 @@ export function ArtifactsView({
       });
       setCodeCompare(res);
     } catch (err) {
-      setCodeCompareError(err instanceof Error ? err.message : '代码对比失败');
+      setCodeCompareError(err instanceof Error ? err.message : (zhRef.current ? '代码对比失败' : 'Failed to compare code'));
     } finally {
       setCodeCompareLoading(false);
     }
   }
 
   const subTabs: { id: ArtifactSubTab; label: string; icon: typeof Box; count?: number }[] = [
-    { id: 'model', label: 'model', icon: Box, count: models.length },
-    { id: 'dataset', label: 'dataset', icon: Database, count: datasets.length + (includeOthers ? others.length : 0) },
-    { id: 'lineage', label: 'lineage', icon: GitBranch, count: lineage.edges.length > 0 ? lineage.edges.length : undefined },
-    { id: 'code', label: 'code', icon: Code2, count: commitGroups.length },
+    { id: 'model', label: zh ? '模型' : 'Model', icon: Box, count: models.length },
+    { id: 'dataset', label: zh ? '数据集' : 'Dataset', icon: Database, count: datasets.length + (includeOthers ? others.length : 0) },
+    { id: 'lineage', label: zh ? '血缘' : 'Lineage', icon: GitBranch, count: lineage.edges.length > 0 ? lineage.edges.length : undefined },
+    { id: 'code', label: zh ? '代码' : 'Code', icon: Code2, count: commitGroups.length },
   ];
 
   const provRecord = (codeRunDetail?.provenance ?? {}) as Record<string, unknown>;
@@ -257,7 +263,7 @@ export function ArtifactsView({
                   checked={includeOthers}
                   onChange={e => setIncludeOthers(e.target.checked)}
                 />
-                <span>含其他类型 ({others.length})</span>
+                <span>{zh ? `含其他类型 (${others.length})` : `Include other types (${others.length})`}</span>
               </label>
             )}
             <div className="flex w-52 items-center gap-1.5 rounded-lg border border-[var(--border-default)] bg-[var(--bg-canvas)] px-2.5 py-1">
@@ -266,7 +272,7 @@ export function ArtifactsView({
                 type="text"
                 value={search}
                 onChange={e => setSearch(e.target.value)}
-                placeholder="筛选名称 / 别名…"
+                placeholder={zh ? '筛选名称 / 别名…' : 'Filter by name or alias…'}
                 className="w-full bg-transparent text-xs focus:outline-none"
               />
               {search && (
@@ -303,10 +309,14 @@ export function ArtifactsView({
                     <Database className="mx-auto h-7 w-7 text-[var(--ink-muted)]" strokeWidth={1.5} />
                   )}
                   <div className="text-sm font-medium text-[var(--ink-primary)]">
-                    暂无 {activeTab === 'model' ? 'Model' : 'Dataset'} 引用记录
+                    {zh
+                      ? (activeTab === 'model' ? '暂无模型引用记录' : '暂无数据集引用记录')
+                      : (activeTab === 'model' ? 'No model references yet' : 'No dataset references yet')}
                   </div>
                   <p className="text-xs leading-relaxed text-[var(--ink-muted)]">
-                    Vis-ML 只登记本地模型权重与数据集的引用、版本与别名，不复制原始大文件。在训练脚本中使用 Trackio Artifact API 登记后即自动出现。
+                    {zh
+                      ? 'Vis-ML 仅登记本地模型权重与数据集的引用、版本与别名，不复制原始大文件。在训练脚本中登记产物后即可自动显示。'
+                      : 'Vis-ML records references, versions, and aliases for local model weights and datasets without copying large raw files. Register artifacts in your training script to see them here.'}
                   </p>
                 </div>
               ) : (
@@ -314,12 +324,12 @@ export function ArtifactsView({
                   <Table>
                     <TableHeader>
                       <TableRow>
-                        <TableHead>名称</TableHead>
-                        <TableHead>类型</TableHead>
-                        <TableHead>版本</TableHead>
-                        <TableHead>别名</TableHead>
-                        <TableHead>大小</TableHead>
-                        <TableHead>来源 / 血缘</TableHead>
+                        <TableHead>{zh ? '名称' : 'Name'}</TableHead>
+                        <TableHead>{zh ? '类型' : 'Type'}</TableHead>
+                        <TableHead>{zh ? '版本' : 'Versions'}</TableHead>
+                        <TableHead>{zh ? '别名' : 'Aliases'}</TableHead>
+                        <TableHead>{zh ? '大小' : 'Size'}</TableHead>
+                        <TableHead>{zh ? '来源 / 血缘' : 'Source / Lineage'}</TableHead>
                       </TableRow>
                     </TableHeader>
                     <TableBody>
@@ -369,7 +379,7 @@ export function ArtifactsView({
                                   onClick={e => { e.stopPropagation(); onChangeTab('lineage'); }}
                                   className="text-[11px] text-[var(--ink-muted)] hover:text-[var(--accent)] hover:underline cursor-pointer"
                                 >
-                                  查看 Lineage →
+                                  {zh ? '查看血缘 →' : 'View lineage →'}
                                 </button>
                               )}
                             </TableCell>
@@ -393,7 +403,7 @@ export function ArtifactsView({
                     <div className="mt-1 flex items-center gap-1.5">
                       <Badge variant="neutral">{selectedArtifact.type}</Badge>
                       <span className="font-mono-num text-[11px] text-[var(--ink-muted)]">
-                        {selectedArtifact.num_versions} versions
+                        {zh ? `${selectedArtifact.num_versions} 个版本` : `${selectedArtifact.num_versions} versions`}
                       </span>
                     </div>
                   </div>
@@ -408,31 +418,33 @@ export function ArtifactsView({
 
                 <dl className="space-y-2 border-t border-[var(--border-subtle)] pt-3 font-mono-num">
                   <div className="flex justify-between">
-                    <dt className="text-[var(--ink-muted)]">latest version</dt>
+                    <dt className="text-[var(--ink-muted)]">{zh ? '最新版本' : 'latest version'}</dt>
                     <dd>{selectedArtifact.latest_version !== null ? `v${selectedArtifact.latest_version}` : '—'}</dd>
                   </div>
                   <div className="flex justify-between">
-                    <dt className="text-[var(--ink-muted)]">size</dt>
+                    <dt className="text-[var(--ink-muted)]">{zh ? '大小' : 'size'}</dt>
                     <dd>{formatArtifactBytes(selectedArtifact.size_bytes)}</dd>
                   </div>
                   <div className="flex justify-between">
-                    <dt className="text-[var(--ink-muted)]">created</dt>
+                    <dt className="text-[var(--ink-muted)]">{zh ? '创建时间' : 'created'}</dt>
                     <dd className="truncate max-w-[160px]">{selectedArtifact.created_at ?? '—'}</dd>
                   </div>
                 </dl>
 
                 <div className="space-y-1.5 border-t border-[var(--border-subtle)] pt-3">
-                  <div className="text-[11px] font-medium text-[var(--ink-muted)]">Aliases</div>
+                  <div className="text-[11px] font-medium text-[var(--ink-muted)]">{zh ? '别名' : 'Aliases'}</div>
                   <div className="flex flex-wrap gap-1">
                     {selectedArtifact.aliases.length > 0
                       ? selectedArtifact.aliases.map(al => <Badge key={al} variant="accent">{al}</Badge>)
-                      : <span className="text-[var(--ink-muted)]">无别名</span>}
+                      : <span className="text-[var(--ink-muted)]">{zh ? '无别名' : 'No aliases'}</span>}
                   </div>
                 </div>
 
                 {selectedArtifact.moved_producers && selectedArtifact.moved_producers.length > 0 && (
                   <div className="space-y-1.5 border-t border-[var(--border-subtle)] pt-3">
-                    <div className="text-[11px] font-medium text-[var(--ink-muted)]">Moved Producers</div>
+                    <div className="text-[11px] font-medium text-[var(--ink-muted)]">
+                      {zh ? '已迁移来源' : 'Moved Producers'}
+                    </div>
                     {selectedArtifact.moved_producers.map((mp, idx) => (
                       <button
                         key={idx}
@@ -457,14 +469,19 @@ export function ArtifactsView({
             <div className="mx-auto max-w-5xl space-y-6">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
-                  <h2 className="text-sm font-semibold text-[var(--ink-primary)]">Artifact Lineage · 产出与使用血缘</h2>
+                  <h2 className="text-sm font-semibold text-[var(--ink-primary)]">
+                    {zh ? '产物血缘' : 'Artifact Lineage'}
+                  </h2>
                   <p className="text-xs text-[var(--ink-muted)]">
-                    展示数据集/上游产物（Input）→ 实验（Run）→ 产出模型/检查点（Output）的完整引用链路
-                    {runs.length > MAX_LINEAGE_RUNS ? `（当前展示最近 ${MAX_LINEAGE_RUNS} 个 Run）` : ''}。
+                    {zh
+                      ? `展示数据集与上游输入 → 实验 → 产出模型与检查点的完整引用链路${runs.length > MAX_LINEAGE_RUNS ? `（当前展示最近 ${MAX_LINEAGE_RUNS} 个实验）` : ''}。`
+                      : `Trace how input datasets and upstream artifacts flow through runs into output models and checkpoints${runs.length > MAX_LINEAGE_RUNS ? ` (showing latest ${MAX_LINEAGE_RUNS} runs)` : ''}.`}
                   </p>
                 </div>
                 <span className="font-mono-num text-xs text-[var(--ink-muted)]">
-                  {lineage.inputs.length} inputs · {lineage.runs.length} runs · {lineage.outputs.length} outputs
+                  {zh
+                    ? `${lineage.inputs.length} 项输入 · ${lineage.runs.length} 个实验 · ${lineage.outputs.length} 项产出`
+                    : `${lineage.inputs.length} inputs · ${lineage.runs.length} runs · ${lineage.outputs.length} outputs`}
                 </span>
               </div>
 
@@ -475,9 +492,15 @@ export function ArtifactsView({
               ) : lineage.edges.length === 0 ? (
                 <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-8 py-12 text-center space-y-2.5" style={{ boxShadow: 'var(--shadow-card)' }}>
                   <GitBranch className="mx-auto h-7 w-7 text-[var(--ink-muted)]" strokeWidth={1.5} />
-                  <div className="text-sm font-medium text-[var(--ink-primary)]">暂无 Run ↔ Artifact 血缘关系</div>
+                  <div className="text-sm font-medium text-[var(--ink-primary)]">
+                    {zh ? '暂无实验与产物血缘关系' : 'No run-to-artifact lineage yet'}
+                  </div>
                   <p className="mx-auto max-w-md text-xs leading-relaxed text-[var(--ink-muted)]">
-                    当 Run 通过 <code className="rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono-num">run.use_artifact(...)</code> 或 <code className="rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono-num">run.log_artifact(...)</code> 登记输入/产出时，此处自动绘制三段血缘图与明细表。
+                    {zh ? (
+                      <>当实验通过 <code className="rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono-num">run.use_artifact(...)</code> 或 <code className="rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono-num">run.log_artifact(...)</code> 登记输入与产出时，此处自动绘制三段血缘图与明细表。</>
+                    ) : (
+                      <>When runs register inputs or outputs via <code className="rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono-num">run.use_artifact(...)</code> or <code className="rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono-num">run.log_artifact(...)</code>, the three-stage lineage graph and edge table appear here automatically.</>
+                    )}
                   </p>
                 </div>
               ) : (
@@ -486,10 +509,12 @@ export function ArtifactsView({
                   <div className="grid grid-cols-1 items-start gap-4 md:grid-cols-[1fr_24px_1fr_24px_1fr]">
                     <div className="space-y-2 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4" style={{ boxShadow: 'var(--shadow-card)' }}>
                       <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--ink-muted)]">
-                        Input Artifacts ({lineage.inputs.length})
+                        {zh ? `输入产物 (${lineage.inputs.length})` : `Input Artifacts (${lineage.inputs.length})`}
                       </div>
                       {lineage.inputs.length === 0 ? (
-                        <div className="py-4 text-xs text-[var(--ink-muted)]">无输入 Artifact</div>
+                        <div className="py-4 text-xs text-[var(--ink-muted)]">
+                          {zh ? '无输入产物' : 'No input artifacts'}
+                        </div>
                       ) : (
                         lineage.inputs.map(node => (
                           <div key={`in-${node.type}-${node.name}`} className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-2.5 text-xs">
@@ -498,7 +523,9 @@ export function ArtifactsView({
                               <Badge variant="neutral">{node.type}</Badge>
                             </div>
                             <div className="mt-1 font-mono-num text-[11px] text-[var(--ink-muted)]">
-                              v{node.versions.join(', v')} · 被 {node.runs.length} 个 Run 使用
+                              {zh
+                                ? `v${node.versions.join(', v')} · 被 ${node.runs.length} 个实验使用`
+                                : `v${node.versions.join(', v')} · used by ${node.runs.length} run${node.runs.length === 1 ? '' : 's'}`}
                             </div>
                           </div>
                         ))
@@ -511,7 +538,7 @@ export function ArtifactsView({
 
                     <div className="space-y-2 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4" style={{ boxShadow: 'var(--shadow-card)' }}>
                       <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--ink-muted)]">
-                        Runs ({lineage.runs.length})
+                        {zh ? `实验 (${lineage.runs.length})` : `Runs (${lineage.runs.length})`}
                       </div>
                       {lineage.runs.map((r, idx) => (
                         <button
@@ -525,7 +552,7 @@ export function ArtifactsView({
                             <span className="truncate font-mono-num font-medium">{shortRunLabel(r.name, r.id)}</span>
                           </div>
                           <span className="shrink-0 font-mono-num text-[10.5px] text-[var(--ink-muted)]">
-                            {r.inputCount} in / {r.outputCount} out
+                            {zh ? `${r.inputCount} 输入 / ${r.outputCount} 产出` : `${r.inputCount} in / ${r.outputCount} out`}
                           </span>
                         </button>
                       ))}
@@ -537,10 +564,12 @@ export function ArtifactsView({
 
                     <div className="space-y-2 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4" style={{ boxShadow: 'var(--shadow-card)' }}>
                       <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--ink-muted)]">
-                        Output Artifacts ({lineage.outputs.length})
+                        {zh ? `产出产物 (${lineage.outputs.length})` : `Output Artifacts (${lineage.outputs.length})`}
                       </div>
                       {lineage.outputs.length === 0 ? (
-                        <div className="py-4 text-xs text-[var(--ink-muted)]">无产出 Artifact</div>
+                        <div className="py-4 text-xs text-[var(--ink-muted)]">
+                          {zh ? '无产出产物' : 'No output artifacts'}
+                        </div>
                       ) : (
                         lineage.outputs.map(node => (
                           <div key={`out-${node.type}-${node.name}`} className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-2.5 text-xs">
@@ -562,11 +591,11 @@ export function ArtifactsView({
                     <Table>
                       <TableHeader>
                         <TableRow>
-                          <TableHead>方向</TableHead>
-                          <TableHead>Artifact</TableHead>
-                          <TableHead>版本</TableHead>
-                          <TableHead>Run</TableHead>
-                          <TableHead>大小</TableHead>
+                          <TableHead>{zh ? '方向' : 'Direction'}</TableHead>
+                          <TableHead>{zh ? '产物' : 'Artifact'}</TableHead>
+                          <TableHead>{zh ? '版本' : 'Version'}</TableHead>
+                          <TableHead>{zh ? '实验' : 'Run'}</TableHead>
+                          <TableHead>{zh ? '大小' : 'Size'}</TableHead>
                         </TableRow>
                       </TableHeader>
                       <TableBody>
@@ -574,7 +603,7 @@ export function ArtifactsView({
                           <TableRow key={`${edge.direction}-${edge.runId}-${edge.artifactName}-${edge.version}-${idx}`}>
                             <TableCell>
                               <Badge variant={edge.direction === 'output' ? 'ok' : 'accent'}>
-                                {edge.direction}
+                                {zh ? (edge.direction === 'output' ? '产出' : '输入') : edge.direction}
                               </Badge>
                             </TableCell>
                             <TableCell className="font-mono-num text-xs">
@@ -610,15 +639,19 @@ export function ArtifactsView({
             {/* Left: Commits & Runs Index */}
             <aside className="flex w-[300px] shrink-0 flex-col border-r border-[var(--border-subtle)] bg-[var(--bg-surface)]">
               <div className="border-b border-[var(--border-subtle)] px-4 py-3 text-xs">
-                <div className="font-medium text-[var(--ink-primary)]">代码版本与实验来源</div>
+                <div className="font-medium text-[var(--ink-primary)]">
+                  {zh ? '代码版本与实验来源' : 'Code Versions & Run Provenance'}
+                </div>
                 <div className="mt-0.5 truncate font-mono-num text-[11px] text-[var(--ink-muted)]">
-                  repo: {project.repo || '未登记'}
+                  {zh ? `仓库：${project.repo || '未登记'}` : `repo: ${project.repo || 'Not set'}`}
                 </div>
               </div>
 
               <div className="flex-1 overflow-y-auto p-3 space-y-3">
                 {commitGroups.length === 0 ? (
-                  <div className="py-8 text-center text-xs text-[var(--ink-muted)]">暂无 Run 代码来源记录</div>
+                  <div className="py-8 text-center text-xs text-[var(--ink-muted)]">
+                    {zh ? '暂无实验代码来源记录' : 'No run code provenance recorded'}
+                  </div>
                 ) : (
                   commitGroups.map(group => (
                     <div key={group.commit} className="space-y-1.5">
@@ -628,8 +661,14 @@ export function ArtifactsView({
                           <span>{group.shortCommit}</span>
                         </span>
                         <div className="flex items-center gap-1">
-                          {group.dirtyCount > 0 && <Badge variant="warn">dirty ×{group.dirtyCount}</Badge>}
-                          <span className="font-mono-num text-[var(--ink-muted)]">{group.runs.length} runs</span>
+                          {group.dirtyCount > 0 && (
+                            <Badge variant="warn">
+                              {zh ? `未提交 ×${group.dirtyCount}` : `dirty ×${group.dirtyCount}`}
+                            </Badge>
+                          )}
+                          <span className="font-mono-num text-[var(--ink-muted)]">
+                            {zh ? `${group.runs.length} 个实验` : `${group.runs.length} run${group.runs.length === 1 ? '' : 's'}`}
+                          </span>
                         </div>
                       </div>
                       <div className="space-y-0.5">
@@ -676,14 +715,20 @@ export function ArtifactsView({
                           {codeRunDetail.name || codeRunDetail.id}
                         </span>
                         {runCommit && <Badge variant="neutral">{runCommit.slice(0, 12)}</Badge>}
-                        {provRecord.git_dirty === true && <Badge variant="warn">dirty working tree</Badge>}
+                        {provRecord.git_dirty === true && (
+                          <Badge variant="warn">{zh ? '存在未提交改动' : 'dirty working tree'}</Badge>
+                        )}
                       </div>
                       <div className="text-xs text-[var(--ink-muted)]">
-                        启动命令、未提交 diff 与 <code className="font-mono-num">log()</code> 指标源码调用位置
+                        {zh ? (
+                          <>启动命令、未提交差异与 <code className="font-mono-num">log()</code> 指标源码调用位置</>
+                        ) : (
+                          <>Startup command, uncommitted diff, and <code className="font-mono-num">log()</code> metric source call sites</>
+                        )}
                       </div>
                     </div>
                     <Button size="sm" variant="outline" onClick={() => onInspectRun(codeRunDetail.id)}>
-                      打开 Run 完整详情
+                      {zh ? '打开实验完整详情' : 'Open full run details'}
                     </Button>
                   </div>
 
@@ -691,7 +736,7 @@ export function ArtifactsView({
                     <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--code-bg)] p-3 font-mono-num text-xs">
                       <div className="mb-1 flex items-center gap-1.5 text-[10.5px] text-[var(--ink-muted)]">
                         <Terminal className="h-3 w-3" />
-                        <span>Startup Command</span>
+                        <span>{zh ? '启动命令' : 'Startup Command'}</span>
                       </div>
                       <pre className="overflow-x-auto whitespace-pre-wrap">{runCommand}</pre>
                     </div>
@@ -699,26 +744,34 @@ export function ArtifactsView({
 
                   {dirtyDiff ? (
                     <div className="space-y-1.5">
-                      <div className="text-xs font-medium text-[var(--ink-secondary)]">Uncommitted Git Diff</div>
+                      <div className="text-xs font-medium text-[var(--ink-secondary)]">
+                        {zh ? '未提交代码差异' : 'Uncommitted Git Diff'}
+                      </div>
                       <DiffView diff={dirtyDiff} />
                     </div>
                   ) : (
                     <div className="rounded-xl bg-[var(--bg-subtle)]/55 px-4 py-3 text-xs text-[var(--ink-muted)]">
-                      {runCommit ? '该 Run 未记录未提交代码改动（干净工作区或未捕获 diff）。' : '该 Run 无版本信息（非 git 仓库或外部导入数据）。'}
+                      {runCommit
+                        ? (zh ? '该实验未记录未提交代码改动（工作区干净或未捕获差异）。' : 'No uncommitted changes recorded for this run (clean working tree or diff not captured).')
+                        : (zh ? '该实验无版本信息（非代码仓库或外部导入数据）。' : 'No version info recorded for this run (not a Git repository or imported externally).')}
                     </div>
                   )}
 
                   {codeRunDetail.origins && codeRunDetail.origins.length > 0 && (
                     <div className="space-y-2 border-t border-[var(--border-subtle)] pt-4">
                       <div className="text-xs font-medium text-[var(--ink-secondary)]">
-                        指标 <code className="font-mono-num">log()</code> 调用位置 ({codeRunDetail.origins.length})
+                        {zh ? (
+                          <>指标 <code className="font-mono-num">log()</code> 调用位置 ({codeRunDetail.origins.length})</>
+                        ) : (
+                          <>Metric <code className="font-mono-num">log()</code> call sites ({codeRunDetail.origins.length})</>
+                        )}
                       </div>
                       <div className="max-h-56 overflow-y-auto rounded-xl border border-[var(--border-subtle)]">
                         <Table>
                           <TableHeader>
                             <TableRow>
-                              <TableHead>Metric Key</TableHead>
-                              <TableHead>Source File : Line</TableHead>
+                              <TableHead>{zh ? '指标键' : 'Metric Key'}</TableHead>
+                              <TableHead>{zh ? '源文件 : 行号' : 'Source File : Line'}</TableHead>
                             </TableRow>
                           </TableHeader>
                           <TableBody>
@@ -738,7 +791,9 @@ export function ArtifactsView({
                 </section>
               ) : (
                 <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-8 py-10 text-center text-xs text-[var(--ink-muted)]">
-                  选择左侧 Run 查看代码版本、启动命令、未提交 Diff 与指标调用位置。
+                  {zh
+                    ? '选择左侧实验以查看代码版本、启动命令、未提交差异与指标调用位置。'
+                    : 'Select a run on the left to inspect its code version, startup command, uncommitted diff, and metric call sites.'}
                 </div>
               )}
 
@@ -748,7 +803,7 @@ export function ArtifactsView({
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <div className="flex items-center gap-1.5 text-xs font-semibold text-[var(--ink-primary)]">
                       <GitCompare className="h-3.5 w-3.5 text-[var(--accent)]" />
-                      <span>Code Comparer · 对比两个 Run 的代码差异</span>
+                      <span>{zh ? '代码对比 · 比较两个实验的代码差异' : 'Code Comparer · Diff two runs'}</span>
                     </div>
                     <div className="flex flex-wrap items-center gap-2 text-xs">
                       <select
@@ -758,7 +813,7 @@ export function ArtifactsView({
                       >
                         {runs.map(r => <option key={r.id} value={r.id}>{shortRunLabel(r.name, r.id)}</option>)}
                       </select>
-                      <span className="text-[var(--ink-muted)]">vs</span>
+                      <span className="text-[var(--ink-muted)]">{zh ? '对比' : 'vs'}</span>
                       <select
                         value={compareRightId}
                         onChange={e => setCompareRightId(e.target.value)}
@@ -771,7 +826,7 @@ export function ArtifactsView({
                         disabled={codeCompareLoading || !compareLeftId || !compareRightId || compareLeftId === compareRightId}
                         onClick={() => void handleRunCodeCompare()}
                       >
-                        {codeCompareLoading ? '对比中…' : '对比代码'}
+                        {codeCompareLoading ? (zh ? '对比中…' : 'Comparing…') : (zh ? '对比代码' : 'Compare code')}
                       </Button>
                     </div>
                   </div>
@@ -785,10 +840,13 @@ export function ArtifactsView({
                   {codeCompare && (
                     <div className="space-y-2 border-t border-[var(--border-subtle)] pt-3 text-xs">
                       <div className="flex flex-wrap items-center gap-2 font-mono-num">
-                        <Badge variant="neutral">status: {codeCompare.code.status}</Badge>
+                        <Badge variant="neutral">
+                          {zh ? `状态：${codeCompare.code.status}` : `status: ${codeCompare.code.status}`}
+                        </Badge>
                         {codeCompare.code.commits && codeCompare.code.commits.length > 0 && (
                           <span className="text-[var(--ink-muted)]">
-                            commits: {codeCompare.code.commits.map(c => c.slice(0, 10)).join(' → ')}
+                            {zh ? '提交：' : 'commits: '}
+                            {codeCompare.code.commits.map(c => c.slice(0, 10)).join(' → ')}
                           </span>
                         )}
                       </div>
@@ -796,7 +854,9 @@ export function ArtifactsView({
                         <DiffView diff={codeCompare.code.diff} />
                       ) : (
                         <div className="rounded-lg bg-[var(--bg-subtle)]/55 px-3 py-2.5 text-[var(--ink-muted)]">
-                          两个 Run 的历史提交之间无可用文本 diff（可能提交相同、缺少本地 git 仓库或为导入 run）。
+                          {zh
+                            ? '两个实验的历史提交之间无可用文本差异（可能提交相同、缺少本地仓库或为外部导入实验）。'
+                            : 'No text diff available between these two runs (commits may match, local Git repo may be missing, or runs were imported).'}
                         </div>
                       )}
                     </div>

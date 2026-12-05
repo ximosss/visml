@@ -18,10 +18,12 @@ def test_layout_multi_metric_order_pins_and_restart_read(experiment):
                 "log_y": False,
                 "x_axis": "defined",
             },
-            {"id": "future", "metric_keys": ["future/metric"]},
+            {"id": "future", "metric_keys": ["future/metric"], "section": "custom"},
         ],
         "global_smooth": 0.9,
         "collapsed_sections": ["eval"],
+        "section_order": ["custom", "train", "eval"],
+        "pinned_sections": ["custom"],
         "filter_regex": "loss|avg",
     }
     saved = layouts.save_layout("test-project", payload, 0)

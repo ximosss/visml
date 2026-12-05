@@ -9,6 +9,7 @@ import type {
 } from '../../lib/api';
 import { formatCompactNumber } from '../../lib/colors';
 import { formatBytes, planMetricBatches } from '../../lib/panelBank';
+import { useI18n } from '../../lib/i18n';
 import { Badge } from '../../components/ui/badge';
 import { Button } from '../../components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '../../components/ui/dialog';
@@ -55,6 +56,11 @@ function RunDetailBody({
   fullPage = false,
   onOpenResearch,
 }: SharedRunBodyProps) {
+  const { locale } = useI18n();
+  const zh = locale === 'zh-CN';
+  const zhRef = useRef(zh);
+  zhRef.current = zh;
+
   const [detail, setDetail] = useState<RunDetail | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -69,6 +75,7 @@ function RunDetailBody({
   const [chartLogY, setChartLogY] = useState(false);
   const [chartLimit, setChartLimit] = useState(8);
   const [seriesByMetric, setSeriesByMetric] = useState<Record<string, MetricQueryResult['series'][number]>>({});
+  const [axisDefByMetric, setAxisDefByMetric] = useState<Record<string, string | null>>({});
   const [chartsLoading, setChartsLoading] = useState(false);
 
   // Console / System / Artifacts / Resources
@@ -96,7 +103,7 @@ function RunDetailBody({
       .then(data => setDetail(data))
       .catch(err => {
         if (err instanceof Error && err.name === 'AbortError') return;
-        setError(err instanceof Error ? err.message : '读取 Run 详情失败');
+        setError(err instanceof Error ? err.message : (zhRef.current ? '读取实验详情失败' : 'Failed to load run details'));
       })
       .finally(() => {
         if (!ctrl.signal.aborted) setLoading(false);
@@ -132,14 +139,20 @@ function RunDetailBody({
       .then(results => {
         if (ctrl.signal.aborted) return;
         const map: Record<string, MetricQueryResult['series'][number]> = {};
+        const axisMap: Record<string, string | null> = {};
         for (const res of results) {
           for (const s of res.series) map[s.metric_key] = s;
+          const runAxes = res.axis_definitions?.[runId];
+          if (runAxes) {
+            for (const [mk, ax] of Object.entries(runAxes)) axisMap[mk] = ax;
+          }
         }
         setSeriesByMetric(map);
+        setAxisDefByMetric(axisMap);
       })
       .catch(err => {
         if (err instanceof Error && err.name === 'AbortError') return;
-        setSubError(err instanceof Error ? err.message : '读取单 Run 曲线失败');
+        setSubError(err instanceof Error ? err.message : (zhRef.current ? '读取实验曲线失败' : 'Failed to load run charts'));
       })
       .finally(() => {
         if (!ctrl.signal.aborted) setChartsLoading(false);
@@ -158,7 +171,7 @@ function RunDetailBody({
         .then(res => { if (!ctrl.signal.aborted) setConsoleData(res); })
         .catch(err => {
           if (err instanceof Error && err.name === 'AbortError') return;
-          setSubError(err instanceof Error ? err.message : '读取控制台日志失败');
+          setSubError(err instanceof Error ? err.message : (zhRef.current ? '读取控制台日志失败' : 'Failed to load console logs'));
         })
         .finally(() => {
           if (!ctrl.signal.aborted) setConsoleLoading(false);
@@ -170,7 +183,7 @@ function RunDetailBody({
         .then(res => { if (!ctrl.signal.aborted) setSysLogs(res); })
         .catch(err => {
           if (err instanceof Error && err.name === 'AbortError') return;
-          setSubError(err instanceof Error ? err.message : '读取系统指标失败');
+          setSubError(err instanceof Error ? err.message : (zhRef.current ? '读取系统指标失败' : 'Failed to load system metrics'));
         });
     } else if (tab === 'artifacts' && !artifacts) {
       api
@@ -178,7 +191,7 @@ function RunDetailBody({
         .then(res => { if (!ctrl.signal.aborted) setArtifacts(res); })
         .catch(err => {
           if (err instanceof Error && err.name === 'AbortError') return;
-          setSubError(err instanceof Error ? err.message : '读取 Artifacts 失败');
+          setSubError(err instanceof Error ? err.message : (zhRef.current ? '读取产物失败' : 'Failed to load artifacts'));
         });
     } else if (tab === 'resources' && !resources) {
       api
@@ -186,7 +199,7 @@ function RunDetailBody({
         .then(res => { if (!ctrl.signal.aborted) setResources(res); })
         .catch(err => {
           if (err instanceof Error && err.name === 'AbortError') return;
-          setSubError(err instanceof Error ? err.message : '读取资源记录失败');
+          setSubError(err instanceof Error ? err.message : (zhRef.current ? '读取资源记录失败' : 'Failed to load resources'));
         });
     }
     return () => ctrl.abort();
@@ -213,7 +226,7 @@ function RunDetailBody({
       a.click();
       URL.revokeObjectURL(url);
     } catch (err) {
-      setSubError(err instanceof Error ? err.message : '下载资源失败');
+      setSubError(err instanceof Error ? err.message : (zhRef.current ? '下载资源失败' : 'Failed to download resource'));
     }
   }
 
@@ -228,7 +241,7 @@ function RunDetailBody({
       mediaUrls.current.set(res.id, url);
       setPreviewUrls(prev => ({ ...prev, [res.id]: url }));
     } catch (err) {
-      setSubError(err instanceof Error ? err.message : '预览媒体失败');
+      setSubError(err instanceof Error ? err.message : (zhRef.current ? '预览媒体失败' : 'Failed to preview media'));
     }
   }
 
@@ -243,7 +256,7 @@ function RunDetailBody({
         text: consoleData.text + more.text,
       });
     } catch (err) {
-      setSubError(err instanceof Error ? err.message : '加载更多日志失败');
+      setSubError(err instanceof Error ? err.message : (zhRef.current ? '加载更多日志失败' : 'Failed to load more logs'));
     } finally {
       setConsoleLoading(false);
     }
@@ -288,6 +301,17 @@ function RunDetailBody({
     ? detail.config._Command
     : null;
 
+  const resolveChartXLabel = (metricKey: string): string => {
+    if (chartAxis === 'defined') {
+      const defAxis = axisDefByMetric[metricKey];
+      if (defAxis) return defAxis === '_step' ? (zh ? '步数' : 'step') : defAxis;
+      return zh ? '步数' : 'step';
+    }
+    if (chartAxis === 'timestamp') return zh ? '时间' : 'time';
+    if (chartAxis === 'record') return zh ? '记录序号' : 'record';
+    return zh ? '步数' : 'step';
+  };
+
   return (
     <div className="space-y-5">
       {/* Provenance summary (PRD B3 / R5) */}
@@ -296,10 +320,12 @@ function RunDetailBody({
           <GitBranch className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--ink-muted)]" strokeWidth={1.6} />
           <div className="min-w-0">
             <div className="text-[var(--ink-muted)]">
-              代码版本{captureStatus ? ` (${captureStatus})` : ''}
+              {zh ? '代码版本' : 'Code Version'}{captureStatus ? ` (${captureStatus})` : ''}
             </div>
             <div className="mt-0.5 truncate font-mono-num font-medium" title={commit ?? undefined}>
-              {commit ? `${commit.slice(0, 12)}${dirty ? ' (有未提交改动)' : ''}` : '无版本信息'}
+              {commit
+                ? `${commit.slice(0, 12)}${dirty ? (zh ? '（有未提交改动）' : ' (uncommitted changes)') : ''}`
+                : (zh ? '无版本信息' : 'No version info')}
             </div>
             {repoPath && <div className="mt-0.5 truncate font-mono-num text-[11px] text-[var(--ink-muted)]">{repoPath}</div>}
           </div>
@@ -307,8 +333,8 @@ function RunDetailBody({
         <div className="flex items-start gap-2">
           <Terminal className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--ink-muted)]" strokeWidth={1.6} />
           <div className="min-w-0">
-            <div className="text-[var(--ink-muted)]">启动命令</div>
-            <div className="mt-0.5 break-all font-mono-num">{command || '未记录'}</div>
+            <div className="text-[var(--ink-muted)]">{zh ? '启动命令' : 'Startup Command'}</div>
+            <div className="mt-0.5 break-all font-mono-num">{command || (zh ? '未记录' : 'Not recorded')}</div>
           </div>
         </div>
       </div>
@@ -317,19 +343,23 @@ function RunDetailBody({
       {detail.shared && detail.shared.producers.length > 0 && (
         <div className="space-y-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
           <div className="flex items-center justify-between text-xs">
-            <span className="font-medium text-[var(--ink-secondary)]">多进程 Shared Producers ({detail.shared.producers.length})</span>
-            <Badge variant="ok">active: {detail.shared.active_count}</Badge>
+            <span className="font-medium text-[var(--ink-secondary)]">
+              {zh ? `多进程共享写入 (${detail.shared.producers.length})` : `Shared Producers (${detail.shared.producers.length})`}
+            </span>
+            <Badge variant="ok">
+              {zh ? `活跃：${detail.shared.active_count}` : `active: ${detail.shared.active_count}`}
+            </Badge>
           </div>
           <div className="overflow-x-auto">
             <Table>
               <TableHeader>
                 <TableRow>
-                  <TableHead>Label</TableHead>
-                  <TableHead>角色</TableHead>
-                  <TableHead>PID</TableHead>
-                  <TableHead>状态</TableHead>
-                  <TableHead>存活</TableHead>
-                  <TableHead>写失败</TableHead>
+                  <TableHead>{zh ? '标识' : 'Label'}</TableHead>
+                  <TableHead>{zh ? '角色' : 'Role'}</TableHead>
+                  <TableHead>{zh ? '进程号' : 'PID'}</TableHead>
+                  <TableHead>{zh ? '状态' : 'Status'}</TableHead>
+                  <TableHead>{zh ? '存活' : 'Alive'}</TableHead>
+                  <TableHead>{zh ? '写失败' : 'Write Failures'}</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -337,12 +367,12 @@ function RunDetailBody({
                   <TableRow key={p.id}>
                     <TableCell className="font-mono-num font-medium">{p.label}</TableCell>
                     <TableCell className="space-x-1">
-                      {p.is_primary ? <Badge variant="accent">primary</Badge> : null}
-                      {p.is_finisher ? <Badge variant="neutral">finisher</Badge> : null}
+                      {p.is_primary ? <Badge variant="accent">{zh ? '主进程' : 'primary'}</Badge> : null}
+                      {p.is_finisher ? <Badge variant="neutral">{zh ? '收尾进程' : 'finisher'}</Badge> : null}
                     </TableCell>
                     <TableCell className="font-mono-num text-xs">{p.pid}</TableCell>
                     <TableCell><Badge variant={p.status === 'running' ? 'ok' : 'neutral'}>{p.status}</Badge></TableCell>
-                    <TableCell className="text-xs">{p.alive ? 'Yes' : 'No'}</TableCell>
+                    <TableCell className="text-xs">{p.alive ? (zh ? '是' : 'Yes') : (zh ? '否' : 'No')}</TableCell>
                     <TableCell className="font-mono-num text-xs">{p.write_failures}</TableCell>
                   </TableRow>
                 ))}
@@ -354,14 +384,14 @@ function RunDetailBody({
 
       <Tabs value={tab} onValueChange={setTab}>
         <TabsList className="flex-wrap">
-          <TabsTrigger value="charts">曲线 ({runMetrics.length})</TabsTrigger>
-          <TabsTrigger value="summary">Summary ({Object.keys(detail.summary).length})</TabsTrigger>
-          <TabsTrigger value="config">Config ({Object.keys(detail.config).length})</TabsTrigger>
-          <TabsTrigger value="system">系统指标曲线</TabsTrigger>
-          <TabsTrigger value="console">控制台日志</TabsTrigger>
-          <TabsTrigger value="diff">版本 Diff</TabsTrigger>
-          <TabsTrigger value="artifacts">Artifacts</TabsTrigger>
-          <TabsTrigger value="resources">媒体与调用 ({detail.origins.length})</TabsTrigger>
+          <TabsTrigger value="charts">{zh ? `曲线 (${runMetrics.length})` : `Charts (${runMetrics.length})`}</TabsTrigger>
+          <TabsTrigger value="summary">{zh ? `摘要 (${Object.keys(detail.summary).length})` : `Summary (${Object.keys(detail.summary).length})`}</TabsTrigger>
+          <TabsTrigger value="config">{zh ? `配置 (${Object.keys(detail.config).length})` : `Config (${Object.keys(detail.config).length})`}</TabsTrigger>
+          <TabsTrigger value="system">{zh ? '系统指标' : 'System'}</TabsTrigger>
+          <TabsTrigger value="console">{zh ? '控制台日志' : 'Console'}</TabsTrigger>
+          <TabsTrigger value="diff">{zh ? '代码差异' : 'Diff'}</TabsTrigger>
+          <TabsTrigger value="artifacts">{zh ? '产物' : 'Artifacts'}</TabsTrigger>
+          <TabsTrigger value="resources">{zh ? `媒体与调用 (${detail.origins.length})` : `Media & Origins (${detail.origins.length})`}</TabsTrigger>
         </TabsList>
 
         {subError && (
@@ -378,7 +408,7 @@ function RunDetailBody({
               <Input
                 value={chartSearch}
                 onChange={e => setChartSearch(e.target.value)}
-                placeholder="筛选本 Run 指标…"
+                placeholder={zh ? '筛选本实验指标…' : 'Filter metrics…'}
                 className="h-7 text-xs"
               />
             </div>
@@ -387,13 +417,13 @@ function RunDetailBody({
               onChange={e => setChartAxis(e.target.value as XAxis)}
               className="h-7 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 font-mono-num text-xs"
             >
-              <option value="defined">defined</option>
-              <option value="step">step</option>
-              <option value="record">record</option>
-              <option value="timestamp">timestamp</option>
+              <option value="defined">{zh ? '声明轴' : 'defined'}</option>
+              <option value="step">{zh ? '步数' : 'step'}</option>
+              <option value="record">{zh ? '记录序号' : 'record'}</option>
+              <option value="timestamp">{zh ? '时间' : 'timestamp'}</option>
             </select>
             <label className="flex items-center gap-1.5 text-[var(--ink-secondary)]">
-              <span>EMA</span>
+              <span>{zh ? '平滑' : 'EMA'}</span>
               <input
                 type="range"
                 min={0}
@@ -407,12 +437,14 @@ function RunDetailBody({
             </label>
             <label className="flex items-center gap-1 cursor-pointer text-[var(--ink-secondary)]">
               <input type="checkbox" checked={chartLogY} onChange={e => setChartLogY(e.target.checked)} className="accent-[var(--accent)]" />
-              <span>Log Y</span>
+              <span>{zh ? '对数纵轴' : 'Log Y'}</span>
             </label>
           </div>
 
           {shownMetrics.length === 0 ? (
-            <p className="py-6 text-center text-xs text-[var(--ink-muted)]">暂无匹配的数值指标。</p>
+            <p className="py-6 text-center text-xs text-[var(--ink-muted)]">
+              {zh ? '暂无匹配的数值指标。' : 'No matching numeric metrics.'}
+            </p>
           ) : (
             <>
               <div className={fullPage ? 'grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3' : 'grid grid-cols-1 gap-4 sm:grid-cols-2'}>
@@ -424,7 +456,7 @@ function RunDetailBody({
                         <span className="truncate font-mono-num text-xs font-medium" title={m.key}>{m.key}</span>
                         <div className="flex items-center gap-1.5">
                           <span className="font-mono-num text-[11px] text-[var(--ink-muted)]">
-                            {s ? `${s.original_count} pts` : chartsLoading ? '…' : '0'}
+                            {s ? (zh ? `${s.original_count} 点` : `${s.original_count} pts`) : chartsLoading ? '…' : '0'}
                           </span>
                           {onOpenResearch && (
                             <button
@@ -432,7 +464,7 @@ function RunDetailBody({
                               onClick={() => onOpenResearch(m.key, [runId], { xAxis: chartAxis, smooth: chartSmooth, range: null })}
                               className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[11px] font-medium text-[var(--accent)] hover:bg-[var(--accent-soft)] cursor-pointer"
                             >
-                              研究<ArrowUpRight className="h-3 w-3" />
+                              {zh ? '研究' : 'Research'}<ArrowUpRight className="h-3 w-3" />
                             </button>
                           )}
                         </div>
@@ -443,6 +475,7 @@ function RunDetailBody({
                         theme={theme}
                         logY={chartLogY}
                         enableZoom
+                        xLabel={resolveChartXLabel(m.key)}
                       />
                     </div>
                   );
@@ -451,7 +484,9 @@ function RunDetailBody({
               {runMetrics.length > shownMetrics.length && (
                 <div className="flex justify-center">
                   <Button size="sm" variant="outline" onClick={() => setChartLimit(n => n + 12)}>
-                    加载更多指标（剩余 {runMetrics.length - shownMetrics.length} 个）
+                    {zh
+                      ? `加载更多指标（剩余 ${runMetrics.length - shownMetrics.length} 个）`
+                      : `Load more metrics (${runMetrics.length - shownMetrics.length} remaining)`}
                   </Button>
                 </div>
               )}
@@ -464,10 +499,10 @@ function RunDetailBody({
           <Input
             value={kvSearch}
             onChange={e => setKvSearch(e.target.value)}
-            placeholder="搜索 Summary / Config 键名…"
+            placeholder={zh ? '搜索摘要键名…' : 'Search summary keys…'}
             className="h-7 max-w-xs text-xs"
           />
-          <KeyValueGrid data={detail.summary} filter={kvSearch} emptyText="暂无记录的 Summary 字段" />
+          <KeyValueGrid data={detail.summary} filter={kvSearch} emptyText={zh ? '暂无记录的摘要字段' : 'No summary fields recorded'} />
         </TabsContent>
 
         {/* TAB: CONFIG */}
@@ -475,10 +510,10 @@ function RunDetailBody({
           <Input
             value={kvSearch}
             onChange={e => setKvSearch(e.target.value)}
-            placeholder="搜索 Config 键名…"
+            placeholder={zh ? '搜索配置键名…' : 'Search config keys…'}
             className="h-7 max-w-xs text-xs"
           />
-          <KeyValueGrid data={detail.config} filter={kvSearch} emptyText="暂无配置项" />
+          <KeyValueGrid data={detail.config} filter={kvSearch} emptyText={zh ? '暂无配置项' : 'No config entries'} />
         </TabsContent>
 
         {/* TAB: SYSTEM METRICS CHARTS */}
@@ -486,14 +521,28 @@ function RunDetailBody({
           {!sysLogs ? (
             subError ? null : <div className="h-24 animate-pulse rounded-xl bg-[var(--bg-subtle)]" />
           ) : sysLogs.items.length === 0 && systemAfter === 0 ? (
-            <p className="py-4 text-xs text-[var(--ink-muted)]">暂无记录的系统指标（GPU / VRAM / CPU / 内存等）。</p>
+            <p className="py-4 text-xs text-[var(--ink-muted)]">
+              {zh ? '暂无记录的系统指标（显卡、显存、处理器与内存等）。' : 'No system metrics recorded (GPU, VRAM, CPU, RAM, etc.).'}
+            </p>
           ) : (
             <>
               <div className="flex items-center justify-between text-xs text-[var(--ink-muted)]">
-                <span>本批 {sysLogs.items.length} 条采样{sysLogs.next_cursor ? '，还有更多' : ''}</span>
+                <span>
+                  {zh
+                    ? `本批 ${sysLogs.items.length} 条采样${sysLogs.next_cursor ? '，还有更多' : ''}`
+                    : `${sysLogs.items.length} samples in batch${sysLogs.next_cursor ? ', more available' : ''}`}
+                </span>
                 <div className="flex gap-2">
-                  {systemAfter > 0 && <Button size="sm" variant="ghost" onClick={() => setSystemAfter(0)}>返回首批</Button>}
-                  {sysLogs.next_cursor !== null && <Button size="sm" variant="outline" onClick={() => setSystemAfter(sysLogs.next_cursor!)}>下一批采样</Button>}
+                  {systemAfter > 0 && (
+                    <Button size="sm" variant="ghost" onClick={() => setSystemAfter(0)}>
+                      {zh ? '返回首批' : 'First batch'}
+                    </Button>
+                  )}
+                  {sysLogs.next_cursor !== null && (
+                    <Button size="sm" variant="outline" onClick={() => setSystemAfter(sysLogs.next_cursor!)}>
+                      {zh ? '下一批采样' : 'Next batch'}
+                    </Button>
+                  )}
                 </div>
               </div>
               <SystemMetricsGrid items={sysLogs.items} theme={theme} />
@@ -519,7 +568,7 @@ function RunDetailBody({
             <Input
               value={consoleFilter}
               onChange={e => setConsoleFilter(e.target.value)}
-              placeholder="过滤日志行…"
+              placeholder={zh ? '过滤日志行…' : 'Filter log lines…'}
               className="h-7 max-w-xs font-mono-num text-xs"
             />
             {consoleData?.available && (
@@ -534,11 +583,15 @@ function RunDetailBody({
                   }}
                 >
                   <Copy className="h-3.5 w-3.5" />
-                  <span>{copiedLog ? '已复制' : '复制'}</span>
+                  <span>{copiedLog ? (zh ? '已复制' : 'Copied') : (zh ? '复制' : 'Copy')}</span>
                 </Button>
                 <Button size="sm" variant="outline" disabled={consoleLoading} onClick={() => void handleLoadMoreConsole()}>
                   <RefreshCw className="h-3.5 w-3.5" />
-                  <span>继续读取 ({formatBytes(consoleData.next_offset)})</span>
+                  <span>
+                    {zh
+                      ? `继续读取 (${formatBytes(consoleData.next_offset)})`
+                      : `Load more (${formatBytes(consoleData.next_offset)})`}
+                  </span>
                 </Button>
               </div>
             )}
@@ -547,11 +600,15 @@ function RunDetailBody({
             <div className="h-32 animate-pulse rounded-xl bg-[var(--bg-subtle)]" />
           ) : !consoleData?.available ? (
             <p className="py-4 text-xs text-[var(--ink-muted)]">
-              未捕获到 {consoleStream} 日志文件（使用 <code className="font-mono-num">vis run -- ...</code> 启动训练可自动捕获 stdout/stderr）。
+              {zh ? (
+                <>未捕获到 {consoleStream} 日志文件（使用 <code className="font-mono-num">vis run -- ...</code> 启动训练可自动捕获标准输出与错误输出）。</>
+              ) : (
+                <>No {consoleStream} log file captured (launch training with <code className="font-mono-num">vis run -- ...</code> to capture stdout/stderr automatically).</>
+              )}
             </p>
           ) : (
             <pre className={fullPage ? 'max-h-[540px] overflow-auto whitespace-pre-wrap rounded-xl border border-[var(--border-subtle)] bg-[var(--code-bg)] p-4 font-mono-num text-xs leading-relaxed' : 'max-h-96 overflow-auto whitespace-pre-wrap rounded-xl border border-[var(--border-subtle)] bg-[var(--code-bg)] p-4 font-mono-num text-xs leading-relaxed'}>
-              {filteredConsoleText || '(空或无匹配行)'}
+              {filteredConsoleText || (zh ? '（空或无匹配行）' : '(empty or no matching lines)')}
             </pre>
           )}
         </TabsContent>
@@ -564,19 +621,25 @@ function RunDetailBody({
             </div>
           ) : (
             <p className="py-4 text-xs text-[var(--ink-muted)]">
-              {dirty ? '标记为 dirty，但未捕获到未提交 diff 文本。' : '无未提交改动 diff。'}
+              {dirty
+                ? (zh ? '标记为存在未提交改动，但未捕获到差异文本。' : 'Marked dirty, but no uncommitted diff text was captured.')
+                : (zh ? '无未提交改动差异。' : 'No uncommitted diff.')}
             </p>
           )}
           {detail.attempts.length > 0 && (
             <div className="space-y-1.5 border-t border-[var(--border-subtle)] pt-3">
-              <div className="text-xs font-medium text-[var(--ink-muted)]">Resume / Attempt 来源记录 ({detail.attempts.length})</div>
+              <div className="text-xs font-medium text-[var(--ink-muted)]">
+                {zh ? `续训与执行记录 (${detail.attempts.length})` : `Resume / Attempt History (${detail.attempts.length})`}
+              </div>
               <div className="divide-y divide-[var(--border-subtle)] rounded-xl border border-[var(--border-subtle)] text-xs font-mono-num">
                 {detail.attempts.map(att => (
                   <div key={att.id} className="flex items-center justify-between gap-3 px-3 py-2">
-                    <span>attempt #{att.id}</span>
+                    <span>{zh ? `第 ${att.id} 次执行` : `attempt #${att.id}`}</span>
                     <span className="truncate text-[var(--ink-muted)]">
-                      {typeof att.provenance.commit === 'string' ? att.provenance.commit.slice(0, 12) : '无 commit'}
-                      {att.provenance.dirty === true ? ' (dirty)' : ''}
+                      {typeof att.provenance.commit === 'string'
+                        ? att.provenance.commit.slice(0, 12)
+                        : (zh ? '无提交记录' : 'no commit')}
+                      {att.provenance.dirty === true ? (zh ? '（未提交）' : ' (dirty)') : ''}
                     </span>
                   </div>
                 ))}
@@ -590,13 +653,17 @@ function RunDetailBody({
           {!artifacts ? (
             <div className="h-24 animate-pulse rounded-xl bg-[var(--bg-subtle)]" />
           ) : artifacts.output.length === 0 && artifacts.input.length === 0 ? (
-            <p className="py-4 text-xs text-[var(--ink-muted)]">该 Run 尚未登记产出或使用的模型/数据集 Artifact。</p>
+            <p className="py-4 text-xs text-[var(--ink-muted)]">
+              {zh ? '该实验尚未登记产出或使用的模型与数据集产物。' : 'No input or output artifacts registered for this run.'}
+            </p>
           ) : (
             <>
               <div className="space-y-1.5">
-                <div className="text-xs font-medium text-[var(--ink-muted)]">产出 ({artifacts.output.length})</div>
+                <div className="text-xs font-medium text-[var(--ink-muted)]">
+                  {zh ? `产出 (${artifacts.output.length})` : `Outputs (${artifacts.output.length})`}
+                </div>
                 {artifacts.output.length === 0 ? (
-                  <p className="text-xs text-[var(--ink-muted)]">无</p>
+                  <p className="text-xs text-[var(--ink-muted)]">{zh ? '无' : 'None'}</p>
                 ) : (
                   <div className="divide-y divide-[var(--border-subtle)] rounded-xl border border-[var(--border-subtle)] text-xs font-mono-num">
                     {artifacts.output.map((a, idx) => (
@@ -609,9 +676,11 @@ function RunDetailBody({
                 )}
               </div>
               <div className="space-y-1.5">
-                <div className="text-xs font-medium text-[var(--ink-muted)]">使用 ({artifacts.input.length})</div>
+                <div className="text-xs font-medium text-[var(--ink-muted)]">
+                  {zh ? `输入 (${artifacts.input.length})` : `Inputs (${artifacts.input.length})`}
+                </div>
                 {artifacts.input.length === 0 ? (
-                  <p className="text-xs text-[var(--ink-muted)]">无</p>
+                  <p className="text-xs text-[var(--ink-muted)]">{zh ? '无' : 'None'}</p>
                 ) : (
                   <div className="divide-y divide-[var(--border-subtle)] rounded-xl border border-[var(--border-subtle)] text-xs font-mono-num">
                     {artifacts.input.map((a, idx) => (
@@ -630,11 +699,15 @@ function RunDetailBody({
         {/* TAB: RESOURCES & MEDIA BROWSER + ORIGINS */}
         <TabsContent value="resources" className="mt-3 space-y-4">
           <div className="space-y-2">
-            <div className="text-xs font-medium text-[var(--ink-muted)]">已导入本地资源与媒体 ({resources?.length ?? 0})</div>
+            <div className="text-xs font-medium text-[var(--ink-muted)]">
+              {zh ? `本地资源与媒体 (${resources?.length ?? 0})` : `Local Resources & Media (${resources?.length ?? 0})`}
+            </div>
             {!resources ? (
               <div className="h-16 animate-pulse rounded-xl bg-[var(--bg-subtle)]" />
             ) : resources.length === 0 ? (
-              <p className="text-xs text-[var(--ink-muted)]">无本地资源记录</p>
+              <p className="text-xs text-[var(--ink-muted)]">
+                {zh ? '无本地资源记录' : 'No local resources recorded'}
+              </p>
             ) : (
               <div className="divide-y divide-[var(--border-subtle)] rounded-xl border border-[var(--border-subtle)] text-xs font-mono-num">
                 {resources.map(res => {
@@ -649,7 +722,9 @@ function RunDetailBody({
                           <div className="truncate font-medium">{res.name || res.id}</div>
                           <div className="text-[11px] text-[var(--ink-muted)]">
                             {rType} · {res.status}
-                            {res.step !== null && res.step !== undefined ? ` · step ${res.step}` : ''}
+                            {res.step !== null && res.step !== undefined
+                              ? (zh ? ` · 第 ${res.step} 步` : ` · step ${res.step}`)
+                              : ''}
                             {rSize !== null ? ` · ${formatBytes(rSize)}` : ''}
                           </div>
                         </div>
@@ -657,11 +732,11 @@ function RunDetailBody({
                           <div className="flex items-center gap-1">
                             {isMedia && !previewUrl && (
                               <Button size="sm" variant="outline" onClick={() => void handlePreviewResource(res)}>
-                                <Eye className="h-3.5 w-3.5" />预览
+                                <Eye className="h-3.5 w-3.5" />{zh ? '预览' : 'Preview'}
                               </Button>
                             )}
                             <Button size="sm" variant="ghost" onClick={() => void handleDownloadResource(res)}>
-                              <Download className="h-3.5 w-3.5" />下载
+                              <Download className="h-3.5 w-3.5" />{zh ? '下载' : 'Download'}
                             </Button>
                           </div>
                         )}
@@ -685,9 +760,21 @@ function RunDetailBody({
           </div>
 
           <div className="space-y-2 border-t border-[var(--border-subtle)] pt-3">
-            <div className="text-xs font-medium text-[var(--ink-muted)]">log() 调用位置 ({detail.origins.length})</div>
+            <div className="text-xs font-medium text-[var(--ink-muted)]">
+              {zh ? (
+                <>指标 <code className="font-mono-num">log()</code> 调用位置 ({detail.origins.length})</>
+              ) : (
+                <><code className="font-mono-num">log()</code> Call Sites ({detail.origins.length})</>
+              )}
+            </div>
             {detail.origins.length === 0 ? (
-              <p className="text-xs text-[var(--ink-muted)]">未捕获到 log() 调用位置</p>
+              <p className="text-xs text-[var(--ink-muted)]">
+                {zh ? (
+                  <>未捕获到 <code className="font-mono-num">log()</code> 调用位置</>
+                ) : (
+                  <>No <code className="font-mono-num">log()</code> call sites captured</>
+                )}
+              </p>
             ) : (
               <div className="divide-y divide-[var(--border-subtle)] rounded-xl border border-[var(--border-subtle)] text-xs font-mono-num">
                 {detail.origins.slice(0, 80).map(item => (
@@ -734,6 +821,8 @@ export function RunDetailPeek({
   onOpenFullPage,
   onOpenResearch,
 }: RunDetailPeekProps) {
+  const { locale } = useI18n();
+  const zh = locale === 'zh-CN';
   const [meta, setMeta] = useState<RunDetail | null>(null);
 
   useEffect(() => {
@@ -757,7 +846,9 @@ export function RunDetailPeek({
               {meta && (
                 <Badge variant={meta.status === 'running' ? 'ok' : meta.status === 'failed' ? 'err' : 'neutral'}>
                   {meta.status}
-                  {meta.exit_code !== null && meta.exit_code !== undefined ? ` (exit ${meta.exit_code})` : ''}
+                  {meta.exit_code !== null && meta.exit_code !== undefined
+                    ? (zh ? `（退出码 ${meta.exit_code}）` : ` (exit ${meta.exit_code})`)
+                    : ''}
                 </Badge>
               )}
             </div>
@@ -770,10 +861,10 @@ export function RunDetailPeek({
                     onClose();
                     onOpenFullPage(runId);
                   }}
-                  title="在完整页面中打开该 Run"
+                  title={zh ? '在独立页面中打开该实验' : 'Open run in full page'}
                 >
                   <Maximize2 className="h-3.5 w-3.5" strokeWidth={1.6} />
-                  <span>独立页</span>
+                  <span>{zh ? '独立页' : 'Full page'}</span>
                 </Button>
               )}
               {runId && onOpenEpisodes && (
@@ -786,15 +877,21 @@ export function RunDetailPeek({
                   }}
                 >
                   <MessageSquareText className="h-3.5 w-3.5" strokeWidth={1.6} />
-                  <span>Episodes</span>
+                  <span>{zh ? '采样轨迹' : 'Rollouts'}</span>
                 </Button>
               )}
             </div>
           </div>
           <DialogDescription className="font-mono-num">
             {runId}
-            {meta ? ` · step ${meta.last_step ?? 0} · ${meta.row_count} 行 · source ${meta.source}` : ''}
-            {meta?.groups?.length ? ` · 组: ${meta.groups.join(', ')}` : ''}
+            {meta
+              ? (zh
+                ? ` · 第 ${meta.last_step ?? 0} 步 · ${meta.row_count} 行 · 来源 ${meta.source}`
+                : ` · step ${meta.last_step ?? 0} · ${meta.row_count} rows · source ${meta.source}`)
+              : ''}
+            {meta?.groups?.length
+              ? (zh ? ` · 分组：${meta.groups.join(', ')}` : ` · groups: ${meta.groups.join(', ')}`)
+              : ''}
           </DialogDescription>
         </DialogHeader>
 
@@ -848,6 +945,8 @@ export function RunWorkspacePage({
   onOpenEpisodes: (runId: string) => void;
   onOpenResearch: (metricKey: string, runIds: string[], opts: { xAxis: XAxis; smooth: number; range: [number, number] | null }) => void;
 }) {
+  const { locale } = useI18n();
+  const zh = locale === 'zh-CN';
   const [meta, setMeta] = useState<RunDetail | null>(null);
 
   useEffect(() => {
@@ -863,7 +962,7 @@ export function RunWorkspacePage({
           <div className="flex min-w-0 items-center gap-3">
             <Button size="sm" variant="ghost" onClick={onBackToRuns}>
               <ArrowLeft className="h-3.5 w-3.5" />
-              <span>返回 Runs</span>
+              <span>{zh ? '返回实验列表' : 'Back to Runs'}</span>
             </Button>
             <span className="h-3 w-3 shrink-0 rounded-full" style={{ background: color }} />
             <div className="min-w-0">
@@ -878,14 +977,18 @@ export function RunWorkspacePage({
               </div>
               <div className="font-mono-num text-xs text-[var(--ink-muted)]">
                 {runId}
-                {meta ? ` · step ${meta.last_step ?? 0} · ${meta.row_count.toLocaleString()} 行 · ${meta.source}` : ''}
+                {meta
+                  ? (zh
+                    ? ` · 第 ${meta.last_step ?? 0} 步 · ${meta.row_count.toLocaleString()} 行 · ${meta.source}`
+                    : ` · step ${meta.last_step ?? 0} · ${meta.row_count.toLocaleString()} rows · ${meta.source}`)
+                  : ''}
               </div>
             </div>
           </div>
 
           <Button size="sm" variant="outline" onClick={() => onOpenEpisodes(runId)}>
             <MessageSquareText className="h-3.5 w-3.5" />
-            <span>查看该 Run 的 Episodes</span>
+            <span>{zh ? '查看该实验的采样轨迹' : 'View rollouts for this run'}</span>
           </Button>
         </div>
 
@@ -914,6 +1017,8 @@ function KeyValueGrid({
   filter?: string;
   emptyText: string;
 }) {
+  const { locale } = useI18n();
+  const zh = locale === 'zh-CN';
   const [showAll, setShowAll] = useState(false);
   const q = filter.trim().toLowerCase();
   const entries = Object.entries(data).filter(
@@ -941,7 +1046,9 @@ function KeyValueGrid({
       {entries.length > shown.length && (
         <div className="flex justify-center">
           <Button size="sm" variant="outline" onClick={() => setShowAll(true)}>
-            显示全部 {entries.length} 项（当前展示 {shown.length}）
+            {zh
+              ? `显示全部 ${entries.length} 项（当前展示 ${shown.length}）`
+              : `Show all ${entries.length} items (showing ${shown.length})`}
           </Button>
         </div>
       )}

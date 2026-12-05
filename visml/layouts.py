@@ -19,7 +19,14 @@ def ensure_schema(conn):
 
 
 def _validate(value):
-    fields = {"panels", "collapsed_sections", "global_smooth", "filter_regex"}
+    fields = {
+        "panels",
+        "collapsed_sections",
+        "section_order",
+        "pinned_sections",
+        "global_smooth",
+        "filter_regex",
+    }
     if not isinstance(value, dict) or "panels" not in value or set(value) - fields:
         raise ValueError("Invalid layout fields")
     panels = value.get("panels", [])
@@ -31,6 +38,7 @@ def _validate(value):
             "id",
             "metric_keys",
             "title",
+            "section",
             "pinned",
             "x_axis",
             "smooth",
@@ -59,6 +67,10 @@ def _validate(value):
             not isinstance(panel["title"], str) or len(panel["title"]) > 500
         ):
             raise ValueError("Invalid panel title")
+        if "section" in panel and (
+            not isinstance(panel["section"], str) or len(panel["section"]) > 2000
+        ):
+            raise ValueError("Invalid panel section")
         if any(type(panel[k]) is not bool for k in ("pinned", "log_y") if k in panel):
             raise ValueError("Panel flags must be booleans")
         if panel.get("x_axis", "step") not in (
@@ -70,15 +82,16 @@ def _validate(value):
             raise ValueError("Invalid panel axis")
         if "smooth" in panel:
             _smooth(panel["smooth"])
-    collapsed = value.get("collapsed_sections", [])
-    if (
-        not isinstance(collapsed, list)
-        or len(collapsed) > 500
-        or any(
-            not isinstance(section, str) or len(section) > 2000 for section in collapsed
-        )
-    ):
-        raise ValueError("Invalid collapsed sections")
+    for list_key in ("collapsed_sections", "section_order", "pinned_sections"):
+        items = value.get(list_key, [])
+        if (
+            not isinstance(items, list)
+            or len(items) > 500
+            or any(
+                not isinstance(section, str) or len(section) > 2000 for section in items
+            )
+        ):
+            raise ValueError(f"Invalid {list_key}")
     if "global_smooth" in value:
         _smooth(value["global_smooth"])
     expression = value.get("filter_regex", "")

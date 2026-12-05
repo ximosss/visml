@@ -1,4 +1,5 @@
 import { cn } from '../../lib/cn';
+import { useI18n } from '../../lib/i18n';
 
 interface DiffViewProps {
   diff: string;
@@ -6,9 +7,10 @@ interface DiffViewProps {
 }
 
 export function DiffView({ diff, className }: DiffViewProps) {
+  const { locale } = useI18n();
   const lines = (diff || '').split('\n');
   if (lines.length === 1 && !lines[0]) {
-    return <div className="px-4 py-3 text-xs text-[var(--ink-muted)]">无文本变更</div>;
+    return <div className="px-4 py-3 text-xs text-[var(--ink-muted)]">{locale === 'zh-CN' ? '无文本变更' : 'No text changes'}</div>;
   }
 
   return (

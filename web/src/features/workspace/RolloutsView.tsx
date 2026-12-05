@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDown, ArrowUp, ChevronDown, ChevronRight, Copy, ExternalLink, Info,
   Layers, Maximize2, MessageSquareText, MoreHorizontal, Search, Sparkles, Wrench, X,
@@ -11,6 +11,7 @@ import {
 } from '../../lib/rollouts';
 import { formatCompactNumber, runColor, shortRunLabel } from '../../lib/colors';
 import { cn } from '../../lib/cn';
+import { useI18n } from '../../lib/i18n';
 import { Badge } from '../../components/ui/badge';
 import { Button } from '../../components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '../../components/ui/dialog';
@@ -50,11 +51,22 @@ function RolloutInspectorBody({
   onInspectRun,
   onPopUp,
 }: RolloutInspectorBodyProps) {
+  const { locale } = useI18n();
+  const zh = locale === 'zh-CN';
   const [systemOpen, setSystemOpen] = useState(defaultSystemExpanded);
   const [viewMode, setViewMode] = useState<'conversation' | 'tokens'>('conversation');
   const streamNames = useMemo(() => Object.keys(detail.streams ?? {}), [detail.streams]);
   const [activeStream, setActiveStream] = useState<string>(() => streamNames[0] ?? '');
   const [copiedId, setCopiedId] = useState<string | null>(null);
+
+  const statusLabel = (status: string) => {
+    if (!zh) return status;
+    if (status === 'normal') return '正常';
+    if (status === 'error') return '错误';
+    if (status === 'timeout') return '超时';
+    if (status === 'truncated') return '截断';
+    return status;
+  };
 
   useEffect(() => {
     setSystemOpen(defaultSystemExpanded);
@@ -94,9 +106,9 @@ function RolloutInspectorBody({
           <span className="text-[var(--ink-muted)]">/</span>
           <span className="font-semibold text-[var(--ink-primary)]">{detail.sample_id}</span>
           <Badge variant={detail.status === 'normal' ? 'ok' : detail.status === 'error' ? 'err' : 'warn'}>
-            {detail.status}
+            {statusLabel(detail.status)}
           </Badge>
-          <span className="text-[var(--ink-muted)]">step {detail.step}</span>
+          <span className="text-[var(--ink-muted)]">{zh ? `第 ${detail.step} 步` : `step ${detail.step}`}</span>
         </div>
 
         <div className="flex items-center gap-1.5">
@@ -112,7 +124,7 @@ function RolloutInspectorBody({
                     : 'text-[var(--ink-muted)] hover:text-[var(--ink-primary)]',
                 )}
               >
-                Conversation
+                {zh ? '对话' : 'Conversation'}
               </button>
               <button
                 type="button"
@@ -125,20 +137,30 @@ function RolloutInspectorBody({
                 )}
               >
                 <Sparkles className="h-3 w-3" />
-                <span>Tokens ({detail.tokens.length})</span>
+                <span>{zh ? `词元 (${detail.tokens.length})` : `Tokens (${detail.tokens.length})`}</span>
               </button>
             </div>
           )}
 
-          <Button size="sm" variant="ghost" onClick={() => onCompareSample(detail.sample_id)} title="筛选同一题目的跨步/跨 Run 结果">
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={() => onCompareSample(detail.sample_id)}
+            title={zh ? '筛选同一题目的跨步与跨实验结果' : 'Filter across steps and runs for the same sample'}
+          >
             <Layers className="h-3.5 w-3.5" />
-            <span>同题对比</span>
+            <span>{zh ? '同题对比' : 'Compare sample'}</span>
           </Button>
 
           {onPopUp && (
-            <Button size="sm" variant="outline" onClick={onPopUp} title="弹出大窗查看完整对话">
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={onPopUp}
+              title={zh ? '弹出大窗查看完整对话' : 'Open full conversation in dialog'}
+            >
               <Maximize2 className="h-3.5 w-3.5" />
-              <span>Pop up</span>
+              <span>{zh ? '弹窗查看' : 'Pop up'}</span>
             </Button>
           )}
         </div>
@@ -149,34 +171,36 @@ function RolloutInspectorBody({
         {/* Left Column: info */}
         <aside className="space-y-4 overflow-y-auto bg-[var(--bg-canvas)]/55 p-4 text-xs">
           <div className="space-y-2">
-            <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--ink-muted)]">Info</div>
+            <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--ink-muted)]">
+              {zh ? '基本信息' : 'Info'}
+            </div>
             <dl className="space-y-1.5 font-mono-num">
               <div className="flex items-center justify-between gap-2">
-                <dt className="text-[var(--ink-muted)]">reward</dt>
+                <dt className="text-[var(--ink-muted)]">{zh ? '奖励' : 'reward'}</dt>
                 <dd className="font-semibold text-[var(--ink-primary)]">
                   {detail.reward !== null ? formatCompactNumber(detail.reward, 4) : '—'}
                 </dd>
               </div>
               <div className="flex items-center justify-between gap-2">
-                <dt className="text-[var(--ink-muted)]">step</dt>
+                <dt className="text-[var(--ink-muted)]">{zh ? '步数' : 'step'}</dt>
                 <dd>{detail.step}</dd>
               </div>
               <div className="flex items-center justify-between gap-2">
-                <dt className="text-[var(--ink-muted)]">split</dt>
+                <dt className="text-[var(--ink-muted)]">{zh ? '划分' : 'split'}</dt>
                 <dd>{detail.split || '—'}</dd>
               </div>
               <div className="flex items-center justify-between gap-2">
-                <dt className="text-[var(--ink-muted)]">sample #</dt>
+                <dt className="text-[var(--ink-muted)]">{zh ? '样本序号' : 'sample #'}</dt>
                 <dd>{detail.sample_index}</dd>
               </div>
               {detail.sampling_group && (
                 <div className="flex items-center justify-between gap-2">
-                  <dt className="text-[var(--ink-muted)]">group</dt>
+                  <dt className="text-[var(--ink-muted)]">{zh ? '分组' : 'group'}</dt>
                   <dd className="truncate">{detail.sampling_group}</dd>
                 </div>
               )}
               <div className="flex items-center justify-between gap-2">
-                <dt className="text-[var(--ink-muted)]">turns / tok</dt>
+                <dt className="text-[var(--ink-muted)]">{zh ? '轮数 / 词元' : 'turns / tok'}</dt>
                 <dd>{detail.num_turns} / {detail.num_tokens}</dd>
               </div>
             </dl>
@@ -185,7 +209,7 @@ function RolloutInspectorBody({
           {rewardEntries.length > 0 && (
             <div className="space-y-2 border-t border-[var(--border-subtle)] pt-3">
               <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--ink-muted)]">
-                Reward Components
+                {zh ? '奖励分量' : 'Reward Components'}
               </div>
               <div className="space-y-1.5">
                 {rewardEntries.map(([name, val]) => (
@@ -203,7 +227,7 @@ function RolloutInspectorBody({
           {streamNames.length > 0 && (
             <div className="space-y-2 border-t border-[var(--border-subtle)] pt-3">
               <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--ink-muted)]">
-                Token Stream
+                {zh ? '词元数值流' : 'Token Stream'}
               </div>
               <select
                 value={activeStream}
@@ -218,15 +242,15 @@ function RolloutInspectorBody({
               {streamStats && (
                 <div className="grid grid-cols-3 gap-1 rounded-lg bg-[var(--bg-subtle)] p-2 text-center font-mono-num text-[10px]">
                   <div>
-                    <div className="text-[var(--ink-muted)]">min</div>
+                    <div className="text-[var(--ink-muted)]">{zh ? '最小' : 'min'}</div>
                     <div>{formatCompactNumber(streamStats.min, 3)}</div>
                   </div>
                   <div>
-                    <div className="text-[var(--ink-muted)]">mean</div>
+                    <div className="text-[var(--ink-muted)]">{zh ? '均值' : 'mean'}</div>
                     <div>{formatCompactNumber(streamStats.mean, 3)}</div>
                   </div>
                   <div>
-                    <div className="text-[var(--ink-muted)]">max</div>
+                    <div className="text-[var(--ink-muted)]">{zh ? '最大' : 'max'}</div>
                     <div>{formatCompactNumber(streamStats.max, 3)}</div>
                   </div>
                 </div>
@@ -241,7 +265,7 @@ function RolloutInspectorBody({
               className="inline-flex items-center gap-1.5 text-[11px] text-[var(--accent)] hover:underline cursor-pointer"
             >
               <ExternalLink className="h-3 w-3" />
-              <span>查看 Run 配置与日志</span>
+              <span>{zh ? '查看实验配置与日志' : 'View run config & logs'}</span>
             </button>
           </div>
         </aside>
@@ -251,10 +275,17 @@ function RolloutInspectorBody({
           {viewMode === 'tokens' && detail.tokens.length > 0 ? (
             <div className="space-y-3">
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--ink-muted)]">
-                <span>
-                  着色流：<code className="font-mono-num font-medium text-[var(--ink-primary)]">{activeStream || 'none'}</code>
-                  （悬停单个 Token 查看精确数值）
-                </span>
+                {zh ? (
+                  <span>
+                    着色流：<code className="font-mono-num font-medium text-[var(--ink-primary)]">{activeStream || '无'}</code>
+                    （悬停单个词元查看精确数值）
+                  </span>
+                ) : (
+                  <span>
+                    Stream: <code className="font-mono-num font-medium text-[var(--ink-primary)]">{activeStream || 'none'}</code>{' '}
+                    (hover a token for exact value)
+                  </span>
+                )}
                 {streamStats && (
                   <span className="font-mono-num text-[11px]">
                     [{formatCompactNumber(streamStats.min, 4)}, {formatCompactNumber(streamStats.max, 4)}]
@@ -291,7 +322,7 @@ function RolloutInspectorBody({
                     className="inline-flex items-center gap-1.5 text-xs font-semibold text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] cursor-pointer"
                   >
                     {systemOpen ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
-                    <span>LLM system prompt</span>
+                    <span>{zh ? '系统提示词' : 'System prompt'}</span>
                     <span className="font-mono-num text-[11px] font-normal text-[var(--ink-muted)]">
                       ({structured.systemPrompts.length})
                     </span>
@@ -307,13 +338,13 @@ function RolloutInspectorBody({
                           type="button"
                           onClick={() => handleCopy(`sys-${idx}`, msg.content)}
                           className="absolute right-2 top-2 rounded-md bg-[var(--bg-surface)] px-1.5 py-1 text-[10px] text-[var(--ink-muted)] opacity-0 shadow-xs transition-opacity hover:text-[var(--ink-primary)] group-hover:opacity-100 cursor-pointer"
-                          title="复制"
+                          title={zh ? '复制' : 'Copy'}
                         >
-                          {copiedId === `sys-${idx}` ? '已复制' : <Copy className="h-3 w-3" />}
+                          {copiedId === `sys-${idx}` ? (zh ? '已复制' : 'Copied') : <Copy className="h-3 w-3" />}
                         </button>
                       </div>
                       <div className="pt-2 text-right font-mono-num text-[11px] font-medium text-[var(--ink-muted)]">
-                        system
+                        {zh ? '系统' : 'system'}
                       </div>
                     </div>
                   ))}
@@ -323,19 +354,29 @@ function RolloutInspectorBody({
               {/* Chronological User / Assistant / Tools / Tool response blocks (Sketch 6 exact layout) */}
               {structured.blocks.length === 0 ? (
                 <div className="py-10 text-center text-xs text-[var(--ink-muted)]">
-                  该 Rollout 未记录逐轮消息与工具事件。
+                  {zh ? '该采样记录未包含逐轮消息或工具事件。' : 'No per-turn messages or tool events recorded for this rollout.'}
                 </div>
               ) : (
                 <div className="space-y-3">
                   {structured.blocks.map(block => {
                     const isTool = block.kind === 'tool_call' || block.kind === 'tool_response';
                     const isAssistant = block.kind === 'assistant';
+                    const roleDisplay = zh
+                      ? (block.kind === 'assistant'
+                        ? '助手'
+                        : block.kind === 'tool_call'
+                        ? '工具调用'
+                        : block.kind === 'tool_response'
+                        ? '工具返回'
+                        : '用户')
+                      : block.roleLabel;
+                    const headingDisplay = block.heading === 'Tasks' ? (zh ? '任务' : 'Tasks') : block.heading;
                     return (
                       <div key={block.id} className="space-y-1">
-                        {block.heading && (
+                        {headingDisplay && (
                           <div className="flex items-center gap-1.5 text-xs font-medium text-[var(--ink-secondary)]">
                             {block.kind === 'tool_call' && <Wrench className="h-3 w-3 text-[var(--accent)]" />}
-                            <span>{block.heading}</span>
+                            <span>{headingDisplay}</span>
                             {block.status && <Badge variant="neutral">{block.status}</Badge>}
                           </div>
                         )}
@@ -362,9 +403,9 @@ function RolloutInspectorBody({
                               type="button"
                               onClick={() => handleCopy(block.id, block.content)}
                               className="absolute right-2 top-2 rounded-md bg-[var(--bg-surface)] px-1.5 py-1 text-[10px] text-[var(--ink-muted)] opacity-0 shadow-xs transition-opacity hover:text-[var(--ink-primary)] group-hover:opacity-100 cursor-pointer"
-                              title="复制"
+                              title={zh ? '复制' : 'Copy'}
                             >
-                              {copiedId === block.id ? '已复制' : <Copy className="h-3 w-3" />}
+                              {copiedId === block.id ? (zh ? '已复制' : 'Copied') : <Copy className="h-3 w-3" />}
                             </button>
                           </div>
 
@@ -381,9 +422,11 @@ function RolloutInspectorBody({
                                   : 'bg-[var(--bg-subtle)] text-[var(--ink-secondary)]',
                               )}
                             >
-                              {block.roleLabel}
+                              {roleDisplay}
                             </span>
-                            <span className="text-[10px] text-[var(--ink-muted)]">turn {block.turn}</span>
+                            <span className="text-[10px] text-[var(--ink-muted)]">
+                              {zh ? `第 ${block.turn} 轮` : `turn ${block.turn}`}
+                            </span>
                           </div>
                         </div>
                       </div>
@@ -409,6 +452,20 @@ export function RolloutsView({
   initialEpisodeId = null,
   onInspectRun,
 }: RolloutsViewProps) {
+  const { locale } = useI18n();
+  const zh = locale === 'zh-CN';
+  const zhRef = useRef(zh);
+  zhRef.current = zh;
+
+  const statusLabel = (status: string) => {
+    if (!zh) return status;
+    if (status === 'normal') return '正常';
+    if (status === 'error') return '错误';
+    if (status === 'timeout') return '超时';
+    if (status === 'truncated') return '截断';
+    return status;
+  };
+
   // Left Runs sidebar selection (empty set = All Runs)
   const [selectedRunIds, setSelectedRunIds] = useState<Set<string>>(() => (initialRunId ? new Set([initialRunId]) : new Set()));
   const [runSearch, setRunSearch] = useState('');
@@ -503,7 +560,7 @@ export function RolloutsView({
       })
       .catch(err => {
         if (err instanceof Error && err.name === 'AbortError') return;
-        setError(err instanceof Error ? err.message : '加载 Rollouts 失败');
+        setError(err instanceof Error ? err.message : (zhRef.current ? '加载采样记录失败' : 'Failed to load rollouts'));
       })
       .finally(() => {
         if (!ctrl.signal.aborted) setLoading(false);
@@ -524,7 +581,7 @@ export function RolloutsView({
       })
       .catch(err => {
         if (err instanceof Error && err.name === 'AbortError') return;
-        setError(err instanceof Error ? err.message : '加载 Rollout 详情失败');
+        setError(err instanceof Error ? err.message : (zhRef.current ? '加载采样详情失败' : 'Failed to load rollout details'));
       })
       .finally(() => {
         if (!ctrl.signal.aborted) setDetailLoadingId(curr => (curr === expandedId ? null : curr));
@@ -552,9 +609,11 @@ export function RolloutsView({
       <aside className="flex w-[248px] shrink-0 flex-col border-r border-[var(--border-subtle)] bg-[var(--bg-surface)]">
         <div className="flex h-11 shrink-0 items-center justify-between border-b border-[var(--border-subtle)] px-3.5">
           <div className="flex items-center gap-1.5 text-xs">
-            <span className="font-medium text-[var(--ink-muted)]">Runs</span>
+            <span className="font-medium text-[var(--ink-muted)]">{zh ? '实验' : 'Runs'}</span>
             <span className="font-mono-num text-[var(--ink-muted)]">
-              {selectedRunIds.size === 0 ? `全部 (${runs.length})` : `${selectedRunIds.size}/${runs.length}`}
+              {selectedRunIds.size === 0
+                ? (zh ? `全部 (${runs.length})` : `All (${runs.length})`)
+                : `${selectedRunIds.size}/${runs.length}`}
             </span>
           </div>
           {selectedRunIds.size > 0 && (
@@ -563,7 +622,7 @@ export function RolloutsView({
               onClick={() => { setSelectedRunIds(new Set()); setOffset(0); }}
               className="text-[11px] text-[var(--accent)] hover:underline cursor-pointer"
             >
-              全部
+              {zh ? '全部' : 'All'}
             </button>
           )}
         </div>
@@ -572,7 +631,7 @@ export function RolloutsView({
           <Input
             value={runSearch}
             onChange={e => setRunSearch(e.target.value)}
-            placeholder="筛选 Run…"
+            placeholder={zh ? '筛选实验…' : 'Filter runs…'}
             className="h-7 text-xs"
           />
         </div>
@@ -588,7 +647,7 @@ export function RolloutsView({
                 : 'text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]',
             )}
           >
-            <span>All Runs</span>
+            <span>{zh ? '全部实验' : 'All Runs'}</span>
             <span className="font-mono-num text-[11px] text-[var(--ink-muted)]">{runs.length}</span>
           </button>
 
@@ -617,7 +676,7 @@ export function RolloutsView({
                       {shortRunLabel(run.name, run.id)}
                     </div>
                     <div className="font-mono-num text-[11px] text-[var(--ink-muted)]">
-                      step {run.last_step ?? 0}
+                      {zh ? `第 ${run.last_step ?? 0} 步` : `step ${run.last_step ?? 0}`}
                     </div>
                   </div>
                 </button>
@@ -627,7 +686,7 @@ export function RolloutsView({
                     type="button"
                     onClick={() => onInspectRun(run.id)}
                     className="inline-flex h-6 w-6 items-center justify-center rounded-md text-[var(--ink-muted)] opacity-0 transition-opacity hover:bg-[var(--bg-active)] hover:text-[var(--ink-primary)] group-hover:opacity-100 cursor-pointer"
-                    title="检视 Run 详情"
+                    title={zh ? '查看实验详情' : 'Inspect run details'}
                   >
                     <Info className="h-3.5 w-3.5" />
                   </button>
@@ -649,7 +708,7 @@ export function RolloutsView({
                 type="text"
                 value={sampleFilter}
                 onChange={e => { setSampleFilter(e.target.value); setOffset(0); }}
-                placeholder="按 sample_id 筛选或跨步对比…"
+                placeholder={zh ? '按样本编号筛选或跨步对比…' : 'Filter by sample ID or compare across steps…'}
                 className="w-full bg-transparent font-mono-num text-xs focus:outline-none"
               />
               {sampleFilter && (
@@ -662,53 +721,57 @@ export function RolloutsView({
             <Input
               value={stepFilter}
               onChange={e => { setStepFilter(e.target.value); setOffset(0); }}
-              placeholder="step"
+              placeholder={zh ? '步数' : 'step'}
               className="h-7 w-20 font-mono-num text-xs"
             />
 
             <select
               value={statusFilter}
               onChange={e => { setStatusFilter(e.target.value as EpisodeStatus | ''); setOffset(0); }}
-              aria-label="Rollout 状态"
+              aria-label={zh ? '采样状态' : 'Rollout status'}
               className="h-7 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 text-xs"
             >
-              <option value="">全部状态</option>
-              <option value="normal">normal</option>
-              <option value="error">error</option>
-              <option value="timeout">timeout</option>
-              <option value="truncated">truncated</option>
+              <option value="">{zh ? '全部状态' : 'All statuses'}</option>
+              <option value="normal">{zh ? '正常' : 'normal'}</option>
+              <option value="error">{zh ? '错误' : 'error'}</option>
+              <option value="timeout">{zh ? '超时' : 'timeout'}</option>
+              <option value="truncated">{zh ? '截断' : 'truncated'}</option>
             </select>
 
             <select
               value={sortBy}
               onChange={e => { setSortBy(e.target.value as 'step' | 'reward' | 'num_turns' | 'num_tokens'); setOffset(0); }}
-              aria-label="排序字段"
+              aria-label={zh ? '排序字段' : 'Sort by'}
               className="h-7 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 text-xs"
             >
-              <option value="step">按步数</option>
-              <option value="reward">按奖励</option>
-              <option value="num_turns">按轮数</option>
-              <option value="num_tokens">按 Tokens</option>
+              <option value="step">{zh ? '按步数' : 'By step'}</option>
+              <option value="reward">{zh ? '按奖励' : 'By reward'}</option>
+              <option value="num_turns">{zh ? '按轮数' : 'By turns'}</option>
+              <option value="num_tokens">{zh ? '按词元数' : 'By tokens'}</option>
             </select>
 
-            <Button size="icon-sm" variant="ghost" onClick={() => setDescending(d => !d)} title="切换升降序">
+            <Button size="icon-sm" variant="ghost" onClick={() => setDescending(d => !d)} title={zh ? '切换升序或降序' : 'Toggle sort order'}>
               {descending ? <ArrowDown className="h-3.5 w-3.5" /> : <ArrowUp className="h-3.5 w-3.5" />}
             </Button>
           </div>
 
           <div className="flex shrink-0 items-center gap-2">
-            <span className="font-mono-num text-[11px] text-[var(--ink-muted)]">{total} rollouts</span>
+            <span className="font-mono-num text-[11px] text-[var(--ink-muted)]">
+              {zh ? `共 ${total} 条采样` : `${total} rollouts`}
+            </span>
             <Popover>
               <PopoverTrigger asChild>
-                <Button size="sm" variant="outline" aria-label="Rollouts 设置">
+                <Button size="sm" variant="outline" aria-label={zh ? '采样设置' : 'Rollout settings'}>
                   <MoreHorizontal className="h-3.5 w-3.5" />
-                  <span>Settings</span>
+                  <span>{zh ? '设置' : 'Settings'}</span>
                 </Button>
               </PopoverTrigger>
               <PopoverContent className="w-64 space-y-3 text-xs">
-                <div className="font-medium text-[var(--ink-primary)]">Rollouts 查看选项</div>
+                <div className="font-medium text-[var(--ink-primary)]">{zh ? '查看选项' : 'View options'}</div>
                 <label className="flex items-center justify-between gap-2 cursor-pointer">
-                  <span className="text-[var(--ink-secondary)]">默认展开 System Prompt</span>
+                  <span className="text-[var(--ink-secondary)]">
+                    {zh ? '默认展开系统提示词' : 'Expand system prompt by default'}
+                  </span>
                   <input
                     type="checkbox"
                     checked={defaultSystemExpanded}
@@ -716,7 +779,11 @@ export function RolloutsView({
                   />
                 </label>
                 <div className="border-t border-[var(--border-subtle)] pt-2 text-[11px] text-[var(--ink-muted)]">
-                  点击任意一行内联展开对话与工具流；点击右上角 <b>Pop up</b> 可弹出大窗阅读。
+                  {zh ? (
+                    <>点击任意一行内联展开对话与工具流；点击右上角 <b>弹窗查看</b> 可弹出大窗阅读。</>
+                  ) : (
+                    <>Click any row to expand the conversation inline; click <b>Pop up</b> in the top right for a full dialog view.</>
+                  )}
                 </div>
               </PopoverContent>
             </Popover>
@@ -740,9 +807,15 @@ export function RolloutsView({
           ) : items.length === 0 ? (
             <div className="mx-auto mt-10 max-w-lg rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-8 py-12 text-center space-y-2.5" style={{ boxShadow: 'var(--shadow-card)' }}>
               <MessageSquareText className="mx-auto h-7 w-7 text-[var(--ink-muted)]" strokeWidth={1.5} />
-              <div className="text-sm font-medium text-[var(--ink-primary)]">暂无匹配的 Rollout 记录</div>
+              <div className="text-sm font-medium text-[var(--ink-primary)]">
+                {zh ? '暂无匹配的采样记录' : 'No matching rollouts'}
+              </div>
               <p className="text-xs leading-relaxed text-[var(--ink-muted)]">
-                训练脚本调用 <code className="rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono-num">visml.log_episode(...)</code> 记录多轮对话、工具调用、奖励分量与逐 Token 数值流后，可在此按 Run 筛选并展开检视。
+                {zh ? (
+                  <>训练脚本调用 <code className="rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono-num">visml.log_episode(...)</code> 记录多轮对话、工具调用、奖励分量与逐词元数值流后，可在此按实验筛选并展开查看。</>
+                ) : (
+                  <>Call <code className="rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono-num">visml.log_episode(...)</code> in your training script to log multi-turn conversations, tool calls, reward components, and per-token streams, then filter and inspect them here.</>
+                )}
               </p>
             </div>
           ) : (
@@ -750,12 +823,12 @@ export function RolloutsView({
               {/* Table Header */}
               <div className="grid grid-cols-[28px_minmax(150px,1.5fr)_minmax(110px,1fr)_72px_100px_86px_110px] items-center gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-subtle)]/55 px-3.5 py-2 text-[11px] font-medium text-[var(--ink-muted)]">
                 <span />
-                <span>Sample / Task</span>
-                <span>Run</span>
-                <span className="text-right">Step</span>
-                <span className="text-right">Reward</span>
-                <span className="text-center">Status</span>
-                <span className="text-right">Turns / Tok</span>
+                <span>{zh ? '样本 / 任务' : 'Sample / Task'}</span>
+                <span>{zh ? '实验' : 'Run'}</span>
+                <span className="text-right">{zh ? '步数' : 'Step'}</span>
+                <span className="text-right">{zh ? '奖励' : 'Reward'}</span>
+                <span className="text-center">{zh ? '状态' : 'Status'}</span>
+                <span className="text-right">{zh ? '轮数 / 词元' : 'Turns / Tok'}</span>
               </div>
 
               <div className="divide-y divide-[var(--border-subtle)]">
@@ -799,11 +872,11 @@ export function RolloutsView({
                         </span>
                         <div className="flex justify-center">
                           <Badge variant={ep.status === 'normal' ? 'ok' : ep.status === 'error' ? 'err' : 'warn'}>
-                            {ep.status}
+                            {statusLabel(ep.status)}
                           </Badge>
                         </div>
                         <span className="text-right font-mono-num text-[11px] text-[var(--ink-muted)]">
-                          {ep.num_turns}t · {formatCompactNumber(ep.num_tokens, 0)}
+                          {zh ? `${ep.num_turns} 轮 · ${formatCompactNumber(ep.num_tokens, 0)}` : `${ep.num_turns}t · ${formatCompactNumber(ep.num_tokens, 0)}`}
                         </span>
                       </button>
 
@@ -820,7 +893,9 @@ export function RolloutsView({
                             style={{ boxShadow: 'var(--shadow-card)' }}
                           >
                             {isDetailLoading && !detail ? (
-                              <div className="p-8 text-center text-xs text-[var(--ink-muted)]">正在加载 Rollout 对话与 Token 流…</div>
+                              <div className="p-8 text-center text-xs text-[var(--ink-muted)]">
+                                {zh ? '正在加载采样对话与词元流…' : 'Loading rollout conversation and token streams…'}
+                              </div>
                             ) : detail ? (
                               <RolloutInspectorBody
                                 detail={detail}
@@ -832,7 +907,9 @@ export function RolloutsView({
                                 onPopUp={() => setPopUpOpen(true)}
                               />
                             ) : (
-                              <div className="p-8 text-center text-xs text-[var(--ink-muted)]">无法加载 Rollout 详情。</div>
+                              <div className="p-8 text-center text-xs text-[var(--ink-muted)]">
+                                {zh ? '无法加载采样详情。' : 'Unable to load rollout details.'}
+                              </div>
                             )}
                           </div>
                         </div>
@@ -846,14 +923,14 @@ export function RolloutsView({
               {total > PAGE_SIZE && (
                 <div className="flex items-center justify-between border-t border-[var(--border-subtle)] bg-[var(--bg-subtle)]/40 px-4 py-2 text-xs">
                   <span className="font-mono-num text-[var(--ink-muted)]">
-                    第 {currentPage} / {pageCount} 页 · 共 {total} 条
+                    {zh ? `第 ${currentPage} / ${pageCount} 页 · 共 ${total} 条` : `Page ${currentPage} of ${pageCount} · ${total} total`}
                   </span>
                   <div className="flex items-center gap-1.5">
                     <Button size="sm" variant="outline" disabled={offset === 0} onClick={() => setOffset(o => Math.max(0, o - PAGE_SIZE))}>
-                      上一页
+                      {zh ? '上一页' : 'Previous'}
                     </Button>
                     <Button size="sm" variant="outline" disabled={offset + PAGE_SIZE >= total} onClick={() => setOffset(o => o + PAGE_SIZE)}>
-                      下一页
+                      {zh ? '下一页' : 'Next'}
                     </Button>
                   </div>
                 </div>
@@ -867,8 +944,10 @@ export function RolloutsView({
       <Dialog open={popUpOpen && expandedDetail !== null} onOpenChange={setPopUpOpen}>
         <DialogContent className="flex h-[88vh] max-w-5xl flex-col overflow-hidden p-0">
           <DialogHeader className="sr-only">
-            <DialogTitle>{expandedDetail?.sample_id ?? 'Rollout Inspector'}</DialogTitle>
-            <DialogDescription>完整 Rollout 对话、工具调用与逐 Token 数值流</DialogDescription>
+            <DialogTitle>{expandedDetail?.sample_id ?? (zh ? '采样检视器' : 'Rollout Inspector')}</DialogTitle>
+            <DialogDescription>
+              {zh ? '完整采样对话、工具调用与逐词元数值流' : 'Full rollout conversation, tool calls, and per-token streams'}
+            </DialogDescription>
           </DialogHeader>
           {expandedDetail && (
             <RolloutInspectorBody

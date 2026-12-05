@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { GitCompare, X } from 'lucide-react';
 import type { Api, Metric, Run, RunCompareResult } from '../../lib/api';
 import { formatCompactNumber, shortRunLabel } from '../../lib/colors';
+import { useI18n } from '../../lib/i18n';
 import { Badge } from '../../components/ui/badge';
 import { Button } from '../../components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '../../components/ui/dialog';
@@ -34,6 +35,19 @@ export function RunCompareDialog({
   initialRightId,
   theme = 'light',
 }: RunCompareDialogProps) {
+  const { locale } = useI18n();
+  const zh = locale === 'zh-CN';
+  const zhRef = useRef(zh);
+  zhRef.current = zh;
+
+  const defStatusLabel = (status: string) => {
+    if (!zh) return status;
+    if (status === 'same') return '一致';
+    if (status === 'different') return '不一致';
+    if (status === 'unknown') return '未知';
+    return status;
+  };
+
   const [leftId, setLeftId] = useState(initialLeftId ?? runs[0]?.id ?? '');
   const [rightId, setRightId] = useState(initialRightId ?? runs[1]?.id ?? runs[0]?.id ?? '');
   const [xAxis, setXAxis] = useState<'step' | 'defined' | 'timestamp'>('step');
@@ -77,7 +91,7 @@ export function RunCompareDialog({
     }, ctrl.signal).then(value => {
       if (!ctrl.signal.aborted) setResult(value);
     }).catch(err => {
-      if (!ctrl.signal.aborted) setError(err instanceof Error ? err.message : 'Run 对比失败');
+      if (!ctrl.signal.aborted) setError(err instanceof Error ? err.message : (zhRef.current ? '实验对比失败' : 'Failed to compare runs'));
     }).finally(() => {
       if (!ctrl.signal.aborted) setLoading(false);
     });
@@ -90,10 +104,16 @@ export function RunCompareDialog({
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
             <GitCompare className="h-4 w-4 text-[var(--accent)]" />
-            <span>双 Run 差异对比（配置 / 指标 Delta 曲线 / 历史代码 Diff）</span>
+            <span>
+              {zh
+                ? '双实验差异对比（配置 / 指标差值曲线 / 历史代码差异）'
+                : 'Compare Runs (Config / Metric Deltas / Code Diff)'}
+            </span>
           </DialogTitle>
           <DialogDescription>
-            差值按 right − left 计算；仅在精确公共横轴与一致指标定义下输出逐点差值，不做插值。
+            {zh
+              ? '差值按右侧减去左侧计算；仅在精确公共横轴与一致指标定义下输出逐点差值，不做插值。'
+              : 'Deltas are computed as right − left on exact shared x-values with matching metric definitions (no interpolation).'}
           </DialogDescription>
         </DialogHeader>
 
@@ -101,7 +121,7 @@ export function RunCompareDialog({
           <div className="space-y-3 rounded-xl bg-[var(--bg-subtle)] p-3.5">
             <div className="flex flex-wrap items-center gap-2.5">
               <label className="flex items-center gap-1.5">
-                <span className="text-[var(--ink-muted)]">Left:</span>
+                <span className="text-[var(--ink-muted)]">{zh ? '左侧：' : 'Left:'}</span>
                 <select
                   value={leftId}
                   onChange={e => setLeftId(e.target.value)}
@@ -111,7 +131,7 @@ export function RunCompareDialog({
                 </select>
               </label>
               <label className="flex items-center gap-1.5">
-                <span className="text-[var(--ink-muted)]">Right:</span>
+                <span className="text-[var(--ink-muted)]">{zh ? '右侧：' : 'Right:'}</span>
                 <select
                   value={rightId}
                   onChange={e => setRightId(e.target.value)}
@@ -125,23 +145,25 @@ export function RunCompareDialog({
                 onChange={e => setXAxis(e.target.value as 'step' | 'defined' | 'timestamp')}
                 className="h-7 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 font-mono-num text-xs"
               >
-                <option value="step">step</option>
-                <option value="defined">defined</option>
-                <option value="timestamp">timestamp</option>
+                <option value="step">{zh ? '步数' : 'step'}</option>
+                <option value="defined">{zh ? '声明轴' : 'defined'}</option>
+                <option value="timestamp">{zh ? '时间' : 'timestamp'}</option>
               </select>
               <label className="flex items-center gap-1.5 cursor-pointer">
                 <input type="checkbox" checked={includeCode} onChange={e => setIncludeCode(e.target.checked)} />
-                <span>历史代码 Diff</span>
+                <span>{zh ? '历史代码差异' : 'Historical code diff'}</span>
               </label>
               <Button size="sm" variant="outline" disabled={loading || !leftId || !rightId || leftId === rightId || !selectedMetrics.length} onClick={() => setReload(value => value + 1)} className="ml-auto">
-                {loading ? '计算中…' : '重新对比'}
+                {loading ? (zh ? '计算中…' : 'Comparing…') : (zh ? '重新对比' : 'Compare again')}
               </Button>
             </div>
 
             {/* Searchable Metric Picker (up to 30 metrics) */}
             <div className="space-y-1.5 border-t border-[var(--border-subtle)] pt-2.5">
               <div className="flex flex-wrap items-center gap-1.5">
-                <span className="text-[11px] text-[var(--ink-muted)]">对比指标 ({selectedMetrics.length}/30):</span>
+                <span className="text-[11px] text-[var(--ink-muted)]">
+                  {zh ? `对比指标 (${selectedMetrics.length}/30)：` : `Metrics (${selectedMetrics.length}/30):`}
+                </span>
                 {selectedMetrics.map(key => (
                   <span
                     key={key}
@@ -164,7 +186,7 @@ export function RunCompareDialog({
                 <Input
                   value={metricQuery}
                   onChange={e => setMetricQuery(e.target.value)}
-                  placeholder="搜索添加更多数值指标…"
+                  placeholder={zh ? '搜索添加更多数值指标…' : 'Search to add numeric metrics…'}
                   className="h-7 font-mono-num text-xs"
                 />
                 {metricQuery.trim() && metricCandidates.length > 0 && (
@@ -197,22 +219,30 @@ export function RunCompareDialog({
           {result && (
             <Tabs defaultValue="config">
               <TabsList>
-                <TabsTrigger value="config">配置差异 ({result.config_diff.length})</TabsTrigger>
-                <TabsTrigger value="metrics">指标差异与 Delta 曲线 ({result.metrics.length})</TabsTrigger>
-                <TabsTrigger value="code">代码 Diff ({result.code.status})</TabsTrigger>
+                <TabsTrigger value="config">
+                  {zh ? `配置差异 (${result.config_diff.length})` : `Config Diff (${result.config_diff.length})`}
+                </TabsTrigger>
+                <TabsTrigger value="metrics">
+                  {zh ? `指标差异与差值曲线 (${result.metrics.length})` : `Metric Deltas (${result.metrics.length})`}
+                </TabsTrigger>
+                <TabsTrigger value="code">
+                  {zh ? `代码差异 (${result.code.status})` : `Code Diff (${result.code.status})`}
+                </TabsTrigger>
               </TabsList>
 
               <TabsContent value="config" className="mt-3">
                 {result.config_diff.length === 0 ? (
-                  <p className="py-4 text-[var(--ink-muted)]">两个 Run 的配置完全一致。</p>
+                  <p className="py-4 text-[var(--ink-muted)]">
+                    {zh ? '两个实验的配置完全一致。' : 'Both runs have identical configurations.'}
+                  </p>
                 ) : (
                   <div className="overflow-x-auto rounded-xl border border-[var(--border-subtle)]">
                     <Table>
                       <TableHeader>
                         <TableRow>
-                          <TableHead>配置键</TableHead>
-                          <TableHead>Left</TableHead>
-                          <TableHead>Right</TableHead>
+                          <TableHead>{zh ? '配置键' : 'Config Key'}</TableHead>
+                          <TableHead>{zh ? '左侧' : 'Left'}</TableHead>
+                          <TableHead>{zh ? '右侧' : 'Right'}</TableHead>
                         </TableRow>
                       </TableHeader>
                       <TableBody>
@@ -238,12 +268,12 @@ export function RunCompareDialog({
                   <Table>
                     <TableHeader>
                       <TableRow>
-                        <TableHead>指标</TableHead>
-                        <TableHead>定义</TableHead>
-                        <TableHead>Left Mean</TableHead>
-                        <TableHead>Right Mean</TableHead>
-                        <TableHead>Summary Δ (R−L)</TableHead>
-                        <TableHead>公共点数</TableHead>
+                        <TableHead>{zh ? '指标' : 'Metric'}</TableHead>
+                        <TableHead>{zh ? '定义' : 'Definition'}</TableHead>
+                        <TableHead>{zh ? '左侧均值' : 'Left Mean'}</TableHead>
+                        <TableHead>{zh ? '右侧均值' : 'Right Mean'}</TableHead>
+                        <TableHead>{zh ? '摘要差值（右−左）' : 'Summary Δ (R−L)'}</TableHead>
+                        <TableHead>{zh ? '公共点数' : 'Shared Points'}</TableHead>
                       </TableRow>
                     </TableHeader>
                     <TableBody>
@@ -251,7 +281,9 @@ export function RunCompareDialog({
                         <TableRow key={m.metric_key}>
                           <TableCell className="font-mono-num font-medium">{m.metric_key}</TableCell>
                           <TableCell>
-                            <Badge variant={m.definition_status === 'same' ? 'ok' : 'warn'}>{m.definition_status}</Badge>
+                            <Badge variant={m.definition_status === 'same' ? 'ok' : 'warn'}>
+                              {defStatusLabel(m.definition_status)}
+                            </Badge>
                           </TableCell>
                           <TableCell className="font-mono-num">{formatCompactNumber(m.left.mean, 4)}</TableCell>
                           <TableCell className="font-mono-num">{formatCompactNumber(m.right.mean, 4)}</TableCell>
@@ -283,15 +315,17 @@ export function RunCompareDialog({
                     <div key={m.metric_key} className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5">
                       <div className="mb-1.5 flex items-center justify-between gap-2">
                         <span className="truncate font-mono-num text-xs font-medium">Δ {m.metric_key}</span>
-                        <Badge variant={m.definition_status === 'same' ? 'ok' : 'warn'}>{m.definition_status}</Badge>
+                        <Badge variant={m.definition_status === 'same' ? 'ok' : 'warn'}>
+                          {defStatusLabel(m.definition_status)}
+                        </Badge>
                       </div>
                       {m.delta_points.length > 0 ? (
                         <DeltaLineChart points={m.delta_points} height={165} theme={theme} />
                       ) : (
                         <div className="flex h-[165px] items-center justify-center text-center text-xs text-[var(--ink-muted)]">
                           {m.definition_status !== 'same'
-                            ? '指标定义未知或不一致，已抑制逐点差值'
-                            : '无精确公共横轴点'}
+                            ? (zh ? '指标定义未知或不一致，已抑制逐点差值' : 'Pointwise delta suppressed due to unknown or mismatched metric definitions')
+                            : (zh ? '无精确公共横轴点' : 'No exact shared x-axis points')}
                         </div>
                       )}
                     </div>
@@ -307,7 +341,9 @@ export function RunCompareDialog({
                       {result.code.commits[0]?.slice(0, 10)} .. {result.code.commits[1]?.slice(0, 10)}
                     </span>
                   )}
-                  {result.code.truncated && <Badge variant="warn">Diff 已截断</Badge>}
+                  {result.code.truncated && (
+                    <Badge variant="warn">{zh ? '差异已截断' : 'Diff truncated'}</Badge>
+                  )}
                 </div>
                 {result.code.diff ? (
                   <div className="overflow-hidden rounded-xl border border-[var(--border-subtle)]">
@@ -316,8 +352,10 @@ export function RunCompareDialog({
                 ) : (
                   <p className="py-4 text-[var(--ink-muted)]">
                     {result.code.status === 'available'
-                      ? '两个提交之间无代码差异。'
-                      : `历史代码 Diff 不可用 (${result.code.status})；需两端均为干净的已记录 Git commit 且在项目允许仓库内。`}
+                      ? (zh ? '两个提交之间无代码差异。' : 'No code differences between the two commits.')
+                      : (zh
+                        ? `历史代码差异不可用（${result.code.status}）；需两端均为干净的已记录提交且位于项目允许仓库内。`
+                        : `Historical code diff unavailable (${result.code.status}); both runs require clean recorded Git commits inside the project's allowed repository.`)}
                   </p>
                 )}
               </TabsContent>

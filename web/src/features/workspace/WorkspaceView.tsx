@@ -6,6 +6,7 @@ import {
 import type { Api, Metric, Project, Run, RunGroup, XAxis } from '../../lib/api';
 import type { ArtifactSubTab, WorkspaceTab } from '../../lib/liveRoute';
 import { cn } from '../../lib/cn';
+import { useI18n } from '../../lib/i18n';
 import { Popover, PopoverContent, PopoverTrigger } from '../../components/ui/popover';
 
 const RunsView = lazy(() => import('../runs/RunsView').then(m => ({ default: m.RunsView })));
@@ -55,43 +56,39 @@ export function WorkspaceView({
   onOpenResearch,
   onVisLink,
 }: WorkspaceViewProps) {
-  const [railCollapsed, setRailCollapsed] = useState(false);
+  const { t } = useI18n();
+  // Default collapsed for generous horizontal canvas space
+  const [railCollapsed, setRailCollapsed] = useState(true);
   const [plusOpen, setPlusOpen] = useState(false);
   const [addPanelSignal, setAddPanelSignal] = useState(0);
   const [compareSignal, setCompareSignal] = useState(0);
 
-  const railItems: { id: WorkspaceTab; label: string; icon: typeof LineChart; hint: string }[] = [
-    { id: 'metrics', label: 'metrics', icon: LineChart, hint: 'Metrics & Runs 图表工作区' },
-    { id: 'rollouts', label: 'rollouts', icon: MessageSquareText, hint: 'LLM Rollouts 对话与 Token 流' },
-    { id: 'artifacts', label: 'artifacts', icon: Package, hint: 'Model / Dataset / Lineage / Code' },
+  const railItems: { id: WorkspaceTab; label: string; icon: typeof LineChart }[] = [
+    { id: 'metrics', label: t('ws.metrics'), icon: LineChart },
+    { id: 'rollouts', label: t('ws.rollouts'), icon: MessageSquareText },
+    { id: 'artifacts', label: t('ws.artifacts'), icon: Package },
   ];
 
   return (
     <div className="flex min-h-0 flex-1 overflow-hidden">
-      {/* Sketch 3 Left Collapsible Workspace Rail (<<< | metrics | rollouts | artifacts | +) */}
+      {/* Compact Collapsible Left Workspace Rail (default collapsed, tight width when expanded) */}
       <nav
-        aria-label="Workspace 子导航"
+        aria-label={t('ws.railLabel')}
         className={cn(
           'flex shrink-0 flex-col border-r border-[var(--border-subtle)] bg-[var(--bg-surface)] transition-[width] duration-150 select-none',
-          railCollapsed ? 'w-12' : 'w-[144px]',
+          railCollapsed ? 'w-11' : 'w-[116px]',
         )}
       >
-        {/* Top <<< Collapse Toggle Row */}
         <div className={cn(
-          'flex h-11 shrink-0 items-center border-b border-[var(--border-subtle)] px-2',
-          railCollapsed ? 'justify-center' : 'justify-between pl-3',
+          'flex h-10 shrink-0 items-center border-b border-[var(--border-subtle)] px-1.5',
+          railCollapsed ? 'justify-center' : 'justify-end',
         )}>
-          {!railCollapsed && (
-            <span className="text-[11px] font-semibold uppercase tracking-wider text-[var(--ink-muted)]">
-              Workspace
-            </span>
-          )}
           <button
             type="button"
             onClick={() => setRailCollapsed(v => !v)}
             className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-[var(--ink-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
-            title={railCollapsed ? '展开 Workspace 侧栏' : '收起 Workspace 侧栏'}
-            aria-label={railCollapsed ? '展开 Workspace 侧栏' : '收起 Workspace 侧栏'}
+            title={railCollapsed ? t('ws.expandRail') : t('ws.collapseRail')}
+            aria-label={railCollapsed ? t('ws.expandRail') : t('ws.collapseRail')}
           >
             {railCollapsed
               ? <ChevronsRight className="h-4 w-4" strokeWidth={1.65} />
@@ -99,8 +96,7 @@ export function WorkspaceView({
           </button>
         </div>
 
-        {/* Main Rail Items: metrics, rollouts, artifacts */}
-        <div className="flex flex-col gap-1 p-1.5">
+        <div className="flex flex-col gap-0.5 p-1">
           {railItems.map(item => {
             const Icon = item.icon;
             const active = activeTab === item.id;
@@ -109,10 +105,11 @@ export function WorkspaceView({
                 key={item.id}
                 type="button"
                 onClick={() => onChangeTab(item.id, item.id === 'artifacts' ? artifactTab : undefined)}
-                title={item.hint}
+                title={item.label}
+                aria-label={item.label}
                 className={cn(
-                  'flex items-center rounded-xl py-2.5 text-[13px] transition-colors cursor-pointer',
-                  railCollapsed ? 'justify-center px-0' : 'gap-2.5 px-3',
+                  'flex items-center rounded-lg py-2 text-xs transition-colors cursor-pointer',
+                  railCollapsed ? 'justify-center px-0' : 'gap-2 px-2.5',
                   active
                     ? 'bg-[var(--bg-subtle)] font-medium text-[var(--ink-primary)]'
                     : 'text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]',
@@ -124,26 +121,25 @@ export function WorkspaceView({
             );
           })}
 
-          {/* Sketch 3 "+" Action Slot */}
-          <div className="mt-1 border-t border-[var(--border-subtle)] pt-1.5">
+          <div className="mt-1 border-t border-[var(--border-subtle)] pt-1">
             <Popover open={plusOpen} onOpenChange={setPlusOpen}>
               <PopoverTrigger asChild>
                 <button
                   type="button"
-                  title="新建面板或快捷操作"
-                  aria-label="添加工作区面板或视图"
+                  title={t('ws.quickAdd')}
+                  aria-label={t('ws.quickAdd')}
                   className={cn(
-                    'flex w-full items-center rounded-xl border border-dashed border-[var(--border-default)] py-2 text-xs text-[var(--ink-secondary)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer',
-                    railCollapsed ? 'justify-center px-0' : 'justify-center gap-1.5 px-2.5',
+                    'flex w-full items-center rounded-lg border border-dashed border-[var(--border-default)] py-1.5 text-xs text-[var(--ink-secondary)] transition-colors hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer',
+                    railCollapsed ? 'justify-center px-0' : 'justify-center gap-1 px-2',
                   )}
                 >
-                  <Plus className="h-4 w-4 shrink-0" strokeWidth={1.7} />
-                  {!railCollapsed && <span>添加</span>}
+                  <Plus className="h-3.5 w-3.5 shrink-0" strokeWidth={1.7} />
+                  {!railCollapsed && <span>{t('ws.addAction')}</span>}
                 </button>
               </PopoverTrigger>
               <PopoverContent side="right" align="start" className="w-60 space-y-1 p-1.5 text-xs">
-                <div className="px-2 py-1 text-[11px] font-medium text-[var(--ink-muted)]">
-                  快捷添加 / 扩展视图
+                <div className="px-2 py-1 text-xs font-medium text-[var(--ink-muted)]">
+                  {t('ws.quickAdd')}
                 </div>
                 <button
                   type="button"
@@ -156,8 +152,8 @@ export function WorkspaceView({
                 >
                   <Sparkles className="h-3.5 w-3.5 text-[var(--accent)]" />
                   <div>
-                    <div className="font-medium text-[var(--ink-primary)]">自定义图表 Panel</div>
-                    <div className="text-[11px] text-[var(--ink-muted)]">折线 / 散点 / 柱状 / 平行坐标</div>
+                    <div className="font-medium text-[var(--ink-primary)]">{t('ws.customPanel')}</div>
+                    <div className="text-xs text-[var(--ink-muted)]">{t('ws.customPanelSub')}</div>
                   </div>
                 </button>
                 <button
@@ -172,8 +168,8 @@ export function WorkspaceView({
                 >
                   <GitCompare className="h-3.5 w-3.5 text-[var(--ink-secondary)]" />
                   <div>
-                    <div className="font-medium text-[var(--ink-primary)]">对比两个 Run</div>
-                    <div className="text-[11px] text-[var(--ink-muted)]">Config / 指标差 / 代码 Diff</div>
+                    <div className="font-medium text-[var(--ink-primary)]">{t('ws.compareRuns')}</div>
+                    <div className="text-xs text-[var(--ink-muted)]">{t('ws.compareRunsSub')}</div>
                   </div>
                 </button>
                 <button
@@ -186,8 +182,8 @@ export function WorkspaceView({
                 >
                   <GitBranch className="h-3.5 w-3.5 text-[var(--ink-secondary)]" />
                   <div>
-                    <div className="font-medium text-[var(--ink-primary)]">查看 Artifact 血缘</div>
-                    <div className="text-[11px] text-[var(--ink-muted)]">Dataset → Run → Model</div>
+                    <div className="font-medium text-[var(--ink-primary)]">{t('ws.artifactLineage')}</div>
+                    <div className="text-xs text-[var(--ink-muted)]">{t('ws.artifactLineageSub')}</div>
                   </div>
                 </button>
               </PopoverContent>
@@ -198,7 +194,7 @@ export function WorkspaceView({
 
       {/* Active Workspace Sub-view */}
       <div className="flex min-w-0 flex-1 overflow-hidden">
-        <Suspense fallback={<div className="p-5 text-xs text-[var(--ink-muted)]" role="status">正在加载 Workspace…</div>}>
+        <Suspense fallback={<div className="p-5 text-xs text-[var(--ink-muted)]" role="status">{t('common.loading')}</div>}>
           {activeTab === 'metrics' ? (
             <RunsView
               api={api}
@@ -209,7 +205,6 @@ export function WorkspaceView({
               revision={revision}
               theme={theme}
               activeGroupId={activeGroupId}
-              baselineRun={project.baseline_run}
               onSelectGroup={onSelectGroup}
               onInspectRun={onInspectRun}
               onOpenRunPage={onOpenRunPage}

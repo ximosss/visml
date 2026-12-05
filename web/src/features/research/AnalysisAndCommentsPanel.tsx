@@ -1,9 +1,10 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { AlertTriangle, Bookmark, MessageSquarePlus, Pencil, Trash2 } from 'lucide-react';
 import type {
   AnalysisRecord, AnalysisStatusResult, Api, ChartComment, SaveAnswerResult,
 } from '../../lib/api';
 import { formatRelativeTime } from '../../lib/colors';
+import { useI18n } from '../../lib/i18n';
 import { Badge } from '../../components/ui/badge';
 import { Button } from '../../components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '../../components/ui/dialog';
@@ -37,6 +38,11 @@ export function AnalysisAndCommentsPanel({
   onEvidenceRanges,
   onProposalCreated,
 }: AnalysisAndCommentsPanelProps) {
+  const { locale } = useI18n();
+  const zh = locale === 'zh-CN';
+  const zhRef = useRef(zh);
+  zhRef.current = zh;
+
   const [analysisStatus, setAnalysisStatus] = useState<AnalysisStatusResult | null>(null);
   const [analysisError, setAnalysisError] = useState<string | null>(null);
 
@@ -97,7 +103,7 @@ export function AnalysisAndCommentsPanel({
       })
       .catch(err => {
         if (err instanceof Error && err.name === 'AbortError') return;
-        setAnalysisError(err instanceof Error ? err.message : '加载趋势判断失败');
+        setAnalysisError(err instanceof Error ? err.message : (zhRef.current ? '加载趋势判断失败' : 'Failed to load trend analysis'));
       });
     return () => ctrl.abort();
   }, [api, projectId, latestAnalysisId, revision]);
@@ -125,7 +131,11 @@ export function AnalysisAndCommentsPanel({
       setComments(prev => [...prev, created]);
       setCommentBody('');
     } catch (err) {
-      setCommentError(err instanceof Error ? err.message : '创建评论失败（需对应已存在的存储 step 区间）');
+      setCommentError(
+        err instanceof Error
+          ? err.message
+          : (zh ? '创建评论失败（需对应已存在的存储步数区间）' : 'Failed to create comment (must reference an existing logged step or range)'),
+      );
     } finally {
       setCommentBusy(false);
     }
@@ -144,7 +154,7 @@ export function AnalysisAndCommentsPanel({
       setComments(prev => prev.map(c => (c.id === updated.id ? updated : c)));
       setEditingCommentId(null);
     } catch (err) {
-      setCommentError(err instanceof Error ? err.message : '更新评论失败');
+      setCommentError(err instanceof Error ? err.message : (zh ? '更新评论失败' : 'Failed to update comment'));
     } finally {
       setCommentBusy(false);
     }
@@ -157,7 +167,7 @@ export function AnalysisAndCommentsPanel({
       await api.deleteComment(projectId, comment.id, comment.revision);
       setComments(prev => prev.filter(c => c.id !== comment.id));
     } catch (err) {
-      setCommentError(err instanceof Error ? err.message : '删除评论失败');
+      setCommentError(err instanceof Error ? err.message : (zh ? '删除评论失败' : 'Failed to delete comment'));
     } finally {
       setCommentBusy(false);
     }
@@ -169,7 +179,7 @@ export function AnalysisAndCommentsPanel({
     setSaveError(null);
     try {
       const parsed: unknown = JSON.parse(saveBindings);
-      if (!Array.isArray(parsed)) throw new Error('Bindings 必须是 JSON 数组');
+      if (!Array.isArray(parsed)) throw new Error(zh ? '数值绑定必须是有效的数组格式' : 'Bindings must be a JSON array');
       const res = await api.saveAnalysisNote(projectId, analysisStatus.id, {
         path: savePath.trim(),
         bindings: parsed,
@@ -180,7 +190,7 @@ export function AnalysisAndCommentsPanel({
       setSaveResult(res);
       if (res.saved) onProposalCreated();
     } catch (err) {
-      setSaveError(err instanceof Error ? err.message : '保存趋势判断失败');
+      setSaveError(err instanceof Error ? err.message : (zh ? '保存趋势判断失败' : 'Failed to save trend analysis'));
     } finally {
       setSaveBusy(false);
     }
@@ -207,14 +217,14 @@ export function AnalysisAndCommentsPanel({
         <section className="space-y-3 border-t border-[var(--border-subtle)] pt-5">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2">
-              <span className="text-[14px] font-medium">趋势判断</span>
+              <span className="text-[14px] font-medium">{zh ? '趋势判断' : 'Trend analysis'}</span>
               {analysisStatus?.stale ? (
                 <Badge variant="warn">
                   <AlertTriangle className="h-3 w-3" />
-                  <span>已过期</span>
+                  <span>{zh ? '已过期' : 'Stale'}</span>
                 </Badge>
               ) : (
-                <Badge variant="ok">已冻结核验</Badge>
+                <Badge variant="ok">{zh ? '已冻结核验' : 'Frozen & verified'}</Badge>
               )}
             </div>
             {analysisStatus && (
@@ -228,7 +238,7 @@ export function AnalysisAndCommentsPanel({
                 }}
               >
                 <Bookmark className="h-3.5 w-3.5" />
-                <span>存为笔记提案</span>
+                <span>{zh ? '存为笔记提案' : 'Save as note proposal'}</span>
               </Button>
             )}
           </div>
@@ -241,11 +251,15 @@ export function AnalysisAndCommentsPanel({
 
           {analysisStatus?.stale && (
             <div className="space-y-1 rounded-xl p-3 text-xs" style={{ background: 'var(--status-warn-soft)', color: 'var(--status-warn)' }}>
-              <div className="font-medium">数据或上下文已变化（未自动重算）：</div>
+              <div className="font-medium">
+                {zh ? '数据或上下文已变化（未自动重算）：' : 'Data or context has changed (not automatically recomputed):'}
+              </div>
               {Object.entries(analysisStatus.data_changes).map(([rid, ch]) => (
                 <div key={rid} className="font-mono-num">
-                  • {rid}: {ch.added_steps !== null ? `新增 ${ch.added_steps} 步` : '数据变更'}
-                  {ch.added_rows !== null ? `（+${ch.added_rows} 行）` : ''}
+                  • {rid}: {ch.added_steps !== null
+                    ? (zh ? `新增 ${ch.added_steps} 步` : `+${ch.added_steps} steps`)
+                    : (zh ? '数据变更' : 'data changed')}
+                  {ch.added_rows !== null ? (zh ? `（+${ch.added_rows} 行）` : ` (+${ch.added_rows} rows)`) : ''}
                 </div>
               ))}
               {analysisStatus.reasons.map((r, i) => (
@@ -258,7 +272,7 @@ export function AnalysisAndCommentsPanel({
             <div className="space-y-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-4 text-xs">
               {(payload.conclusion || payload.summary) && (
                 <div className="space-y-1">
-                  <div className="font-medium text-[var(--ink-muted)]">结论</div>
+                  <div className="font-medium text-[var(--ink-muted)]">{zh ? '结论' : 'Conclusion'}</div>
                   <p className="text-[13.5px] leading-relaxed text-[var(--ink-primary)]">
                     {payload.conclusion || payload.summary}
                   </p>
@@ -267,7 +281,9 @@ export function AnalysisAndCommentsPanel({
 
               {(payload.evidence?.length ?? 0) > 0 && (
                 <div className="space-y-1.5 border-t border-[var(--border-subtle)] pt-3">
-                  <div className="font-medium text-[var(--ink-muted)]">依据（悬停高亮曲线区间）</div>
+                  <div className="font-medium text-[var(--ink-muted)]">
+                    {zh ? '依据（悬停高亮曲线区间）' : 'Evidence (hover to highlight on chart)'}
+                  </div>
                   <div className="space-y-1">
                     {payload.evidence!.map((ev, idx) => (
                       <div
@@ -290,14 +306,14 @@ export function AnalysisAndCommentsPanel({
 
               {uncertainties.length > 0 && (
                 <div className="space-y-1 border-t border-[var(--border-subtle)] pt-3">
-                  <div className="font-medium text-[var(--ink-muted)]">不确定性</div>
+                  <div className="font-medium text-[var(--ink-muted)]">{zh ? '不确定性' : 'Uncertainties'}</div>
                   {uncertainties.map((u, idx) => <div key={idx} className="text-[var(--ink-secondary)]">• {u}</div>)}
                 </div>
               )}
 
               {nextChecks.length > 0 && (
                 <div className="space-y-1 border-t border-[var(--border-subtle)] pt-3">
-                  <div className="font-medium text-[var(--ink-muted)]">建议查看</div>
+                  <div className="font-medium text-[var(--ink-muted)]">{zh ? '建议查看' : 'Next checks'}</div>
                   {nextChecks.map((s, idx) => <div key={idx} className="text-[var(--ink-secondary)]">• {s}</div>)}
                 </div>
               )}
@@ -309,8 +325,12 @@ export function AnalysisAndCommentsPanel({
       {/* Chart Comments Section (PRD M11) */}
       <section className="space-y-3 border-t border-[var(--border-subtle)] pt-5">
         <div className="flex items-center justify-between text-xs">
-          <span className="text-[14px] font-medium text-[var(--ink-primary)]">图上评论 ({comments.length})</span>
-          <span className="text-[var(--ink-muted)]">评论会自动进入下一次 Agent 上下文</span>
+          <span className="text-[14px] font-medium text-[var(--ink-primary)]">
+            {zh ? `图上评论（${comments.length}）` : `Chart comments (${comments.length})`}
+          </span>
+          <span className="text-[var(--ink-muted)]">
+            {zh ? '评论会自动进入下一次助手上下文' : 'Comments are included in the next agent context'}
+          </span>
         </div>
 
         {commentError && (
@@ -331,7 +351,7 @@ export function AnalysisAndCommentsPanel({
             <Input
               value={commentStepRange}
               onChange={e => setCommentStepRange(e.target.value)}
-              placeholder="存储步数或区间，如 300 或 300..450"
+              placeholder={zh ? '存储步数或区间，如 300 或 300..450' : 'Logged step or range, e.g. 300 or 300..450'}
               className="h-8 font-mono-num text-xs"
             />
           </div>
@@ -339,12 +359,12 @@ export function AnalysisAndCommentsPanel({
             <Input
               value={commentBody}
               onChange={e => setCommentBody(e.target.value)}
-              placeholder="针对该点/区间写下观察或怀疑（Agent 下次提问可见）…"
+              placeholder={zh ? '针对该点或区间写下观察或疑问（助手下次提问可见）…' : 'Write an observation or question for this point/range (visible to the agent)…'}
               className="h-8 text-xs"
             />
             <Button type="submit" size="sm" disabled={commentBusy || !commentStepRange.trim() || !commentBody.trim()}>
               <MessageSquarePlus className="h-3.5 w-3.5" />
-              <span>添加</span>
+              <span>{zh ? '添加' : 'Add'}</span>
             </Button>
           </div>
         </form>
@@ -368,7 +388,7 @@ export function AnalysisAndCommentsPanel({
                       {c.target.replace(/^vis:\/\/[^/]+\//, '')}
                     </span>
                     <div className="flex shrink-0 items-center gap-1">
-                      <span className="text-[11px] text-[var(--ink-muted)]">{formatRelativeTime(c.updated_at)}</span>
+                      <span className="text-[11px] text-[var(--ink-muted)]">{formatRelativeTime(c.updated_at, locale)}</span>
                       <Button
                         size="icon-sm"
                         variant="ghost"
@@ -376,7 +396,7 @@ export function AnalysisAndCommentsPanel({
                           setEditingCommentId(c.id);
                           setEditingCommentBody(c.body);
                         }}
-                        title="编辑评论"
+                        title={zh ? '编辑评论' : 'Edit comment'}
                       >
                         <Pencil className="h-3 w-3" />
                       </Button>
@@ -385,7 +405,7 @@ export function AnalysisAndCommentsPanel({
                         variant="ghost"
                         disabled={commentBusy}
                         onClick={() => void handleDeleteComment(c)}
-                        title="删除评论"
+                        title={zh ? '删除评论' : 'Delete comment'}
                       >
                         <Trash2 className="h-3 w-3" />
                       </Button>
@@ -398,8 +418,12 @@ export function AnalysisAndCommentsPanel({
                         onChange={e => setEditingCommentBody(e.target.value)}
                         className="h-7 text-xs"
                       />
-                      <Button size="sm" disabled={commentBusy} onClick={() => void handleSaveEditComment(c)}>保存</Button>
-                      <Button size="sm" variant="ghost" onClick={() => setEditingCommentId(null)}>取消</Button>
+                      <Button size="sm" disabled={commentBusy} onClick={() => void handleSaveEditComment(c)}>
+                        {zh ? '保存' : 'Save'}
+                      </Button>
+                      <Button size="sm" variant="ghost" onClick={() => setEditingCommentId(null)}>
+                        {zh ? '取消' : 'Cancel'}
+                      </Button>
                     </div>
                   ) : (
                     <p className="text-[var(--ink-primary)] leading-relaxed">{c.body}</p>
@@ -415,27 +439,39 @@ export function AnalysisAndCommentsPanel({
       <Dialog open={saveOpen} onOpenChange={setSaveOpen}>
         <DialogContent className="max-w-2xl">
           <DialogHeader>
-            <DialogTitle>将趋势判断存为笔记提案</DialogTitle>
-            <DialogDescription>按冻结数据核验数值并生成待审提案，绝不自动应用。</DialogDescription>
+            <DialogTitle>{zh ? '将趋势判断存为笔记提案' : 'Save trend analysis as note proposal'}</DialogTitle>
+            <DialogDescription>
+              {zh ? '按冻结数据核验数值并生成待审提案，绝不自动应用。' : 'Verifies numbers against frozen data and creates a pending proposal; never auto-applied.'}
+            </DialogDescription>
           </DialogHeader>
           <div className="flex-1 space-y-4 overflow-y-auto p-6">
             <div className="space-y-1.5">
-              <label className="text-xs font-medium text-[var(--ink-secondary)]">目标笔记路径</label>
+              <label className="text-xs font-medium text-[var(--ink-secondary)]">
+                {zh ? '目标笔记路径' : 'Target note path'}
+              </label>
               <Input value={savePath} onChange={e => setSavePath(e.target.value)} className="font-mono-num text-xs" />
             </div>
             <div className="space-y-1.5">
-              <label className="text-xs font-medium text-[var(--ink-secondary)]">显式数值绑定 (JSON 数组)</label>
+              <label className="text-xs font-medium text-[var(--ink-secondary)]">
+                {zh ? '显式数值绑定（数组格式）' : 'Explicit numeric bindings (JSON array)'}
+              </label>
               <Textarea value={saveBindings} onChange={e => setSaveBindings(e.target.value)} className="font-mono-num text-xs" />
             </div>
             <label className="flex items-center gap-2 text-xs text-[var(--ink-secondary)]">
               <input type="checkbox" checked={allowUnverified} onChange={e => setAllowUnverified(e.target.checked)} />
-              <span>显式放行未核验数值（将在提案中附带警告）</span>
+              <span>
+                {zh ? '显式放行未核验数值（将在提案中附带警告）' : 'Explicitly allow unverified numbers (proposal will include warnings)'}
+              </span>
             </label>
             {saveError && <p className="text-xs" style={{ color: 'var(--status-err)' }}>{saveError}</p>}
             {saveResult && (
               <div className="space-y-2">
                 <Badge variant={saveResult.saved ? 'ok' : saveResult.complete ? 'ok' : 'warn'}>
-                  {saveResult.saved ? '已创建待审提案' : saveResult.complete ? '核验通过' : '存在歧义或未匹配数值'}
+                  {saveResult.saved
+                    ? (zh ? '已创建待审提案' : 'Pending proposal created')
+                    : saveResult.complete
+                    ? (zh ? '核验通过' : 'Verification passed')
+                    : (zh ? '存在歧义或未匹配数值' : 'Ambiguous or unmatched numbers')}
                 </Badge>
                 {saveResult.proposal && (
                   <div className="overflow-hidden rounded-xl border border-[var(--border-subtle)]">
@@ -445,8 +481,12 @@ export function AnalysisAndCommentsPanel({
               </div>
             )}
             <div className="flex justify-end gap-2">
-              <Button variant="outline" size="sm" disabled={saveBusy} onClick={() => void handleSaveAnalysis(true)}>核验预览</Button>
-              <Button size="sm" disabled={saveBusy} onClick={() => void handleSaveAnalysis(false)}>创建待审提案</Button>
+              <Button variant="outline" size="sm" disabled={saveBusy} onClick={() => void handleSaveAnalysis(true)}>
+                {zh ? '核验预览' : 'Preview verification'}
+              </Button>
+              <Button size="sm" disabled={saveBusy} onClick={() => void handleSaveAnalysis(false)}>
+                {zh ? '创建待审提案' : 'Create proposal'}
+              </Button>
             </div>
           </div>
         </DialogContent>

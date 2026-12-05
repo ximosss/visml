@@ -1,11 +1,14 @@
 import { useEffect, useState } from 'react';
 import {
-  Activity, Bot, Check, KeyRound, Moon, Pause, Play, RefreshCw, Settings2, ShieldAlert, Sun, Wifi,
+  Activity, Bot, Check, Globe, KeyRound, Moon, Pause, Play, RefreshCw, Settings2, ShieldAlert, Sun, Type, Wifi,
 } from 'lucide-react';
 import type {
   AgentProfile, Api, ConnectionStatus, DiagnosticsReport, ImportJobRecord, Project, Run,
 } from '../../lib/api';
 import { cn } from '../../lib/cn';
+import {
+  FONT_SCALE_OPTIONS, SUPPORTED_LOCALES, useI18n, type FontScaleId, type Locale,
+} from '../../lib/i18n';
 import { Badge } from '../../components/ui/badge';
 import { Button } from '../../components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '../../components/ui/dialog';
@@ -27,7 +30,10 @@ interface SettingsDialogProps {
   token: string;
   authError: string | null;
   theme: 'light' | 'dark';
+  fontScale: FontScaleId;
   onToggleTheme: (next?: 'light' | 'dark') => void;
+  onChangeLocale: (locale: Locale) => void;
+  onChangeFontScale: (scale: FontScaleId) => void;
   onToggleAutoRefresh: () => void;
   onApplyToken: (token: string) => void;
   onRefresh: () => void;
@@ -46,11 +52,15 @@ export function SettingsDialog({
   token,
   authError,
   theme,
+  fontScale,
   onToggleTheme,
+  onChangeLocale,
+  onChangeFontScale,
   onToggleAutoRefresh,
   onApplyToken,
   onRefresh,
 }: SettingsDialogProps) {
+  const { locale, t } = useI18n();
   const [tab, setTab] = useState<SettingsTabId>(initialTab);
   const [tokenDraft, setTokenDraft] = useState('');
   const [fileError, setFileError] = useState('');
@@ -79,7 +89,7 @@ export function SettingsDialog({
       .then(list => setAgents(list))
       .catch(err => {
         if (err instanceof Error && err.name === 'AbortError') return;
-        setAgentsError(err instanceof Error ? err.message : '无法加载 Agent Profiles');
+        setAgentsError(err instanceof Error ? err.message : 'Failed to load agent profiles');
       })
       .finally(() => {
         if (!ctrl.signal.aborted) setAgentsLoading(false);
@@ -103,7 +113,7 @@ export function SettingsDialog({
       const rep = await api.diagnostics(checkStorage);
       setDiagnostics(rep);
     } catch (err) {
-      setDiagError(err instanceof Error ? err.message : '存储诊断读取失败');
+      setDiagError(err instanceof Error ? err.message : 'Diagnostics failed');
     } finally {
       setDiagBusy(false);
     }
@@ -116,7 +126,7 @@ export function SettingsDialog({
       const list = await api.importJobs(project.id);
       setImports(list);
     } catch (err) {
-      setDiagError(err instanceof Error ? err.message : '取消导入失败');
+      setDiagError(err instanceof Error ? err.message : 'Failed to cancel import');
     }
   }
 
@@ -134,26 +144,86 @@ export function SettingsDialog({
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
             <Settings2 className="h-4 w-4 text-[var(--ink-secondary)]" strokeWidth={1.6} />
-            <span>Settings</span>
+            <span>{t('settings.title')}</span>
           </DialogTitle>
-          <DialogDescription>
-            工作台外观、实时连接、Service Token 鉴权、ACP Agent Profiles 与本地存储诊断。
-          </DialogDescription>
+          <DialogDescription>{t('settings.desc')}</DialogDescription>
         </DialogHeader>
 
         <div className="max-h-[72vh] overflow-y-auto px-6 py-4">
-          <Tabs value={tab} onValueChange={value => setTab(value as SettingsTabId)} className="space-y-4">
+          <Tabs value={tab} onValueChange={value => setTab(value as SettingsTabId)} className="space-y-5">
             <TabsList className="w-full justify-start">
-              <TabsTrigger value="general">通用与外观</TabsTrigger>
-              <TabsTrigger value="auth">连接与令牌</TabsTrigger>
-              <TabsTrigger value="agents">Agent Profiles</TabsTrigger>
-              <TabsTrigger value="storage">存储与导入</TabsTrigger>
+              <TabsTrigger value="general">{t('settings.tab.general')}</TabsTrigger>
+              <TabsTrigger value="auth">{t('settings.tab.auth')}</TabsTrigger>
+              <TabsTrigger value="agents">{t('settings.tab.agents')}</TabsTrigger>
+              <TabsTrigger value="storage">{t('settings.tab.storage')}</TabsTrigger>
             </TabsList>
 
-            {/* General & Appearance */}
+            {/* General: Theme, Language, Font Size, Live Sync */}
             <TabsContent value="general" className="space-y-5">
-              <div className="space-y-2.5">
-                <div className="text-xs font-medium text-[var(--ink-secondary)]">纸面主题（仅驻留当前会话内存）</div>
+              {/* Language */}
+              <div className="space-y-2">
+                <div className="flex items-center gap-1.5 text-xs font-medium text-[var(--ink-secondary)]">
+                  <Globe className="h-3.5 w-3.5 text-[var(--ink-muted)]" strokeWidth={1.6} />
+                  <span>{t('settings.language')}</span>
+                </div>
+                <div className="grid grid-cols-2 gap-2.5">
+                  {SUPPORTED_LOCALES.map(item => {
+                    const active = locale === item.id;
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => onChangeLocale(item.id)}
+                        className={cn(
+                          'flex items-center justify-between rounded-xl border px-3.5 py-2.5 text-left text-sm transition-all cursor-pointer',
+                          active
+                            ? 'border-[var(--accent)] bg-[var(--accent-soft)] font-medium text-[var(--ink-primary)]'
+                            : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--ink-secondary)] hover:border-[var(--border-default)]',
+                        )}
+                      >
+                        <span>{item.nativeLabel}</span>
+                        {active && <Check className="h-4 w-4 text-[var(--accent)]" />}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Font Size */}
+              <div className="space-y-2 border-t border-[var(--border-subtle)] pt-4">
+                <div className="flex items-center justify-between">
+                  <span className="flex items-center gap-1.5 text-xs font-medium text-[var(--ink-secondary)]">
+                    <Type className="h-3.5 w-3.5 text-[var(--ink-muted)]" strokeWidth={1.6} />
+                    <span>{t('settings.fontSize')}</span>
+                  </span>
+                  <span className="text-xs text-[var(--ink-muted)]">{t('settings.fontSizeHint')}</span>
+                </div>
+                <div className="grid grid-cols-4 gap-2">
+                  {FONT_SCALE_OPTIONS.map(opt => {
+                    const active = fontScale === opt.id;
+                    return (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => onChangeFontScale(opt.id)}
+                        className={cn(
+                          'flex flex-col items-center justify-center gap-0.5 rounded-xl border px-3 py-2 text-center transition-all cursor-pointer',
+                          active
+                            ? 'border-[var(--accent)] bg-[var(--accent-soft)] font-medium text-[var(--ink-primary)]'
+                            : 'border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--ink-secondary)] hover:border-[var(--border-default)]',
+                        )}
+                      >
+                        <span className="text-sm">{t(opt.labelKey)}</span>
+                        <span className="font-mono-num text-xs text-[var(--ink-muted)]">{opt.rootPx}px</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Theme */}
+              <div className="space-y-2 border-t border-[var(--border-subtle)] pt-4">
+                <div className="text-xs font-medium text-[var(--ink-secondary)]">{t('settings.theme')}</div>
                 <div className="grid grid-cols-2 gap-3">
                   <button
                     type="button"
@@ -170,8 +240,8 @@ export function SettingsDialog({
                         <Sun className="h-3.5 w-3.5" />
                       </span>
                       <div>
-                        <div className="text-[13px] font-medium">Warm Paper</div>
-                        <div className="text-[11px] text-[var(--ink-muted)]">暖纸浅色</div>
+                        <div className="text-sm font-medium">{t('settings.theme.light')}</div>
+                        <div className="text-xs text-[var(--ink-muted)]">{t('settings.theme.lightSub')}</div>
                       </div>
                     </div>
                     {theme === 'light' && <Check className="h-4 w-4 text-[var(--accent)]" />}
@@ -192,8 +262,8 @@ export function SettingsDialog({
                         <Moon className="h-3.5 w-3.5" />
                       </span>
                       <div>
-                        <div className="text-[13px] font-medium">Quiet Ink</div>
-                        <div className="text-[11px] text-[var(--ink-muted)]">沉静深色</div>
+                        <div className="text-sm font-medium">{t('settings.theme.dark')}</div>
+                        <div className="text-xs text-[var(--ink-muted)]">{t('settings.theme.darkSub')}</div>
                       </div>
                     </div>
                     {theme === 'dark' && <Check className="h-4 w-4 text-[var(--accent)]" />}
@@ -201,33 +271,34 @@ export function SettingsDialog({
                 </div>
               </div>
 
-              <div className="space-y-2.5 border-t border-[var(--border-subtle)] pt-4">
-                <div className="text-xs font-medium text-[var(--ink-secondary)]">实时同步（WebSocket）</div>
+              {/* Live Sync */}
+              <div className="space-y-2 border-t border-[var(--border-subtle)] pt-4">
+                <div className="text-xs font-medium text-[var(--ink-secondary)]">{t('settings.liveSync')}</div>
                 <div className="flex items-center justify-between rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-3">
                   <div className="flex items-center gap-2.5 text-xs">
                     <span className="h-2.5 w-2.5 rounded-full" style={{ background: dotColor }} />
                     <div>
-                      <div className="font-medium text-[var(--ink-primary)]">
+                      <div className="text-sm font-medium text-[var(--ink-primary)]">
                         {connectionStatus === 'live'
-                          ? (autoRefresh ? '已连接，自动合并刷新开启' : '已连接，自动刷新已暂停')
+                          ? (autoRefresh ? t('conn.live') : t('conn.paused'))
                           : connectionStatus === 'unauthorized'
-                          ? '未鉴权：需要 Service Token'
+                          ? t('conn.unauthorized')
                           : connectionStatus === 'reconnecting'
-                          ? '连接中断，指数退避重连中…'
-                          : '正在连接服务…'}
+                          ? t('conn.reconnecting')
+                          : t('conn.connecting')}
                       </div>
-                      <div className="text-[11px] text-[var(--ink-muted)]">
-                        {runningRuns.length > 0 ? `${runningRuns.length} 个实验正在写入` : '当前无运行中的写入实验'}
-                        {pendingUpdates ? ' · 后台有待合并更新' : ''}
+                      <div className="text-xs text-[var(--ink-muted)]">
+                        {runningRuns.length > 0 ? t('conn.runningRuns', { n: runningRuns.length }) : t('conn.noRunningRuns')}
+                        {pendingUpdates ? ` · ${t('conn.pendingUpdates')}` : ''}
                       </div>
                     </div>
                   </div>
                   <div className="flex items-center gap-1.5">
                     <Button variant="outline" size="sm" onClick={onToggleAutoRefresh}>
                       {autoRefresh ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
-                      <span>{autoRefresh ? '暂停自动刷新' : '恢复自动刷新'}</span>
+                      <span>{autoRefresh ? t('conn.pauseAutoRefresh') : t('conn.resumeAutoRefresh')}</span>
                     </Button>
-                    <Button variant="ghost" size="icon-sm" onClick={onRefresh} title="立即刷新">
+                    <Button variant="ghost" size="icon-sm" onClick={onRefresh} title={t('common.refresh')}>
                       <RefreshCw className="h-3.5 w-3.5" />
                     </Button>
                   </div>
@@ -238,13 +309,11 @@ export function SettingsDialog({
             {/* Auth & Token */}
             <TabsContent value="auth" className="space-y-4">
               <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)]/60 p-3.5 text-xs text-[var(--ink-secondary)]">
-                <div className="flex items-center gap-1.5 font-medium text-[var(--ink-primary)]">
+                <div className="flex items-center gap-1.5 text-sm font-medium text-[var(--ink-primary)]">
                   <Wifi className="h-3.5 w-3.5 text-[var(--accent)]" />
-                  <span>本机 Loopback 鉴权安全边界</span>
+                  <span>{t('settings.authBoundaryTitle')}</span>
                 </div>
-                <p className="mt-1 leading-relaxed">
-                  Service Token 仅驻留浏览器当前标签页内存，不写入 <code className="font-mono-num">localStorage</code> 或 <code className="font-mono-num">sessionStorage</code>，WebSocket 仅通过首消息鉴权，不进入 URL。
-                </p>
+                <p className="mt-1 leading-relaxed">{t('settings.authBoundaryDesc')}</p>
               </div>
 
               <form
@@ -258,7 +327,7 @@ export function SettingsDialog({
               >
                 <label className="flex items-center gap-1.5 text-xs font-medium text-[var(--ink-secondary)]" htmlFor="settings-service-token">
                   <KeyRound className="h-3.5 w-3.5 text-[var(--ink-muted)]" />
-                  <span>粘贴 Service Token</span>
+                  <span>{t('conn.tokenLabel')}</span>
                 </label>
                 <div className="flex items-center gap-2">
                   <Input
@@ -268,16 +337,16 @@ export function SettingsDialog({
                     autoComplete="off"
                     disabled={readingToken}
                     onChange={e => { setFileError(''); setTokenDraft(e.target.value); }}
-                    placeholder="粘贴数据目录下的 service.token 内容…"
+                    placeholder={t('conn.tokenPlaceholder')}
                     className="font-mono-num text-xs"
                   />
                   <Button type="submit" size="sm" disabled={readingToken || !tokenDraft.trim()}>
-                    应用令牌
+                    {t('settings.applyToken')}
                   </Button>
                 </div>
 
                 <label className="grid gap-1.5 text-xs font-medium text-[var(--ink-secondary)]">
-                  <span>或直接选择本机 service.token 文件</span>
+                  <span>{t('conn.tokenFileLabel')}</span>
                   <Input
                     type="file"
                     disabled={readingToken}
@@ -290,12 +359,12 @@ export function SettingsDialog({
                       setTokenDraft('');
                       setReadingToken(true);
                       try {
-                        if (file.size > 4096) throw new Error('请选择当前后端生成的 service.token 文件。');
+                        if (file.size > 4096) throw new Error(t('conn.tokenTooLarge'));
                         const next = (await file.text()).trim();
-                        if (!next || /\s/.test(next)) throw new Error('文件应仅包含一条 Service Token。');
+                        if (!next || /\s/.test(next)) throw new Error(t('conn.tokenInvalidFormat'));
                         onApplyToken(next);
                       } catch (error) {
-                        setFileError(error instanceof Error ? error.message : '无法读取文件');
+                        setFileError(error instanceof Error ? error.message : t('conn.fileReadError'));
                       } finally {
                         field.value = '';
                         setReadingToken(false);
@@ -312,7 +381,7 @@ export function SettingsDialog({
 
                 <div className="flex items-center justify-between border-t border-[var(--border-subtle)] pt-3 text-xs">
                   <span className="text-[var(--ink-muted)]">
-                    当前状态：{token ? '已载入内存令牌' : '未提供令牌'}
+                    {token ? t('conn.tokenStatusLoaded') : t('conn.tokenStatusEmpty')}
                   </span>
                   {token && (
                     <Button
@@ -324,7 +393,7 @@ export function SettingsDialog({
                         onApplyToken('');
                       }}
                     >
-                      断开并清空内存令牌
+                      {t('settings.clearToken')}
                     </Button>
                   )}
                 </div>
@@ -335,7 +404,7 @@ export function SettingsDialog({
             <TabsContent value="agents" className="space-y-3">
               {!token ? (
                 <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)]/50 p-5 text-center text-xs text-[var(--ink-muted)]">
-                  请先在「连接与令牌」中应用 Service Token 后查看已配置的 ACP Agent Profiles。
+                  {t('settings.agentsNeedToken')}
                 </div>
               ) : agentsLoading ? (
                 <div className="space-y-2">
@@ -347,14 +416,12 @@ export function SettingsDialog({
                 </div>
               ) : agents.length === 0 ? (
                 <div className="space-y-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 text-xs">
-                  <div className="flex items-center gap-2 font-medium text-[var(--ink-primary)]">
+                  <div className="flex items-center gap-2 text-sm font-medium text-[var(--ink-primary)]">
                     <Bot className="h-4 w-4 text-[var(--ink-muted)]" />
-                    <span>当前服务未启用真实 Agent Profile</span>
+                    <span>{t('settings.agentsEmptyTitle')}</span>
                   </div>
-                  <p className="leading-relaxed text-[var(--ink-secondary)]">
-                    默认 <code className="font-mono-num">make dev</code> 不启用外部 CLI Agent。如需在指标研究页或维护会话中发起真实回合，请显式传入本地配置启动服务：
-                  </p>
-                  <pre className="overflow-x-auto rounded-lg bg-[var(--code-bg)] p-3 font-mono-num text-[11px]">
+                  <p className="leading-relaxed text-[var(--ink-secondary)]">{t('settings.agentsEmptyDesc')}</p>
+                  <pre className="overflow-x-auto rounded-lg bg-[var(--code-bg)] p-3 font-mono-num text-xs">
                     .venv/bin/vis serve --agent-profiles agent-profiles.local.json
                   </pre>
                 </div>
@@ -368,16 +435,16 @@ export function SettingsDialog({
                       <div className="min-w-0 space-y-0.5">
                         <div className="flex items-center gap-2">
                           <Bot className="h-3.5 w-3.5 text-[var(--accent)]" />
-                          <span className="font-medium text-[var(--ink-primary)]">{profile.label || profile.id}</span>
+                          <span className="text-sm font-medium text-[var(--ink-primary)]">{profile.label || profile.id}</span>
                           <Badge variant="neutral">{profile.id}</Badge>
-                          {!profile.enabled && <Badge variant="warn">disabled</Badge>}
+                          {!profile.enabled && <Badge variant="warn">{t('settings.agentDisabled')}</Badge>}
                         </div>
-                        <div className="font-mono-num text-[11px] text-[var(--ink-muted)]">
+                        <div className="font-mono-num text-xs text-[var(--ink-muted)]">
                           {profile.reason} · resume: {profile.capabilities.native_resume} · usage: {profile.capabilities.usage}
                         </div>
                       </div>
                       <Badge variant={profile.available ? 'ok' : 'err'}>
-                        {profile.available ? '就绪' : '不可用'}
+                        {profile.available ? t('settings.agentReady') : t('settings.agentUnavailable')}
                       </Badge>
                     </div>
                   ))}
@@ -390,16 +457,16 @@ export function SettingsDialog({
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-1.5 text-xs font-medium text-[var(--ink-secondary)]">
                   <Activity className="h-3.5 w-3.5" />
-                  <span>本地存储与导入任务诊断</span>
+                  <span>{t('settings.storageDiag')}</span>
                 </div>
                 <div className="flex items-center gap-1.5">
                   <Button size="sm" variant="ghost" disabled={diagBusy || !token} onClick={() => void handleRunDiagnostics(false)}>
                     <RefreshCw className="h-3.5 w-3.5" />
-                    <span>快速诊断</span>
+                    <span>{t('settings.quickDiag')}</span>
                   </Button>
                   <Button size="sm" variant="outline" disabled={diagBusy || !token} onClick={() => void handleRunDiagnostics(true)}>
                     <ShieldAlert className="h-3.5 w-3.5" />
-                    <span>SQLite 完整性体检</span>
+                    <span>{t('settings.integrityCheck')}</span>
                   </Button>
                 </div>
               </div>
@@ -414,7 +481,7 @@ export function SettingsDialog({
                 <div className="space-y-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 font-mono-num text-xs">
                   <div className="flex flex-wrap items-center gap-2">
                     <Badge variant={diagnostics.healthy === false ? 'err' : 'ok'}>
-                      {diagnostics.healthy === false ? '存在异常' : '存储正常'}
+                      {diagnostics.healthy === false ? t('settings.storageUnhealthy') : t('settings.storageHealthy')}
                     </Badge>
                     <span>service: {diagnostics.service ?? '—'}</span>
                     <span className="truncate">dir: {diagnostics.data_dir}</span>
@@ -426,11 +493,11 @@ export function SettingsDialog({
 
               <div className="space-y-2 border-t border-[var(--border-subtle)] pt-3">
                 <div className="text-xs font-medium text-[var(--ink-secondary)]">
-                  {project ? `${project.name || project.id} · 导入任务 (${imports.length})` : '导入任务（打开项目后查看）'}
+                  {project ? `${project.name || project.id} · ${t('settings.importJobs')} (${imports.length})` : t('settings.importJobsOpenProject')}
                 </div>
                 {imports.length === 0 ? (
                   <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)]/40 px-4 py-5 text-center text-xs text-[var(--ink-muted)]">
-                    当前无记录的导入任务。
+                    {t('settings.noImportJobs')}
                   </div>
                 ) : (
                   <div className="divide-y divide-[var(--border-subtle)] rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-xs">
@@ -443,14 +510,14 @@ export function SettingsDialog({
                               {job.status}
                             </Badge>
                           </div>
-                          <div className="text-[11px] text-[var(--ink-muted)]">
+                          <div className="text-xs text-[var(--ink-muted)]">
                             run {job.run_id ?? '—'} · rows {job.imported_rows ?? 0}
                             {job.error ? ` · ${job.error}` : ''}
                           </div>
                         </div>
                         {(job.status === 'pending' || job.status === 'running') && (
                           <Button size="sm" variant="outline" onClick={() => void handleCancelImport(job.id)}>
-                            取消
+                            {t('common.cancel')}
                           </Button>
                         )}
                       </div>

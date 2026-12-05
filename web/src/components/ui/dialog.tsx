@@ -42,7 +42,7 @@ export const DialogContent = React.forwardRef<
       {!hideClose && (
         <DialogPrimitive.Close
           className="absolute right-4 top-3.5 inline-flex h-7 w-7 items-center justify-center rounded-lg text-[var(--ink-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] cursor-pointer"
-          aria-label="关闭"
+          aria-label="Close"
         >
           <X className="h-4 w-4" strokeWidth={1.6} />
         </DialogPrimitive.Close>
@@ -60,7 +60,7 @@ export const DialogTitle = React.forwardRef<
   React.ComponentRef<typeof DialogPrimitive.Title>,
   React.ComponentPropsWithoutRef<typeof DialogPrimitive.Title>
 >(({ className, ...props }, ref) => (
-  <DialogPrimitive.Title ref={ref} className={cn('text-[16px] font-semibold tracking-tight text-[var(--ink-primary)]', className)} {...props} />
+  <DialogPrimitive.Title ref={ref} className={cn('text-lg font-semibold tracking-tight text-[var(--ink-primary)]', className)} {...props} />
 ));
 DialogTitle.displayName = DialogPrimitive.Title.displayName;
 

@@ -102,14 +102,21 @@
     border-color: var(--border-subtle);
   }
 
-  html, body, #root {
+  html {
+    margin: 0;
+    padding: 0;
+    height: 100%;
+    font-size: var(--app-font-size, 18px);
+  }
+
+  body, #root {
     margin: 0;
     padding: 0;
     height: 100%;
     background: var(--bg-canvas);
     color: var(--ink-primary);
     font-family: -apple-system, BlinkMacSystemFont, "Inter", "SF Pro Text", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
-    font-size: 14px;
+    font-size: 1rem;
     line-height: 1.5;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
@@ -134,22 +141,22 @@
 .prose-notebook {
   color: var(--ink-primary);
   line-height: 1.72;
-  font-size: 14px;
+  font-size: 0.95rem;
 }
 .prose-notebook h1 {
-  font-size: 1.45rem;
+  font-size: 1.5rem;
   font-weight: 600;
   letter-spacing: -0.02em;
   margin: 0 0 0.85rem;
 }
 .prose-notebook h2 {
-  font-size: 1.08rem;
+  font-size: 1.15rem;
   font-weight: 600;
   letter-spacing: -0.01em;
   margin: 1.5rem 0 0.55rem;
 }
 .prose-notebook h3 {
-  font-size: 0.96rem;
+  font-size: 1rem;
   font-weight: 600;
   margin: 1.15rem 0 0.4rem;
 }
@@ -165,7 +172,7 @@
 .prose-notebook li { margin-bottom: 0.35rem; }
 .prose-notebook code {
   font-family: "SF Mono", "JetBrains Mono", ui-monospace, monospace;
-  font-size: 12.5px;
+  font-size: 0.85em;
   background: var(--bg-subtle);
   padding: 1.5px 5px;
   border-radius: 5px;
@@ -204,7 +211,7 @@
   background: var(--accent-soft);
   color: var(--accent);
   font-family: "SF Mono", "JetBrains Mono", ui-monospace, monospace;
-  font-size: 12.5px;
+  font-size: 0.85em;
   text-decoration: none;
 }
 .prose-notebook a[href^="vis://"]:hover {
@@ -214,7 +221,7 @@
   width: 100%;
   border-collapse: collapse;
   margin: 0.9rem 0;
-  font-size: 13px;
+  font-size: 0.875rem;
 }
 .prose-notebook th, .prose-notebook td {
   border-bottom: 1px solid var(--border-subtle);

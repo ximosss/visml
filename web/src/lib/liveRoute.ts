@@ -2,11 +2,13 @@ export type WorkspaceTab = 'metrics' | 'rollouts' | 'artifacts';
 export type ArtifactSubTab = 'model' | 'dataset' | 'lineage' | 'code';
 export type LiveSection =
   | 'overview'
+  | 'projects'
   | 'idea'
   | 'workspace'
   | 'history'
   | 'research'
   | 'run'
+  | 'collab'
   | 'runs'
   | 'episodes';
 
@@ -17,6 +19,7 @@ export interface LiveRoute {
   artifactTab?: ArtifactSubTab;
   pageId?: string;
   runId?: string;
+  collabId?: string;
 }
 
 export interface LiveHrefOptions {
@@ -28,6 +31,10 @@ const WORKSPACE_TABS = new Set<WorkspaceTab>(['metrics', 'rollouts', 'artifacts'
 const ARTIFACT_TABS = new Set<ArtifactSubTab>(['model', 'dataset', 'lineage', 'code']);
 
 export function parseLiveRoute(hash: string): LiveRoute {
+  if (hash === '#/projects') {
+    return { project: '', page: 'projects' };
+  }
+
   const wsMatch = /^#\/p\/([^/]+)\/workspace(?:\/(metrics|rollouts|artifacts)(?:\/(model|dataset|lineage|code))?)?$/.exec(hash);
   try {
     if (wsMatch) {
@@ -45,7 +52,7 @@ export function parseLiveRoute(hash: string): LiveRoute {
       };
     }
 
-    const match = /^#\/p\/([^/]+)\/(?:(overview|runs|idea|history|episodes)|page\/([^/]+)|run\/([^/]+))$/.exec(hash);
+    const match = /^#\/p\/([^/]+)\/(?:(overview|runs|idea|history|episodes)|page\/([^/]+)|run\/([^/]+)|collab\/([^/]+))$/.exec(hash);
     if (match) {
       const project = decodeURIComponent(match[1]);
       if (match[3]) {
@@ -54,6 +61,9 @@ export function parseLiveRoute(hash: string): LiveRoute {
       if (match[4]) {
         return { project, page: 'run', runId: decodeURIComponent(match[4]) };
       }
+      if (match[5]) {
+        return { project, page: 'collab', collabId: decodeURIComponent(match[5]) };
+      }
       return { project, page: match[2] as LiveSection };
     }
   } catch { /* Malformed URL escapes must not crash the application. */ }
@@ -61,6 +71,9 @@ export function parseLiveRoute(hash: string): LiveRoute {
 }
 
 export function liveHref(project: string, page: LiveSection, idOrOpts?: string | LiveHrefOptions): string {
+  if (!project) {
+    return page === 'projects' ? '#/projects' : '#/';
+  }
   const encodedProject = encodeURIComponent(project);
   if (page === 'research') {
     if (typeof idOrOpts !== 'string' || !idOrOpts) throw new Error('A research route requires a page ID');
@@ -69,6 +82,10 @@ export function liveHref(project: string, page: LiveSection, idOrOpts?: string |
   if (page === 'run') {
     if (typeof idOrOpts !== 'string' || !idOrOpts) throw new Error('A run route requires a run ID');
     return `#/p/${encodedProject}/run/${encodeURIComponent(idOrOpts)}`;
+  }
+  if (page === 'collab') {
+    if (typeof idOrOpts !== 'string' || !idOrOpts) throw new Error('A collab route requires a session ID');
+    return `#/p/${encodedProject}/collab/${encodeURIComponent(idOrOpts)}`;
   }
   if (page === 'workspace') {
     const opts = typeof idOrOpts === 'object' && idOrOpts ? idOrOpts : {};
