@@ -20,6 +20,8 @@
     "src/lib/liveRoute.ts",
     "src/lib/researchState.ts",
     "src/lib/panelBank.ts",
-    "src/lib/notebookLayout.ts"
+    "src/lib/notebookLayout.ts",
+    "src/lib/artifacts.ts",
+    "src/lib/rollouts.ts"
   ]
 }

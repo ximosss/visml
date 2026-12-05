@@ -4,24 +4,27 @@ import {
   type NoteProposal, type PageRecord, type Project, type ProjectPatchRequest,
   type Run, type RunGroup, type XAxis,
 } from '../../lib/api';
-import { liveHref, parseLiveRoute, type LiveRoute, type LiveSection } from '../../lib/liveRoute';
+import {
+  liveHref, parseLiveRoute, resolveWorkspaceTab,
+  type ArtifactSubTab, type LiveHrefOptions, type LiveRoute, type LiveSection, type WorkspaceTab,
+} from '../../lib/liveRoute';
 import { buildThoughtBlocks } from '../../lib/thoughtBlocks';
 import { runColor } from '../../lib/colors';
 import { TooltipProvider } from '../../components/ui/tooltip';
 import { Button } from '../../components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '../../components/ui/dialog';
 import { NotebookErrorBoundary } from '../../components/notebook/ErrorBoundary';
-import { TopBar } from './TopBar';
+import { TopBar, type StaticTabId } from './TopBar';
 import { FrontPage } from './FrontPage';
+import { SettingsDialog, type SettingsTabId } from './SettingsDialog';
 
 const OverviewView = lazy(() => import('../overview/OverviewView').then(module => ({ default: module.OverviewView })));
-const RunsView = lazy(() => import('../runs/RunsView').then(module => ({ default: module.RunsView })));
+const WorkspaceView = lazy(() => import('../workspace/WorkspaceView').then(module => ({ default: module.WorkspaceView })));
 const RunDetailPeek = lazy(() => import('../runs/RunDetailPeek').then(module => ({ default: module.RunDetailPeek })));
 const RunWorkspacePage = lazy(() => import('../runs/RunDetailPeek').then(module => ({ default: module.RunWorkspacePage })));
 const ResearchView = lazy(() => import('../research/ResearchView').then(module => ({ default: module.ResearchView })));
 const IdeaView = lazy(() => import('../idea/IdeaView').then(module => ({ default: module.IdeaView })));
 const HistoryView = lazy(() => import('../history/HistoryView').then(module => ({ default: module.HistoryView })));
-const EpisodesView = lazy(() => import('../episodes/EpisodesView').then(module => ({ default: module.EpisodesView })));
 
 interface ClosedConflictState {
   project: string;
@@ -46,6 +49,10 @@ export function NotebookApp() {
   projectScope.current = { projectId: route.project, session };
   const dirtyRef = useRef(false);
 
+  // Settings Dialog (Sketch 1 top-right ... -> Setting)
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<SettingsTabId>('general');
+
   // Data state (100% live from backend API)
   const [projects, setProjects] = useState<Project[]>([]);
   const [projectsLoading, setProjectsLoading] = useState(true);
@@ -62,6 +69,9 @@ export function NotebookApp() {
   // Cross-view UI state
   const [activeGroupId, setActiveGroupId] = useState<string | null>(null);
   const [inspectRunId, setInspectRunId] = useState<string | null>(null);
+  const [openRunTabIds, setOpenRunTabIds] = useState<string[]>([]);
+  const [lastWorkspaceTab, setLastWorkspaceTab] = useState<WorkspaceTab>('metrics');
+  const [lastArtifactTab, setLastArtifactTab] = useState<ArtifactSubTab>('model');
   const [episodeFilter, setEpisodeFilter] = useState<{ runId?: string | null; step?: number | null; episodeId?: string | null }>({});
   const [resolvedModal, setResolvedModal] = useState<{ title: string; content: string } | null>(null);
   const [historyBusyId, setHistoryBusyId] = useState<string | null>(null);
@@ -82,8 +92,19 @@ export function NotebookApp() {
     return () => window.removeEventListener('hashchange', onHash);
   }, []);
 
-  const navigateHash = useCallback((project: string, page: LiveSection, pageId?: string) => {
-    const nextHash = project ? liveHref(project, page, pageId) : '#/';
+  // Track last workspace sub-tab & open run dynamic tabs
+  useEffect(() => {
+    if (route.page === 'workspace' || route.page === 'runs' || route.page === 'episodes') {
+      setLastWorkspaceTab(resolveWorkspaceTab(route));
+      if (route.artifactTab) setLastArtifactTab(route.artifactTab);
+    }
+    if (route.page === 'run' && route.runId) {
+      setOpenRunTabIds(prev => (prev.includes(route.runId!) ? prev : [...prev, route.runId!]));
+    }
+  }, [route]);
+
+  const navigateHash = useCallback((project: string, page: LiveSection, idOrOpts?: string | LiveHrefOptions) => {
+    const nextHash = project ? liveHref(project, page, idOrOpts) : '#/';
     if (window.location.hash !== nextHash) {
       window.location.hash = nextHash;
     } else {
@@ -100,6 +121,9 @@ export function NotebookApp() {
       setProjects(list);
       setProjectsError(null);
       setAuthError(null);
+      if (!projectScope.current.projectId && token) {
+        setConnectionStatus('live');
+      }
     } catch (err) {
       if (err instanceof Error && err.name === 'AbortError') return;
       if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
@@ -133,6 +157,7 @@ export function NotebookApp() {
     setProposals([]);
     setPendingUpdates(false);
     setInspectRunId(null);
+    setOpenRunTabIds([]);
   }
 
   // Every refresh belongs to one credential session and project.
@@ -227,6 +252,28 @@ export function NotebookApp() {
     [pages],
   );
 
+  const openRunTabs = useMemo(() => {
+    const byId = new Map(runs.map(r => [r.id, r]));
+    return openRunTabIds.map(id => byId.get(id) ?? {
+      id,
+      name: id,
+      config: {},
+      status: 'unknown',
+      shared: null,
+      exit_code: null,
+      last_step: null,
+      last_timestamp: null,
+      row_count: 0,
+      revision: 0,
+      summary: {},
+      tags: [],
+      notes: '',
+      groups: [],
+      source: '',
+      provenance: {},
+    });
+  }, [openRunTabIds, runs]);
+
   const reviewCount = useMemo(() => {
     const blocks = buildThoughtBlocks(ideaSnapshot?.cards ?? [], proposals);
     const reviewBlocks = blocks.filter(b => b.stage === 'review').length;
@@ -241,7 +288,7 @@ export function NotebookApp() {
     try {
       await api.openProject(id);
     } catch { /* Non-blocking last_opened tracking */ }
-    navigateHash(id, 'runs');
+    navigateHash(id, 'overview');
     void loadProjects();
   }
 
@@ -255,6 +302,25 @@ export function NotebookApp() {
     if (!route.project) return;
     await api.updateProject(route.project, patch);
     await loadProjects();
+  }
+
+  function handleNavigateStatic(sec: StaticTabId) {
+    if (!route.project) return;
+    if (sec === 'workspace') {
+      navigateHash(route.project, 'workspace', {
+        workspaceTab: lastWorkspaceTab,
+        ...(lastWorkspaceTab === 'artifacts' ? { artifactTab: lastArtifactTab } : {}),
+      });
+    } else {
+      navigateHash(route.project, sec);
+    }
+  }
+
+  function handleCloseRunTab(runId: string) {
+    setOpenRunTabIds(prev => prev.filter(id => id !== runId));
+    if (route.project && route.page === 'run' && route.runId === runId) {
+      navigateHash(route.project, 'workspace', { workspaceTab: lastWorkspaceTab });
+    }
   }
 
   async function handleOpenResearch(
@@ -298,7 +364,7 @@ export function NotebookApp() {
       });
       setPages(prev => prev.map(p => (p.id === closed.id ? closed : p)));
       if (route.page === 'research' && route.pageId === page.id) {
-        navigateHash(route.project, 'runs');
+        navigateHash(route.project, 'workspace', { workspaceTab: 'metrics' });
       }
     } catch (err) {
       setHistoryError(err instanceof Error ? err.message : '关闭页面失败');
@@ -337,7 +403,7 @@ export function NotebookApp() {
     }
   }
 
-  /** Universal vis:// address navigation backed by POST /resolve (supports redirects, cross-project, episodes, notes, code, metrics) */
+  /** Universal vis:// address navigation backed by POST /resolve */
   async function handleVisLink(href: string) {
     let decoded = href;
     try { decoded = decodeURI(href); } catch { /* keep raw */ }
@@ -345,13 +411,13 @@ export function NotebookApp() {
       const resolved = await api.resolve({ address: decoded });
       const targetProj = resolved.project;
       if (resolved.kind === 'run' && resolved.id) {
-        if (targetProj !== route.project) navigateHash(targetProj, 'runs');
+        if (targetProj !== route.project) navigateHash(targetProj, 'workspace', { workspaceTab: 'metrics' });
         setInspectRunId(resolved.id);
         return;
       }
       if (resolved.kind === 'group' && resolved.id) {
         setActiveGroupId(resolved.id);
-        navigateHash(targetProj, 'runs');
+        navigateHash(targetProj, 'workspace', { workspaceTab: 'metrics' });
         return;
       }
       if (resolved.kind === 'page' && resolved.id) {
@@ -360,7 +426,7 @@ export function NotebookApp() {
       }
       if (resolved.kind === 'episode' && resolved.id) {
         setEpisodeFilter({ runId: resolved.run_id ?? null, episodeId: resolved.id, step: null });
-        navigateHash(targetProj, 'episodes');
+        navigateHash(targetProj, 'workspace', { workspaceTab: 'rollouts' });
         return;
       }
       if ((resolved.kind === 'run_metric' || resolved.kind === 'group_metric' || resolved.kind === 'metric') && resolved.metric_key) {
@@ -387,7 +453,6 @@ export function NotebookApp() {
         navigateHash(targetProj, 'idea');
         return;
       }
-      // Fallback: show resolved code / config / thread / context_block in clean peek modal
       setResolvedModal({
         title: decoded,
         content: typeof resolved.data === 'object' && resolved.data && 'text' in resolved.data && typeof resolved.data.text === 'string'
@@ -409,6 +474,8 @@ export function NotebookApp() {
     return runColor(targetId, idx >= 0 ? idx : 0);
   }, [inspectRunId, route.runId, runs]);
 
+  const isWorkspaceRoute = route.page === 'workspace' || route.page === 'runs' || route.page === 'episodes';
+
   return (
     <TooltipProvider delayDuration={250}>
       <div className="flex h-screen flex-col overflow-hidden bg-[var(--bg-canvas)] text-[var(--ink-primary)]">
@@ -417,7 +484,9 @@ export function NotebookApp() {
           projects={projects}
           activeSection={route.page}
           activePageId={route.pageId ?? null}
+          activeRunId={route.runId ?? null}
           openPages={openPages}
+          openRunTabs={openRunTabs}
           runs={runs}
           reviewCount={reviewCount}
           connectionStatus={connectionStatus}
@@ -439,9 +508,15 @@ export function NotebookApp() {
           }}
           onSelectProject={id => void handleSelectProject(id)}
           onShowAllProjects={() => navigateHash('', 'overview')}
-          onNavigate={sec => route.project && navigateHash(route.project, sec)}
+          onNavigate={handleNavigateStatic}
           onSelectPage={pageId => route.project && navigateHash(route.project, 'research', pageId)}
           onClosePage={p => void handleClosePage(p)}
+          onSelectRunTab={rid => route.project && navigateHash(route.project, 'run', rid)}
+          onCloseRunTab={handleCloseRunTab}
+          onOpenSettings={tab => {
+            setSettingsTab(tab ?? 'general');
+            setSettingsOpen(true);
+          }}
           onApplyToken={nextToken => {
             projectRequest.current?.abort();
             clearProjectData();
@@ -456,143 +531,192 @@ export function NotebookApp() {
         />
 
         <Suspense fallback={<div className="p-5 text-xs text-[var(--ink-muted)]" role="status">正在打开页面…</div>}>
-        <main className="flex min-h-0 flex-1 overflow-hidden">
-          <NotebookErrorBoundary key={JSON.stringify([route.project, session])}>
-            {!activeProject ? (
-              <FrontPage
-                projects={projects}
-                loading={projectsLoading}
-                error={projectsError ?? authError}
-                onOpenProject={id => void handleSelectProject(id)}
-                onCreateProject={handleCreateProject}
-              />
-            ) : route.page === 'overview' ? (
-              <OverviewView
-                api={api}
-                project={activeProject}
-                runs={runs}
-                groups={groups}
-                catalog={catalog}
-                revision={revision}
-                onSaveProject={handleSaveProject}
-                onRefresh={() => void loadProjectData(activeProject.id)}
-                onOpenRunsWithGroup={gid => {
-                  setActiveGroupId(gid);
-                  navigateHash(activeProject.id, 'runs');
-                }}
-                onInspectRun={rid => setInspectRunId(rid)}
-                onVisLink={href => void handleVisLink(href)}
-              />
-            ) : route.page === 'runs' ? (
-              <RunsView
-                api={api}
-                projectId={activeProject.id}
-                runs={runs}
-                groups={groups}
-                catalog={catalog}
-                revision={revision}
-                theme={theme}
-                activeGroupId={activeGroupId}
-                baselineRun={activeProject.baseline_run}
-                onSelectGroup={setActiveGroupId}
-                onInspectRun={rid => setInspectRunId(rid)}
-                onOpenRunPage={rid => navigateHash(activeProject.id, 'run', rid)}
-                onGroupsChanged={() => void loadProjectData(activeProject.id)}
-                onOpenResearch={(metricKey, runIds, opts) => void handleOpenResearch(metricKey, runIds, opts)}
-              />
-            ) : route.page === 'run' && route.runId ? (
-              <RunWorkspacePage
-                api={api}
-                projectId={activeProject.id}
-                key={route.runId}
-                runId={route.runId}
-                color={inspectRunColor}
-                catalog={catalog}
-                revision={revision}
-                theme={theme}
-                onBackToRuns={() => navigateHash(activeProject.id, 'runs')}
-                onOpenEpisodes={runId => {
-                  setEpisodeFilter({ runId, step: null, episodeId: null });
-                  navigateHash(activeProject.id, 'episodes');
-                }}
-                onOpenResearch={(metricKey, runIds, opts) => void handleOpenResearch(metricKey, runIds, opts)}
-              />
-            ) : route.page === 'idea' ? (
-              <IdeaView
-                api={api}
-                projectId={activeProject.id}
-                snapshot={ideaSnapshot}
-                proposals={proposals}
-                groups={groups}
-                onRefresh={() => void loadProjectData(activeProject.id)}
-                onOpenGroupInRuns={gid => {
-                  setActiveGroupId(gid);
-                  navigateHash(activeProject.id, 'runs');
-                }}
-                onVisLink={href => void handleVisLink(href)}
-              />
-            ) : route.page === 'episodes' ? (
-              <EpisodesView
-                api={api}
-                projectId={activeProject.id}
-                runs={runs}
-                initialRunId={episodeFilter.runId}
-                initialStep={episodeFilter.step}
-                initialEpisodeId={episodeFilter.episodeId}
-              />
-            ) : route.page === 'history' ? (
-              <HistoryView
-                closedPages={closedPages}
-                openPages={openPages}
-                busyId={historyBusyId}
-                error={historyError}
-                onRestore={p => void handleRestoreHistory(p)}
-                onOpenExisting={pid => navigateHash(activeProject.id, 'research', pid)}
-                onDelete={p => void handleDeleteHistory(p)}
-              />
-            ) : route.page === 'research' && route.pageId ? (
-              <ResearchView
-                api={api}
-                projectId={activeProject.id}
-                key={route.pageId}
-                pageId={route.pageId}
-                runs={runs}
-                revision={revision}
-                theme={theme}
-                onPageUpdated={updated => setPages(prev => prev.map(p => (p.id === updated.id ? updated : p)))}
-                onProposalCreated={() => void loadProjectData(activeProject.id)}
-                onVisLink={href => void handleVisLink(href)}
-                onOpenEpisodes={(runId, step) => {
-                  setEpisodeFilter({ runId, step: step ?? null, episodeId: null });
-                  navigateHash(activeProject.id, 'episodes');
-                }}
-              />
-            ) : null}
-          </NotebookErrorBoundary>
-        </main>
+          <main className="flex min-h-0 flex-1 overflow-hidden">
+            <NotebookErrorBoundary key={JSON.stringify([route.project, session])}>
+              {!activeProject ? (
+                <FrontPage
+                  projects={projects}
+                  loading={projectsLoading}
+                  error={projectsError ?? authError}
+                  onOpenProject={id => void handleSelectProject(id)}
+                  onCreateProject={handleCreateProject}
+                />
+              ) : route.page === 'overview' ? (
+                <OverviewView
+                  api={api}
+                  project={activeProject}
+                  runs={runs}
+                  groups={groups}
+                  catalog={catalog}
+                  ideaSnapshot={ideaSnapshot}
+                  proposals={proposals}
+                  revision={revision}
+                  onSaveProject={handleSaveProject}
+                  onRefresh={() => void loadProjectData(activeProject.id)}
+                  onOpenWorkspaceMetrics={gid => {
+                    setActiveGroupId(gid);
+                    navigateHash(activeProject.id, 'workspace', { workspaceTab: 'metrics' });
+                  }}
+                  onOpenWorkspaceArtifacts={subTab => {
+                    navigateHash(activeProject.id, 'workspace', { workspaceTab: 'artifacts', artifactTab: subTab });
+                  }}
+                  onOpenIdea={() => navigateHash(activeProject.id, 'idea')}
+                  onInspectRun={rid => setInspectRunId(rid)}
+                  onOpenRunPage={rid => navigateHash(activeProject.id, 'run', rid)}
+                  onVisLink={href => void handleVisLink(href)}
+                />
+              ) : isWorkspaceRoute ? (
+                <WorkspaceView
+                  api={api}
+                  project={activeProject}
+                  runs={runs}
+                  groups={groups}
+                  catalog={catalog}
+                  revision={revision}
+                  theme={theme}
+                  activeTab={resolveWorkspaceTab(route)}
+                  artifactTab={route.artifactTab ?? lastArtifactTab}
+                  activeGroupId={activeGroupId}
+                  episodeFilter={episodeFilter}
+                  onChangeTab={(tab, artTab) => {
+                    navigateHash(activeProject.id, 'workspace', {
+                      workspaceTab: tab,
+                      ...(tab === 'artifacts' ? { artifactTab: artTab ?? lastArtifactTab } : {}),
+                    });
+                  }}
+                  onSelectGroup={setActiveGroupId}
+                  onInspectRun={rid => setInspectRunId(rid)}
+                  onOpenRunPage={rid => navigateHash(activeProject.id, 'run', rid)}
+                  onOpenRunRollouts={rid => {
+                    setEpisodeFilter({ runId: rid, step: null, episodeId: null });
+                    navigateHash(activeProject.id, 'workspace', { workspaceTab: 'rollouts' });
+                  }}
+                  onGroupsChanged={() => void loadProjectData(activeProject.id)}
+                  onOpenResearch={(metricKey, runIds, opts) => void handleOpenResearch(metricKey, runIds, opts)}
+                  onVisLink={href => void handleVisLink(href)}
+                />
+              ) : route.page === 'run' && route.runId ? (
+                <RunWorkspacePage
+                  api={api}
+                  projectId={activeProject.id}
+                  key={route.runId}
+                  runId={route.runId}
+                  color={inspectRunColor}
+                  catalog={catalog}
+                  revision={revision}
+                  theme={theme}
+                  onBackToRuns={() => navigateHash(activeProject.id, 'workspace', { workspaceTab: 'metrics' })}
+                  onOpenEpisodes={runId => {
+                    setEpisodeFilter({ runId, step: null, episodeId: null });
+                    navigateHash(activeProject.id, 'workspace', { workspaceTab: 'rollouts' });
+                  }}
+                  onOpenResearch={(metricKey, runIds, opts) => void handleOpenResearch(metricKey, runIds, opts)}
+                />
+              ) : route.page === 'idea' ? (
+                <IdeaView
+                  api={api}
+                  projectId={activeProject.id}
+                  snapshot={ideaSnapshot}
+                  proposals={proposals}
+                  groups={groups}
+                  onRefresh={() => void loadProjectData(activeProject.id)}
+                  onOpenGroupInRuns={gid => {
+                    setActiveGroupId(gid);
+                    navigateHash(activeProject.id, 'workspace', { workspaceTab: 'metrics' });
+                  }}
+                  onVisLink={href => void handleVisLink(href)}
+                />
+              ) : route.page === 'history' ? (
+                <HistoryView
+                  closedPages={closedPages}
+                  openPages={openPages}
+                  busyId={historyBusyId}
+                  error={historyError}
+                  onRestore={p => void handleRestoreHistory(p)}
+                  onOpenExisting={pid => navigateHash(activeProject.id, 'research', pid)}
+                  onDelete={p => void handleDeleteHistory(p)}
+                />
+              ) : route.page === 'research' && route.pageId ? (
+                <ResearchView
+                  api={api}
+                  projectId={activeProject.id}
+                  key={route.pageId}
+                  pageId={route.pageId}
+                  runs={runs}
+                  revision={revision}
+                  theme={theme}
+                  onPageUpdated={updated => setPages(prev => prev.map(p => (p.id === updated.id ? updated : p)))}
+                  onProposalCreated={() => void loadProjectData(activeProject.id)}
+                  onVisLink={href => void handleVisLink(href)}
+                  onOpenEpisodes={(runId, step) => {
+                    setEpisodeFilter({ runId, step: step ?? null, episodeId: null });
+                    navigateHash(activeProject.id, 'workspace', { workspaceTab: 'rollouts' });
+                  }}
+                />
+              ) : null}
+            </NotebookErrorBoundary>
+          </main>
 
-        {/* Global Run Inspector Center Peek */}
-        {activeProject && (
-          <RunDetailPeek
-            api={api}
-            projectId={activeProject.id}
-            runId={inspectRunId}
-            color={inspectRunColor}
-            catalog={catalog}
-            revision={revision}
-            theme={theme}
-            onClose={() => setInspectRunId(null)}
-            onOpenFullPage={rid => navigateHash(activeProject.id, 'run', rid)}
-            onOpenEpisodes={runId => {
-              setEpisodeFilter({ runId, step: null, episodeId: null });
-              navigateHash(activeProject.id, 'episodes');
-            }}
-            onOpenResearch={(metricKey, runIds, opts) => void handleOpenResearch(metricKey, runIds, opts)}
-          />
-        )}
+          {/* Global Run Inspector Center Peek (runs = config + logs + track_data) */}
+          {activeProject && (
+            <RunDetailPeek
+              api={api}
+              projectId={activeProject.id}
+              runId={inspectRunId}
+              color={inspectRunColor}
+              catalog={catalog}
+              revision={revision}
+              theme={theme}
+              onClose={() => setInspectRunId(null)}
+              onOpenFullPage={rid => navigateHash(activeProject.id, 'run', rid)}
+              onOpenEpisodes={runId => {
+                setEpisodeFilter({ runId, step: null, episodeId: null });
+                navigateHash(activeProject.id, 'workspace', { workspaceTab: 'rollouts' });
+              }}
+              onOpenResearch={(metricKey, runIds, opts) => void handleOpenResearch(metricKey, runIds, opts)}
+            />
+          )}
         </Suspense>
 
-        {/* Resolved vis:// Object Peek (Code / Config / Thread / Context Block) */}
+        {/* Global Settings Modal (Sketch 1 top-right ... -> Setting) */}
+        <SettingsDialog
+          open={settingsOpen}
+          initialTab={settingsTab}
+          onOpenChange={setSettingsOpen}
+          api={api}
+          project={activeProject}
+          runs={runs}
+          connectionStatus={connectionStatus}
+          autoRefresh={autoRefresh}
+          pendingUpdates={pendingUpdates}
+          token={token}
+          authError={authError}
+          theme={theme}
+          onToggleTheme={next => setTheme(curr => next ?? (curr === 'light' ? 'dark' : 'light'))}
+          onToggleAutoRefresh={() => {
+            setAutoRefresh(prev => {
+              const next = !prev;
+              if (next && route.project && dirtyRef.current) {
+                dirtyRef.current = false;
+                void loadProjectData(route.project);
+              }
+              return next;
+            });
+          }}
+          onApplyToken={nextToken => {
+            projectRequest.current?.abort();
+            clearProjectData();
+            setSession(value => value + 1);
+            setToken(nextToken);
+            setAuthError(null);
+          }}
+          onRefresh={() => {
+            void loadProjects();
+            if (route.project) void loadProjectData(route.project);
+          }}
+        />
+
+        {/* Resolved vis:// Object Peek */}
         <Dialog open={resolvedModal !== null} onOpenChange={open => { if (!open) setResolvedModal(null); }}>
           <DialogContent className="max-w-2xl">
             <DialogHeader>

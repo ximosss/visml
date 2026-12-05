@@ -375,9 +375,11 @@ export interface EpisodeMessage {
 
 export interface EpisodeToolEvent {
   turn: number;
+  type?: 'tool_call' | 'tool_result' | string;
   call_id?: string;
   name?: string;
   kind?: string;
+  content?: string;
   input?: JsonValue;
   output?: JsonValue;
   arguments?: JsonValue;

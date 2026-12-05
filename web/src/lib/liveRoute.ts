@@ -1,9 +1,51 @@
-export type LiveSection = 'overview' | 'runs' | 'run' | 'idea' | 'history' | 'episodes' | 'research';
-export interface LiveRoute { project: string; page: LiveSection; pageId?: string; runId?: string }
+export type WorkspaceTab = 'metrics' | 'rollouts' | 'artifacts';
+export type ArtifactSubTab = 'model' | 'dataset' | 'lineage' | 'code';
+export type LiveSection =
+  | 'overview'
+  | 'idea'
+  | 'workspace'
+  | 'history'
+  | 'research'
+  | 'run'
+  | 'runs'
+  | 'episodes';
+
+export interface LiveRoute {
+  project: string;
+  page: LiveSection;
+  workspaceTab?: WorkspaceTab;
+  artifactTab?: ArtifactSubTab;
+  pageId?: string;
+  runId?: string;
+}
+
+export interface LiveHrefOptions {
+  workspaceTab?: WorkspaceTab;
+  artifactTab?: ArtifactSubTab;
+}
+
+const WORKSPACE_TABS = new Set<WorkspaceTab>(['metrics', 'rollouts', 'artifacts']);
+const ARTIFACT_TABS = new Set<ArtifactSubTab>(['model', 'dataset', 'lineage', 'code']);
 
 export function parseLiveRoute(hash: string): LiveRoute {
-  const match = /^#\/p\/([^/]+)\/(?:(overview|runs|idea|history|episodes)|page\/([^/]+)|run\/([^/]+))$/.exec(hash);
+  const wsMatch = /^#\/p\/([^/]+)\/workspace(?:\/(metrics|rollouts|artifacts)(?:\/(model|dataset|lineage|code))?)?$/.exec(hash);
   try {
+    if (wsMatch) {
+      const project = decodeURIComponent(wsMatch[1]);
+      const wsTab = (wsMatch[2] as WorkspaceTab | undefined) ?? 'metrics';
+      const artTab = wsMatch[3] as ArtifactSubTab | undefined;
+      if (artTab && wsTab !== 'artifacts') {
+        return { project: '', page: 'overview' };
+      }
+      return {
+        project,
+        page: 'workspace',
+        workspaceTab: WORKSPACE_TABS.has(wsTab) ? wsTab : 'metrics',
+        ...(wsTab === 'artifacts' ? { artifactTab: artTab && ARTIFACT_TABS.has(artTab) ? artTab : 'model' } : {}),
+      };
+    }
+
+    const match = /^#\/p\/([^/]+)\/(?:(overview|runs|idea|history|episodes)|page\/([^/]+)|run\/([^/]+))$/.exec(hash);
     if (match) {
       const project = decodeURIComponent(match[1]);
       if (match[3]) {
@@ -18,10 +60,29 @@ export function parseLiveRoute(hash: string): LiveRoute {
   return { project: '', page: 'overview' };
 }
 
-export function liveHref(project: string, page: LiveSection, id?: string): string {
-  if (page === 'research' && !id) throw new Error('A research route requires a page ID');
-  if (page === 'run' && !id) throw new Error('A run route requires a run ID');
-  if (page === 'research') return `#/p/${encodeURIComponent(project)}/page/${encodeURIComponent(id!)}`;
-  if (page === 'run') return `#/p/${encodeURIComponent(project)}/run/${encodeURIComponent(id!)}`;
-  return `#/p/${encodeURIComponent(project)}/${page}`;
+export function liveHref(project: string, page: LiveSection, idOrOpts?: string | LiveHrefOptions): string {
+  const encodedProject = encodeURIComponent(project);
+  if (page === 'research') {
+    if (typeof idOrOpts !== 'string' || !idOrOpts) throw new Error('A research route requires a page ID');
+    return `#/p/${encodedProject}/page/${encodeURIComponent(idOrOpts)}`;
+  }
+  if (page === 'run') {
+    if (typeof idOrOpts !== 'string' || !idOrOpts) throw new Error('A run route requires a run ID');
+    return `#/p/${encodedProject}/run/${encodeURIComponent(idOrOpts)}`;
+  }
+  if (page === 'workspace') {
+    const opts = typeof idOrOpts === 'object' && idOrOpts ? idOrOpts : {};
+    const wsTab = opts.workspaceTab ?? 'metrics';
+    if (wsTab === 'artifacts' && opts.artifactTab) {
+      return `#/p/${encodedProject}/workspace/artifacts/${opts.artifactTab}`;
+    }
+    return `#/p/${encodedProject}/workspace/${wsTab}`;
+  }
+  return `#/p/${encodedProject}/${page}`;
+}
+
+export function resolveWorkspaceTab(route: LiveRoute): WorkspaceTab {
+  if (route.page === 'episodes') return 'rollouts';
+  if (route.page === 'runs') return 'metrics';
+  return route.workspaceTab ?? 'metrics';
 }

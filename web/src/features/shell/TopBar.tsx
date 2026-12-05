@@ -1,9 +1,11 @@
 import { useState } from 'react';
 import {
-  BookOpen, ChevronDown, FolderKanban, KeyRound, Moon, MoreHorizontal, Pause, Play, RefreshCw, Sun, X,
+  Activity, BookOpen, ChevronDown, FolderKanban, KeyRound, Moon, MoreHorizontal,
+  Pause, Play, RefreshCw, Settings2, Sun, X,
 } from 'lucide-react';
 import type { ConnectionStatus, PageRecord, Project, Run } from '../../lib/api';
 import type { LiveSection } from '../../lib/liveRoute';
+import { shortRunLabel } from '../../lib/colors';
 import { cn } from '../../lib/cn';
 import { Button } from '../../components/ui/button';
 import { Input } from '../../components/ui/input';
@@ -11,13 +13,18 @@ import { Popover, PopoverContent, PopoverTrigger } from '../../components/ui/pop
 import {
   DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger,
 } from '../../components/ui/dropdown-menu';
+import type { SettingsTabId } from './SettingsDialog';
+
+export type StaticTabId = 'overview' | 'idea' | 'workspace' | 'history';
 
 interface TopBarProps {
   project: Project | null;
   projects: Project[];
   activeSection: LiveSection;
   activePageId: string | null;
+  activeRunId: string | null;
   openPages: PageRecord[];
+  openRunTabs: Run[];
   runs: Run[];
   reviewCount: number;
   connectionStatus: ConnectionStatus;
@@ -30,9 +37,12 @@ interface TopBarProps {
   onToggleAutoRefresh: () => void;
   onSelectProject: (id: string) => void;
   onShowAllProjects: () => void;
-  onNavigate: (section: Exclude<LiveSection, 'research' | 'run'>) => void;
+  onNavigate: (section: StaticTabId) => void;
   onSelectPage: (pageId: string) => void;
   onClosePage: (page: PageRecord) => void;
+  onSelectRunTab: (runId: string) => void;
+  onCloseRunTab: (runId: string) => void;
+  onOpenSettings: (tab?: SettingsTabId) => void;
   onApplyToken: (token: string) => void;
   onRefresh: () => void;
 }
@@ -48,7 +58,9 @@ export function TopBar({
   projects,
   activeSection,
   activePageId,
+  activeRunId,
   openPages,
+  openRunTabs,
   runs,
   reviewCount,
   connectionStatus,
@@ -64,6 +76,9 @@ export function TopBar({
   onNavigate,
   onSelectPage,
   onClosePage,
+  onSelectRunTab,
+  onCloseRunTab,
+  onOpenSettings,
   onApplyToken,
   onRefresh,
 }: TopBarProps) {
@@ -80,17 +95,24 @@ export function TopBar({
       ? 'var(--status-err)'
       : 'var(--status-warn)';
 
-  const fixedTabs: { id: Exclude<LiveSection, 'research' | 'run'>; label: string; badge?: number }[] = [
+  // Exact static tab order from Sketch 1: project-name | overview | idea | workspace | history
+  const fixedTabs: { id: StaticTabId; label: string; badge?: number }[] = [
     { id: 'overview', label: 'Overview' },
-    { id: 'runs', label: 'Runs' },
     { id: 'idea', label: 'Idea', badge: reviewCount > 0 ? reviewCount : undefined },
-    { id: 'episodes', label: 'Episodes' },
+    { id: 'workspace', label: 'Workspace' },
     { id: 'history', label: 'History' },
   ];
 
+  const isStaticActive = (id: StaticTabId): boolean => {
+    if (id === 'workspace') {
+      return activeSection === 'workspace' || activeSection === 'runs' || activeSection === 'episodes';
+    }
+    return activeSection === id;
+  };
+
   return (
     <header className="flex h-11 shrink-0 select-none items-center gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5">
-      {/* Project Switcher */}
+      {/* Project Switcher -> Front Page / Other Projects */}
       <DropdownMenu>
         <DropdownMenuTrigger asChild>
           <button
@@ -117,17 +139,19 @@ export function TopBar({
           <DropdownMenuSeparator />
           <DropdownMenuItem onSelect={onShowAllProjects}>
             <FolderKanban className="h-3.5 w-3.5 text-[var(--ink-muted)]" strokeWidth={1.6} />
-            <span>所有项目首页</span>
+            <span>Front Page · 所有项目</span>
           </DropdownMenuItem>
         </DropdownMenuContent>
       </DropdownMenu>
 
-      {/* Fixed 4 Tabs */}
+      {/* Static Tab Group + Dynamic Extra Tabs */}
       {project && (
         <>
+          <div className="h-4 w-px shrink-0 bg-[var(--border-subtle)]" />
+
           <nav className="flex shrink-0 items-center gap-0.5" aria-label="主导航">
             {fixedTabs.map(tab => {
-              const active = activeSection === tab.id || (tab.id === 'runs' && activeSection === 'run');
+              const active = isStaticActive(tab.id);
               return (
                 <button
                   key={tab.id}
@@ -145,7 +169,7 @@ export function TopBar({
                     <span
                       className="inline-flex h-4 min-w-4 items-center justify-center rounded-full px-1 font-mono-num text-[11px] font-medium"
                       style={{ background: 'var(--status-warn-soft)', color: 'var(--status-warn)' }}
-                      title={`${tab.badge} 个思维块待验收`}
+                      title={`${tab.badge} 个思维块或提案待验收`}
                     >
                       {tab.badge}
                     </span>
@@ -155,16 +179,16 @@ export function TopBar({
             })}
           </nav>
 
-          {/* Subtle Divider */}
+          {/* Subtle Divider between Static Tabs and Dynamic Tabs */}
           <div className="mx-1 h-4 w-px shrink-0 bg-[var(--border-default)]" />
 
-          {/* Dynamic Extra Tabs (Persisted Research Pages) */}
+          {/* Dynamic Tabs: Persisted Metric Research Pages + Open Run Detail Tabs */}
           <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto py-0.5">
             {openPages.map(page => {
               const active = activeSection === 'research' && activePageId === page.id;
               return (
                 <div
-                  key={page.id}
+                  key={`page-${page.id}`}
                   onClick={() => onSelectPage(page.id)}
                   className={cn(
                     'group flex max-w-[210px] shrink-0 cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[13px] transition-all',
@@ -172,8 +196,9 @@ export function TopBar({
                       ? 'border-[var(--border-default)] bg-[var(--bg-surface)] font-medium text-[var(--ink-primary)] shadow-xs'
                       : 'border-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]',
                   )}
-                  title={`${page.metric_key} (${page.runs.length} runs)`}
+                  title={`研究页 · ${page.metric_key} (${page.runs.length} runs)`}
                 >
+                  <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--accent)] opacity-75" />
                   <span className="truncate">{shortMetricTitle(page.metric_key)}</span>
                   <button
                     type="button"
@@ -193,13 +218,48 @@ export function TopBar({
                 </div>
               );
             })}
+
+            {openRunTabs.map(run => {
+              const active = activeSection === 'run' && activeRunId === run.id;
+              return (
+                <div
+                  key={`run-${run.id}`}
+                  onClick={() => onSelectRunTab(run.id)}
+                  className={cn(
+                    'group flex max-w-[190px] shrink-0 cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[13px] transition-all',
+                    active
+                      ? 'border-[var(--border-default)] bg-[var(--bg-surface)] font-medium text-[var(--ink-primary)] shadow-xs'
+                      : 'border-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]',
+                  )}
+                  title={`Run 详情 · ${run.name || run.id}`}
+                >
+                  <Activity className="h-3 w-3 shrink-0 text-[var(--ink-muted)]" />
+                  <span className="truncate font-mono-num text-[12px]">{shortRunLabel(run.name, run.id)}</span>
+                  <button
+                    type="button"
+                    onClick={event => {
+                      event.stopPropagation();
+                      onCloseRunTab(run.id);
+                    }}
+                    className={cn(
+                      'inline-flex h-4 w-4 shrink-0 items-center justify-center rounded text-[var(--ink-muted)] transition-opacity hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer',
+                      active ? 'opacity-70 hover:opacity-100' : 'opacity-0 group-hover:opacity-75',
+                    )}
+                    aria-label={`关闭 Run ${run.name || run.id}`}
+                    title="关闭 Run 标签"
+                  >
+                    <X className="h-3 w-3" strokeWidth={1.8} />
+                  </button>
+                </div>
+              );
+            })}
           </div>
         </>
       )}
 
       {!project && <div className="flex-1" />}
 
-      {/* Right Quiet Utility Strip: 1 Live Status Dot Popover + 1 More Menu */}
+      {/* Right Utility Strip: Live Status Popover + (more) [...] -> Settings */}
       <div className="flex shrink-0 items-center gap-1 pl-2">
         <Popover open={statusOpen || connectionStatus === 'unauthorized'} onOpenChange={setStatusOpen}>
           <PopoverTrigger asChild>
@@ -324,20 +384,37 @@ export function TopBar({
                 }} />
               </label>
               {(fileError || authError) && <p role="alert" className="text-xs text-[var(--status-err)]">{fileError || authError}</p>}
-              {token && <Button type="button" variant="ghost" size="sm" onClick={() => {
-                setTokenDraft(''); onApplyToken(''); setStatusOpen(false);
-              }}>断开连接</Button>}
+              <div className="flex items-center justify-between pt-1">
+                {token ? (
+                  <Button type="button" variant="ghost" size="sm" onClick={() => {
+                    setTokenDraft(''); onApplyToken(''); setStatusOpen(false);
+                  }}>断开连接</Button>
+                ) : <span />}
+                <Button type="button" variant="ghost" size="sm" onClick={() => { setStatusOpen(false); onOpenSettings('auth'); }}>
+                  打开 Settings…
+                </Button>
+              </div>
             </form>
           </PopoverContent>
         </Popover>
 
+        {/* (more) [...] -> Settings & quick actions */}
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
-            <Button variant="ghost" size="icon" aria-label="更多操作">
+            <Button variant="ghost" size="icon" aria-label="更多操作与设置" title="更多操作 / Settings">
               <MoreHorizontal className="h-4 w-4" strokeWidth={1.65} />
             </Button>
           </DropdownMenuTrigger>
-          <DropdownMenuContent align="end" className="w-48">
+          <DropdownMenuContent align="end" className="w-52">
+            <DropdownMenuItem onSelect={() => onOpenSettings('general')}>
+              <Settings2 className="h-3.5 w-3.5 text-[var(--ink-muted)]" strokeWidth={1.6} />
+              <span>Settings · 工作台设置</span>
+            </DropdownMenuItem>
+            <DropdownMenuItem onSelect={() => onOpenSettings('agents')}>
+              <Activity className="h-3.5 w-3.5 text-[var(--ink-muted)]" strokeWidth={1.6} />
+              <span>Agent Profiles & 诊断</span>
+            </DropdownMenuItem>
+            <DropdownMenuSeparator />
             <DropdownMenuItem onSelect={onToggleTheme}>
               {theme === 'light'
                 ? <Moon className="h-3.5 w-3.5 text-[var(--ink-muted)]" strokeWidth={1.6} />
@@ -351,7 +428,7 @@ export function TopBar({
             <DropdownMenuSeparator />
             <DropdownMenuItem onSelect={onShowAllProjects}>
               <FolderKanban className="h-3.5 w-3.5 text-[var(--ink-muted)]" strokeWidth={1.6} />
-              <span>返回项目列表</span>
+              <span>Front Page · 所有项目</span>
             </DropdownMenuItem>
           </DropdownMenuContent>
         </DropdownMenu>

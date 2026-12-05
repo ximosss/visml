@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle, ArrowUpRight, BarChart3, ChevronDown, ChevronRight, Columns2, GitCompare,
-  Info, Layers, LayoutGrid, List, Maximize2, Pin, Plus, Save, ScatterChart as ScatterIcon,
-  Search, Settings2, SlidersHorizontal, Table2, Trash2, X,
+  Info, Layers, LayoutGrid, List, Maximize2, MessageSquareText, MoreHorizontal, Pin, Plus, Save,
+  ScatterChart as ScatterIcon, Search, Settings2, Table2, Trash2, X,
 } from 'lucide-react';
 import type {
   Api, GroupAggregateResult, LayoutPanel, LayoutRecord, Metric,
@@ -43,7 +43,10 @@ interface RunsViewProps {
   onSelectGroup: (groupId: string | null) => void;
   onInspectRun: (runId: string) => void;
   onOpenRunPage?: (runId: string) => void;
+  onOpenRunRollouts?: (runId: string) => void;
   onGroupsChanged?: () => void;
+  openAddPanelSignal?: number;
+  openCompareSignal?: number;
   onOpenResearch: (metricKey: string, runIds: string[], opts: { xAxis: XAxis; smooth: number; range: [number, number] | null }) => void;
 }
 
@@ -73,7 +76,10 @@ export function RunsView({
   onSelectGroup,
   onInspectRun,
   onOpenRunPage,
+  onOpenRunRollouts,
   onGroupsChanged,
+  openAddPanelSignal,
+  openCompareSignal,
   onOpenResearch,
 }: RunsViewProps) {
   const [sidebarMode, setSidebarMode] = useState<'list' | 'table' | 'full-table'>('list');
@@ -142,6 +148,20 @@ export function RunsView({
 
   // Add Panel Bank Dialog
   const [addPanelOpen, setAddPanelOpen] = useState(false);
+
+  useEffect(() => {
+    if (openAddPanelSignal && openAddPanelSignal > 0) {
+      setAddPanelOpen(true);
+    }
+  }, [openAddPanelSignal]);
+
+  useEffect(() => {
+    if (openCompareSignal && openCompareSignal > 0 && runs.length >= 2) {
+      const ids = [...selectedRunIds];
+      setCompareInitial([ids[0] ?? runs[0].id, ids[1] ?? runs[1].id]);
+      setCompareOpen(true);
+    }
+  }, [openCompareSignal]);
   const [addPanelTab, setAddPanelTab] = useState<'line' | 'scatter' | 'bar' | 'parallel'>('line');
   const [newPanelTitle, setNewPanelTitle] = useState('');
   const [newPanelMetricFilter, setNewPanelMetricFilter] = useState('');
@@ -727,11 +747,22 @@ export function RunsView({
                         Solo
                       </button>
                       <RunStatusDot status={run.status} />
+                      {onOpenRunRollouts && (
+                        <button
+                          type="button"
+                          onClick={() => onOpenRunRollouts(run.id)}
+                          className="inline-flex h-6 w-6 items-center justify-center rounded-md text-[var(--ink-muted)] opacity-0 transition-opacity hover:bg-[var(--bg-active)] hover:text-[var(--ink-primary)] group-hover:opacity-100 cursor-pointer"
+                          title="查看此 Run 的 Rollouts"
+                          aria-label={`查看 ${run.name || run.id} 的 Rollouts`}
+                        >
+                          <MessageSquareText className="h-3.5 w-3.5" strokeWidth={1.6} />
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() => onInspectRun(run.id)}
                         className="inline-flex h-6 w-6 items-center justify-center rounded-md text-[var(--ink-muted)] opacity-0 transition-opacity hover:bg-[var(--bg-active)] hover:text-[var(--ink-primary)] group-hover:opacity-100 cursor-pointer"
-                        title="检视 Run 详情（配置、系统曲线、日志、Artifacts）"
+                        title="检视 Run 详情（config + logs + track_data）"
                         aria-label={`查看 ${run.name || run.id} 详情`}
                       >
                         <Info className="h-3.5 w-3.5" strokeWidth={1.6} />
@@ -844,9 +875,9 @@ export function RunsView({
 
               <Popover>
                 <PopoverTrigger asChild>
-                  <Button variant="ghost" size="sm">
-                    <SlidersHorizontal className="h-3.5 w-3.5" strokeWidth={1.6} />
-                    <span>视图</span>
+                  <Button variant="outline" size="sm" title="Workspace Metrics 设置（平滑、横轴、对数、网格列数、布局）" aria-label="Workspace 设置">
+                    <MoreHorizontal className="h-3.5 w-3.5" strokeWidth={1.65} />
+                    <span>Settings</span>
                   </Button>
                 </PopoverTrigger>
                 <PopoverContent className="w-76 space-y-4 text-xs">

@@ -1,18 +1,24 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
-  Activity, ArrowRight, Check, Database, FolderPlus, Layers, Pencil, Plus, RefreshCw, X,
+  ArrowRight, Box, Check, Copy, Database, FolderPlus, Layers, Lightbulb,
+  MoreHorizontal, Pencil, Plus, Terminal, Trash2, X,
 } from 'lucide-react';
 import type {
-  Api, ArtifactCatalogEntry, DiagnosticsReport, ImportJobRecord, Metric,
+  Api, ArtifactCatalogEntry, IdeaSnapshot, Metric, NoteProposal,
   Project, ProjectPatchRequest, Run, RunGroup,
 } from '../../lib/api';
+import type { ArtifactSubTab } from '../../lib/liveRoute';
+import { formatArtifactBytes, splitArtifactsByCategory } from '../../lib/artifacts';
+import { buildThoughtBlocks, STAGE_META } from '../../lib/thoughtBlocks';
 import { formatCompactNumber, runColor } from '../../lib/colors';
 import { Badge } from '../../components/ui/badge';
 import { Button } from '../../components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '../../components/ui/dialog';
+import {
+  DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger,
+} from '../../components/ui/dropdown-menu';
 import { Input, Textarea } from '../../components/ui/input';
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '../../components/ui/table';
-import { RunStatusDot } from '../../components/notebook/StatusGlyph';
+import { RunStatusDot, ThoughtStageGlyph } from '../../components/notebook/StatusGlyph';
 
 interface OverviewViewProps {
   api: Api;
@@ -20,20 +26,23 @@ interface OverviewViewProps {
   runs: Run[];
   groups: RunGroup[];
   catalog: Metric[];
+  ideaSnapshot: IdeaSnapshot | null;
+  proposals: NoteProposal[];
   revision: number;
   onSaveProject: (patch: ProjectPatchRequest) => Promise<void>;
   onRefresh: () => void;
-  onOpenRunsWithGroup: (groupId: string | null) => void;
+  onOpenWorkspaceMetrics: (groupId: string | null) => void;
+  onOpenWorkspaceArtifacts: (subTab: ArtifactSubTab) => void;
+  onOpenIdea: () => void;
   onInspectRun: (runId: string) => void;
+  onOpenRunPage: (runId: string) => void;
   onVisLink: (href: string) => void;
 }
 
-function formatBytes(bytes: number | null): string {
-  if (bytes === null || !Number.isFinite(bytes)) return '—';
-  if (bytes >= 1e9) return `${(bytes / 1e9).toFixed(2)} GB`;
-  if (bytes >= 1e6) return `${(bytes / 1e6).toFixed(1)} MB`;
-  if (bytes >= 1e3) return `${(bytes / 1e3).toFixed(1)} KB`;
-  return `${bytes} B`;
+function readPrimaryMetricValue(run: Run, key: string | null | undefined): number | null {
+  if (!key) return null;
+  const val = run.summary?.[key];
+  return typeof val === 'number' && Number.isFinite(val) ? val : null;
 }
 
 export function OverviewView({
@@ -42,11 +51,16 @@ export function OverviewView({
   runs,
   groups,
   catalog,
+  ideaSnapshot,
+  proposals,
   revision,
   onSaveProject,
   onRefresh,
-  onOpenRunsWithGroup,
+  onOpenWorkspaceMetrics,
+  onOpenWorkspaceArtifacts,
+  onOpenIdea,
   onInspectRun,
+  onOpenRunPage,
   onVisLink,
 }: OverviewViewProps) {
   const [editing, setEditing] = useState(false);
@@ -58,14 +72,15 @@ export function OverviewView({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  // Registry (Artifacts), Imports, Diagnostics
+  // Delete project guidance modal (safe CLI boundary)
+  const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
+  const [copiedDeleteCmd, setCopiedDeleteCmd] = useState(false);
+
+  // Registry (Artifacts: Models / Datasets)
   const [artifacts, setArtifacts] = useState<ArtifactCatalogEntry[]>([]);
   const [artifactsError, setArtifactsError] = useState<string | null>(null);
-  const [imports, setImports] = useState<ImportJobRecord[]>([]);
-  const [diagnostics, setDiagnostics] = useState<DiagnosticsReport | null>(null);
-  const [diagBusy, setDiagBusy] = useState(false);
 
-  // Group Create / Edit Member Dialog (PRD B4)
+  // Group Create Dialog (PRD B4)
   const [groupDialogOpen, setGroupDialogOpen] = useState(false);
   const [groupName, setGroupName] = useState('');
   const [groupObjective, setGroupObjective] = useState('');
@@ -85,17 +100,77 @@ export function OverviewView({
       })
       .catch(err => {
         if (err instanceof Error && err.name === 'AbortError') return;
-        setArtifactsError(err instanceof Error ? err.message : '加载 Registry 失败');
+        setArtifactsError(err instanceof Error ? err.message : '加载 Dataset / Model 注册表失败');
       });
-    api
-      .importJobs(project.id, ctrl.signal)
-      .then(list => setImports(list))
-      .catch(() => { /* optional */ });
     return () => ctrl.abort();
   }, [api, project.id, revision]);
 
-  const runningCount = runs.filter(r => r.status === 'running').length;
-  const totalRows = runs.reduce((acc, r) => acc + (r.row_count || 0), 0);
+  const stats = useMemo(() => {
+    const running = runs.filter(r => r.status === 'running').length;
+    const finished = runs.filter(r => r.status === 'finished' || r.status === 'completed').length;
+    const failed = runs.filter(r => r.status === 'failed' || r.status === 'crashed' || r.status === 'interrupted').length;
+    const totalRows = runs.reduce((acc, r) => acc + (r.row_count || 0), 0);
+
+    let bestPrimary: { run: Run; value: number } | null = null;
+    if (project.primary_metric) {
+      for (const r of runs) {
+        const val = readPrimaryMetricValue(r, project.primary_metric);
+        if (val !== null && (!bestPrimary || val > bestPrimary.value)) {
+          bestPrimary = { run: r, value: val };
+        }
+      }
+    }
+    return { running, finished, failed, totalRows, bestPrimary };
+  }, [runs, project.primary_metric]);
+
+  const thoughtBlocks = useMemo(
+    () => buildThoughtBlocks(ideaSnapshot?.cards ?? [], proposals),
+    [ideaSnapshot, proposals],
+  );
+
+  const stageCounts = useMemo(() => {
+    const counts = { review: 0, active: 0, backlog: 0, concluded: 0, archived: 0 };
+    for (const block of thoughtBlocks) {
+      counts[block.stage] += 1;
+    }
+    return counts;
+  }, [thoughtBlocks]);
+
+  const highlightedBlocks = useMemo(() => {
+    const priority = { review: 0, active: 1, backlog: 2, concluded: 3, archived: 4 };
+    return [...thoughtBlocks]
+      .filter(b => b.stage !== 'archived')
+      .sort((a, b) => priority[a.stage] - priority[b.stage])
+      .slice(0, 5);
+  }, [thoughtBlocks]);
+
+  const { models, datasets, others } = useMemo(
+    () => splitArtifactsByCategory(artifacts),
+    [artifacts],
+  );
+
+  const groupNameMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const g of groups) map.set(g.id, g.name);
+    return map;
+  }, [groups]);
+
+  const baselineRunLabel = useMemo(() => {
+    if (!project.baseline_run) return '—';
+    const found = runs.find(r => r.id === project.baseline_run);
+    return found ? (found.name || found.id) : project.baseline_run;
+  }, [project.baseline_run, runs]);
+
+  const recentRuns = useMemo(() => {
+    return [...runs]
+      .sort((a, b) => {
+        const ta = a.last_timestamp ? Date.parse(a.last_timestamp) : 0;
+        const tb = b.last_timestamp ? Date.parse(b.last_timestamp) : 0;
+        if (tb !== ta) return tb - ta;
+        return (b.last_step ?? 0) - (a.last_step ?? 0);
+      })
+      .slice(0, 8);
+  }, [runs]);
 
   function startEdit() {
     setBrief(project.brief ?? '');
@@ -122,7 +197,7 @@ export function OverviewView({
       });
       setEditing(false);
     } catch (err) {
-      setError(err instanceof Error ? err.message : '保存失败');
+      setError(err instanceof Error ? err.message : '保存项目元信息失败');
     } finally {
       setSaving(false);
     }
@@ -169,57 +244,92 @@ export function OverviewView({
     }
   }
 
-  async function handleRunDiagnostics(checkStorage: boolean) {
-    setDiagBusy(true);
-    try {
-      const rep = await api.diagnostics(checkStorage);
-      setDiagnostics(rep);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : '诊断读取失败');
-    } finally {
-      setDiagBusy(false);
-    }
-  }
-
-  async function handleCancelImport(jobId: string) {
-    try {
-      await api.cancelImportJob(project.id, jobId);
-      const list = await api.importJobs(project.id);
-      setImports(list);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : '取消导入任务失败');
-    }
-  }
+  const deleteCmd = `python -c "import trackio; trackio.delete_project(${JSON.stringify(project.id)}, force=True)"`;
 
   return (
-    <div className="flex-1 overflow-y-auto px-8 py-10">
-      <div className="mx-auto max-w-4xl space-y-10">
-        {/* Editorial Cover Header */}
-        <section className="space-y-3">
+    <div className="flex-1 overflow-y-auto px-6 py-8 sm:px-10">
+      <div className="mx-auto max-w-4xl space-y-6">
+        {error && (
+          <div className="rounded-xl px-4 py-2.5 text-xs" style={{ background: 'var(--status-err-soft)', color: 'var(--status-err)' }}>
+            {error}
+          </div>
+        )}
+
+        {/* Section 1 (Sketch 2): Project Header Card with [...] -> edit / delete */}
+        <section
+          className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-6"
+          style={{ boxShadow: 'var(--shadow-card)' }}
+        >
           <div className="flex items-start justify-between gap-4">
-            <h1 className="text-2xl font-semibold tracking-tight">{project.name || project.id}</h1>
-            <div className="flex items-center gap-1.5">
+            <div className="min-w-0 space-y-2">
+              <div className="flex flex-wrap items-center gap-2.5">
+                <h1 className="text-2xl font-semibold tracking-tight text-[var(--ink-primary)]">
+                  {project.name || project.id}
+                </h1>
+                {project.name && project.name !== project.id && (
+                  <span className="rounded-md bg-[var(--bg-subtle)] px-2 py-0.5 font-mono-num text-xs text-[var(--ink-muted)]">
+                    {project.id}
+                  </span>
+                )}
+              </div>
+
               {!editing && (
-                <Button variant="ghost" size="sm" onClick={startEdit}>
-                  <Pencil className="h-3.5 w-3.5" strokeWidth={1.6} />
-                  <span>编辑元信息</span>
-                </Button>
+                <>
+                  <p className="max-w-[68ch] text-[14.5px] leading-relaxed text-[var(--ink-secondary)]">
+                    {project.brief || '尚未填写研究简介。点击右上角「··· → Edit」补充目标值、基线 Run 与代码仓库路径，Agent 解读指标时会自动以此为上下文。'}
+                  </p>
+                  <div className="flex flex-wrap items-center gap-x-5 gap-y-1.5 pt-1 font-mono-num text-xs text-[var(--ink-muted)]">
+                    <span>
+                      repo: <span className="text-[var(--ink-primary)]">{project.repo || '—'}</span>
+                    </span>
+                    <span>
+                      primary: <span className="text-[var(--ink-primary)]">{project.primary_metric || '—'}</span>
+                    </span>
+                    <span>
+                      target: <span className="text-[var(--ink-primary)]">{project.target ?? '—'}</span>
+                    </span>
+                    <span>
+                      baseline: <span className="text-[var(--ink-primary)]">{baselineRunLabel}</span>
+                    </span>
+                  </div>
+                </>
               )}
-              <Button size="sm" onClick={() => onOpenRunsWithGroup(null)}>
-                <span>进入 Runs</span>
+            </div>
+
+            <div className="flex shrink-0 items-center gap-1.5">
+              <Button size="sm" onClick={() => onOpenWorkspaceMetrics(null)}>
+                <span>Workspace</span>
                 <ArrowRight className="h-3.5 w-3.5" strokeWidth={1.7} />
               </Button>
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <Button variant="outline" size="icon-sm" aria-label="项目操作">
+                    <MoreHorizontal className="h-4 w-4" strokeWidth={1.65} />
+                  </Button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end" className="w-44">
+                  <DropdownMenuItem onSelect={startEdit}>
+                    <Pencil className="h-3.5 w-3.5 text-[var(--ink-muted)]" />
+                    <span>Edit · 编辑项目</span>
+                  </DropdownMenuItem>
+                  <DropdownMenuSeparator />
+                  <DropdownMenuItem
+                    onSelect={() => {
+                      setCopiedDeleteCmd(false);
+                      setDeleteDialogOpen(true);
+                    }}
+                    className="text-[var(--status-err)] focus:text-[var(--status-err)]"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    <span>Delete · 删除项目</span>
+                  </DropdownMenuItem>
+                </DropdownMenuContent>
+              </DropdownMenu>
             </div>
           </div>
 
-          {error && (
-            <div className="rounded-xl px-4 py-2.5 text-xs" style={{ background: 'var(--status-err-soft)', color: 'var(--status-err)' }}>
-              {error}
-            </div>
-          )}
-
-          {editing ? (
-            <form onSubmit={handleSave} className="space-y-4 rounded-2xl border border-[var(--border-default)] bg-[var(--bg-surface)] p-5" style={{ boxShadow: 'var(--shadow-card)' }}>
+          {editing && (
+            <form onSubmit={handleSave} className="mt-5 space-y-4 border-t border-[var(--border-subtle)] pt-4">
               <div className="space-y-1.5">
                 <label className="text-xs font-medium text-[var(--ink-secondary)]">项目简介（自动成为 Agent 默认上下文）</label>
                 <Textarea value={brief} onChange={e => setBrief(e.target.value)} placeholder="描述研究任务、基座模型、奖励定义与核心目标…" />
@@ -231,11 +341,26 @@ export function OverviewView({
                 </div>
                 <div className="space-y-1.5">
                   <label className="text-xs font-medium text-[var(--ink-secondary)]">基线 Run</label>
-                  <Input value={baselineRun} onChange={e => setBaselineRun(e.target.value)} placeholder="baseline-run-id" className="font-mono-num text-xs" />
+                  <Input
+                    value={baselineRun}
+                    onChange={e => setBaselineRun(e.target.value)}
+                    list="overview-runs-list"
+                    placeholder="baseline-run-id"
+                    className="font-mono-num text-xs"
+                  />
+                  <datalist id="overview-runs-list">
+                    {runs.slice(0, 50).map(r => <option key={r.id} value={r.id}>{r.name || r.id}</option>)}
+                  </datalist>
                 </div>
                 <div className="space-y-1.5">
                   <label className="text-xs font-medium text-[var(--ink-secondary)]">主指标键</label>
-                  <Input value={primaryMetric} onChange={e => setPrimaryMetric(e.target.value)} placeholder="eval/avg@1" className="font-mono-num text-xs" />
+                  <Input
+                    value={primaryMetric}
+                    onChange={e => setPrimaryMetric(e.target.value)}
+                    list="overview-metrics-list"
+                    placeholder="eval/avg@1"
+                    className="font-mono-num text-xs"
+                  />
                 </div>
                 <div className="space-y-1.5">
                   <label className="text-xs font-medium text-[var(--ink-secondary)]">目标值</label>
@@ -251,125 +376,283 @@ export function OverviewView({
                 </Button>
               </div>
             </form>
-          ) : (
-            <p className="max-w-[68ch] text-[15px] leading-relaxed text-[var(--ink-secondary)]">
-              {project.brief || '尚未填写项目简介。点击右上角「编辑元信息」补充目标值、基线与代码仓库，Agent 解读曲线时会自动以此为参照。'}
-            </p>
           )}
         </section>
 
-        {/* Quiet 3-column Metric Strip */}
-        <section className="grid grid-cols-1 gap-6 border-y border-[var(--border-subtle)] py-5 sm:grid-cols-3">
-          <div>
-            <div className="text-xs text-[var(--ink-muted)]">实验规模</div>
-            <div className="mt-1 flex items-baseline gap-2 font-mono-num">
-              <span className="text-xl font-semibold">{runs.length}</span>
-              <span className="text-xs text-[var(--ink-muted)]">
-                Runs{runningCount > 0 ? ` · ${runningCount} 运行中` : ''} · {formatCompactNumber(totalRows, 0)} 行
-              </span>
-            </div>
-          </div>
-          <div>
-            <div className="text-xs text-[var(--ink-muted)]">主指标与目标</div>
-            <div className="mt-1 font-mono-num">
-              <div className="truncate text-[14px] font-medium">
-                {project.primary_metric || '未设定'}
-              </div>
-              {project.target !== null && project.target !== undefined && (
-                <div className="text-xs text-[var(--ink-muted)]">目标 {project.target}</div>
-              )}
-            </div>
-          </div>
-          <div>
-            <div className="text-xs text-[var(--ink-muted)]">代码仓库与基线</div>
-            <div className="mt-1 font-mono-num">
-              <div className="truncate text-[13.5px] font-medium">{project.repo || '未登记'}</div>
-              {project.baseline_run && (
-                <div className="text-xs text-[var(--ink-muted)]">基线 {project.baseline_run}</div>
-              )}
-            </div>
-          </div>
-        </section>
-
-        {/* Run Groups with Create & Member Editing (PRD B4 & O2) */}
-        <section className="space-y-3">
-          <div className="flex items-center justify-between">
-            <h2 className="flex items-center gap-1.5 text-xs font-medium text-[var(--ink-muted)]">
-              <Layers className="h-3.5 w-3.5" />
-              <span>Run 组 ({groups.length})</span>
+        {/* Section 2 (Sketch 2): Some Metainfo / Metadata Statistics + Run Groups */}
+        <section
+          className="space-y-5 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-6"
+          style={{ boxShadow: 'var(--shadow-card)' }}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="text-xs font-semibold uppercase tracking-wider text-[var(--ink-muted)]">
+              Metadata & Statistics
             </h2>
             <Button size="sm" variant="outline" onClick={() => setGroupDialogOpen(true)}>
               <FolderPlus className="h-3.5 w-3.5" />
               <span>新建 Run 组</span>
             </Button>
           </div>
-          {groups.length === 0 ? (
-            <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-5 py-6 text-center text-xs text-[var(--ink-muted)]">
-              暂无 Run 组。新建组可按消融/多种子聚合对比实验。
+
+          <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
+            <div className="rounded-xl bg-[var(--bg-subtle)]/65 p-3.5">
+              <div className="text-[11px] text-[var(--ink-muted)]">实验数量</div>
+              <div className="mt-1 font-mono-num text-xl font-semibold text-[var(--ink-primary)]">{runs.length}</div>
+              <div className="mt-1 flex flex-wrap gap-1.5 font-mono-num text-[11px] text-[var(--ink-muted)]">
+                {stats.running > 0 && <span style={{ color: 'var(--status-ok)' }}>{stats.running} active</span>}
+                <span>{stats.finished} done</span>
+                {stats.failed > 0 && <span style={{ color: 'var(--status-err)' }}>{stats.failed} err</span>}
+              </div>
             </div>
-          ) : (
-            <div className="space-y-2.5">
-              {groups.map(group => (
-                <div
-                  key={group.id}
-                  className="space-y-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-3.5"
-                  style={{ boxShadow: 'var(--shadow-card)' }}
-                >
-                  <div className="flex items-center justify-between gap-4">
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-2">
-                        <span className="text-[14px] font-medium text-[var(--ink-primary)]">{group.name}</span>
-                        {group.replicate_key && <Badge variant="neutral">replicate: {group.replicate_key}</Badge>}
-                        {(group.goal || group.objective_goal) && (
-                          <Badge variant="neutral">goal: {group.goal || group.objective_goal}</Badge>
+
+            <div className="rounded-xl bg-[var(--bg-subtle)]/65 p-3.5">
+              <div className="text-[11px] text-[var(--ink-muted)]">记录规模</div>
+              <div className="mt-1 font-mono-num text-xl font-semibold text-[var(--ink-primary)]">
+                {formatCompactNumber(stats.totalRows, 0)}
+              </div>
+              <div className="mt-1 font-mono-num text-[11px] text-[var(--ink-muted)]">
+                {catalog.length} 个已发现指标
+              </div>
+            </div>
+
+            <div className="rounded-xl bg-[var(--bg-subtle)]/65 p-3.5">
+              <div className="text-[11px] text-[var(--ink-muted)]">最佳主指标</div>
+              <div className="mt-1 font-mono-num text-xl font-semibold text-[var(--ink-primary)]">
+                {stats.bestPrimary ? formatCompactNumber(stats.bestPrimary.value, 4) : '—'}
+              </div>
+              <div className="mt-1 truncate font-mono-num text-[11px] text-[var(--ink-muted)]">
+                {project.target !== null && project.target !== undefined
+                  ? `目标 ${project.target}${stats.bestPrimary ? ` · ${stats.bestPrimary.run.name || stats.bestPrimary.run.id}` : ''}`
+                  : (project.primary_metric || '未设定主指标')}
+              </div>
+            </div>
+
+            <div className="rounded-xl bg-[var(--bg-subtle)]/65 p-3.5">
+              <div className="text-[11px] text-[var(--ink-muted)]">对比组 / 思维块</div>
+              <div className="mt-1 font-mono-num text-xl font-semibold text-[var(--ink-primary)]">
+                {groups.length} <span className="text-sm font-normal text-[var(--ink-muted)]">/ {thoughtBlocks.length}</span>
+              </div>
+              <div className="mt-1 font-mono-num text-[11px] text-[var(--ink-muted)]">
+                {stageCounts.review > 0 ? `${stageCounts.review} 块待验收` : `${artifacts.length} 个本地产物`}
+              </div>
+            </div>
+          </div>
+
+          {groups.length > 0 && (
+            <div className="space-y-2 border-t border-[var(--border-subtle)] pt-4">
+              <div className="flex items-center gap-1.5 text-xs font-medium text-[var(--ink-secondary)]">
+                <Layers className="h-3.5 w-3.5 text-[var(--ink-muted)]" />
+                <span>Run Groups ({groups.length})</span>
+              </div>
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                {groups.map(group => (
+                  <div
+                    key={group.id}
+                    className="space-y-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 p-3"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="truncate text-[13px] font-medium text-[var(--ink-primary)]">{group.name}</span>
+                          {group.replicate_key && <Badge variant="neutral">rep:{group.replicate_key}</Badge>}
+                        </div>
+                        {group.objective_metric && (
+                          <div className="truncate font-mono-num text-[11px] text-[var(--ink-muted)]">
+                            {group.objective_metric}
+                          </div>
                         )}
                       </div>
-                      {group.objective_metric && (
-                        <div className="mt-0.5 truncate font-mono-num text-xs text-[var(--ink-muted)]">
-                          目标指标：{group.objective_metric}
-                        </div>
+                      <Button size="sm" variant="outline" onClick={() => onOpenWorkspaceMetrics(group.id)}>
+                        <span>对比 ({group.runs.length})</span>
+                        <ArrowRight className="h-3 w-3" />
+                      </Button>
+                    </div>
+                    {runs.length > 0 && (
+                      <div className="flex flex-wrap gap-1 border-t border-[var(--border-subtle)] pt-2">
+                        {runs.slice(0, 8).map(r => {
+                          const inGroup = group.runs.includes(r.id);
+                          return (
+                            <button
+                              key={r.id}
+                              type="button"
+                              onClick={() => void handleToggleGroupMember(group, r.id)}
+                              className={`rounded-md border px-1.5 py-0.5 font-mono-num text-[10.5px] transition-colors cursor-pointer ${
+                                inGroup
+                                  ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
+                                  : 'border-[var(--border-subtle)] text-[var(--ink-muted)] hover:border-[var(--border-default)]'
+                              }`}
+                            >
+                              {inGroup ? '✓ ' : '+ '}{r.name || r.id}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+        </section>
+
+        {/* Section 3 (Sketch 2): Recent Runs */}
+        <section
+          className="space-y-3 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-6"
+          style={{ boxShadow: 'var(--shadow-card)' }}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="text-xs font-semibold uppercase tracking-wider text-[var(--ink-muted)]">
+              Recent Runs ({runs.length})
+            </h2>
+            <Button size="sm" variant="ghost" onClick={() => onOpenWorkspaceMetrics(null)}>
+              <span>在 Workspace 打开全部</span>
+              <ArrowRight className="h-3.5 w-3.5" />
+            </Button>
+          </div>
+
+          {recentRuns.length === 0 ? (
+            <div className="rounded-xl border border-dashed border-[var(--border-default)] px-5 py-8 text-center text-xs text-[var(--ink-muted)]">
+              暂无实验记录。在训练脚本中调用 <code className="font-mono-num">trackio.init(project=&quot;{project.id}&quot;)</code> 即可自动同步。
+            </div>
+          ) : (
+            <div className="divide-y divide-[var(--border-subtle)] rounded-xl border border-[var(--border-subtle)]">
+              {recentRuns.map((run, idx) => {
+                const primaryVal = readPrimaryMetricValue(run, project.primary_metric);
+                return (
+                  <div
+                    key={run.id}
+                    className="group flex items-center justify-between gap-4 px-4 py-2.5 transition-colors hover:bg-[var(--bg-hover)]/65"
+                  >
+                    <button
+                      type="button"
+                      onClick={() => onInspectRun(run.id)}
+                      className="flex min-w-0 flex-1 items-center gap-2.5 text-left cursor-pointer"
+                    >
+                      <span className="h-2.5 w-2.5 shrink-0 rounded-full" style={{ background: runColor(run.id, idx) }} />
+                      <span className="min-w-[100px] truncate text-[13.5px] font-medium text-[var(--ink-primary)]">
+                        {run.name || run.id}
+                      </span>
+                      <RunStatusDot status={run.status} />
+                      {project.baseline_run === run.id && <Badge variant="accent" className="shrink-0">baseline</Badge>}
+                      {run.groups.slice(0, 2).map(gid => (
+                        <Badge key={gid} variant="neutral" className="hidden max-w-[160px] shrink-0 truncate sm:inline-flex">
+                          {groupNameMap.get(gid) ?? gid}
+                        </Badge>
+                      ))}
+                    </button>
+
+                    <div className="flex shrink-0 items-center gap-3 font-mono-num text-xs">
+                      {primaryVal !== null && (
+                        <span className="font-semibold text-[var(--ink-primary)]" title={project.primary_metric ?? ''}>
+                          {formatCompactNumber(primaryVal, 4)}
+                        </span>
+                      )}
+                      <span className="text-[var(--ink-muted)]">step {run.last_step ?? 0}</span>
+                      <button
+                        type="button"
+                        onClick={() => onOpenRunPage(run.id)}
+                        className="rounded-md px-2 py-0.5 text-[11px] text-[var(--ink-secondary)] opacity-0 transition-opacity hover:bg-[var(--bg-subtle)] hover:text-[var(--ink-primary)] group-hover:opacity-100 cursor-pointer"
+                      >
+                        详情页
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
+
+        {/* Section 4 (Sketch 2): Thinking Block (Thought Blocks summary) */}
+        <section
+          className="space-y-3 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-6"
+          style={{ boxShadow: 'var(--shadow-card)' }}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <h2 className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-[var(--ink-muted)]">
+                <Lightbulb className="h-3.5 w-3.5" />
+                <span>Thinking Blocks ({thoughtBlocks.length})</span>
+              </h2>
+              <div className="flex items-center gap-1.5 text-[11px] font-mono-num">
+                {stageCounts.review > 0 && <Badge variant="warn">{stageCounts.review} 待验收</Badge>}
+                {stageCounts.active > 0 && <Badge variant="accent">{stageCounts.active} 验证中</Badge>}
+                {stageCounts.concluded > 0 && <Badge variant="ok">{stageCounts.concluded} 已定论</Badge>}
+              </div>
+            </div>
+            <Button size="sm" variant="ghost" onClick={onOpenIdea}>
+              <span>进入 Idea 看板</span>
+              <ArrowRight className="h-3.5 w-3.5" />
+            </Button>
+          </div>
+
+          {highlightedBlocks.length === 0 ? (
+            <div className="rounded-xl border border-dashed border-[var(--border-default)] px-5 py-7 text-center text-xs text-[var(--ink-muted)]">
+              暂无思维块。在 <button type="button" onClick={onOpenIdea} className="font-medium text-[var(--accent)] hover:underline cursor-pointer">Idea</button> 中记录实验假设、关联 Run 组并审阅 Agent 整理的实验结论。
+            </div>
+          ) : (
+            <div className="divide-y divide-[var(--border-subtle)] rounded-xl border border-[var(--border-subtle)]">
+              {highlightedBlocks.map(block => (
+                <button
+                  key={block.card.id}
+                  type="button"
+                  onClick={onOpenIdea}
+                  className="flex w-full items-center justify-between gap-4 px-4 py-3 text-left transition-colors hover:bg-[var(--bg-hover)]/65 cursor-pointer"
+                >
+                  <div className="flex min-w-0 items-start gap-2.5">
+                    <span className="mt-0.5 shrink-0">
+                      <ThoughtStageGlyph stage={block.stage} />
+                    </span>
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="flex items-center gap-2">
+                        <span className="font-mono-num text-[11px] text-[var(--ink-muted)]">{block.code}</span>
+                        <span className="truncate text-[13.5px] font-medium text-[var(--ink-primary)]">
+                          {block.card.frontmatter.title || block.card.id}
+                        </span>
+                        <Badge variant={block.stage === 'review' ? 'warn' : block.stage === 'concluded' ? 'ok' : 'neutral'}>
+                          {STAGE_META[block.stage].label}
+                        </Badge>
+                      </div>
+                      {block.card.frontmatter.hypothesis && (
+                        <p className="line-clamp-1 text-xs text-[var(--ink-secondary)]">
+                          {block.card.frontmatter.hypothesis}
+                        </p>
                       )}
                     </div>
-                    <Button size="sm" variant="outline" onClick={() => onOpenRunsWithGroup(group.id)}>
-                      <span>打开对比 ({group.runs.length})</span>
-                      <ArrowRight className="h-3.5 w-3.5" />
-                    </Button>
                   </div>
-                  {runs.length > 0 && (
-                    <div className="flex flex-wrap gap-1.5 border-t border-[var(--border-subtle)] pt-2">
-                      {runs.slice(0, 12).map(r => {
-                        const inGroup = group.runs.includes(r.id);
-                        return (
-                          <button
-                            key={r.id}
-                            type="button"
-                            onClick={() => void handleToggleGroupMember(group, r.id)}
-                            className={`rounded-md border px-2 py-0.5 font-mono-num text-[11px] transition-colors cursor-pointer ${
-                              inGroup
-                                ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
-                                : 'border-[var(--border-subtle)] text-[var(--ink-muted)] hover:border-[var(--border-default)]'
-                            }`}
-                          >
-                            {inGroup ? '✓ ' : '+ '}{r.name || r.id}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  )}
-                </div>
+                  <div className="shrink-0 font-mono-num text-xs text-[var(--ink-muted)]">
+                    {block.card.progress.fraction !== null
+                      ? `${Math.round(block.card.progress.fraction * 100)}%`
+                      : `${block.card.progress.run_count} runs`}
+                  </div>
+                </button>
               ))}
             </div>
           )}
         </section>
 
-        {/* Registry (Local Artifacts / Models / Datasets, PRD O3) */}
-        <section className="space-y-3">
-          <div className="flex items-center justify-between">
-            <h2 className="flex items-center gap-1.5 text-xs font-medium text-[var(--ink-muted)]">
+        {/* Section 5 (Sketch 2): Dataset / Model */}
+        <section
+          className="space-y-3 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-6"
+          style={{ boxShadow: 'var(--shadow-card)' }}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-[var(--ink-muted)]">
               <Database className="h-3.5 w-3.5" />
-              <span>Registry · 本地模型与数据集引用 ({artifacts.length})</span>
+              <span>Dataset & Model ({artifacts.length})</span>
             </h2>
-            <span className="text-[11px] text-[var(--ink-muted)]">只登记本地引用，不复制权重文件</span>
+            <div className="flex items-center gap-1">
+              <Button size="sm" variant="ghost" onClick={() => onOpenWorkspaceArtifacts('model')}>
+                <span>Models ({models.length})</span>
+              </Button>
+              <Button size="sm" variant="ghost" onClick={() => onOpenWorkspaceArtifacts('dataset')}>
+                <span>Datasets ({datasets.length})</span>
+              </Button>
+              <Button size="sm" variant="ghost" onClick={() => onOpenWorkspaceArtifacts('lineage')}>
+                <span>Lineage</span>
+                <ArrowRight className="h-3.5 w-3.5" />
+              </Button>
+            </div>
           </div>
 
           {artifactsError && (
@@ -379,143 +662,75 @@ export function OverviewView({
           )}
 
           {artifacts.length === 0 ? (
-            <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-5 py-6 text-center text-xs text-[var(--ink-muted)]">
-              暂无已登记的模型或数据集 Artifact。训练脚本通过 Trackio/Vis-ML 登记引用后会自动出现在这里。
+            <div className="rounded-xl border border-dashed border-[var(--border-default)] px-5 py-7 text-center text-xs text-[var(--ink-muted)]">
+              暂无登记的本地 Model 或 Dataset 引用。训练脚本登记 Artifact 引用后会自动显示在这里（仅记引用，不复制权重文件）。
             </div>
           ) : (
-            <div className="overflow-x-auto rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]" style={{ boxShadow: 'var(--shadow-card)' }}>
-              <Table>
-                <TableHeader>
-                  <TableRow>
-                    <TableHead>名称</TableHead>
-                    <TableHead>类型</TableHead>
-                    <TableHead>版本</TableHead>
-                    <TableHead>别名</TableHead>
-                    <TableHead>大小</TableHead>
-                    <TableHead>来源 / 迁移血缘</TableHead>
-                  </TableRow>
-                </TableHeader>
-                <TableBody>
-                  {artifacts.map(art => (
-                    <TableRow key={art.name}>
-                      <TableCell>
-                        <div className="font-mono-num text-xs font-medium text-[var(--ink-primary)]">{art.name}</div>
-                        {art.description && <div className="text-[11px] text-[var(--ink-muted)]">{art.description}</div>}
-                      </TableCell>
-                      <TableCell><Badge variant="neutral">{art.type}</Badge></TableCell>
-                      <TableCell className="font-mono-num text-xs">
-                        {art.latest_version !== null ? `v${art.latest_version}` : '—'} ({art.num_versions})
-                      </TableCell>
-                      <TableCell>
-                        <div className="flex flex-wrap gap-1">
-                          {art.aliases.length > 0
-                            ? art.aliases.map(al => <Badge key={al} variant="accent">{al}</Badge>)
-                            : <span className="text-xs text-[var(--ink-muted)]">—</span>}
-                        </div>
-                      </TableCell>
-                      <TableCell className="font-mono-num text-xs text-[var(--ink-secondary)]">{formatBytes(art.size_bytes)}</TableCell>
-                      <TableCell className="text-xs">
-                        {art.moved_producers && art.moved_producers.length > 0 ? (
-                          <div className="flex flex-wrap gap-1">
-                            {art.moved_producers.map((mp, idx) => (
-                              <button
-                                key={idx}
-                                type="button"
-                                onClick={() => onVisLink(mp.address)}
-                                className="font-mono-num text-[11px] text-[var(--accent)] hover:underline cursor-pointer"
-                              >
-                                {mp.target_project}/{mp.target_run_id}
-                              </button>
-                            ))}
-                          </div>
-                        ) : (
-                          <span className="text-[var(--ink-muted)]">本项目</span>
-                        )}
-                      </TableCell>
-                    </TableRow>
-                  ))}
-                </TableBody>
-              </Table>
-            </div>
-          )}
-        </section>
-
-        {/* Recent Runs Quiet List */}
-        {runs.length > 0 && (
-          <section className="space-y-3">
-            <h2 className="text-xs font-medium text-[var(--ink-muted)]">最近实验</h2>
-            <div className="divide-y divide-[var(--border-subtle)] rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]" style={{ boxShadow: 'var(--shadow-card)' }}>
-              {runs.slice(0, 8).map((run, idx) => (
-                <button
-                  key={run.id}
-                  type="button"
-                  onClick={() => onInspectRun(run.id)}
-                  className="flex w-full items-center justify-between gap-4 px-4 py-2.5 text-left transition-colors hover:bg-[var(--bg-hover)]/65 cursor-pointer"
-                >
-                  <div className="flex min-w-0 items-center gap-2.5">
-                    <span className="h-2 w-2 shrink-0 rounded-full" style={{ background: runColor(run.id, idx) }} />
-                    <span className="truncate text-[13.5px] font-medium">{run.name || run.id}</span>
-                    <RunStatusDot status={run.status} />
-                  </div>
-                  <span className="shrink-0 font-mono-num text-xs text-[var(--ink-muted)]">
-                    step {run.last_step ?? 0}
-                  </span>
-                </button>
-              ))}
-            </div>
-          </section>
-        )}
-
-        {/* Import Jobs & Storage Diagnostics */}
-        <section className="space-y-3 border-t border-[var(--border-subtle)] pt-6">
-          <div className="flex items-center justify-between">
-            <h2 className="flex items-center gap-1.5 text-xs font-medium text-[var(--ink-muted)]">
-              <Activity className="h-3.5 w-3.5" />
-              <span>导入任务与存储诊断</span>
-            </h2>
-            <div className="flex items-center gap-1.5">
-              <Button size="sm" variant="ghost" disabled={diagBusy} onClick={() => void handleRunDiagnostics(false)}>
-                <RefreshCw className="h-3.5 w-3.5" />快速诊断
-              </Button>
-              <Button size="sm" variant="outline" disabled={diagBusy} onClick={() => void handleRunDiagnostics(true)}>
-                完整性体检
-              </Button>
-            </div>
-          </div>
-
-          {imports.length > 0 && (
-            <div className="divide-y divide-[var(--border-subtle)] rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-xs">
-              {imports.map(job => (
-                <div key={job.id} className="flex items-center justify-between gap-3 px-4 py-2.5">
-                  <div className="min-w-0 font-mono-num">
-                    <div className="flex items-center gap-2">
-                      <span className="font-medium">{job.id}</span>
-                      <Badge variant={job.status === 'completed' ? 'ok' : job.status === 'failed' ? 'err' : 'warn'}>{job.status}</Badge>
-                    </div>
-                    <div className="text-[11px] text-[var(--ink-muted)]">
-                      run {job.run_id ?? '—'} · rows {job.imported_rows ?? 0}
-                      {job.error ? ` · ${job.error}` : ''}
-                    </div>
-                  </div>
-                  {(job.status === 'pending' || job.status === 'running') && (
-                    <Button size="sm" variant="outline" onClick={() => void handleCancelImport(job.id)}>取消</Button>
-                  )}
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <div className="space-y-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/60 p-3.5">
+                <div className="flex items-center justify-between text-xs font-medium text-[var(--ink-secondary)]">
+                  <span className="flex items-center gap-1.5"><Box className="h-3.5 w-3.5 text-[var(--accent)]" />Models ({models.length})</span>
+                  <button type="button" onClick={() => onOpenWorkspaceArtifacts('model')} className="text-[11px] text-[var(--accent)] hover:underline cursor-pointer">
+                    查看全部
+                  </button>
                 </div>
-              ))}
-            </div>
-          )}
-
-          {diagnostics && (
-            <div className="space-y-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 font-mono-num text-xs">
-              <div className="flex flex-wrap items-center gap-2">
-                <Badge variant={diagnostics.healthy === false ? 'err' : 'ok'}>
-                  {diagnostics.healthy === false ? '存在异常' : '存储正常'}
-                </Badge>
-                <span>service: {diagnostics.service ?? '—'}</span>
-                <span>dir: {diagnostics.data_dir}</span>
-                {diagnostics.inbox && <span>inbox: {diagnostics.inbox.files} files</span>}
+                {models.length === 0 ? (
+                  <p className="py-2 text-xs text-[var(--ink-muted)]">暂无 Model 产物</p>
+                ) : (
+                  <div className="space-y-1.5">
+                    {models.slice(0, 4).map(art => (
+                      <div key={art.name} className="flex items-center justify-between gap-2 rounded-lg bg-[var(--bg-surface)] px-2.5 py-2 text-xs">
+                        <div className="min-w-0">
+                          <div className="truncate font-mono-num font-medium text-[var(--ink-primary)]">{art.name}</div>
+                          <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                            <span className="font-mono-num text-[10.5px] text-[var(--ink-muted)]">
+                              {art.latest_version !== null ? `v${art.latest_version}` : '—'} · {formatArtifactBytes(art.size_bytes)}
+                            </span>
+                            {art.aliases.slice(0, 2).map(al => <Badge key={al} variant="accent">{al}</Badge>)}
+                          </div>
+                        </div>
+                        {art.moved_producers && art.moved_producers.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => onVisLink(art.moved_producers![0].address)}
+                            className="shrink-0 font-mono-num text-[10.5px] text-[var(--accent)] hover:underline cursor-pointer"
+                          >
+                            来源
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
-              {diagnostics.action && <div style={{ color: 'var(--status-warn)' }}>{diagnostics.action}</div>}
+
+              <div className="space-y-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/60 p-3.5">
+                <div className="flex items-center justify-between text-xs font-medium text-[var(--ink-secondary)]">
+                  <span className="flex items-center gap-1.5"><Database className="h-3.5 w-3.5 text-[var(--status-ok)]" />Datasets & Other ({datasets.length + others.length})</span>
+                  <button type="button" onClick={() => onOpenWorkspaceArtifacts('dataset')} className="text-[11px] text-[var(--accent)] hover:underline cursor-pointer">
+                    查看全部
+                  </button>
+                </div>
+                {datasets.length + others.length === 0 ? (
+                  <p className="py-2 text-xs text-[var(--ink-muted)]">暂无 Dataset 产物</p>
+                ) : (
+                  <div className="space-y-1.5">
+                    {[...datasets, ...others].slice(0, 4).map(art => (
+                      <div key={art.name} className="flex items-center justify-between gap-2 rounded-lg bg-[var(--bg-surface)] px-2.5 py-2 text-xs">
+                        <div className="min-w-0">
+                          <div className="truncate font-mono-num font-medium text-[var(--ink-primary)]">{art.name}</div>
+                          <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                            <Badge variant="neutral">{art.type}</Badge>
+                            <span className="font-mono-num text-[10.5px] text-[var(--ink-muted)]">
+                              {art.latest_version !== null ? `v${art.latest_version}` : '—'} · {formatArtifactBytes(art.size_bytes)}
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
             </div>
           )}
         </section>
@@ -526,7 +741,7 @@ export function OverviewView({
         <DialogContent className="max-w-lg">
           <DialogHeader>
             <DialogTitle>新建 Run 组</DialogTitle>
-            <DialogDescription>将一组实验归为对比组，设置 replicate_key 后可在 Runs 中按种子聚合均值与标准差。</DialogDescription>
+            <DialogDescription>将一组实验归为对比组，设置 replicate_key 后可在 Workspace 中按种子聚合均值与标准差。</DialogDescription>
           </DialogHeader>
           <form onSubmit={handleCreateGroup} className="space-y-4 p-6">
             <div className="space-y-1.5">
@@ -569,7 +784,7 @@ export function OverviewView({
                 <label className="text-xs font-medium text-[var(--ink-secondary)]">初始成员 Runs ({groupSelectedRuns.size})</label>
                 <div className="max-h-36 space-y-1 overflow-y-auto rounded-xl border border-[var(--border-subtle)] p-2 text-xs">
                   {runs.map(r => (
-                    <label key={r.id} className="flex items-center gap-2 px-1.5 py-1 hover:bg-[var(--bg-hover)] rounded cursor-pointer">
+                    <label key={r.id} className="flex items-center gap-2 rounded px-1.5 py-1 hover:bg-[var(--bg-hover)] cursor-pointer">
                       <input
                         type="checkbox"
                         checked={groupSelectedRuns.has(r.id)}
@@ -596,6 +811,49 @@ export function OverviewView({
               </Button>
             </div>
           </form>
+        </DialogContent>
+      </Dialog>
+
+      {/* Safe Delete Project Guidance Dialog (Sketch 2 ... -> delete) */}
+      <Dialog open={deleteDialogOpen} onOpenChange={setDeleteDialogOpen}>
+        <DialogContent className="max-w-lg">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2 text-[var(--status-err)]">
+              <Trash2 className="h-4 w-4" />
+              <span>删除项目 · {project.name || project.id}</span>
+            </DialogTitle>
+            <DialogDescription>
+              为防止误删实验历史与跨项目移动别名，Vis-ML 不通过 HTTP 接口直接销毁项目数据库。
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-4 p-6 text-xs">
+            <p className="leading-relaxed text-[var(--ink-secondary)]">
+              如需安全删除该项目，请先停止该项目的写入进程与服务，然后在终端执行受 <code className="font-mono-num">visml.lifecycle.project_deletion</code> 准入保护的命令（若项目保留了历史移动依赖，删除会被自动拦截）：
+            </p>
+            <div className="relative rounded-xl border border-[var(--border-subtle)] bg-[var(--code-bg)] p-3 font-mono-num text-[11.5px]">
+              <div className="flex items-center gap-1.5 pb-1.5 text-[10.5px] text-[var(--ink-muted)]">
+                <Terminal className="h-3 w-3" />
+                <span>Local CLI</span>
+              </div>
+              <pre className="overflow-x-auto whitespace-pre-wrap">{deleteCmd}</pre>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                className="mt-2.5"
+                onClick={() => {
+                  void navigator.clipboard?.writeText(deleteCmd);
+                  setCopiedDeleteCmd(true);
+                }}
+              >
+                {copiedDeleteCmd ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                <span>{copiedDeleteCmd ? '已复制命令' : '复制删除命令'}</span>
+              </Button>
+            </div>
+            <div className="flex justify-end">
+              <Button variant="ghost" onClick={() => setDeleteDialogOpen(false)}>关闭</Button>
+            </div>
+          </div>
         </DialogContent>
       </Dialog>
     </div>
