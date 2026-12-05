@@ -8,6 +8,7 @@ import { cn } from '../../lib/cn';
 import { Badge } from '../../components/ui/badge';
 import { Button } from '../../components/ui/button';
 import { Input } from '../../components/ui/input';
+import { Select } from '../../components/ui/select';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '../../components/ui/tabs';
 
 interface EpisodesViewProps {
@@ -182,16 +183,17 @@ export function EpisodesView({
               <span>Episodes ({total})</span>
             </span>
             <div className="flex items-center gap-1">
-              <select
+              <Select
+                size="sm"
                 value={sortBy}
-                onChange={e => setSortBy(e.target.value as 'step' | 'reward' | 'num_turns' | 'num_tokens')}
-                className="h-7 rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-1.5 text-xs"
-              >
-                <option value="step">按步数</option>
-                <option value="reward">按奖励</option>
-                <option value="num_turns">按轮数</option>
-                <option value="num_tokens">按 Tokens</option>
-              </select>
+                onValueChange={v => setSortBy(v as 'step' | 'reward' | 'num_turns' | 'num_tokens')}
+                options={[
+                  { value: 'step', label: '按步数' },
+                  { value: 'reward', label: '按奖励' },
+                  { value: 'num_turns', label: '按轮数' },
+                  { value: 'num_tokens', label: '按 Tokens' },
+                ]}
+              />
               <Button size="icon-sm" variant="ghost" onClick={() => setDescending(d => !d)} title="切换升降序">
                 {descending ? <ArrowDown className="h-3.5 w-3.5" /> : <ArrowUp className="h-3.5 w-3.5" />}
               </Button>
@@ -199,25 +201,30 @@ export function EpisodesView({
           </div>
 
           <div className="grid grid-cols-2 gap-1.5">
-            <select
+            <Select
+              size="sm"
+              mono
               value={runFilter}
-              onChange={e => setRunFilter(e.target.value)}
-              className="h-7 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 font-mono-num text-xs"
-            >
-              <option value="">全部 Runs</option>
-              {runs.map(r => <option key={r.id} value={r.id}>{shortRunLabel(r.name, r.id)}</option>)}
-            </select>
-            <select
+              onValueChange={setRunFilter}
+              options={[
+                { value: '', label: '全部 Runs' },
+                ...runs.map(r => ({ value: r.id, label: shortRunLabel(r.name, r.id) })),
+              ]}
+              className="w-full"
+            />
+            <Select
+              size="sm"
               value={statusFilter}
-              onChange={e => setStatusFilter(e.target.value as EpisodeStatus | '')}
-              className="h-7 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 text-xs"
-            >
-              <option value="">全部状态</option>
-              <option value="normal">normal</option>
-              <option value="error">error</option>
-              <option value="timeout">timeout</option>
-              <option value="truncated">truncated</option>
-            </select>
+              onValueChange={v => setStatusFilter(v as EpisodeStatus | '')}
+              options={[
+                { value: '', label: '全部状态' },
+                { value: 'normal', label: 'normal' },
+                { value: 'error', label: 'error' },
+                { value: 'timeout', label: 'timeout' },
+                { value: 'truncated', label: 'truncated' },
+              ]}
+              className="w-full"
+            />
           </div>
 
           <div className="flex items-center gap-1.5">
@@ -405,16 +412,17 @@ export function EpisodesView({
                       <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-3 text-xs">
                         <div className="flex items-center gap-2">
                           <span className="text-[var(--ink-muted)]">着色数值流：</span>
-                          <select
+                          <Select
+                            size="sm"
+                            mono
                             value={activeStream}
-                            onChange={e => setActiveStream(e.target.value)}
-                            className="h-7 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 font-mono-num text-xs"
-                          >
-                            {Object.keys(detail.streams).length === 0 && <option value="">无数值流</option>}
-                            {Object.keys(detail.streams).map(name => (
-                              <option key={name} value={name}>{name}</option>
-                            ))}
-                          </select>
+                            onValueChange={setActiveStream}
+                            options={
+                              Object.keys(detail.streams).length === 0
+                                ? [{ value: '', label: '无数值流' }]
+                                : Object.keys(detail.streams).map(name => ({ value: name, label: name }))
+                            }
+                          />
                         </div>
                         {streamStats && (
                           <div className="font-mono-num text-[11px] text-[var(--ink-muted)]">

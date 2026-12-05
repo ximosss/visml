@@ -17,6 +17,7 @@ import { Button } from '../../components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '../../components/ui/dialog';
 import { Input } from '../../components/ui/input';
 import { Popover, PopoverContent, PopoverTrigger } from '../../components/ui/popover';
+import { Select } from '../../components/ui/select';
 import { RunStatusDot } from '../../components/notebook/StatusGlyph';
 
 interface RolloutsViewProps {
@@ -229,16 +230,17 @@ function RolloutInspectorBody({
               <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--ink-muted)]">
                 {zh ? '词元数值流' : 'Token Stream'}
               </div>
-              <select
+              <Select
+                size="sm"
+                mono
                 value={activeStream}
-                onChange={e => {
-                  setActiveStream(e.target.value);
+                onValueChange={v => {
+                  setActiveStream(v);
                   setViewMode('tokens');
                 }}
-                className="h-7 w-full rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 font-mono-num text-[11px]"
-              >
-                {streamNames.map(s => <option key={s} value={s}>{s}</option>)}
-              </select>
+                options={streamNames.map(s => ({ value: s, label: s }))}
+                className="w-full"
+              />
               {streamStats && (
                 <div className="grid grid-cols-3 gap-1 rounded-lg bg-[var(--bg-subtle)] p-2 text-center font-mono-num text-[10px]">
                   <div>
@@ -725,30 +727,32 @@ export function RolloutsView({
               className="h-7 w-20 font-mono-num text-xs"
             />
 
-            <select
+            <Select
+              size="sm"
               value={statusFilter}
-              onChange={e => { setStatusFilter(e.target.value as EpisodeStatus | ''); setOffset(0); }}
-              aria-label={zh ? '采样状态' : 'Rollout status'}
-              className="h-7 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 text-xs"
-            >
-              <option value="">{zh ? '全部状态' : 'All statuses'}</option>
-              <option value="normal">{zh ? '正常' : 'normal'}</option>
-              <option value="error">{zh ? '错误' : 'error'}</option>
-              <option value="timeout">{zh ? '超时' : 'timeout'}</option>
-              <option value="truncated">{zh ? '截断' : 'truncated'}</option>
-            </select>
+              onValueChange={v => { setStatusFilter(v as EpisodeStatus | ''); setOffset(0); }}
+              ariaLabel={zh ? '采样状态' : 'Rollout status'}
+              options={[
+                { value: '', label: zh ? '全部状态' : 'All statuses' },
+                { value: 'normal', label: zh ? '正常' : 'normal' },
+                { value: 'error', label: zh ? '错误' : 'error' },
+                { value: 'timeout', label: zh ? '超时' : 'timeout' },
+                { value: 'truncated', label: zh ? '截断' : 'truncated' },
+              ]}
+            />
 
-            <select
+            <Select
+              size="sm"
               value={sortBy}
-              onChange={e => { setSortBy(e.target.value as 'step' | 'reward' | 'num_turns' | 'num_tokens'); setOffset(0); }}
-              aria-label={zh ? '排序字段' : 'Sort by'}
-              className="h-7 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 text-xs"
-            >
-              <option value="step">{zh ? '按步数' : 'By step'}</option>
-              <option value="reward">{zh ? '按奖励' : 'By reward'}</option>
-              <option value="num_turns">{zh ? '按轮数' : 'By turns'}</option>
-              <option value="num_tokens">{zh ? '按词元数' : 'By tokens'}</option>
-            </select>
+              onValueChange={v => { setSortBy(v as 'step' | 'reward' | 'num_turns' | 'num_tokens'); setOffset(0); }}
+              ariaLabel={zh ? '排序字段' : 'Sort by'}
+              options={[
+                { value: 'step', label: zh ? '按步数' : 'By step' },
+                { value: 'reward', label: zh ? '按奖励' : 'By reward' },
+                { value: 'num_turns', label: zh ? '按轮数' : 'By turns' },
+                { value: 'num_tokens', label: zh ? '按词元数' : 'By tokens' },
+              ]}
+            />
 
             <Button size="icon-sm" variant="ghost" onClick={() => setDescending(d => !d)} title={zh ? '切换升序或降序' : 'Toggle sort order'}>
               {descending ? <ArrowDown className="h-3.5 w-3.5" /> : <ArrowUp className="h-3.5 w-3.5" />}
@@ -761,9 +765,8 @@ export function RolloutsView({
             </span>
             <Popover>
               <PopoverTrigger asChild>
-                <Button size="sm" variant="outline" aria-label={zh ? '采样设置' : 'Rollout settings'}>
-                  <MoreHorizontal className="h-3.5 w-3.5" />
-                  <span>{zh ? '设置' : 'Settings'}</span>
+                <Button size="icon-sm" variant="ghost" aria-label={zh ? '采样设置' : 'Rollout settings'} title={zh ? '采样设置' : 'Rollout settings'}>
+                  <MoreHorizontal className="h-4 w-4" strokeWidth={1.65} />
                 </Button>
               </PopoverTrigger>
               <PopoverContent className="w-64 space-y-3 text-xs">

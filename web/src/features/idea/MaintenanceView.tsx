@@ -7,6 +7,7 @@ import { useI18n } from '../../lib/i18n';
 import { Badge } from '../../components/ui/badge';
 import { Button } from '../../components/ui/button';
 import { Input } from '../../components/ui/input';
+import { Select } from '../../components/ui/select';
 import { CollabTabView } from './CollabTabView';
 
 interface MaintenanceViewProps {
@@ -103,16 +104,15 @@ export function MaintenanceView({
             placeholder={t('collab.sessionTopicPlaceholder')}
             className="h-8 text-xs"
           />
-          <select
+          <Select
             value={newIdeaPath}
-            onChange={e => setNewIdeaPath(e.target.value)}
-            className="h-8 w-full rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 text-xs"
-          >
-            <option value="">{t('collab.projectScope')}</option>
-            {cards.filter(c => !c.cross_project).map(c => (
-              <option key={c.path} value={c.path}>{c.frontmatter.title}</option>
-            ))}
-          </select>
+            onValueChange={setNewIdeaPath}
+            options={[
+              { value: '', label: t('collab.projectScope') },
+              ...cards.filter(c => !c.cross_project).map(c => ({ value: c.path, label: c.frontmatter.title })),
+            ]}
+            className="w-full"
+          />
           <Button type="submit" size="sm" disabled={busy} className="w-full">
             <Plus className="h-3.5 w-3.5" />{t('collab.createSession')}
           </Button>

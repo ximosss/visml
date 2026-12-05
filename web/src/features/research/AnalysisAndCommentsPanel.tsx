@@ -9,6 +9,7 @@ import { Badge } from '../../components/ui/badge';
 import { Button } from '../../components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '../../components/ui/dialog';
 import { Input, Textarea } from '../../components/ui/input';
+import { Select } from '../../components/ui/select';
 import { DiffView } from '../../components/notebook/DiffView';
 
 interface AnalysisAndCommentsPanelProps {
@@ -341,13 +342,13 @@ export function AnalysisAndCommentsPanel({
 
         <form onSubmit={handleAddComment} className="space-y-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3 text-xs">
           <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-            <select
+            <Select
+              mono
               value={commentRunId}
-              onChange={e => setCommentRunId(e.target.value)}
-              className="h-8 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 font-mono-num text-xs"
-            >
-              {runIds.map(id => <option key={id} value={id}>{id}</option>)}
-            </select>
+              onValueChange={setCommentRunId}
+              options={runIds.map(id => ({ value: id, label: id }))}
+              className="w-full"
+            />
             <Input
               value={commentStepRange}
               onChange={e => setCommentStepRange(e.target.value)}

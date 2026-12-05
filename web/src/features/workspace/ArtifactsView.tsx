@@ -15,6 +15,7 @@ import { cn } from '../../lib/cn';
 import { useI18n } from '../../lib/i18n';
 import { Badge } from '../../components/ui/badge';
 import { Button } from '../../components/ui/button';
+import { Select } from '../../components/ui/select';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '../../components/ui/table';
 import { DiffView } from '../../components/notebook/DiffView';
 import { RunStatusDot } from '../../components/notebook/StatusGlyph';
@@ -806,21 +807,23 @@ export function ArtifactsView({
                       <span>{zh ? '代码对比 · 比较两个实验的代码差异' : 'Code Comparer · Diff two runs'}</span>
                     </div>
                     <div className="flex flex-wrap items-center gap-2 text-xs">
-                      <select
+                      <Select
+                        size="sm"
+                        mono
                         value={compareLeftId}
-                        onChange={e => setCompareLeftId(e.target.value)}
-                        className="h-7 rounded-lg border border-[var(--border-default)] bg-[var(--bg-canvas)] px-2 font-mono-num text-xs"
-                      >
-                        {runs.map(r => <option key={r.id} value={r.id}>{shortRunLabel(r.name, r.id)}</option>)}
-                      </select>
+                        onValueChange={setCompareLeftId}
+                        options={runs.map(r => ({ value: r.id, label: shortRunLabel(r.name, r.id) }))}
+                        className="max-w-[200px]"
+                      />
                       <span className="text-[var(--ink-muted)]">{zh ? '对比' : 'vs'}</span>
-                      <select
+                      <Select
+                        size="sm"
+                        mono
                         value={compareRightId}
-                        onChange={e => setCompareRightId(e.target.value)}
-                        className="h-7 rounded-lg border border-[var(--border-default)] bg-[var(--bg-canvas)] px-2 font-mono-num text-xs"
-                      >
-                        {runs.map(r => <option key={r.id} value={r.id}>{shortRunLabel(r.name, r.id)}</option>)}
-                      </select>
+                        onValueChange={setCompareRightId}
+                        options={runs.map(r => ({ value: r.id, label: shortRunLabel(r.name, r.id) }))}
+                        className="max-w-[200px]"
+                      />
                       <Button
                         size="sm"
                         disabled={codeCompareLoading || !compareLeftId || !compareRightId || compareLeftId === compareRightId}

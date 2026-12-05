@@ -7,6 +7,7 @@ import { Badge } from '../../components/ui/badge';
 import { Button } from '../../components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '../../components/ui/dialog';
 import { Input } from '../../components/ui/input';
+import { Select } from '../../components/ui/select';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '../../components/ui/tabs';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '../../components/ui/table';
 import { DiffView } from '../../components/notebook/DiffView';
@@ -120,35 +121,39 @@ export function RunCompareDialog({
         <div className="flex-1 space-y-4 overflow-y-auto px-6 py-5 text-xs">
           <div className="space-y-3 rounded-xl bg-[var(--bg-subtle)] p-3.5">
             <div className="flex flex-wrap items-center gap-2.5">
-              <label className="flex items-center gap-1.5">
+              <div className="flex items-center gap-1.5">
                 <span className="text-[var(--ink-muted)]">{zh ? '左侧：' : 'Left:'}</span>
-                <select
+                <Select
+                  size="sm"
+                  mono
                   value={leftId}
-                  onChange={e => setLeftId(e.target.value)}
-                  className="h-7 max-w-[200px] rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 font-mono-num text-xs"
-                >
-                  {runs.map(r => <option key={r.id} value={r.id}>{shortRunLabel(r.name, r.id)}</option>)}
-                </select>
-              </label>
-              <label className="flex items-center gap-1.5">
+                  onValueChange={setLeftId}
+                  options={runs.map(r => ({ value: r.id, label: shortRunLabel(r.name, r.id) }))}
+                  className="max-w-[200px]"
+                />
+              </div>
+              <div className="flex items-center gap-1.5">
                 <span className="text-[var(--ink-muted)]">{zh ? '右侧：' : 'Right:'}</span>
-                <select
+                <Select
+                  size="sm"
+                  mono
                   value={rightId}
-                  onChange={e => setRightId(e.target.value)}
-                  className="h-7 max-w-[200px] rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 font-mono-num text-xs"
-                >
-                  {runs.map(r => <option key={r.id} value={r.id}>{shortRunLabel(r.name, r.id)}</option>)}
-                </select>
-              </label>
-              <select
+                  onValueChange={setRightId}
+                  options={runs.map(r => ({ value: r.id, label: shortRunLabel(r.name, r.id) }))}
+                  className="max-w-[200px]"
+                />
+              </div>
+              <Select
+                size="sm"
+                mono
                 value={xAxis}
-                onChange={e => setXAxis(e.target.value as 'step' | 'defined' | 'timestamp')}
-                className="h-7 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 font-mono-num text-xs"
-              >
-                <option value="step">{zh ? '步数' : 'step'}</option>
-                <option value="defined">{zh ? '声明轴' : 'defined'}</option>
-                <option value="timestamp">{zh ? '时间' : 'timestamp'}</option>
-              </select>
+                onValueChange={v => setXAxis(v as 'step' | 'defined' | 'timestamp')}
+                options={[
+                  { value: 'step', label: zh ? '步数' : 'step' },
+                  { value: 'defined', label: zh ? '声明轴' : 'defined' },
+                  { value: 'timestamp', label: zh ? '时间' : 'timestamp' },
+                ]}
+              />
               <label className="flex items-center gap-1.5 cursor-pointer">
                 <input type="checkbox" checked={includeCode} onChange={e => setIncludeCode(e.target.checked)} />
                 <span>{zh ? '历史代码差异' : 'Historical code diff'}</span>

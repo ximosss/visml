@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ArrowDown, ArrowUp, ArrowUpDown, Columns3, Download, Filter, FolderPlus, GitCompare, Plus, X,
+  ArrowDown, ArrowUp, ArrowUpDown, Columns3, Download, Filter, FolderPlus, Plus, X,
 } from 'lucide-react';
 import type { Api, Run, RunFilter, RunGroup } from '../../lib/api';
 import { formatCompactNumber, runColor, shortRunLabel } from '../../lib/colors';
@@ -10,6 +10,7 @@ import { Badge } from '../../components/ui/badge';
 import { Button } from '../../components/ui/button';
 import { Input } from '../../components/ui/input';
 import { Popover, PopoverContent, PopoverTrigger } from '../../components/ui/popover';
+import { Select } from '../../components/ui/select';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '../../components/ui/table';
 import { RunStatusDot } from '../../components/notebook/StatusGlyph';
 
@@ -48,7 +49,6 @@ export function RunTable({
   onSetSelectedIds,
   onInspectRun,
   onHoverRun,
-  onCompareSelected,
   onGroupsChanged,
 }: RunTableProps) {
   const { locale } = useI18n();
@@ -211,13 +211,12 @@ export function RunTable({
   }, [groupedMap, groupByKey, sortedRuns, runById]);
 
   const allSelected = sortedRuns.length > 0 && sortedRuns.every(r => selectedIds.has(r.id));
-  const selectedOrdered = [...selectedIds].flatMap(id => runs.find(run => run.id === id) ?? []);
   const extraCoreCols = fullWidth ? 4 : 2;
 
   return (
-    <div className={fullWidth ? 'flex h-full flex-col gap-3 p-5' : 'space-y-2 px-2'}>
+    <div className={fullWidth ? 'flex h-full min-h-0 min-w-0 flex-1 flex-col gap-3 overflow-hidden p-5' : 'space-y-2 px-2'}>
       {/* Table Controls: Column Picker, Multi-Filter, Group By, Export & Bulk Actions */}
-      <div className="flex flex-wrap items-center gap-1.5 px-1 text-xs">
+      <div className="flex min-w-0 flex-wrap items-center gap-1.5 px-1 text-xs">
         <Popover>
           <PopoverTrigger asChild>
             <Button size="sm" variant="outline" className="h-7 px-2 text-xs">
@@ -327,35 +326,40 @@ export function RunTable({
             </Button>
           </PopoverTrigger>
           <PopoverContent align="start" className="w-80 space-y-2.5 text-xs">
-            <select
+            <Select
+              mono
               value={filterField}
-              onChange={e => setFilterField(e.target.value)}
-              className="h-8 w-full rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 font-mono-num text-xs"
-            >
-              <option value="">{zh ? '选择字段…' : 'Select field…'}</option>
-              <option value="name">{zh ? '名称' : 'name'}</option>
-              <option value="status">{zh ? '状态' : 'status'}</option>
-              <option value="source">{zh ? '来源' : 'source'}</option>
-              <option value="row_count">{zh ? '记录行数' : 'row_count'}</option>
-              <option value="last_step">{zh ? '最新步数' : 'last_step'}</option>
-              {configCols.slice(0, 80).map(c => <option key={c.path} value={c.path}>{c.path}</option>)}
-              {summaryCols.slice(0, 80).map(c => <option key={c.path} value={c.path}>{c.path}</option>)}
-            </select>
+              onValueChange={setFilterField}
+              placeholder={zh ? '选择字段…' : 'Select field…'}
+              options={[
+                { value: '', label: zh ? '选择字段…' : 'Select field…' },
+                { value: 'name', label: zh ? '名称' : 'name' },
+                { value: 'status', label: zh ? '状态' : 'status' },
+                { value: 'source', label: zh ? '来源' : 'source' },
+                { value: 'row_count', label: zh ? '记录行数' : 'row_count' },
+                { value: 'last_step', label: zh ? '最新步数' : 'last_step' },
+                ...configCols.slice(0, 80).map(c => ({ value: c.path, label: c.path })),
+                ...summaryCols.slice(0, 80).map(c => ({ value: c.path, label: c.path })),
+              ]}
+              className="w-full"
+            />
             <div className="flex gap-1.5">
-              <select
+              <Select
+                mono
                 value={filterOp}
-                onChange={e => setFilterOp(e.target.value as RunFilter['op'])}
-                className="h-8 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 font-mono-num text-xs"
-              >
-                <option value="contains">{zh ? '包含' : 'contains'}</option>
-                <option value="eq">=</option>
-                <option value="ne">!=</option>
-                <option value="gt">&gt;</option>
-                <option value="gte">&gt;=</option>
-                <option value="lt">&lt;</option>
-                <option value="lte">&lt;=</option>
-                <option value="exists">{zh ? '存在' : 'exists'}</option>
-              </select>
+                onValueChange={v => setFilterOp(v as RunFilter['op'])}
+                options={[
+                  { value: 'contains', label: zh ? '包含' : 'contains' },
+                  { value: 'eq', label: '=' },
+                  { value: 'ne', label: '!=' },
+                  { value: 'gt', label: '>' },
+                  { value: 'gte', label: '>=' },
+                  { value: 'lt', label: '<' },
+                  { value: 'lte', label: '<=' },
+                  { value: 'exists', label: zh ? '存在' : 'exists' },
+                ]}
+                className="w-[96px] shrink-0"
+              />
               <Input
                 value={filterValue}
                 onChange={e => setFilterValue(e.target.value)}
@@ -385,19 +389,20 @@ export function RunTable({
           </PopoverContent>
         </Popover>
 
-        <select
+        <Select
+          size="sm"
           value={groupByKey}
-          onChange={e => setGroupByKey(e.target.value)}
-          className="h-7 max-w-[150px] rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 text-xs text-[var(--ink-secondary)]"
+          onValueChange={setGroupByKey}
           title={zh ? '按配置项分组' : 'Group by config field'}
-        >
-          <option value="">{zh ? '不分组' : 'No grouping'}</option>
-          {configCols.slice(0, 60).map(c => (
-            <option key={c.key} value={c.key}>
-              {zh ? `按 ${c.key} 分组` : `Group by ${c.key}`}
-            </option>
-          ))}
-        </select>
+          options={[
+            { value: '', label: zh ? '不分组' : 'No grouping' },
+            ...configCols.slice(0, 60).map(c => ({
+              value: c.key,
+              label: zh ? `按 ${c.key} 分组` : `Group by ${c.key}`,
+            })),
+          ]}
+          className="max-w-[170px] text-[var(--ink-secondary)]"
+        />
 
         <Button
           size="sm"
@@ -411,30 +416,22 @@ export function RunTable({
           {fullWidth && <span>{zh ? '导出表格' : 'Export CSV'}</span>}
         </Button>
 
-        {selectedOrdered.length >= 2 && onCompareSelected && (
-          <Button
-            size="sm"
-            variant="secondary"
-            className="h-7 px-2 text-xs"
-            onClick={() => onCompareSelected(selectedOrdered[0].id, selectedOrdered[1].id)}
-          >
-            <GitCompare className="h-3.5 w-3.5" />
-            <span>{zh ? '对比前 2 个' : 'Compare first 2'}</span>
-          </Button>
-        )}
-
         {fullWidth && groups.length > 0 && selectedIds.size > 0 && (
-          <div className="ml-auto flex items-center gap-1.5">
-            <select
+          <div className="ml-auto flex min-w-0 flex-wrap items-center gap-1.5">
+            <Select
+              size="sm"
+              align="end"
               value={bulkGroupId}
-              onChange={e => setBulkGroupId(e.target.value)}
-              className="h-7 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 text-xs"
-            >
-              <option value="">
-                {zh ? `将已选 ${selectedIds.size} 个加入分组…` : `Add ${selectedIds.size} selected to group…`}
-              </option>
-              {groups.map(g => <option key={g.id} value={g.id}>{g.name}</option>)}
-            </select>
+              onValueChange={setBulkGroupId}
+              options={[
+                {
+                  value: '',
+                  label: zh ? `将已选 ${selectedIds.size} 个加入分组…` : `Add ${selectedIds.size} selected to group…`,
+                },
+                ...groups.map(g => ({ value: g.id, label: g.name })),
+              ]}
+              className="max-w-[210px]"
+            />
             <Button size="sm" variant="outline" disabled={!bulkGroupId || bulkBusy} onClick={() => void handleBulkAddGroup()}>
               <FolderPlus className="h-3.5 w-3.5" />{zh ? '加入' : 'Add'}
             </Button>
@@ -468,7 +465,7 @@ export function RunTable({
         </div>
       )}
 
-      <div className={fullWidth ? 'min-h-0 flex-1 overflow-auto rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]' : 'overflow-x-auto'}>
+      <div className={fullWidth ? 'min-h-0 min-w-0 flex-1 overflow-auto rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]' : 'overflow-x-auto'}>
         {!visible && !queryError && (
           <p className="p-3 text-xs text-[var(--ink-muted)]" role="status">
             {zh ? '正在加载实验…' : 'Loading runs…'}

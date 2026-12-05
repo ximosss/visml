@@ -13,6 +13,7 @@ import { Button } from '../../components/ui/button';
 import { Dialog, DialogContent, DialogTitle } from '../../components/ui/dialog';
 import { Input, Textarea } from '../../components/ui/input';
 import { Popover, PopoverContent, PopoverTrigger } from '../../components/ui/popover';
+import { Select } from '../../components/ui/select';
 import { RunStatusDot } from '../../components/notebook/StatusGlyph';
 import { MarkdownView } from '../../components/notebook/MarkdownView';
 import { DiffView } from '../../components/notebook/DiffView';
@@ -226,16 +227,14 @@ export function ThoughtBlockPeek({
         <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-5 py-2.5 pr-12">
           <div className="flex min-w-0 items-center gap-2">
             {columns.length > 0 && (
-              <select
+              <Select
+                size="sm"
                 value={currentColumnId ?? columns[0].id}
-                onChange={e => onMoveColumn(card.id, e.target.value)}
-                aria-label={t('block.boardColumn')}
-                className="h-7 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)]/70 px-2.5 text-xs font-medium text-[var(--ink-secondary)] hover:border-[var(--border-default)] focus:outline-none cursor-pointer"
-              >
-                {columns.map(col => (
-                  <option key={col.id} value={col.id}>{col.title}</option>
-                ))}
-              </select>
+                onValueChange={v => onMoveColumn(card.id, v)}
+                ariaLabel={t('block.boardColumn')}
+                options={columns.map(col => ({ value: col.id, label: col.title }))}
+                className="border-[var(--border-subtle)] bg-[var(--bg-subtle)]/70 font-medium text-[var(--ink-secondary)]"
+              />
             )}
             {card.cross_project && <Badge variant="accent">{card.source_project}</Badge>}
           </div>
@@ -308,16 +307,15 @@ export function ThoughtBlockPeek({
                   <div className="flex items-center gap-1 text-[var(--ink-muted)]">
                     <GitBranch className="h-3 w-3" /><span>{t('block.parentCard')}</span>
                   </div>
-                  <select
+                  <Select
                     value={parentDraft}
-                    onChange={e => setParentDraft(e.target.value)}
-                    className="h-8 w-full rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 text-xs"
-                  >
-                    <option value="">{t('common.none')}</option>
-                    {allBlocks.filter(b => b.card.id !== card.id).map(b => (
-                      <option key={b.card.id} value={b.card.id}>{b.card.frontmatter.title}</option>
-                    ))}
-                  </select>
+                    onValueChange={setParentDraft}
+                    options={[
+                      { value: '', label: t('common.none') },
+                      ...allBlocks.filter(b => b.card.id !== card.id).map(b => ({ value: b.card.id, label: b.card.frontmatter.title })),
+                    ]}
+                    className="w-full"
+                  />
                   {parentBlock && (
                     <button
                       type="button"

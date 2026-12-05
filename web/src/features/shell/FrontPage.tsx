@@ -6,6 +6,7 @@ import { useI18n } from '../../lib/i18n';
 import { Button } from '../../components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '../../components/ui/dialog';
 import { Input, Textarea } from '../../components/ui/input';
+import { Select } from '../../components/ui/select';
 
 interface FrontPageProps {
   projects: Project[];
@@ -90,57 +91,59 @@ export function FrontPage({
   }
 
   return (
-    <div className="flex flex-1 flex-col items-center justify-center overflow-y-auto px-6 py-10">
-      <div className="w-full max-w-3xl space-y-6">
+    <div className="flex flex-1 flex-col overflow-y-auto px-8 py-8">
+      <div className="mx-auto flex w-full max-w-2xl flex-1 flex-col justify-center py-6">
         {error && (
-          <div className="rounded-xl px-4 py-3 text-sm" style={{ background: 'var(--status-err-soft)', color: 'var(--status-err)' }}>
+          <div className="mb-6 rounded-xl px-4 py-3 text-sm" style={{ background: 'var(--status-err-soft)', color: 'var(--status-err)' }}>
             {error}
           </div>
         )}
 
-        {/* Sketch 1 Home Card: Left Actions | Right "All" sorted by latest time */}
-        <div
-          className="grid grid-cols-1 gap-8 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-8 sm:grid-cols-[minmax(0,1fr)_minmax(0,1.2fr)] sm:p-10"
-          style={{ boxShadow: 'var(--shadow-card)' }}
-        >
-          {/* Left: Clean Actions */}
-          <div className="flex flex-col justify-center space-y-2">
-            <button
-              type="button"
-              onClick={() => setCreateOpen(true)}
-              className="group flex items-center gap-3 rounded-xl px-4 py-3 text-left text-base font-medium text-[var(--ink-primary)] transition-colors hover:bg-[var(--bg-hover)] cursor-pointer"
-            >
-              <FolderPlus className="h-4 w-4 shrink-0 text-[var(--ink-secondary)] transition-colors group-hover:text-[var(--accent)]" strokeWidth={1.65} />
-              <span>{t('front.newProject')}</span>
-            </button>
+        {/* Flat, compact VS Code-style welcome: zero layered cards */}
+        <div className="grid grid-cols-1 gap-10 sm:grid-cols-[minmax(0,0.85fr)_minmax(0,1.15fr)] sm:gap-14">
+          {/* Left: Start Actions */}
+          <div className="space-y-2.5">
+            <h2 className="text-sm font-medium text-[var(--ink-secondary)]">
+              {t('front.startHeading')}
+            </h2>
+            <div className="space-y-0.5">
+              <button
+                type="button"
+                onClick={() => setCreateOpen(true)}
+                className="group -mx-2 flex w-full items-center gap-2.5 rounded-md px-2 py-1.5 text-left text-sm text-[var(--accent)] transition-colors hover:bg-[var(--bg-hover)]/75 cursor-pointer"
+              >
+                <FolderPlus className="h-4 w-4 shrink-0 opacity-85 transition-opacity group-hover:opacity-100" strokeWidth={1.65} />
+                <span>{t('front.newProject')}</span>
+              </button>
 
-            <button
-              type="button"
-              onClick={() => { setCopiedCmd(null); setImportOpen(true); }}
-              className="group flex items-center gap-3 rounded-xl px-4 py-3 text-left text-base font-medium text-[var(--ink-primary)] transition-colors hover:bg-[var(--bg-hover)] cursor-pointer"
-            >
-              <Upload className="h-4 w-4 shrink-0 text-[var(--ink-secondary)] transition-colors group-hover:text-[var(--accent)]" strokeWidth={1.65} />
-              <span>{t('front.importProject')}</span>
-            </button>
+              <button
+                type="button"
+                onClick={() => { setCopiedCmd(null); setImportOpen(true); }}
+                className="group -mx-2 flex w-full items-center gap-2.5 rounded-md px-2 py-1.5 text-left text-sm text-[var(--accent)] transition-colors hover:bg-[var(--bg-hover)]/75 cursor-pointer"
+              >
+                <Upload className="h-4 w-4 shrink-0 opacity-85 transition-opacity group-hover:opacity-100" strokeWidth={1.65} />
+                <span>{t('front.importProject')}</span>
+              </button>
 
-            <button
-              type="button"
-              onClick={() => {
-                setCopiedCmd(null);
-                setExportProjectId(sortedProjects[0]?.id ?? '');
-                setExportOutput('');
-                setExportOpen(true);
-              }}
-              className="group flex items-center gap-3 rounded-xl px-4 py-3 text-left text-base font-medium text-[var(--ink-primary)] transition-colors hover:bg-[var(--bg-hover)] cursor-pointer"
-            >
-              <Download className="h-4 w-4 shrink-0 text-[var(--ink-secondary)] transition-colors group-hover:text-[var(--accent)]" strokeWidth={1.65} />
-              <span>{t('front.exportProject')}</span>
-            </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setCopiedCmd(null);
+                  setExportProjectId(sortedProjects[0]?.id ?? '');
+                  setExportOutput('');
+                  setExportOpen(true);
+                }}
+                className="group -mx-2 flex w-full items-center gap-2.5 rounded-md px-2 py-1.5 text-left text-sm text-[var(--accent)] transition-colors hover:bg-[var(--bg-hover)]/75 cursor-pointer"
+              >
+                <Download className="h-4 w-4 shrink-0 opacity-85 transition-opacity group-hover:opacity-100" strokeWidth={1.65} />
+                <span>{t('front.exportProject')}</span>
+              </button>
+            </div>
           </div>
 
-          {/* Right: "All" sorted by most recent time */}
-          <div className="flex flex-col space-y-2.5">
-            <div className="flex items-center justify-between px-1">
+          {/* Right: Flat Recent / All list sorted by most recent time */}
+          <div className="space-y-2.5">
+            <div className="flex items-center justify-between gap-3">
               <h2 className="text-sm font-medium text-[var(--ink-secondary)]">{t('front.allHeading')}</h2>
               {sortedProjects.length > 0 && (
                 <button
@@ -154,17 +157,17 @@ export function FrontPage({
               )}
             </div>
 
-            <div className="min-h-[196px] max-h-[300px] overflow-y-auto rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 p-2">
+            <div className="-mx-2 max-h-[260px] overflow-y-auto px-2">
               {loading && sortedProjects.length === 0 ? (
-                <div className="space-y-2 p-1">
+                <div className="space-y-1.5">
                   {[1, 2, 3].map(i => (
-                    <div key={i} className="h-10 animate-pulse rounded-lg bg-[var(--bg-subtle)]" />
+                    <div key={i} className="h-7 animate-pulse rounded-md bg-[var(--bg-subtle)]" />
                   ))}
                 </div>
               ) : sortedProjects.length === 0 ? (
-                <div className="flex h-full min-h-[176px] flex-col items-center justify-center px-4 text-center">
-                  <p className="text-sm font-medium text-[var(--ink-secondary)]">{t('front.noProjects')}</p>
-                  <p className="mt-1 text-xs text-[var(--ink-muted)]">{t('front.noProjectsHint')}</p>
+                <div className="py-2 text-left">
+                  <p className="text-sm text-[var(--ink-secondary)]">{t('front.noProjects')}</p>
+                  <p className="mt-0.5 text-xs text-[var(--ink-muted)]">{t('front.noProjectsHint')}</p>
                 </div>
               ) : (
                 <div className="space-y-0.5">
@@ -173,9 +176,9 @@ export function FrontPage({
                       key={p.id}
                       type="button"
                       onClick={() => onOpenProject(p.id)}
-                      className="group flex w-full items-center justify-between gap-3 rounded-lg px-3 py-2 text-left transition-colors hover:bg-[var(--bg-surface)] cursor-pointer"
+                      className="group flex w-full items-center justify-between gap-4 rounded-md px-2 py-1.5 text-left transition-colors hover:bg-[var(--bg-hover)]/75 cursor-pointer"
                     >
-                      <span className="truncate text-sm font-medium text-[var(--ink-primary)]">
+                      <span className="truncate text-sm text-[var(--accent)] group-hover:underline">
                         {p.name || p.id}
                       </span>
                       <span className="shrink-0 text-xs text-[var(--ink-muted)]">
@@ -188,12 +191,14 @@ export function FrontPage({
             </div>
           </div>
         </div>
+      </div>
 
-        {/* Quiet Slogan */}
-        <p className="text-center text-xs tracking-wide text-[var(--ink-muted)]">
+      {/* Quiet Slogan centered cleanly at the bottom */}
+      <footer className="shrink-0 pt-6 text-center">
+        <p className="text-xs tracking-wide text-[var(--ink-muted)]">
           {t('brand.slogan')}
         </p>
-      </div>
+      </footer>
 
       {/* Create Project Dialog (minimal, user decides metrics later) */}
       <Dialog open={createOpen} onOpenChange={setCreateOpen}>
@@ -298,15 +303,12 @@ export function FrontPage({
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                   <div className="space-y-1.5">
                     <label className="font-medium text-[var(--ink-secondary)]">{t('front.exportSelectProject')}</label>
-                    <select
+                    <Select
                       value={effectiveExportId}
-                      onChange={e => setExportProjectId(e.target.value)}
-                      className="h-8 w-full rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2.5 text-sm"
-                    >
-                      {sortedProjects.map(p => (
-                        <option key={p.id} value={p.id}>{p.name || p.id}</option>
-                      ))}
-                    </select>
+                      onValueChange={setExportProjectId}
+                      options={sortedProjects.map(p => ({ value: p.id, label: p.name || p.id }))}
+                      className="w-full"
+                    />
                   </div>
                   <div className="space-y-1.5">
                     <label className="font-medium text-[var(--ink-secondary)]">{t('front.exportOutput')}</label>

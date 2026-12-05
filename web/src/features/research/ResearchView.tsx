@@ -19,6 +19,7 @@ import { Button } from '../../components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '../../components/ui/dialog';
 import { Input, Textarea } from '../../components/ui/input';
 import { Popover, PopoverContent, PopoverTrigger } from '../../components/ui/popover';
+import { Select } from '../../components/ui/select';
 import { Slider } from '../../components/ui/slider';
 import { Tabs, TabsList, TabsTrigger } from '../../components/ui/tabs';
 import { NotebookChart, type ChartRangeMark, type NotebookSeries } from '../../components/notebook/NotebookChart';
@@ -1071,22 +1072,22 @@ export function ResearchView({
                 </Popover>
 
                 {agents.length > 0 && (
-                  <select
+                  <Select
+                    size="sm"
                     value={selectedAgent}
                     disabled={sendPending}
-                    onChange={e => {
-                      setSelectedAgent(e.target.value);
+                    onValueChange={v => {
+                      setSelectedAgent(v);
                       invalidateSnapshot();
                     }}
-                    className="h-7 rounded-lg bg-transparent px-2 text-xs text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] focus:outline-none cursor-pointer"
-                    aria-label={zh ? '选择助手' : 'Select agent'}
-                  >
-                    {agents.map(a => (
-                      <option key={a.id} value={a.id} disabled={!a.enabled || !a.available}>
-                        {a.label}{!a.available ? (zh ? '（不可用）' : ' (unavailable)') : ''}
-                      </option>
-                    ))}
-                  </select>
+                    ariaLabel={zh ? '选择助手' : 'Select agent'}
+                    options={agents.map(a => ({
+                      value: a.id,
+                      label: `${a.label}${!a.available ? (zh ? '（不可用）' : ' (unavailable)') : ''}`,
+                      disabled: !a.enabled || !a.available,
+                    }))}
+                    className="max-w-[180px] border-transparent bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]"
+                  />
                 )}
               </div>
 

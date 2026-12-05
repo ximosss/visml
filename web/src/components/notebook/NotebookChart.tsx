@@ -1,6 +1,7 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useMemo, useRef } from 'react';
 import * as echarts from 'echarts';
 import type { MetricPoint } from '../../lib/api';
+import { cn } from '../../lib/cn';
 import { formatCompactNumber } from '../../lib/colors';
 import { computeOutlierYBounds } from '../../lib/panelBank';
 
@@ -162,11 +163,9 @@ export function NotebookChart({
     }
 
     const echartsSeries: echarts.SeriesOption[] = [];
-    const legendNames: string[] = [];
     const allYValues: number[] = [];
 
     series.forEach((item, idx) => {
-      legendNames.push(item.label);
       const validPoints = item.points.filter(
         p => p.y !== null && Number.isFinite(p.y) && (!logY || p.y > 0),
       );
@@ -222,7 +221,6 @@ export function NotebookChart({
       const valid = band.points.filter(p => Number.isFinite(p.mean) && (!logY || p.mean > 0));
       if (valid.length === 0) return;
       for (const p of valid) allYValues.push(p.mean);
-      legendNames.push(band.label);
       const hasStd = valid.some(p => p.std !== null && Number.isFinite(p.std));
       if (hasStd && !logY) {
         const stackKey = `band-${bIdx}`;
@@ -284,7 +282,7 @@ export function NotebookChart({
         ? yMax
         : outlierBounds?.max;
 
-    const bottomPad = (showLegend && legendNames.length > 0 ? 28 : 0) + (xLabel ? 36 : 22);
+    const bottomPad = xLabel ? 36 : 22;
 
     chart.setOption(
       {
@@ -296,22 +294,7 @@ export function NotebookChart({
           bottom: bottomPad,
           containLabel: false,
         },
-        ...(showLegend && legendNames.length > 0
-          ? {
-              legend: {
-                show: true,
-                bottom: 2,
-                left: 'center',
-                type: 'scroll',
-                itemWidth: 8,
-                itemHeight: 8,
-                itemGap: 12,
-                icon: 'circle',
-                textStyle: { color: inkMuted, fontSize: 11 },
-                data: legendNames,
-              },
-            }
-          : { legend: { show: false } }),
+        legend: { show: false },
         ...(enableZoom
           ? {
               dataZoom: [
@@ -431,11 +414,53 @@ export function NotebookChart({
     onBrush,
   ]);
 
+  const legendItems = useMemo(() => {
+    const items: { key: string; label: string; color: string; dimmed?: boolean; dashed?: boolean }[] = [];
+    series.forEach(item => {
+      items.push({
+        key: `s:${item.runId}`,
+        label: item.label,
+        color: item.color,
+        dimmed: item.dimmed,
+        dashed: item.dashed,
+      });
+    });
+    bandSeries.forEach((band, idx) => {
+      items.push({
+        key: `b:${idx}:${band.label}`,
+        label: band.label,
+        color: band.color,
+      });
+    });
+    return items;
+  }, [series, bandSeries]);
+
   return (
-    <div
-      ref={hostRef}
-      className={onBrush ? 'w-full cursor-crosshair select-none' : 'w-full select-none'}
-      style={{ height }}
-    />
+    <div className="w-full select-none">
+      <div
+        ref={hostRef}
+        className={onBrush ? 'w-full cursor-crosshair' : 'w-full'}
+        style={{ height }}
+      />
+      {showLegend && legendItems.length > 0 && (
+        <div className="mt-1.5 flex flex-wrap items-center justify-center gap-x-3 gap-y-1 px-1 text-[11px] leading-snug text-[var(--ink-secondary)]">
+          {legendItems.map(item => (
+            <span
+              key={item.key}
+              className={cn(
+                'inline-flex items-center gap-1.5 break-all transition-opacity',
+                item.dimmed && 'opacity-35',
+              )}
+            >
+              <span
+                className="h-2 w-2 shrink-0 rounded-full"
+                style={{ background: item.color }}
+              />
+              <span>{item.label}</span>
+            </span>
+          ))}
+        </div>
+      )}
+    </div>
   );
 }

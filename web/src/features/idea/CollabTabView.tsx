@@ -14,6 +14,7 @@ import { Badge } from '../../components/ui/badge';
 import { Button } from '../../components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '../../components/ui/dialog';
 import { Popover, PopoverContent, PopoverTrigger } from '../../components/ui/popover';
+import { Select } from '../../components/ui/select';
 import { Tabs, TabsList, TabsTrigger } from '../../components/ui/tabs';
 import { MarkdownView } from '../../components/notebook/MarkdownView';
 import { DiffView } from '../../components/notebook/DiffView';
@@ -293,16 +294,16 @@ export function CollabTabView({
             ) : docPath ? (
               <span className="truncate font-mono-num text-xs text-[var(--ink-secondary)]">{docPath}</span>
             ) : (
-              <select
+              <Select
+                size="sm"
                 value={docPath}
-                onChange={e => setDocPath(e.target.value)}
-                className="h-7 max-w-[220px] rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 text-xs"
-              >
-                <option value="">{t('collab.pickDoc')}</option>
-                {cards.filter(c => !c.cross_project).map(c => (
-                  <option key={c.path} value={c.path}>{c.frontmatter.title}</option>
-                ))}
-              </select>
+                onValueChange={setDocPath}
+                options={[
+                  { value: '', label: t('collab.pickDoc') },
+                  ...cards.filter(c => !c.cross_project).map(c => ({ value: c.path, label: c.frontmatter.title })),
+                ]}
+                className="max-w-[220px]"
+              />
             )}
           </div>
 
@@ -485,17 +486,17 @@ export function CollabTabView({
                   <Eye className="h-3.5 w-3.5" />{t('collab.previewContext')}
                 </Button>
                 {agents.length > 0 && (
-                  <select
+                  <Select
+                    size="sm"
                     value={selectedAgent}
-                    onChange={e => setSelectedAgent(e.target.value)}
-                    className="h-7 rounded-lg bg-transparent px-2 text-xs text-[var(--ink-secondary)]"
-                  >
-                    {agents.map(a => (
-                      <option key={a.id} value={a.id} disabled={!a.enabled || !a.available}>
-                        {a.label}{!a.available ? ` (${t('settings.agentUnavailable')})` : ''}
-                      </option>
-                    ))}
-                  </select>
+                    onValueChange={setSelectedAgent}
+                    options={agents.map(a => ({
+                      value: a.id,
+                      label: `${a.label}${!a.available ? ` (${t('settings.agentUnavailable')})` : ''}`,
+                      disabled: !a.enabled || !a.available,
+                    }))}
+                    className="max-w-[180px] border-transparent bg-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]"
+                  />
                 )}
               </div>
               {activeTurn ? (

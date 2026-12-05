@@ -131,7 +131,7 @@ export function TopBar({
         <DropdownMenuTrigger asChild>
           <button
             type="button"
-            className="flex shrink-0 items-center rounded-lg px-2 py-1 text-sm font-semibold tracking-tight text-[var(--ink-primary)] transition-colors hover:bg-[var(--bg-hover)] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+            className="flex shrink-0 items-center rounded-lg px-2 py-1 text-[0.9375rem] font-semibold tracking-tight text-[var(--ink-primary)] transition-colors hover:bg-[var(--bg-hover)] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
           >
             <span className="max-w-[200px] truncate">
               {project ? (project.name || project.id) : t('brand.name')}
@@ -141,7 +141,7 @@ export function TopBar({
 
         {!project ? (
           /* Non-project dropdown: ONLY Home & About */
-          <DropdownMenuContent align="start" className="w-40">
+          <DropdownMenuContent align="start" className="w-36">
             <DropdownMenuItem onSelect={onGoHome}>
               <Home className="h-3.5 w-3.5 text-[var(--ink-muted)]" strokeWidth={1.6} />
               <span>{t('nav.home')}</span>
@@ -153,7 +153,7 @@ export function TopBar({
           </DropdownMenuContent>
         ) : (
           /* Project dropdown: Home + Other projects (hover -> flyout right), no duplicate current project */
-          <DropdownMenuContent align="start" className="w-48">
+          <DropdownMenuContent align="start" className="w-44">
             <DropdownMenuItem onSelect={onGoHome}>
               <Home className="h-3.5 w-3.5 text-[var(--ink-muted)]" strokeWidth={1.6} />
               <span>{t('nav.home')}</span>
@@ -473,7 +473,7 @@ export function TopBar({
               <MoreHorizontal className="h-4 w-4" strokeWidth={1.65} />
             </Button>
           </DropdownMenuTrigger>
-          <DropdownMenuContent align="end" className="w-44">
+          <DropdownMenuContent align="end" className="w-40">
             <DropdownMenuItem onSelect={() => onOpenSettings('general')}>
               <Settings2 className="h-3.5 w-3.5 text-[var(--ink-muted)]" strokeWidth={1.6} />
               <span>{t('nav.settings')}</span>

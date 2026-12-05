@@ -119,6 +119,7 @@ const en = {
   'conn.fileReadError': 'Unable to read file.',
 
   // Front Page & All Projects
+  'front.startHeading': 'Start',
   'front.newProject': 'New project',
   'front.importProject': 'Import project',
   'front.exportProject': 'Export project',
@@ -581,6 +582,7 @@ const zhCN: Record<MessageKey, string> = {
   'conn.fileReadError': '无法读取文件。',
 
   // Front Page & All Projects
+  'front.startHeading': '开始',
   'front.newProject': '新建项目',
   'front.importProject': '导入项目',
   'front.exportProject': '导出项目',

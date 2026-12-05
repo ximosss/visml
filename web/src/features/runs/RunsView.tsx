@@ -13,7 +13,7 @@ import type {
 import { ApiError } from '../../lib/api';
 import { notebookMetricSearch, notebookPanelsForSave, splitNotebookPanels } from '../../lib/notebookLayout';
 import {
-  filterAndSortRuns, groupExplorerRuns, middleTruncate, orderMetricSections,
+  filterAndSortRuns, groupExplorerRuns, orderMetricSections,
   reorderItems, type ExplorerFilterOp, type ExplorerFilterRule,
 } from '../../lib/runExplorer';
 import { formatCompactNumber, runColor, shortRunLabel } from '../../lib/colors';
@@ -27,6 +27,7 @@ import { Button } from '../../components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '../../components/ui/dialog';
 import { Input } from '../../components/ui/input';
 import { Popover, PopoverContent, PopoverTrigger } from '../../components/ui/popover';
+import { Select } from '../../components/ui/select';
 import { Slider } from '../../components/ui/slider';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '../../components/ui/table';
 import { NotebookChart, type NotebookBandSeries, type NotebookSeries } from '../../components/notebook/NotebookChart';
@@ -117,7 +118,6 @@ export function RunsView({
   const [ignoreOutliers, setIgnoreOutliers] = useState(false);
   const [showLegend, setShowLegend] = useState(true);
   const [gridCols, setGridCols] = useState<1 | 2 | 3 | 4>(3);
-  const [brushMode, setBrushMode] = useState(false);
   const [rangeDraft, setRangeDraft] = useState<[string, string]>(['', '']);
   const [appliedRange, setAppliedRange] = useState<[number, number] | null>(null);
 
@@ -488,11 +488,6 @@ export function RunsView({
     }
   }
 
-  function handleChartBrush(range: [number, number]) {
-    setAppliedRange(range);
-    setRangeDraft([String(range[0]), String(range[1])]);
-  }
-
   function toggleSection(sec: string) {
     setCollapsedSections(prev => {
       const next = new Set(prev);
@@ -794,8 +789,8 @@ export function RunsView({
       {/* Left W&B + VS Code Run Explorer OR Full-Width Table */}
       <aside
         className={cn(
-          'flex shrink-0 flex-col border-r border-[var(--border-subtle)] bg-[var(--bg-surface)]',
-          viewMode === 'full-table' ? 'flex-1 border-r-0' : 'w-[276px]',
+          'flex flex-col border-r border-[var(--border-subtle)] bg-[var(--bg-surface)]',
+          viewMode === 'full-table' ? 'min-w-0 flex-1 overflow-hidden border-r-0' : 'w-[276px] shrink-0',
         )}
       >
         {/* Top Explorer Header */}
@@ -835,7 +830,7 @@ export function RunsView({
         </div>
 
         {viewMode === 'full-table' ? (
-          <div className="min-h-0 flex-1 overflow-hidden">
+          <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
             <RunTable
               api={api}
               projectId={projectId}
@@ -948,27 +943,31 @@ export function RunsView({
                         </div>
                       )}
                       <div className="space-y-2 border-t border-[var(--border-subtle)] pt-2">
-                        <div className="grid grid-cols-[1fr_76px] gap-1.5">
-                          <select
+                        <div className="grid grid-cols-[minmax(0,1fr)_76px] gap-1.5">
+                          <Select
+                            size="sm"
+                            mono
                             value={filterFieldDraft}
-                            onChange={e => setFilterFieldDraft(e.target.value)}
-                            className="h-7 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 font-mono-num text-xs"
-                          >
-                            {filterFields.map(f => <option key={f.value} value={f.value}>{f.label}</option>)}
-                          </select>
-                          <select
+                            onValueChange={setFilterFieldDraft}
+                            options={filterFields.map(f => ({ value: f.value, label: f.label }))}
+                            className="w-full"
+                          />
+                          <Select
+                            size="sm"
+                            mono
                             value={filterOpDraft}
-                            onChange={e => setFilterOpDraft(e.target.value as ExplorerFilterOp)}
-                            className="h-7 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-1.5 font-mono-num text-xs"
-                          >
-                            <option value="eq">=</option>
-                            <option value="ne">!=</option>
-                            <option value="contains">~</option>
-                            <option value="gt">&gt;</option>
-                            <option value="gte">&gt;=</option>
-                            <option value="lt">&lt;</option>
-                            <option value="lte">&lt;=</option>
-                          </select>
+                            onValueChange={v => setFilterOpDraft(v as ExplorerFilterOp)}
+                            options={[
+                              { value: 'eq', label: '=' },
+                              { value: 'ne', label: '!=' },
+                              { value: 'contains', label: '~' },
+                              { value: 'gt', label: '>' },
+                              { value: 'gte', label: '>=' },
+                              { value: 'lt', label: '<' },
+                              { value: 'lte', label: '<=' },
+                            ]}
+                            className="w-full"
+                          />
                         </div>
                         <div className="flex gap-1.5">
                           <Input
@@ -1149,7 +1148,7 @@ export function RunsView({
                                   key={run.id}
                                   onMouseEnter={() => setHoverRunId(run.id)}
                                   onMouseLeave={() => setHoverRunId(null)}
-                                  className="group flex items-center gap-1.5 rounded-lg px-1.5 py-1.5 transition-colors hover:bg-[var(--bg-hover)]"
+                                  className="group relative flex items-center gap-1.5 rounded-lg px-1.5 py-1.5 transition-colors hover:bg-[var(--bg-hover)]"
                                 >
                                   <button
                                     type="button"
@@ -1176,15 +1175,19 @@ export function RunsView({
                                       visible ? 'text-[var(--ink-primary)] font-medium' : 'text-[var(--ink-muted)]',
                                     )}
                                   >
-                                    {middleTruncate(fullName, 21)}
+                                    {fullName}
                                   </button>
 
-                                  <div className="flex shrink-0 items-center gap-0.5">
+                                  {pinned && (
+                                    <Pin className="h-3 w-3 shrink-0 text-[var(--accent)] transition-opacity group-hover:opacity-0" strokeWidth={1.7} />
+                                  )}
+
+                                  <div className="pointer-events-none absolute right-1 top-1/2 flex -translate-y-1/2 items-center gap-0.5 rounded-md bg-[var(--bg-hover)] py-0.5 pl-2 opacity-0 shadow-[-10px_0_12px_var(--bg-hover)] transition-opacity group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100">
                                     {onOpenRunRollouts && (
                                       <button
                                         type="button"
                                         onClick={() => onOpenRunRollouts(run.id)}
-                                        className="inline-flex h-5 w-5 items-center justify-center rounded text-[var(--ink-muted)] opacity-0 transition-opacity hover:bg-[var(--bg-active)] hover:text-[var(--ink-primary)] group-hover:opacity-100 cursor-pointer"
+                                        className="inline-flex h-5 w-5 items-center justify-center rounded text-[var(--ink-muted)] hover:bg-[var(--bg-active)] hover:text-[var(--ink-primary)] cursor-pointer"
                                         title={t('runs.openRollouts')}
                                       >
                                         <MessageSquareText className="h-3 w-3" strokeWidth={1.6} />
@@ -1193,7 +1196,7 @@ export function RunsView({
                                     <button
                                       type="button"
                                       onClick={() => onInspectRun(run.id)}
-                                      className="inline-flex h-5 w-5 items-center justify-center rounded text-[var(--ink-muted)] opacity-0 transition-opacity hover:bg-[var(--bg-active)] hover:text-[var(--ink-primary)] group-hover:opacity-100 cursor-pointer"
+                                      className="inline-flex h-5 w-5 items-center justify-center rounded text-[var(--ink-muted)] hover:bg-[var(--bg-active)] hover:text-[var(--ink-primary)] cursor-pointer"
                                       title={t('runs.inspectRun')}
                                     >
                                       <Info className="h-3 w-3" strokeWidth={1.6} />
@@ -1203,10 +1206,10 @@ export function RunsView({
                                       onClick={() => togglePinRun(run.id)}
                                       title={pinned ? t('runs.unpinRun') : t('runs.pinRun')}
                                       className={cn(
-                                        'inline-flex h-5 w-5 items-center justify-center rounded transition-opacity cursor-pointer',
+                                        'inline-flex h-5 w-5 items-center justify-center rounded hover:bg-[var(--bg-active)] cursor-pointer',
                                         pinned
-                                          ? 'text-[var(--accent)] opacity-100'
-                                          : 'text-[var(--ink-muted)] opacity-0 hover:bg-[var(--bg-active)] hover:text-[var(--ink-primary)] group-hover:opacity-100',
+                                          ? 'text-[var(--accent)]'
+                                          : 'text-[var(--ink-muted)] hover:text-[var(--ink-primary)]',
                                       )}
                                     >
                                       <Pin className="h-3 w-3" strokeWidth={1.7} />
@@ -1336,14 +1339,6 @@ export function RunsView({
                 </Button>
               )}
 
-              <Button
-                size="sm"
-                variant={brushMode ? 'secondary' : 'ghost'}
-                onClick={() => setBrushMode(v => !v)}
-              >
-                <span>{brushMode ? t('metrics.brushMode') : t('metrics.zoomPan')}</span>
-              </Button>
-
               <Button size="sm" variant="ghost" onClick={() => setNewSectionOpen(true)}>
                 <FolderPlus className="h-3.5 w-3.5" />
                 <span>{t('metrics.newSection')}</span>
@@ -1377,9 +1372,8 @@ export function RunsView({
 
               <Popover>
                 <PopoverTrigger asChild>
-                  <Button variant="outline" size="sm" aria-label={t('metrics.settings')}>
-                    <MoreHorizontal className="h-3.5 w-3.5" strokeWidth={1.65} />
-                    <span>{t('metrics.settings')}</span>
+                  <Button variant="ghost" size="icon-sm" aria-label={t('metrics.settings')} title={t('metrics.settings')}>
+                    <MoreHorizontal className="h-4 w-4" strokeWidth={1.65} />
                   </Button>
                 </PopoverTrigger>
                 <PopoverContent className="w-76 space-y-4 text-xs">
@@ -1658,18 +1652,16 @@ export function RunsView({
                                 </Button>
                               </div>
                             </div>
-                            {/* Independent chart: NO connectGroup, WITH xLabel & legends */}
+                            {/* Independent chart: NO connectGroup, WITH xLabel & full legends below */}
                             <NotebookChart
                               series={combinedSeries}
-                              height={showLegend ? 218 : 186}
+                              height={186}
                               theme={theme}
                               logY={effLogY}
                               ignoreOutliers={ignoreOutliers}
                               yMin={ov?.yMin ?? null}
                               yMax={ov?.yMax ?? null}
                               showLegend={panel.metric_keys.length > 1 || showLegend}
-                              enableZoom={!brushMode}
-                              onBrush={brushMode && spec.axis === xAxis ? handleChartBrush : undefined}
                               brushRange={panelRange(spec.axis)}
                               xLabel={resolveXAxisLabel(spec, panel.metric_keys[0])}
                             />
@@ -1913,19 +1905,17 @@ export function RunsView({
                                     {loadingMetrics && chartSeries.length === 0 && bandSeries.length === 0 ? (
                                       <div className="h-[208px] animate-pulse rounded-lg bg-[var(--bg-subtle)]" />
                                     ) : (
-                                      /* Independent chart: ZERO connectGroup cross-hover bug, WITH xLabel + curve legend! */
+                                      /* Independent chart: ZERO connectGroup cross-hover bug, WITH xLabel + full legends below */
                                       <NotebookChart
                                         series={chartSeries}
                                         bandSeries={bandSeries}
-                                        height={showLegend ? 214 : 184}
+                                        height={184}
                                         theme={theme}
                                         logY={effLogY}
                                         ignoreOutliers={ignoreOutliers}
                                         yMin={ov?.yMin ?? null}
                                         yMax={ov?.yMax ?? null}
                                         showLegend={showLegend}
-                                        enableZoom={!brushMode}
-                                        onBrush={brushMode && spec.axis === xAxis ? handleChartBrush : undefined}
                                         brushRange={panelRange(spec.axis)}
                                         xLabel={resolveXAxisLabel(spec, metric.key)}
                                       />
@@ -2064,8 +2054,7 @@ export function RunsView({
                 logY={expandedMetric.logY}
                 ignoreOutliers={ignoreOutliers}
                 showLegend
-                enableZoom={!brushMode}
-                onBrush={brushMode && expandedMetric.axis === xAxis ? handleChartBrush : undefined}
+                enableZoom
                 brushRange={panelRange(expandedMetric.axis)}
                 xLabel={resolveXAxisLabel(expandedMetric, expandedMetric.keys[0])}
               />
@@ -2151,16 +2140,21 @@ export function RunsView({
                 </div>
               )}
               <div className="grid grid-cols-2 gap-3">
-                <label className="grid gap-1.5">{t('metrics.xAxis')}
-                  <select className="h-9 rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-2"
-                    value={configTarget.axis} onChange={event => setConfigTarget({ ...configTarget, axis: event.target.value as XAxis | '' })}>
-                    <option value="">{t('metrics.followWorkspace')}</option>
-                    <option value="defined">{t('metrics.axis.defined')}</option>
-                    <option value="step">{t('metrics.axis.step')}</option>
-                    <option value="record">{t('metrics.axis.record')}</option>
-                    <option value="timestamp">{t('metrics.axis.timestamp')}</option>
-                  </select>
-                </label>
+                <div className="grid gap-1.5">
+                  <span className="font-medium text-[var(--ink-secondary)]">{t('metrics.xAxis')}</span>
+                  <Select
+                    value={configTarget.axis}
+                    onValueChange={v => setConfigTarget({ ...configTarget, axis: v as XAxis | '' })}
+                    options={[
+                      { value: '', label: t('metrics.followWorkspace') },
+                      { value: 'defined', label: t('metrics.axis.defined') },
+                      { value: 'step', label: t('metrics.axis.step') },
+                      { value: 'record', label: t('metrics.axis.record') },
+                      { value: 'timestamp', label: t('metrics.axis.timestamp') },
+                    ]}
+                    className="w-full"
+                  />
+                </div>
                 <label className="grid gap-1.5">EMA
                   <Input type="number" min="0" max="0.999999" step="any" placeholder={t('metrics.followWorkspace')}
                     value={configTarget.smooth} onChange={event => setConfigTarget({ ...configTarget, smooth: event.target.value })} />
@@ -2287,17 +2281,31 @@ export function RunsView({
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                   <div className="space-y-1">
                     <label className="font-medium text-[var(--ink-secondary)]">X field</label>
-                    <select value={newXPath} onChange={e => setNewXPath(e.target.value)} required className="h-8 w-full rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 font-mono-num text-xs">
-                      <option value="">Select numeric field…</option>
-                      {numericFields.map(f => <option key={f.path} value={f.path}>{f.path}</option>)}
-                    </select>
+                    <Select
+                      mono
+                      value={newXPath}
+                      onValueChange={setNewXPath}
+                      placeholder="Select numeric field…"
+                      options={[
+                        { value: '', label: 'Select numeric field…' },
+                        ...numericFields.map(f => ({ value: f.path, label: f.path })),
+                      ]}
+                      className="w-full"
+                    />
                   </div>
                   <div className="space-y-1">
                     <label className="font-medium text-[var(--ink-secondary)]">Y field</label>
-                    <select value={newYPath} onChange={e => setNewYPath(e.target.value)} required className="h-8 w-full rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 font-mono-num text-xs">
-                      <option value="">Select numeric field…</option>
-                      {numericFields.map(f => <option key={f.path} value={f.path}>{f.path}</option>)}
-                    </select>
+                    <Select
+                      mono
+                      value={newYPath}
+                      onValueChange={setNewYPath}
+                      placeholder="Select numeric field…"
+                      options={[
+                        { value: '', label: 'Select numeric field…' },
+                        ...numericFields.map(f => ({ value: f.path, label: f.path })),
+                      ]}
+                      className="w-full"
+                    />
                   </div>
                 </div>
                 <div className="flex items-center gap-4 text-[var(--ink-secondary)]">
@@ -2310,10 +2318,17 @@ export function RunsView({
             {addPanelTab === 'bar' && (
               <div className="space-y-1">
                 <label className="font-medium text-[var(--ink-secondary)]">Metric field</label>
-                <select value={newYPath} onChange={e => setNewYPath(e.target.value)} required className="h-8 w-full rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 font-mono-num text-xs">
-                  <option value="">Select numeric field…</option>
-                  {numericFields.map(f => <option key={f.path} value={f.path}>{f.path}</option>)}
-                </select>
+                <Select
+                  mono
+                  value={newYPath}
+                  onValueChange={setNewYPath}
+                  placeholder="Select numeric field…"
+                  options={[
+                    { value: '', label: 'Select numeric field…' },
+                    ...numericFields.map(f => ({ value: f.path, label: f.path })),
+                  ]}
+                  className="w-full"
+                />
               </div>
             )}
 
@@ -2346,10 +2361,16 @@ export function RunsView({
                 </div>
                 <div className="space-y-1">
                   <label className="font-medium text-[var(--ink-secondary)]">Color dimension</label>
-                  <select value={newParallelColor} onChange={e => setNewParallelColor(e.target.value)} className="h-8 w-full rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 font-mono-num text-xs">
-                    <option value="">Last selected dimension</option>
-                    {numericFields.map(f => <option key={f.path} value={f.path}>{f.path}</option>)}
-                  </select>
+                  <Select
+                    mono
+                    value={newParallelColor}
+                    onValueChange={setNewParallelColor}
+                    options={[
+                      { value: '', label: 'Last selected dimension' },
+                      ...numericFields.map(f => ({ value: f.path, label: f.path })),
+                    ]}
+                    className="w-full"
+                  />
                 </div>
               </div>
             )}

@@ -15,7 +15,7 @@ export const DropdownMenuSubTrigger = React.forwardRef<
   <DropdownMenuPrimitive.SubTrigger
     ref={ref}
     className={cn(
-      'relative flex cursor-pointer select-none items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-sm text-[var(--ink-primary)] outline-none transition-colors focus:bg-[var(--bg-hover)] data-[state=open]:bg-[var(--bg-hover)]',
+      'relative flex cursor-pointer select-none items-center justify-between gap-2 rounded-md px-2 py-1.5 text-xs leading-snug text-[var(--ink-primary)] outline-none transition-colors focus:bg-[var(--bg-hover)] data-[state=open]:bg-[var(--bg-hover)]',
       className,
     )}
     {...props}
@@ -35,7 +35,7 @@ export const DropdownMenuSubContent = React.forwardRef<
       ref={ref}
       sideOffset={sideOffset}
       className={cn(
-        'z-50 min-w-[12rem] overflow-hidden rounded-xl bg-[var(--bg-surface)] p-1.5 text-[var(--ink-primary)] nb-animate-pop',
+        'z-50 min-w-[10.5rem] overflow-hidden rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-1 text-xs text-[var(--ink-primary)] nb-animate-pop',
         className,
       )}
       style={{ boxShadow: 'var(--shadow-popover)' }}
@@ -55,7 +55,7 @@ export const DropdownMenuContent = React.forwardRef<
       sideOffset={sideOffset}
       align={align}
       className={cn(
-        'z-50 min-w-[11rem] overflow-hidden rounded-xl bg-[var(--bg-surface)] p-1.5 text-[var(--ink-primary)] nb-animate-pop',
+        'z-50 min-w-[9.5rem] overflow-hidden rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-1 text-xs text-[var(--ink-primary)] nb-animate-pop',
         className,
       )}
       style={{ boxShadow: 'var(--shadow-popover)' }}
@@ -72,7 +72,7 @@ export const DropdownMenuItem = React.forwardRef<
   <DropdownMenuPrimitive.Item
     ref={ref}
     className={cn(
-      'relative flex cursor-pointer select-none items-center gap-2 rounded-lg px-2.5 py-1.5 text-sm text-[var(--ink-primary)] outline-none transition-colors focus:bg-[var(--bg-hover)] data-[disabled]:pointer-events-none data-[disabled]:opacity-40',
+      'relative flex cursor-pointer select-none items-center gap-2 rounded-md px-2 py-1.5 text-xs leading-snug text-[var(--ink-primary)] outline-none transition-colors focus:bg-[var(--bg-hover)] data-[disabled]:pointer-events-none data-[disabled]:opacity-40',
       className,
     )}
     {...props}
@@ -92,6 +92,6 @@ export const DropdownMenuLabel = React.forwardRef<
   React.ComponentRef<typeof DropdownMenuPrimitive.Label>,
   React.ComponentPropsWithoutRef<typeof DropdownMenuPrimitive.Label>
 >(({ className, ...props }, ref) => (
-  <DropdownMenuPrimitive.Label ref={ref} className={cn('px-2.5 py-1 text-xs font-medium text-[var(--ink-muted)]', className)} {...props} />
+  <DropdownMenuPrimitive.Label ref={ref} className={cn('px-2 py-1 text-[0.6875rem] font-medium text-[var(--ink-muted)]', className)} {...props} />
 ));
 DropdownMenuLabel.displayName = DropdownMenuPrimitive.Label.displayName;

@@ -14,6 +14,7 @@ import { Badge } from '../../components/ui/badge';
 import { Button } from '../../components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '../../components/ui/dialog';
 import { Input } from '../../components/ui/input';
+import { Select } from '../../components/ui/select';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '../../components/ui/table';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '../../components/ui/tabs';
 import { DiffView } from '../../components/notebook/DiffView';
@@ -412,16 +413,18 @@ function RunDetailBody({
                 className="h-7 text-xs"
               />
             </div>
-            <select
+            <Select
+              size="sm"
+              mono
               value={chartAxis}
-              onChange={e => setChartAxis(e.target.value as XAxis)}
-              className="h-7 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 font-mono-num text-xs"
-            >
-              <option value="defined">{zh ? '声明轴' : 'defined'}</option>
-              <option value="step">{zh ? '步数' : 'step'}</option>
-              <option value="record">{zh ? '记录序号' : 'record'}</option>
-              <option value="timestamp">{zh ? '时间' : 'timestamp'}</option>
-            </select>
+              onValueChange={v => setChartAxis(v as XAxis)}
+              options={[
+                { value: 'defined', label: zh ? '声明轴' : 'defined' },
+                { value: 'step', label: zh ? '步数' : 'step' },
+                { value: 'record', label: zh ? '记录序号' : 'record' },
+                { value: 'timestamp', label: zh ? '时间' : 'timestamp' },
+              ]}
+            />
             <label className="flex items-center gap-1.5 text-[var(--ink-secondary)]">
               <span>{zh ? '平滑' : 'EMA'}</span>
               <input

@@ -6,6 +6,7 @@ import type {
 import { useI18n } from '../../lib/i18n';
 import { Badge } from '../../components/ui/badge';
 import { Button } from '../../components/ui/button';
+import { Select } from '../../components/ui/select';
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '../../components/ui/collapsible';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '../../components/ui/dialog';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '../../components/ui/tabs';
@@ -240,13 +241,13 @@ export function MetricCardPanel({
                         </span>
                       </span>
                       <div className="flex items-center gap-2">
-                        <select
+                        <Select
+                          size="sm"
+                          mono
                           value={chainRunId}
-                          onChange={e => setChainRunId(e.target.value)}
-                          className="h-7 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 font-mono-num text-xs"
-                        >
-                          {runIds.map(id => <option key={id} value={id}>{id}</option>)}
-                        </select>
+                          onValueChange={setChainRunId}
+                          options={runIds.map(id => ({ value: id, label: id }))}
+                        />
                         <Button size="sm" variant="outline" disabled={chainBusy || !chainRunId} onClick={() => void handleResolveChain()}>
                           {chainBusy ? (zh ? '解析中…' : 'Resolving…') : (zh ? '解析链路数据' : 'Resolve chain')}
                         </Button>

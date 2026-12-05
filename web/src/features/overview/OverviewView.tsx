@@ -19,6 +19,7 @@ import {
   DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger,
 } from '../../components/ui/dropdown-menu';
 import { Input, Textarea } from '../../components/ui/input';
+import { Select } from '../../components/ui/select';
 import { RunStatusDot } from '../../components/notebook/StatusGlyph';
 
 interface OverviewViewProps {
@@ -676,15 +677,16 @@ export function OverviewView({
               </div>
               <div className="space-y-1.5">
                 <label className="text-xs font-medium text-[var(--ink-secondary)]">{t('overview.groupGoal')}</label>
-                <select
+                <Select
                   value={groupGoal}
-                  onChange={e => setGroupGoal(e.target.value as 'max' | 'min' | '')}
-                  className="h-8 w-full rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2.5 text-xs"
-                >
-                  <option value="max">{t('overview.goalMax')}</option>
-                  <option value="min">{t('overview.goalMin')}</option>
-                  <option value="">{t('overview.goalNone')}</option>
-                </select>
+                  onValueChange={v => setGroupGoal(v as 'max' | 'min' | '')}
+                  options={[
+                    { value: 'max', label: t('overview.goalMax') },
+                    { value: 'min', label: t('overview.goalMin') },
+                    { value: '', label: t('overview.goalNone') },
+                  ]}
+                  className="w-full"
+                />
               </div>
             </div>
             <div className="space-y-1.5">
