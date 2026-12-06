@@ -1506,7 +1506,7 @@ export function RunsView({
                 {catalog.length === 0 ? t('metrics.noNumericMetrics') : t('metrics.noMatchingMetrics')}
               </div>
             ) : (
-              <div className="space-y-4">
+              <div className="flex flex-col gap-3">
                 {/* Custom Summary Viz Panels */}
                 {vizPanels.length > 0 && (
                   <div>
@@ -1664,7 +1664,7 @@ export function RunsView({
 
                 {/* Section Controls */}
                 {sections.length > 1 && (
-                  <div className="-mb-1.5 flex items-center justify-between text-xs text-[var(--ink-muted)]">
+                  <div className="flex items-center justify-between text-xs text-[var(--ink-muted)]">
                     <span>
                       {t('metrics.summaryCount', { m: numericMetrics.length, s: sections.length })}
                       {loadingMetrics ? ` · ${t('metrics.syncing')}` : ''}
@@ -1700,10 +1700,12 @@ export function RunsView({
                         draggable
                         onDragStart={() => setDragItem({ kind: 'section', name: sectionName })}
                         onDragEnd={() => setDragItem(null)}
-                        className="group mb-2 flex items-center justify-between gap-2"
+                        className={cn(
+                          'group flex items-center justify-between gap-2',
+                          !collapsed && 'mb-2',
+                        )}
                       >
                         <div className="flex items-center gap-1.5">
-                          <GripVertical className="h-3.5 w-3.5 cursor-grab text-[var(--ink-muted)] opacity-0 transition-opacity group-hover:opacity-75" />
                           <button
                             type="button"
                             onClick={() => toggleSection(sectionName)}
@@ -1713,6 +1715,7 @@ export function RunsView({
                             <span>{sectionName}</span>
                             <span className="font-mono-num text-xs opacity-70">{metrics.length}</span>
                           </button>
+                          <GripVertical className="h-3.5 w-3.5 cursor-grab text-[var(--ink-muted)] opacity-0 transition-opacity group-hover:opacity-75" />
                           {isSectionPinned && (
                             <Pin className="h-3 w-3 text-[var(--accent)]" strokeWidth={1.8} />
                           )}

@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ArrowLeft, ArrowUpRight, Copy, Download, Eye, GitBranch, Maximize2, MessageSquareText,
-  RefreshCw, Search, Terminal,
+  ArrowLeft, ArrowUpRight, Copy, Download, Eye, GitBranch, Maximize2,
+  RefreshCw, Search, Terminal, X,
 } from 'lucide-react';
 import type {
   Api, Metric, MetricQueryResult, RunArtifactsResult, RunConsoleResult, RunDetail,
@@ -820,7 +820,6 @@ export function RunDetailPeek({
   revision,
   theme = 'light',
   onClose,
-  onOpenEpisodes,
   onOpenFullPage,
   onOpenResearch,
 }: RunDetailPeekProps) {
@@ -840,8 +839,8 @@ export function RunDetailPeek({
 
   return (
     <Dialog open={runId !== null} onOpenChange={open => { if (!open) onClose(); }}>
-      <DialogContent className="max-w-4xl">
-        <DialogHeader>
+      <DialogContent hideClose className="max-w-4xl">
+        <DialogHeader className="pr-6">
           <div className="flex items-center justify-between gap-3">
             <div className="flex min-w-0 items-center gap-2.5">
               <span className="h-2.5 w-2.5 shrink-0 rounded-full" style={{ background: color }} />
@@ -855,34 +854,30 @@ export function RunDetailPeek({
                 </Badge>
               )}
             </div>
-            <div className="flex shrink-0 items-center gap-1.5">
+            <div className="flex shrink-0 items-center gap-1">
               {runId && onOpenFullPage && (
                 <Button
-                  size="sm"
+                  size="icon-sm"
                   variant="ghost"
                   onClick={() => {
                     onClose();
                     onOpenFullPage(runId);
                   }}
-                  title={zh ? '在独立页面中打开该实验' : 'Open run in full page'}
+                  title={zh ? '独立页打开' : 'Open in full page'}
+                  aria-label={zh ? '独立页打开' : 'Open in full page'}
                 >
-                  <Maximize2 className="h-3.5 w-3.5" strokeWidth={1.6} />
-                  <span>{zh ? '独立页' : 'Full page'}</span>
+                  <Maximize2 className="h-4 w-4" strokeWidth={1.65} />
                 </Button>
               )}
-              {runId && onOpenEpisodes && (
-                <Button
-                  size="sm"
-                  variant="outline"
-                  onClick={() => {
-                    onClose();
-                    onOpenEpisodes(runId);
-                  }}
-                >
-                  <MessageSquareText className="h-3.5 w-3.5" strokeWidth={1.6} />
-                  <span>{zh ? '采样轨迹' : 'Rollouts'}</span>
-                </Button>
-              )}
+              <Button
+                size="icon-sm"
+                variant="ghost"
+                onClick={onClose}
+                title={zh ? '关闭' : 'Close'}
+                aria-label={zh ? '关闭' : 'Close'}
+              >
+                <X className="h-4 w-4" strokeWidth={1.65} />
+              </Button>
             </div>
           </div>
           <DialogDescription className="font-mono-num">
@@ -934,7 +929,6 @@ export function RunWorkspacePage({
   revision,
   theme,
   onBackToRuns,
-  onOpenEpisodes,
   onOpenResearch,
 }: {
   api: Api;
@@ -945,7 +939,7 @@ export function RunWorkspacePage({
   revision: number;
   theme: 'light' | 'dark';
   onBackToRuns: () => void;
-  onOpenEpisodes: (runId: string) => void;
+  onOpenEpisodes?: (runId: string) => void;
   onOpenResearch: (metricKey: string, runIds: string[], opts: { xAxis: XAxis; smooth: number; range: [number, number] | null }) => void;
 }) {
   const { locale } = useI18n();
@@ -988,11 +982,6 @@ export function RunWorkspacePage({
               </div>
             </div>
           </div>
-
-          <Button size="sm" variant="outline" onClick={() => onOpenEpisodes(runId)}>
-            <MessageSquareText className="h-3.5 w-3.5" />
-            <span>{zh ? '查看该实验的采样轨迹' : 'View rollouts for this run'}</span>
-          </Button>
         </div>
 
         <RunDetailBody
