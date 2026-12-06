@@ -257,7 +257,7 @@ export function RunTable({
               <div className="font-medium text-[var(--ink-muted)]">
                 {zh ? `配置列 (${configCols.length})` : `Config Columns (${configCols.length})`}
               </div>
-              <div className="max-h-36 space-y-1 overflow-y-auto">
+              <div className="max-h-36 space-y-1 overflow-y-auto pr-1.5">
                 {configCols
                   .filter(c => (!diffOnlyConfig || c.differs) && c.key.toLowerCase().includes(colSearch.toLowerCase()))
                   .map(col => {
@@ -287,7 +287,7 @@ export function RunTable({
               <div className="font-medium text-[var(--ink-muted)]">
                 {zh ? `摘要指标列 (${summaryCols.length})` : `Summary Metrics (${summaryCols.length})`}
               </div>
-              <div className="max-h-40 space-y-1 overflow-y-auto">
+              <div className="max-h-40 space-y-1 overflow-y-auto pr-1.5">
                 {summaryCols
                   .filter(c => c.key.toLowerCase().includes(colSearch.toLowerCase()))
                   .slice(0, 150)
@@ -405,15 +405,14 @@ export function RunTable({
         />
 
         <Button
-          size="sm"
+          size="icon-sm"
           variant="ghost"
-          className="h-7 px-2 text-xs"
           onClick={handleExportCsv}
           disabled={sortedRuns.length === 0}
           title={zh ? '导出当前页为表格文件' : 'Export current page to CSV'}
+          aria-label={zh ? '导出表格' : 'Export CSV'}
         >
           <Download className="h-3.5 w-3.5" />
-          {fullWidth && <span>{zh ? '导出表格' : 'Export CSV'}</span>}
         </Button>
 
         {fullWidth && groups.length > 0 && selectedIds.size > 0 && (

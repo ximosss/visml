@@ -725,13 +725,18 @@ export function NotebookApp() {
                   />
                 ) : route.page === 'history' ? (
                   <HistoryView
+                    api={api}
+                    projectId={activeProject.id}
                     closedPages={closedPages}
                     openPages={openPages}
+                    sessions={maintenanceSessions}
                     busyId={historyBusyId}
                     error={historyError}
                     onRestore={p => void handleRestoreHistory(p)}
                     onOpenExisting={pid => navigateHash(activeProject.id, 'research', pid)}
                     onDelete={p => void handleDeleteHistory(p)}
+                    onOpenCollabSession={handleOpenCollabTab}
+                    onVisLink={href => void handleVisLink(href)}
                   />
                 ) : route.page === 'research' && route.pageId ? (
                   <ResearchView

@@ -15,8 +15,7 @@ import { Button } from '../../components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '../../components/ui/dialog';
 import { Popover, PopoverContent, PopoverTrigger } from '../../components/ui/popover';
 import { Select } from '../../components/ui/select';
-import { Tabs, TabsList, TabsTrigger } from '../../components/ui/tabs';
-import { MarkdownView } from '../../components/notebook/MarkdownView';
+import { LiveMarkdownEditor } from '../../components/notebook/LiveMarkdownEditor';
 import { DiffView } from '../../components/notebook/DiffView';
 import { AcpTurnThread } from '../research/AcpTurnThread';
 
@@ -56,7 +55,6 @@ export function CollabTabView({
   const [docPath, setDocPath] = useState<string>(session.idea_path ?? '');
   const [note, setNote] = useState<NoteFile | null>(null);
   const [bodyDraft, setBodyDraft] = useState('');
-  const [docMode, setDocMode] = useState<'edit' | 'preview'>('edit');
   const [savingDoc, setSavingDoc] = useState(false);
   const [docError, setDocError] = useState<string | null>(null);
   const [changeBusy, setChangeBusy] = useState<string | null>(null);
@@ -307,64 +305,80 @@ export function CollabTabView({
             )}
           </div>
 
-          <div className="flex shrink-0 items-center gap-1.5">
-            {docPath && (
-              <Popover>
-                <PopoverTrigger asChild>
-                  <Button size="sm" variant="ghost">
-                    <History className="h-3.5 w-3.5" />
-                    <span>{t('block.history')}</span>
-                    {docProposals.length > 0 && (
-                      <span className="font-mono-num text-xs text-[var(--ink-muted)]">({docProposals.length})</span>
-                    )}
-                  </Button>
-                </PopoverTrigger>
-                <PopoverContent align="end" className="w-96 max-h-96 overflow-y-auto space-y-2.5 text-xs">
-                  <div className="font-medium text-[var(--ink-secondary)]">{t('block.recentChanges')}</div>
-                  {docProposals.length === 0 ? (
-                    <p className="py-3 text-center text-[var(--ink-muted)]">{t('block.noChanges')}</p>
-                  ) : (
-                    docProposals.map(p => (
-                      <div key={p.id} className="overflow-hidden rounded-xl border border-[var(--border-subtle)]">
-                        <div className="flex items-center justify-between gap-2 bg-[var(--bg-subtle)] px-3 py-2">
-                          <Badge variant={p.status === 'applied' ? 'ok' : p.status === 'proposed' ? 'warn' : 'neutral'}>
-                            {p.status === 'applied' ? t('changes.status.applied') : p.status === 'proposed' ? t('changes.status.proposed') : t('changes.status.rejected')}
-                          </Badge>
-                          <div className="flex items-center gap-1">
-                            {p.status === 'proposed' && (
-                              <Button size="sm" disabled={changeBusy === p.id} onClick={() => void handleApplyChange(p.id)}>
-                                <Check className="h-3 w-3" />{t('block.applyChange')}
-                              </Button>
-                            )}
-                            {p.status === 'applied' && (
-                              <Button size="sm" variant="outline" disabled={changeBusy === p.id} onClick={() => void handleUndoChange(p.id)}>
-                                <RotateCcw className="h-3 w-3" />{t('block.undoChange')}
-                              </Button>
-                            )}
-                          </div>
-                        </div>
-                        <DiffView diff={p.diff} />
-                      </div>
-                    ))
-                  )}
-                </PopoverContent>
-              </Popover>
-            )}
-
+          <div className="flex shrink-0 items-center gap-1">
             {dirty && (
-              <Button size="sm" disabled={savingDoc} onClick={() => void handleSaveDoc()}>
+              <Button
+                size="icon-sm"
+                disabled={savingDoc}
+                onClick={() => void handleSaveDoc()}
+                title={savingDoc ? t('common.saving') : t('common.save')}
+                aria-label={t('common.save')}
+              >
                 <Save className="h-3.5 w-3.5" />
-                <span>{savingDoc ? t('common.saving') : t('common.save')}</span>
               </Button>
             )}
 
-            {note && (
-              <Tabs value={docMode} onValueChange={v => setDocMode(v as 'edit' | 'preview')}>
-                <TabsList>
-                  <TabsTrigger value="edit">{t('block.editMarkdown')}</TabsTrigger>
-                  <TabsTrigger value="preview">{t('block.previewMarkdown')}</TabsTrigger>
-                </TabsList>
-              </Tabs>
+            {docPath && (
+              <Popover>
+                <PopoverTrigger asChild>
+                  <Button
+                    size="icon-sm"
+                    variant="ghost"
+                    className="relative"
+                    title={t('block.history')}
+                    aria-label={t('block.history')}
+                  >
+                    <History className="h-4 w-4" strokeWidth={1.65} />
+                    {pendingDocProposals.length > 0 && (
+                      <span className="absolute right-1 top-1 h-1.5 w-1.5 rounded-full bg-[var(--accent)]" />
+                    )}
+                  </Button>
+                </PopoverTrigger>
+                <PopoverContent align="end" className="w-96 overflow-hidden p-0 text-xs">
+                  <div className="max-h-96 space-y-2.5 overflow-y-auto p-3">
+                    <div className="font-medium text-[var(--ink-secondary)]">{t('block.recentChanges')}</div>
+                    {docProposals.length === 0 ? (
+                      <p className="py-3 text-center text-[var(--ink-muted)]">{t('block.noChanges')}</p>
+                    ) : (
+                      docProposals.map(p => (
+                        <div key={p.id} className="overflow-hidden rounded-xl border border-[var(--border-subtle)]">
+                          <div className="flex items-center justify-between gap-2 bg-[var(--bg-subtle)] px-3 py-2">
+                            <Badge variant={p.status === 'applied' ? 'ok' : p.status === 'proposed' ? 'warn' : 'neutral'}>
+                              {p.status === 'applied' ? t('changes.status.applied') : p.status === 'proposed' ? t('changes.status.proposed') : t('changes.status.rejected')}
+                            </Badge>
+                            <div className="flex items-center gap-1">
+                              {p.status === 'proposed' && (
+                                <Button
+                                  size="icon-sm"
+                                  disabled={changeBusy === p.id}
+                                  onClick={() => void handleApplyChange(p.id)}
+                                  title={t('block.applyChange')}
+                                  aria-label={t('block.applyChange')}
+                                >
+                                  <Check className="h-3.5 w-3.5" />
+                                </Button>
+                              )}
+                              {p.status === 'applied' && (
+                                <Button
+                                  size="icon-sm"
+                                  variant="outline"
+                                  disabled={changeBusy === p.id}
+                                  onClick={() => void handleUndoChange(p.id)}
+                                  title={t('block.undoChange')}
+                                  aria-label={t('block.undoChange')}
+                                >
+                                  <RotateCcw className="h-3.5 w-3.5" />
+                                </Button>
+                              )}
+                            </div>
+                          </div>
+                          <DiffView diff={p.diff} />
+                        </div>
+                      ))
+                    )}
+                  </div>
+                </PopoverContent>
+              </Popover>
             )}
           </div>
         </div>
@@ -406,7 +420,7 @@ export function CollabTabView({
           </div>
         )}
 
-        {/* Editable Markdown Canvas */}
+        {/* Live Editable Markdown Canvas */}
         <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
           {!docPath ? (
             <div className="flex flex-1 flex-col items-center justify-center gap-3 px-6 text-center text-sm text-[var(--ink-muted)]">
@@ -416,26 +430,16 @@ export function CollabTabView({
             <div className="p-6">
               <div className="h-32 animate-pulse rounded-xl bg-[var(--bg-subtle)]" />
             </div>
-          ) : docMode === 'edit' ? (
-            <textarea
-              value={bodyDraft}
-              onChange={e => setBodyDraft(e.target.value)}
-              onKeyDown={e => {
-                if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
-                  e.preventDefault();
-                  if (dirty && !savingDoc) void handleSaveDoc();
-                }
-              }}
-              placeholder={t('block.markdownPlaceholder')}
-              className="h-full w-full flex-1 resize-none bg-transparent px-7 py-6 text-sm leading-relaxed text-[var(--ink-primary)] focus:outline-none"
-            />
           ) : (
             <div className="flex-1 overflow-y-auto px-7 py-6">
-              {bodyDraft.trim() ? (
-                <MarkdownView content={bodyDraft} className="mx-auto max-w-[68ch]" onVisLink={onVisLink} />
-              ) : (
-                <p className="text-sm text-[var(--ink-muted)]">{t('block.emptyBody')}</p>
-              )}
+              <LiveMarkdownEditor
+                value={bodyDraft}
+                onChange={setBodyDraft}
+                onSave={() => { if (dirty && !savingDoc) void handleSaveDoc(); }}
+                onVisLink={onVisLink}
+                placeholder={t('block.markdownPlaceholder')}
+                className="mx-auto max-w-[68ch]"
+              />
             </div>
           )}
         </div>
@@ -482,8 +486,16 @@ export function CollabTabView({
             />
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2">
-                <Button type="button" size="sm" variant="ghost" disabled={busy || session.status !== 'open' || !selectedAgent} onClick={() => void handleCompileAndSend(true)}>
-                  <Eye className="h-3.5 w-3.5" />{t('collab.previewContext')}
+                <Button
+                  type="button"
+                  size="icon-sm"
+                  variant="ghost"
+                  disabled={busy || session.status !== 'open' || !selectedAgent}
+                  onClick={() => void handleCompileAndSend(true)}
+                  title={t('collab.previewContext')}
+                  aria-label={t('collab.previewContext')}
+                >
+                  <Eye className="h-4 w-4" strokeWidth={1.65} />
                 </Button>
                 {agents.length > 0 && (
                   <Select

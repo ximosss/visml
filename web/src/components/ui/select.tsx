@@ -78,12 +78,12 @@ export function Select({
           sideOffset={4}
           onOpenAutoFocus={e => e.preventDefault()}
           className={cn(
-            'z-50 min-w-[var(--radix-popover-trigger-width)] max-w-[min(22rem,calc(100vw-2rem))] overflow-hidden rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-1 text-xs text-[var(--ink-primary)] nb-animate-pop focus:outline-none',
+            'z-50 min-w-[var(--radix-popover-trigger-width)] max-w-[min(22rem,calc(100vw-2rem))] overflow-hidden rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] py-1 pl-1 pr-0.5 text-xs text-[var(--ink-primary)] nb-animate-pop focus:outline-none',
             contentClassName,
           )}
           style={{ boxShadow: 'var(--shadow-popover)' }}
         >
-          <div role="listbox" className="max-h-60 overflow-y-auto">
+          <div role="listbox" className="max-h-60 overflow-y-auto pr-1">
             {options.length === 0 ? (
               <div className="px-2 py-1.5 text-[var(--ink-muted)]">—</div>
             ) : (

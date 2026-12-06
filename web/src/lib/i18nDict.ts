@@ -78,7 +78,7 @@ const en = {
   'nav.otherProjects': 'Other projects',
   'nav.noOtherProjects': 'No other projects',
   'nav.overview': 'Overview',
-  'nav.idea': 'Idea',
+  'nav.idea': 'Ideas',
   'nav.workspace': 'Workspace',
   'nav.history': 'History',
   'nav.mainNav': 'Main navigation',
@@ -246,10 +246,10 @@ const en = {
   'overview.copyDeleteCmd': 'Copy command',
 
   // Idea View
-  'idea.tab.blocks': 'Boards',
+  'idea.tab.blocks': 'Thought',
   'idea.tab.notes': 'Notes',
   'idea.tab.changes': 'Changes',
-  'idea.tab.agents': 'Agent Sessions',
+  'idea.tab.agents': 'Sessions',
   'idea.layout.board': 'Board',
   'idea.layout.list': 'List',
   'idea.layout.lineage': 'Lineage',
@@ -304,6 +304,10 @@ const en = {
   'notes.collapseSidebar': 'Collapse notes sidebar',
   'notes.expandSidebar': 'Expand notes sidebar',
   'notes.newNote': 'New note',
+  'notes.newFolder': 'New folder',
+  'notes.newFolderTitle': 'New Folder',
+  'notes.newFolderPlaceholder': 'e.g. ablations or notes/eval',
+  'notes.folderPath': 'Folder name',
   'notes.searchPlaceholder': 'Search notes…',
   'notes.noMatches': 'No matches',
   'notes.emptyTree': 'No Markdown files',
@@ -470,10 +474,14 @@ const en = {
 
   // History View
   'history.title': 'History',
-  'history.desc': 'Closed metric research pages keep their full conversation threads and frozen evidence.',
-  'history.empty': 'No closed research pages yet. Closing a research tab in the top bar moves it here.',
+  'history.desc': 'Archive of metric research threads and Agent collaboration sessions across this project.',
+  'history.empty': 'No recorded Agent or research sessions yet.',
+  'history.tab.all': 'All',
+  'history.tab.metrics': 'Metrics',
+  'history.tab.sessions': 'Thoughts & Notes',
   'history.switchOpen': 'Switch to open tab',
   'history.restore': 'Restore',
+  'history.openInTab': 'Open in tab',
   'history.deleteTooltip': 'Remove from History (note evidence is preserved)',
 
   // Research & Conflicts
@@ -709,10 +717,10 @@ const zhCN: Record<MessageKey, string> = {
   'overview.copyDeleteCmd': '复制命令',
 
   // Idea View
-  'idea.tab.blocks': '看板',
+  'idea.tab.blocks': '思考',
   'idea.tab.notes': '笔记',
   'idea.tab.changes': '修改记录',
-  'idea.tab.agents': 'Agent 对话',
+  'idea.tab.agents': '会话',
   'idea.layout.board': '看板',
   'idea.layout.list': '列表',
   'idea.layout.lineage': '谱系',
@@ -767,6 +775,10 @@ const zhCN: Record<MessageKey, string> = {
   'notes.collapseSidebar': '收起笔记导航栏',
   'notes.expandSidebar': '展开笔记导航栏',
   'notes.newNote': '新建笔记',
+  'notes.newFolder': '新建文件夹',
+  'notes.newFolderTitle': '新建文件夹',
+  'notes.newFolderPlaceholder': '例如：ablations 或 notes/eval',
+  'notes.folderPath': '文件夹路径',
   'notes.searchPlaceholder': '搜索笔记…',
   'notes.noMatches': '无匹配内容',
   'notes.emptyTree': '暂无 Markdown 文件',
@@ -933,10 +945,14 @@ const zhCN: Record<MessageKey, string> = {
 
   // History View
   'history.title': '历史',
-  'history.desc': '已关闭的指标研究页保留完整对话线程与证据快照，可随时恢复。',
-  'history.empty': '暂无已关闭的研究页。关闭顶栏中的研究标签后会归档于此。',
+  'history.desc': '项目内所有指标研究与 Agent 协作会话的历史记录。',
+  'history.empty': '暂无 Agent 或指标研究历史记录。',
+  'history.tab.all': '全部',
+  'history.tab.metrics': '指标研究',
+  'history.tab.sessions': '思考与笔记',
   'history.switchOpen': '切到已开标签',
   'history.restore': '恢复',
+  'history.openInTab': '在新标签打开',
   'history.deleteTooltip': '从历史移除（保留笔记引用证据）',
 
   // Research & Conflicts

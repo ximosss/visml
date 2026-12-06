@@ -3,7 +3,7 @@ import {
   AlertTriangle, ArrowDown, ArrowUp, ArrowUpDown, ArrowUpRight, BarChart3,
   ChevronDown, ChevronLeft, ChevronRight, Eye, EyeOff, Filter, FolderPlus,
   GitCompare, GripVertical, Info, Layers, LayoutGrid, List, Maximize2,
-  MessageSquareText, MoreHorizontal, Pin, Plus, Save, ScatterChart as ScatterIcon,
+  MoreHorizontal, Pin, Plus, Save, ScatterChart as ScatterIcon,
   Search, Settings2, Table2, Trash2, X,
 } from 'lucide-react';
 import type {
@@ -81,7 +81,6 @@ export function RunsView({
   onSelectGroup,
   onInspectRun,
   onOpenRunPage,
-  onOpenRunRollouts,
   onGroupsChanged,
   openAddPanelSignal,
   openCompareSignal,
@@ -1002,32 +1001,34 @@ export function RunsView({
                         <Layers className="h-3.5 w-3.5" strokeWidth={1.65} />
                       </button>
                     </PopoverTrigger>
-                    <PopoverContent align="start" className="w-56 space-y-1 p-1.5 text-xs">
-                      <div className="px-2 py-1 font-medium text-[var(--ink-muted)]">{t('runs.groupBy')}</div>
-                      <button
-                        type="button"
-                        onClick={() => { setRunGroupBy(''); setRunPage(0); }}
-                        className={cn('w-full rounded-lg px-2.5 py-1.5 text-left cursor-pointer', !runGroupBy ? 'bg-[var(--bg-subtle)] font-medium' : 'hover:bg-[var(--bg-hover)]')}
-                      >
-                        {t('runs.ungrouped')}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => { setRunGroupBy('status'); setRunPage(0); }}
-                        className={cn('w-full rounded-lg px-2.5 py-1.5 text-left cursor-pointer', runGroupBy === 'status' ? 'bg-[var(--bg-subtle)] font-medium' : 'hover:bg-[var(--bg-hover)]')}
-                      >
-                        status
-                      </button>
-                      {configCols.slice(0, 15).map(c => (
+                    <PopoverContent align="start" className="w-56 overflow-hidden p-1 text-xs">
+                      <div className="max-h-60 space-y-0.5 overflow-y-auto pr-1">
+                        <div className="px-2 py-1 font-medium text-[var(--ink-muted)]">{t('runs.groupBy')}</div>
                         <button
-                          key={c.path}
                           type="button"
-                          onClick={() => { setRunGroupBy(c.path); setRunPage(0); }}
-                          className={cn('w-full truncate rounded-lg px-2.5 py-1.5 text-left font-mono-num cursor-pointer', runGroupBy === c.path ? 'bg-[var(--bg-subtle)] font-medium' : 'hover:bg-[var(--bg-hover)]')}
+                          onClick={() => { setRunGroupBy(''); setRunPage(0); }}
+                          className={cn('w-full rounded-lg px-2.5 py-1.5 text-left cursor-pointer', !runGroupBy ? 'bg-[var(--bg-subtle)] font-medium' : 'hover:bg-[var(--bg-hover)]')}
                         >
-                          {c.key}
+                          {t('runs.ungrouped')}
                         </button>
-                      ))}
+                        <button
+                          type="button"
+                          onClick={() => { setRunGroupBy('status'); setRunPage(0); }}
+                          className={cn('w-full rounded-lg px-2.5 py-1.5 text-left cursor-pointer', runGroupBy === 'status' ? 'bg-[var(--bg-subtle)] font-medium' : 'hover:bg-[var(--bg-hover)]')}
+                        >
+                          status
+                        </button>
+                        {configCols.slice(0, 15).map(c => (
+                          <button
+                            key={c.path}
+                            type="button"
+                            onClick={() => { setRunGroupBy(c.path); setRunPage(0); }}
+                            className={cn('w-full truncate rounded-lg px-2.5 py-1.5 text-left font-mono-num cursor-pointer', runGroupBy === c.path ? 'bg-[var(--bg-subtle)] font-medium' : 'hover:bg-[var(--bg-hover)]')}
+                          >
+                            {c.key}
+                          </button>
+                        ))}
+                      </div>
                     </PopoverContent>
                   </Popover>
 
@@ -1055,7 +1056,7 @@ export function RunsView({
                           <span>{runSortDir === 'desc' ? t('runs.sortDesc') : t('runs.sortAsc')}</span>
                         </button>
                       </div>
-                      <div className="max-h-56 space-y-0.5 overflow-y-auto">
+                      <div className="max-h-56 space-y-0.5 overflow-y-auto pr-1.5">
                         {sortFields.map(f => (
                           <button
                             key={f.value}
@@ -1098,9 +1099,6 @@ export function RunsView({
                   {runsSectionOpen ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
                   <span>{t('runs.title')}</span>
                 </span>
-                <span className="rounded bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono-num text-xs font-normal normal-case text-[var(--ink-muted)]">
-                  {t('runs.visualized', { n: selectedRunList.length })}
-                </span>
               </button>
 
               {runsSectionOpen && (
@@ -1124,7 +1122,7 @@ export function RunsView({
                   </div>
 
                   {/* Runs Scroll List */}
-                  <div className="min-h-0 flex-1 overflow-y-auto py-1">
+                  <div className="min-h-0 flex-1 overflow-y-auto py-1 pr-1">
                     {runs.length === 0 ? (
                       <div className="px-4 py-8 text-center text-xs text-[var(--ink-muted)]">{t('runs.noRuns')}</div>
                     ) : filteredRuns.length === 0 ? (
@@ -1183,21 +1181,12 @@ export function RunsView({
                                   )}
 
                                   <div className="pointer-events-none absolute right-1 top-1/2 flex -translate-y-1/2 items-center gap-0.5 rounded-md bg-[var(--bg-hover)] py-0.5 pl-2 opacity-0 shadow-[-10px_0_12px_var(--bg-hover)] transition-opacity group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100">
-                                    {onOpenRunRollouts && (
-                                      <button
-                                        type="button"
-                                        onClick={() => onOpenRunRollouts(run.id)}
-                                        className="inline-flex h-5 w-5 items-center justify-center rounded text-[var(--ink-muted)] hover:bg-[var(--bg-active)] hover:text-[var(--ink-primary)] cursor-pointer"
-                                        title={t('runs.openRollouts')}
-                                      >
-                                        <MessageSquareText className="h-3 w-3" strokeWidth={1.6} />
-                                      </button>
-                                    )}
                                     <button
                                       type="button"
                                       onClick={() => onInspectRun(run.id)}
                                       className="inline-flex h-5 w-5 items-center justify-center rounded text-[var(--ink-muted)] hover:bg-[var(--bg-active)] hover:text-[var(--ink-primary)] cursor-pointer"
                                       title={t('runs.inspectRun')}
+                                      aria-label={t('runs.inspectRun')}
                                     >
                                       <Info className="h-3 w-3" strokeWidth={1.6} />
                                     </button>
@@ -1205,6 +1194,7 @@ export function RunsView({
                                       type="button"
                                       onClick={() => togglePinRun(run.id)}
                                       title={pinned ? t('runs.unpinRun') : t('runs.pinRun')}
+                                      aria-label={pinned ? t('runs.unpinRun') : t('runs.pinRun')}
                                       className={cn(
                                         'inline-flex h-5 w-5 items-center justify-center rounded hover:bg-[var(--bg-active)] cursor-pointer',
                                         pinned
@@ -1273,7 +1263,7 @@ export function RunsView({
               </button>
 
               {groupsSectionOpen && (
-                <div className="max-h-44 overflow-y-auto px-2 py-1.5">
+                <div className="max-h-44 overflow-y-auto px-2 py-1.5 pr-2.5">
                   {groups.length === 0 ? (
                     <div className="px-2 py-3 text-center text-xs text-[var(--ink-muted)]">{t('runs.noGroups')}</div>
                   ) : (
@@ -1472,8 +1462,8 @@ export function RunsView({
             </div>
           </div>
 
-          {/* Chart Panel Bank Canvas */}
-          <div className="flex-1 overflow-y-auto px-6 py-5">
+          {/* Chart Panel Bank Canvas (compact density) */}
+          <div className="flex-1 overflow-y-auto px-4 py-3">
             {layoutError && (
               <div role="alert" className="mb-3 flex flex-wrap items-center gap-2 text-xs text-[var(--status-err)]">
                 <span>{layoutError}</span>
@@ -1516,21 +1506,21 @@ export function RunsView({
                 {catalog.length === 0 ? t('metrics.noNumericMetrics') : t('metrics.noMatchingMetrics')}
               </div>
             ) : (
-              <div className="space-y-8">
+              <div className="space-y-4">
                 {/* Custom Summary Viz Panels */}
                 {vizPanels.length > 0 && (
                   <div>
-                    <div className="mb-3 flex items-center gap-2 text-xs font-medium text-[var(--ink-muted)]">
+                    <div className="mb-2 flex items-center gap-2 text-xs font-medium text-[var(--ink-muted)]">
                       <ScatterIcon className="h-3.5 w-3.5" />
                       <span>{t('metrics.analysisPanels')}</span>
                       <span className="font-mono-num">{vizPanels.length}</span>
                     </div>
-                    <div className={cn('grid gap-5', gridClass)}>
+                    <div className={cn('grid gap-3', gridClass)}>
                       {vizPanels.map(vp => (
                         <div
                           key={vp.id}
                           className={cn(
-                            'flex flex-col rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] p-4',
+                            'flex flex-col rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] p-3',
                             vp.kind === 'parallel' && 'md:col-span-2',
                           )}
                           style={{ boxShadow: 'var(--shadow-card)' }}
@@ -1565,12 +1555,12 @@ export function RunsView({
                 {/* Pinned & Multi-Metric Panels (drag-and-drop reorderable!) */}
                 {customPanels.length > 0 && (
                   <div>
-                    <div className="mb-3 flex items-center gap-2 text-xs font-medium text-[var(--ink-muted)]">
+                    <div className="mb-2 flex items-center gap-2 text-xs font-medium text-[var(--ink-muted)]">
                       <Pin className="h-3.5 w-3.5" />
                       <span>{t('metrics.pinnedSection')}</span>
                       <span className="font-mono-num">{customPanels.length}</span>
                     </div>
-                    <div className={cn('grid gap-5', gridClass)}>
+                    <div className={cn('grid gap-3', gridClass)}>
                       {customPanels.map(panel => {
                         const spec = panelQuery(panel, panel.metric_keys);
                         const scope = metricScope(spec);
@@ -1601,7 +1591,7 @@ export function RunsView({
                             onDragOver={e => e.preventDefault()}
                             onDrop={e => { e.stopPropagation(); handleDropOnPinned(panel.id); }}
                             onDragEnd={() => setDragItem(null)}
-                            className="group relative flex flex-col rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] p-4"
+                            className="group relative flex flex-col rounded-xl border border-[var(--border-default)] bg-[var(--bg-surface)] p-3"
                             style={{ boxShadow: 'var(--shadow-card)' }}
                           >
                             <div className="mb-1.5 flex items-center justify-between gap-2">
@@ -1674,7 +1664,7 @@ export function RunsView({
 
                 {/* Section Controls */}
                 {sections.length > 1 && (
-                  <div className="flex items-center justify-between text-xs text-[var(--ink-muted)]">
+                  <div className="-mb-1.5 flex items-center justify-between text-xs text-[var(--ink-muted)]">
                     <span>
                       {t('metrics.summaryCount', { m: numericMetrics.length, s: sections.length })}
                       {loadingMetrics ? ` · ${t('metrics.syncing')}` : ''}
@@ -1710,7 +1700,7 @@ export function RunsView({
                         draggable
                         onDragStart={() => setDragItem({ kind: 'section', name: sectionName })}
                         onDragEnd={() => setDragItem(null)}
-                        className="group mb-3.5 flex items-center justify-between gap-2"
+                        className="group mb-2 flex items-center justify-between gap-2"
                       >
                         <div className="flex items-center gap-1.5">
                           <GripVertical className="h-3.5 w-3.5 cursor-grab text-[var(--ink-muted)] opacity-0 transition-opacity group-hover:opacity-75" />
@@ -1768,7 +1758,7 @@ export function RunsView({
                               {t('idea.dropHere')}
                             </div>
                           ) : (
-                            <div className={cn('grid gap-5', gridClass)}>
+                            <div className={cn('grid gap-3', gridClass)}>
                               {shown.map(metric => {
                                 const panel = autoPanels.get(metric.key);
                                 const spec = panelQuery(panel, [metric.key]);
@@ -1814,7 +1804,7 @@ export function RunsView({
                                       handleDropOnMetric(metric.key, sectionName);
                                     }}
                                     onDragEnd={() => setDragItem(null)}
-                                    className="group relative flex flex-col rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 transition-colors hover:border-[var(--border-default)]"
+                                    className="group relative flex flex-col rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3 transition-colors hover:border-[var(--border-default)]"
                                     style={{ boxShadow: 'var(--shadow-card)' }}
                                   >
                                     <div className="mb-1.5 flex min-h-[24px] items-center justify-between gap-2">
@@ -1841,7 +1831,7 @@ export function RunsView({
                                     </div>
 
                                     {/* Clean Hover Actions: Pin | Settings | Expand | Research (NO Info icon!) */}
-                                    <div className="pointer-events-none absolute right-3 top-3 z-10 flex items-center gap-0.5 rounded-lg bg-[var(--bg-surface)]/95 px-1 py-0.5 opacity-0 shadow-xs backdrop-blur-xs transition-opacity duration-150 group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100">
+                                    <div className="pointer-events-none absolute right-2.5 top-2.5 z-10 flex items-center gap-0.5 rounded-lg bg-[var(--bg-surface)]/95 px-1 py-0.5 opacity-0 shadow-xs backdrop-blur-xs transition-opacity duration-150 group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100">
                                       <button
                                         type="button"
                                         onClick={() => togglePinMetric(metric.key)}

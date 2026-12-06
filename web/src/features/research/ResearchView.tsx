@@ -1010,9 +1010,14 @@ export function ResearchView({
                 {/* Context Controls & Preview */}
                 <Popover>
                   <PopoverTrigger asChild>
-                    <Button type="button" variant="ghost" size="sm">
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="icon-sm"
+                      title={zh ? '上下文' : 'Context'}
+                      aria-label={zh ? '上下文' : 'Context'}
+                    >
                       <Paperclip className="h-3.5 w-3.5" strokeWidth={1.6} />
-                      <span>{zh ? '上下文' : 'Context'}</span>
                     </Button>
                   </PopoverTrigger>
                   <PopoverContent align="start" className="w-80 space-y-3 text-xs">
@@ -1022,16 +1027,17 @@ export function ResearchView({
                       </span>
                       <Button
                         type="button"
-                        size="sm"
+                        size="icon-sm"
                         variant="ghost"
                         disabled={compiling || !selectedAgent || sendPending}
+                        title={compiling ? (zh ? '编译中…' : 'Compiling…') : (zh ? '预览发送文本' : 'Preview prompt')}
+                        aria-label={zh ? '预览发送文本' : 'Preview prompt'}
                         onClick={async () => {
                           const s = await compileSnapshot(draft.trim() || (zh ? '预览当前上下文' : 'Preview current context'));
                           if (s) setPromptPeekOpen(true);
                         }}
                       >
                         <Eye className="h-3.5 w-3.5" />
-                        <span>{compiling ? (zh ? '编译中…' : 'Compiling…') : (zh ? '预览发送文本' : 'Preview prompt')}</span>
                       </Button>
                     </div>
                     <div className="space-y-1 text-[var(--ink-secondary)]">

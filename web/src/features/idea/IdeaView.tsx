@@ -1,12 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Bot, Check, ChevronDown, ChevronLeft, ChevronRight, FilePlus, FileText, Folder,
-  GitFork, History, Kanban, List, MoreHorizontal, PanelLeftClose, PanelLeftOpen,
-  Pencil, Plus, RotateCcw, Save, Search, ShieldCheck, Trash2, X,
+  Bot, ChevronDown, ChevronLeft, ChevronRight, Code2, FilePlus, FileText, Folder,
+  FolderPlus, GitFork, Kanban, List, PanelLeftClose, PanelLeftOpen,
+  Plus, Save, Search, Trash2, X,
 } from 'lucide-react';
 import type {
   Api, IdeaSnapshot, MaintenanceSession, NoteFile, NoteProposal,
-  NoteSearchHit, NoteVerifyResult, RunGroup,
+  NoteSearchHit, RunGroup,
 } from '../../lib/api';
 import { buildThoughtBlocks, type ThoughtBlock } from '../../lib/thoughtBlocks';
 import {
@@ -20,15 +20,10 @@ import { useI18n } from '../../lib/i18n';
 import { Badge } from '../../components/ui/badge';
 import { Button } from '../../components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '../../components/ui/dialog';
-import {
-  DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger,
-} from '../../components/ui/dropdown-menu';
 import { Input } from '../../components/ui/input';
-import { Popover, PopoverContent, PopoverTrigger } from '../../components/ui/popover';
 import { Tabs, TabsList, TabsTrigger } from '../../components/ui/tabs';
 import { RunStatusDot } from '../../components/notebook/StatusGlyph';
-import { MarkdownView } from '../../components/notebook/MarkdownView';
-import { DiffView } from '../../components/notebook/DiffView';
+import { LiveMarkdownEditor } from '../../components/notebook/LiveMarkdownEditor';
 import { ThoughtBlockPeek } from './ThoughtBlockPeek';
 import { MaintenanceView } from './MaintenanceView';
 
@@ -62,7 +57,7 @@ export function IdeaView({
   onVisLink,
 }: IdeaViewProps) {
   const { t } = useI18n();
-  const [section, setSection] = useState<'blocks' | 'notes' | 'changes' | 'agents'>('blocks');
+  const [section, setSection] = useState<'blocks' | 'notes' | 'agents'>('blocks');
   const [blockLayout, setBlockLayout] = useState<'board' | 'list' | 'lineage'>('board');
   const [selectedCardId, setSelectedCardId] = useState<string | null>(null);
   const [draggingCardId, setDraggingCardId] = useState<string | null>(null);
@@ -99,19 +94,15 @@ export function IdeaView({
   const [noteFile, setNoteFile] = useState<NoteFile | null>(null);
   const [noteBodyDraft, setNoteBodyDraft] = useState('');
   const [noteRawDraft, setNoteRawDraft] = useState('');
-  const [noteMode, setNoteMode] = useState<'preview' | 'split' | 'source'>('preview');
+  const [noteRawSource, setNoteRawSource] = useState(false);
   const [savingNote, setSavingNote] = useState(false);
   const [noteError, setNoteError] = useState<string | null>(null);
   const [newNoteOpen, setNewNoteOpen] = useState(false);
   const [newNotePath, setNewNotePath] = useState(`projects/${projectId}/notes/note.md`);
+  const [newFolderOpen, setNewFolderOpen] = useState(false);
+  const [newFolderName, setNewFolderName] = useState('');
   const [noteSearchQuery, setNoteSearchQuery] = useState('');
   const [noteSearchHits, setNoteSearchHits] = useState<NoteSearchHit[] | null>(null);
-  const [verifyResult, setVerifyResult] = useState<NoteVerifyResult | null>(null);
-  const [verifying, setVerifying] = useState(false);
-
-  // Change history actions state
-  const [changeBusy, setChangeBusy] = useState<string | null>(null);
-  const [changeError, setChangeError] = useState<string | null>(null);
 
   const blocks = useMemo(
     () => buildThoughtBlocks(snapshot?.cards ?? [], proposals),
@@ -211,7 +202,6 @@ export function IdeaView({
     if (section !== 'notes' || !selectedNotePath) return;
     const ctrl = new AbortController();
     setNoteError(null);
-    setVerifyResult(null);
     api
       .readNote(selectedNotePath, ctrl.signal)
       .then(file => {
@@ -383,7 +373,7 @@ export function IdeaView({
     setSavingNote(true);
     setNoteError(null);
     try {
-      const nextText = noteMode === 'source'
+      const nextText = noteRawSource
         ? noteRawDraft
         : replaceNoteBody(noteFile.text, noteBodyDraft);
       const updated = await api.writeNote(noteFile.path, nextText, noteFile.hash);
@@ -420,50 +410,44 @@ export function IdeaView({
     }
   }
 
-  async function handleVerifyNote() {
-    if (!noteFile) return;
-    setVerifying(true);
+  async function handleCreateNewFolder(event: React.FormEvent) {
+    event.preventDefault();
+    const clean = newFolderName.trim().replace(/^\/+|\/+$/g, '');
+    if (!clean) return;
+    setSavingNote(true);
     setNoteError(null);
     try {
-      const res = await api.verifyNote(projectId, noteFile.path);
-      setVerifyResult(res);
-    } catch (err) {
-      setNoteError(err instanceof Error ? err.message : 'Verification failed');
-    } finally {
-      setVerifying(false);
-    }
-  }
-
-  async function handleChangeAction(id: string, action: 'apply' | 'reject' | 'revert') {
-    setChangeBusy(id);
-    setChangeError(null);
-    try {
-      if (action === 'apply') {
-        await api.applyNoteChange(id);
-      } else if (action === 'reject') {
-        await api.rejectNoteChange(id);
-      } else {
-        const rev = await api.revertNoteChange(id);
-        await api.applyNoteChange(rev.id);
-      }
+      const folderPath = clean.startsWith('projects/')
+        ? clean
+        : `projects/${projectId}/${clean}`;
+      const indexPath = `${folderPath}/index.md`;
+      const heading = clean.split('/').pop() || 'Notes';
+      const created = await api.writeNote(indexPath, `# ${heading}\n\n`, null);
+      setNewFolderOpen(false);
+      setNewFolderName('');
+      setCollapsedDirs(prev => {
+        const next = new Set(prev);
+        next.delete(`projects/${projectId}`);
+        next.delete(folderPath);
+        return next;
+      });
+      setSelectedNotePath(created.path);
+      setNoteFile(created);
+      setNoteRawDraft(created.text);
+      setNoteBodyDraft(splitFrontmatter(created.text).body);
       onRefresh();
     } catch (err) {
-      setChangeError(err instanceof Error ? err.message : 'Action failed');
+      setNoteError(err instanceof Error ? err.message : 'Failed to create folder');
     } finally {
-      setChangeBusy(null);
+      setSavingNote(false);
     }
   }
 
   const noteDirty = noteFile
-    ? (noteMode === 'source'
+    ? (noteRawSource
       ? noteRawDraft !== noteFile.text
       : noteBodyDraft !== splitFrontmatter(noteFile.text).body)
     : false;
-
-  const selectedNoteChanges = useMemo(
-    () => (noteFile ? proposals.filter(p => p.path === noteFile.path) : []),
-    [proposals, noteFile],
-  );
 
   // Group cards by active board's columns
   const cardsByColumn = useMemo(() => {
@@ -478,32 +462,15 @@ export function IdeaView({
     return map;
   }, [activeBoard, blocks, isPrimaryBoard]);
 
-  const activeBlockColId = activeBlock
-    ? resolveCardColumn(activeBoard, activeBlock.card, isPrimaryBoard)
-    : null;
-
-  // Render preview content for a note cleanly (never blank if it's a card with frontmatter title)
-  const previewMarkdown = useMemo(() => {
-    if (!noteFile) return '';
-    if (noteBodyDraft.trim()) return noteBodyDraft;
-    const title = typeof noteFile.frontmatter?.title === 'string' ? noteFile.frontmatter.title : '';
-    const hyp = typeof noteFile.frontmatter?.hypothesis === 'string' ? noteFile.frontmatter.hypothesis : '';
-    if (title || hyp) {
-      return [title ? `# ${title}` : '', hyp].filter(Boolean).join('\n\n');
-    }
-    return '';
-  }, [noteFile, noteBodyDraft]);
-
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
       {/* Quiet Sub-Header */}
       <div className="flex h-11 shrink-0 items-center justify-between gap-4 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-6">
         <div className="flex min-w-0 items-center gap-4">
-          <Tabs value={section} onValueChange={v => setSection(v as 'blocks' | 'notes' | 'changes' | 'agents')}>
+          <Tabs value={section} onValueChange={v => setSection(v as 'blocks' | 'notes' | 'agents')}>
             <TabsList>
               <TabsTrigger value="blocks">{t('idea.tab.blocks')}</TabsTrigger>
               <TabsTrigger value="notes">{t('idea.tab.notes')} ({noteFiles.length})</TabsTrigger>
-              <TabsTrigger value="changes">{t('idea.tab.changes')}</TabsTrigger>
               <TabsTrigger value="agents">{t('idea.tab.agents')}</TabsTrigger>
             </TabsList>
           </Tabs>
@@ -547,9 +514,9 @@ export function IdeaView({
       {/* SECTION 1: MULTI-BOARD KANBAN + LIST + LINEAGE */}
       {section === 'blocks' && (
         <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-          {/* Multi-Board Switcher Bar (Board layout) */}
+          {/* Multi-Board Switcher Bar (click active board name directly to rename; zero ... clutter) */}
           {blockLayout === 'board' && (
-            <div className="flex shrink-0 items-center gap-1.5 overflow-x-auto border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-6 py-2">
+            <div className="no-scrollbar flex shrink-0 items-center gap-1.5 overflow-x-auto border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-6 py-2">
               {boardsDoc.boards.map(board => {
                 const isActive = board.id === activeBoard.id;
                 if (renamingBoardId === board.id) {
@@ -563,6 +530,7 @@ export function IdeaView({
                         value={renameBoardDraft}
                         onChange={e => setRenameBoardDraft(e.target.value)}
                         onBlur={() => handleRenameBoard(board.id)}
+                        onKeyDown={e => { if (e.key === 'Escape') setRenamingBoardId(null); }}
                         className="h-7 w-32 text-xs"
                         autoFocus
                       />
@@ -581,37 +549,29 @@ export function IdeaView({
                   >
                     <button
                       type="button"
-                      onClick={() => void persistBoards({ ...boardsDoc, activeBoardId: board.id })}
+                      onClick={() => {
+                        if (isActive) {
+                          setRenamingBoardId(board.id);
+                          setRenameBoardDraft(board.name);
+                        } else {
+                          void persistBoards({ ...boardsDoc, activeBoardId: board.id });
+                        }
+                      }}
+                      title={isActive ? t('idea.renameBoard') : board.name}
                       className="cursor-pointer"
                     >
                       {board.name}
                     </button>
-                    {isActive && (
-                      <DropdownMenu>
-                        <DropdownMenuTrigger asChild>
-                          <button type="button" className="rounded p-0.5 text-[var(--ink-muted)] hover:text-[var(--ink-primary)] cursor-pointer">
-                            <MoreHorizontal className="h-3 w-3" />
-                          </button>
-                        </DropdownMenuTrigger>
-                        <DropdownMenuContent align="start" className="w-36">
-                          <DropdownMenuItem onSelect={() => { setRenamingBoardId(board.id); setRenameBoardDraft(board.name); }}>
-                            <Pencil className="h-3.5 w-3.5 text-[var(--ink-muted)]" />
-                            <span>{t('common.rename')}</span>
-                          </DropdownMenuItem>
-                          {boardsDoc.boards.length > 1 && (
-                            <>
-                              <DropdownMenuSeparator />
-                              <DropdownMenuItem
-                                onSelect={() => handleDeleteBoard(board.id)}
-                                className="text-[var(--status-err)] focus:text-[var(--status-err)]"
-                              >
-                                <Trash2 className="h-3.5 w-3.5" />
-                                <span>{t('common.delete')}</span>
-                              </DropdownMenuItem>
-                            </>
-                          )}
-                        </DropdownMenuContent>
-                      </DropdownMenu>
+                    {boardsDoc.boards.length > 1 && (
+                      <button
+                        type="button"
+                        onClick={e => { e.stopPropagation(); handleDeleteBoard(board.id); }}
+                        className="rounded p-0.5 text-[var(--ink-muted)] opacity-0 transition-opacity hover:text-[var(--status-err)] group-hover:opacity-100 cursor-pointer"
+                        title={t('idea.deleteBoard')}
+                        aria-label={t('idea.deleteBoard')}
+                      >
+                        <X className="h-3 w-3" />
+                      </button>
                     )}
                   </div>
                 );
@@ -943,10 +903,13 @@ export function IdeaView({
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-medium text-[var(--ink-muted)]">{t('notes.sidebarTitle')}</span>
                   <div className="flex items-center gap-0.5">
-                    <Button size="icon-sm" variant="ghost" onClick={() => setNewNoteOpen(true)} title={t('notes.newNote')}>
+                    <Button size="icon-sm" variant="ghost" onClick={() => setNewNoteOpen(true)} title={t('notes.newNote')} aria-label={t('notes.newNote')}>
                       <FilePlus className="h-3.5 w-3.5" />
                     </Button>
-                    <Button size="icon-sm" variant="ghost" onClick={() => setNotesSidebarOpen(false)} title={t('notes.collapseSidebar')}>
+                    <Button size="icon-sm" variant="ghost" onClick={() => setNewFolderOpen(true)} title={t('notes.newFolder')} aria-label={t('notes.newFolder')}>
+                      <FolderPlus className="h-3.5 w-3.5" />
+                    </Button>
+                    <Button size="icon-sm" variant="ghost" onClick={() => setNotesSidebarOpen(false)} title={t('notes.collapseSidebar')} aria-label={t('notes.collapseSidebar')}>
                       <PanelLeftClose className="h-3.5 w-3.5" />
                     </Button>
                   </div>
@@ -968,7 +931,7 @@ export function IdeaView({
                 </div>
               </div>
 
-              <div className="flex-1 overflow-y-auto p-2">
+              <div className="flex-1 overflow-y-auto p-2 pr-2.5">
                 {noteSearchHits ? (
                   noteSearchHits.length === 0 ? (
                     <p className="px-2 py-4 text-xs text-[var(--ink-muted)]">{t('notes.noMatches')}</p>
@@ -1033,75 +996,38 @@ export function IdeaView({
               </div>
 
               {noteFile && (
-                <div className="flex shrink-0 items-center gap-1.5">
-                  <Popover>
-                    <PopoverTrigger asChild>
-                      <Button size="sm" variant="ghost">
-                        <History className="h-3.5 w-3.5" />
-                        <span>{t('block.history')}</span>
-                        {selectedNoteChanges.length > 0 && (
-                          <span className="font-mono-num text-xs text-[var(--ink-muted)]">({selectedNoteChanges.length})</span>
-                        )}
-                      </Button>
-                    </PopoverTrigger>
-                    <PopoverContent align="end" className="w-96 max-h-96 overflow-y-auto space-y-2.5 text-xs">
-                      <div className="font-medium text-[var(--ink-secondary)]">{t('block.recentChanges')}</div>
-                      {selectedNoteChanges.length === 0 ? (
-                        <p className="py-3 text-center text-[var(--ink-muted)]">{t('block.noChanges')}</p>
-                      ) : (
-                        selectedNoteChanges.map(p => (
-                          <div key={p.id} className="overflow-hidden rounded-xl border border-[var(--border-subtle)]">
-                            <div className="flex items-center justify-between gap-2 bg-[var(--bg-subtle)] px-3 py-2">
-                              <Badge variant={p.status === 'applied' ? 'ok' : p.status === 'proposed' ? 'warn' : 'neutral'}>
-                                {p.status === 'applied' ? t('changes.status.applied') : p.status === 'proposed' ? t('changes.status.proposed') : t('changes.status.rejected')}
-                              </Badge>
-                              <div className="flex items-center gap-1">
-                                {p.status === 'proposed' && (
-                                  <Button size="sm" disabled={changeBusy === p.id} onClick={() => void handleChangeAction(p.id, 'apply')}>
-                                    <Check className="h-3 w-3" />{t('block.applyChange')}
-                                  </Button>
-                                )}
-                                {p.status === 'applied' && (
-                                  <Button size="sm" variant="outline" disabled={changeBusy === p.id} onClick={() => void handleChangeAction(p.id, 'revert')}>
-                                    <RotateCcw className="h-3 w-3" />{t('block.undoChange')}
-                                  </Button>
-                                )}
-                              </div>
-                            </div>
-                            <DiffView diff={p.diff} />
-                          </div>
-                        ))
-                      )}
-                    </PopoverContent>
-                  </Popover>
-
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    onClick={() => void onStartCollabForPath(noteFile.path, noteFile.path.split('/').pop() ?? noteFile.path)}
-                  >
-                    <Bot className="h-3.5 w-3.5" />
-                    <span className="hidden md:inline">{t('notes.openWithAgent')}</span>
-                  </Button>
-
-                  <Button size="sm" variant="outline" disabled={verifying} onClick={() => void handleVerifyNote()}>
-                    <ShieldCheck className="h-3.5 w-3.5" />
-                    <span className="hidden sm:inline">{verifying ? t('notes.verifying') : t('notes.verifyNumbers')}</span>
-                  </Button>
-
+                <div className="flex shrink-0 items-center gap-1">
                   {noteDirty && (
-                    <Button size="sm" disabled={savingNote} onClick={() => void handleSaveNote()}>
-                      <Save className="h-3.5 w-3.5" />{savingNote ? t('common.saving') : t('notes.saveChanges')}
+                    <Button
+                      size="icon-sm"
+                      disabled={savingNote}
+                      onClick={() => void handleSaveNote()}
+                      title={savingNote ? t('common.saving') : t('notes.saveChanges')}
+                      aria-label={t('notes.saveChanges')}
+                    >
+                      <Save className="h-3.5 w-3.5" />
                     </Button>
                   )}
 
-                  <Tabs value={noteMode} onValueChange={v => setNoteMode(v as 'preview' | 'split' | 'source')}>
-                    <TabsList>
-                      <TabsTrigger value="preview">{t('notes.mode.preview')}</TabsTrigger>
-                      <TabsTrigger value="split">{t('notes.mode.split')}</TabsTrigger>
-                      <TabsTrigger value="source">{t('notes.mode.source')}</TabsTrigger>
-                    </TabsList>
-                  </Tabs>
+                  <Button
+                    size="icon-sm"
+                    variant="ghost"
+                    onClick={() => void onStartCollabForPath(noteFile.path, noteFile.path.split('/').pop() ?? noteFile.path)}
+                    title={t('notes.openWithAgent')}
+                    aria-label={t('notes.openWithAgent')}
+                  >
+                    <Bot className="h-4 w-4" strokeWidth={1.65} />
+                  </Button>
+
+                  <Button
+                    size="icon-sm"
+                    variant={noteRawSource ? 'secondary' : 'ghost'}
+                    onClick={() => setNoteRawSource(v => !v)}
+                    title={t('notes.mode.source')}
+                    aria-label={t('notes.mode.source')}
+                  >
+                    <Code2 className="h-4 w-4" strokeWidth={1.65} />
+                  </Button>
                 </div>
               )}
             </div>
@@ -1112,50 +1038,31 @@ export function IdeaView({
               </div>
             )}
 
-            {verifyResult && (
-              <div className="space-y-1.5 border-b border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-6 py-3 text-xs">
-                <div className="flex items-center justify-between">
-                  <span className="font-medium">{t('notes.verifySummary', { n: verifyResult.results.length })}</span>
-                  <button type="button" onClick={() => setVerifyResult(null)} className="cursor-pointer"><X className="h-3.5 w-3.5" /></button>
-                </div>
-                {verifyResult.results.length === 0 ? (
-                  <div className="text-[var(--ink-muted)]">{t('notes.verifyNone')}</div>
-                ) : (
-                  <div className="space-y-1">
-                    {verifyResult.results.map((r, i) => (
-                      <div key={i} className="flex flex-wrap items-center justify-between gap-2 font-mono-num">
-                        <span className="truncate">{r.address}</span>
-                        <div className="flex items-center gap-2">
-                          <Badge variant={r.status === 'match' ? 'ok' : r.status === 'mismatch' ? 'err' : 'warn'}>{r.status}</Badge>
-                          <span>expected={String(r.expected)} actual={String(r.actual)}</span>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                )}
-              </div>
-            )}
-
             {noteFile ? (
-              <div className={cn('grid min-h-0 flex-1 overflow-hidden', noteMode === 'split' ? 'grid-cols-2 divide-x divide-[var(--border-subtle)]' : 'grid-cols-1')}>
-                {noteMode !== 'source' && (
-                  <div className="overflow-y-auto bg-[var(--bg-surface)] px-10 py-8">
-                    {previewMarkdown ? (
-                      <MarkdownView content={previewMarkdown} className="mx-auto max-w-[68ch]" onVisLink={onVisLink} />
-                    ) : (
-                      <p className="mx-auto max-w-[68ch] text-sm text-[var(--ink-muted)]">{t('block.emptyBody')}</p>
-                    )}
-                  </div>
-                )}
-                {noteMode !== 'preview' && (
+              <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+                {noteRawSource ? (
                   <textarea
-                    value={noteMode === 'source' ? noteRawDraft : noteBodyDraft}
-                    onChange={e => {
-                      if (noteMode === 'source') setNoteRawDraft(e.target.value);
-                      else setNoteBodyDraft(e.target.value);
+                    value={noteRawDraft}
+                    onChange={e => setNoteRawDraft(e.target.value)}
+                    onKeyDown={e => {
+                      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
+                        e.preventDefault();
+                        if (noteDirty && !savingNote) void handleSaveNote();
+                      }
                     }}
-                    className="h-full w-full resize-none bg-[var(--code-bg)] p-6 font-mono-num text-sm leading-relaxed text-[var(--ink-primary)] focus:outline-none"
+                    className="h-full w-full flex-1 resize-none bg-[var(--code-bg)] p-6 font-mono-num text-sm leading-relaxed text-[var(--ink-primary)] focus:outline-none"
                   />
+                ) : (
+                  <div className="flex-1 overflow-y-auto bg-[var(--bg-surface)] px-10 py-8">
+                    <LiveMarkdownEditor
+                      value={noteBodyDraft}
+                      onChange={setNoteBodyDraft}
+                      onSave={() => { if (noteDirty && !savingNote) void handleSaveNote(); }}
+                      onVisLink={onVisLink}
+                      placeholder={t('block.markdownPlaceholder')}
+                      className="mx-auto max-w-[68ch]"
+                    />
+                  </div>
                 )}
               </div>
             ) : (
@@ -1167,98 +1074,13 @@ export function IdeaView({
         </div>
       )}
 
-      {/* SECTION 3: CHANGE HISTORY ARCHIVE (Apply / Revert) */}
-      {section === 'changes' && (
-        <div className="flex-1 overflow-y-auto px-6 py-8">
-          <div className="mx-auto max-w-3xl space-y-5">
-            <div className="space-y-1">
-              <h2 className="text-base font-semibold">{t('changes.title')}</h2>
-              <p className="text-xs text-[var(--ink-muted)]">{t('changes.desc')}</p>
-            </div>
-
-            {changeError && (
-              <div className="rounded-xl px-4 py-2.5 text-xs" style={{ background: 'var(--status-err-soft)', color: 'var(--status-err)' }}>
-                {changeError}
-              </div>
-            )}
-
-            {proposals.length === 0 ? (
-              <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] py-12 text-center text-sm text-[var(--ink-muted)]">
-                {t('changes.empty')}
-              </div>
-            ) : (
-              proposals.map(proposal => (
-                <div
-                  key={proposal.id}
-                  className="overflow-hidden rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]"
-                  style={{ boxShadow: 'var(--shadow-card)' }}
-                >
-                  <div className="flex items-center justify-between gap-4 border-b border-[var(--border-subtle)] px-5 py-3.5">
-                    <div className="min-w-0 space-y-0.5">
-                      <div className="flex items-center gap-2">
-                        <span className="truncate font-mono-num text-sm font-medium">{proposal.path}</span>
-                        <Badge variant={proposal.status === 'proposed' ? 'warn' : proposal.status === 'applied' ? 'ok' : 'neutral'}>
-                          {proposal.status === 'proposed'
-                            ? t('changes.status.proposed')
-                            : proposal.status === 'applied'
-                            ? t('changes.status.applied')
-                            : t('changes.status.rejected')}
-                        </Badge>
-                      </div>
-                      <div className="font-mono-num text-xs text-[var(--ink-muted)]">
-                        {proposal.source} · {proposal.operation}
-                      </div>
-                    </div>
-
-                    <div className="flex shrink-0 items-center gap-2">
-                      {proposal.status === 'proposed' && (
-                        <>
-                          <Button
-                            size="sm"
-                            variant="outline"
-                            disabled={changeBusy === proposal.id}
-                            onClick={() => void handleChangeAction(proposal.id, 'reject')}
-                          >
-                            <X className="h-3.5 w-3.5" />{t('changes.dismiss')}
-                          </Button>
-                          <Button
-                            size="sm"
-                            disabled={changeBusy === proposal.id}
-                            onClick={() => void handleChangeAction(proposal.id, 'apply')}
-                          >
-                            <Check className="h-3.5 w-3.5" />{t('changes.apply')}
-                          </Button>
-                        </>
-                      )}
-                      {proposal.status === 'applied' && (
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          disabled={changeBusy === proposal.id}
-                          onClick={() => void handleChangeAction(proposal.id, 'revert')}
-                        >
-                          <RotateCcw className="h-3.5 w-3.5" />{t('changes.revert')}
-                        </Button>
-                      )}
-                    </div>
-                  </div>
-                  <DiffView diff={proposal.diff} />
-                </div>
-              ))
-            )}
-          </div>
-        </div>
-      )}
-
-      {/* SECTION 4: UNIFIED AGENT SESSIONS HUB */}
+      {/* SECTION 3: READ-ONLY AGENT SESSIONS ARCHIVE & PREVIEW */}
       {section === 'agents' && (
         <MaintenanceView
           api={api}
           projectId={projectId}
           cards={snapshot?.cards ?? []}
-          proposals={proposals}
           onOpenInTab={onOpenCollabTab}
-          onChanged={onRefresh}
           onVisLink={onVisLink}
         />
       )}
@@ -1271,9 +1093,6 @@ export function IdeaView({
         allBlocks={blocks}
         groups={groups}
         proposals={proposals}
-        columns={activeBoard.columns}
-        currentColumnId={activeBlockColId}
-        onMoveColumn={(cid, colId) => void handleMoveCardToColumn(cid, colId)}
         onClose={() => setSelectedCardId(null)}
         onSelectBlock={id => setSelectedCardId(id)}
         onChanged={onRefresh}
@@ -1337,6 +1156,32 @@ export function IdeaView({
             <div className="flex justify-end gap-2">
               <Button type="button" variant="ghost" onClick={() => setNewNoteOpen(false)}>{t('common.cancel')}</Button>
               <Button type="submit" disabled={savingNote || !newNotePath.trim()}>{t('common.create')}</Button>
+            </div>
+          </form>
+        </DialogContent>
+      </Dialog>
+
+      {/* New Folder Dialog */}
+      <Dialog open={newFolderOpen} onOpenChange={setNewFolderOpen}>
+        <DialogContent className="max-w-sm">
+          <DialogHeader>
+            <DialogTitle>{t('notes.newFolderTitle')}</DialogTitle>
+          </DialogHeader>
+          <form onSubmit={handleCreateNewFolder} className="space-y-4 p-6 text-xs">
+            <div className="space-y-1.5">
+              <label className="font-medium text-[var(--ink-secondary)]">{t('notes.folderPath')}</label>
+              <Input
+                value={newFolderName}
+                onChange={e => setNewFolderName(e.target.value)}
+                placeholder={t('notes.newFolderPlaceholder')}
+                className="font-mono-num text-xs"
+                autoFocus
+                required
+              />
+            </div>
+            <div className="flex justify-end gap-2">
+              <Button type="button" variant="ghost" onClick={() => setNewFolderOpen(false)}>{t('common.cancel')}</Button>
+              <Button type="submit" disabled={savingNote || !newFolderName.trim()}>{t('common.create')}</Button>
             </div>
           </form>
         </DialogContent>

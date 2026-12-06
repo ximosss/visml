@@ -92,36 +92,36 @@ export function FrontPage({
 
   return (
     <div className="flex flex-1 flex-col overflow-y-auto px-8 py-8">
-      <div className="mx-auto flex w-full max-w-2xl flex-1 flex-col justify-center py-6">
+      <div className="mx-auto flex w-full max-w-2xl flex-1 flex-col justify-start pt-10 sm:pt-[14vh]">
         {error && (
           <div className="mb-6 rounded-xl px-4 py-3 text-sm" style={{ background: 'var(--status-err-soft)', color: 'var(--status-err)' }}>
             {error}
           </div>
         )}
 
-        {/* Flat, compact VS Code-style welcome: zero layered cards */}
+        {/* Flat, compact VS Code-style welcome: zero layered cards, monochrome ink */}
         <div className="grid grid-cols-1 gap-10 sm:grid-cols-[minmax(0,0.85fr)_minmax(0,1.15fr)] sm:gap-14">
           {/* Left: Start Actions */}
           <div className="space-y-2.5">
-            <h2 className="text-sm font-medium text-[var(--ink-secondary)]">
+            <h2 className="text-sm font-medium text-[var(--ink-muted)]">
               {t('front.startHeading')}
             </h2>
             <div className="space-y-0.5">
               <button
                 type="button"
                 onClick={() => setCreateOpen(true)}
-                className="group -mx-2 flex w-full items-center gap-2.5 rounded-md px-2 py-1.5 text-left text-sm text-[var(--accent)] transition-colors hover:bg-[var(--bg-hover)]/75 cursor-pointer"
+                className="group -mx-2 flex w-full items-center gap-2.5 rounded-md px-2 py-1.5 text-left text-sm font-medium text-[var(--ink-primary)] transition-colors hover:bg-[var(--bg-hover)]/80 cursor-pointer"
               >
-                <FolderPlus className="h-4 w-4 shrink-0 opacity-85 transition-opacity group-hover:opacity-100" strokeWidth={1.65} />
+                <FolderPlus className="h-4 w-4 shrink-0 text-[var(--ink-secondary)] transition-colors group-hover:text-[var(--ink-primary)]" strokeWidth={1.65} />
                 <span>{t('front.newProject')}</span>
               </button>
 
               <button
                 type="button"
                 onClick={() => { setCopiedCmd(null); setImportOpen(true); }}
-                className="group -mx-2 flex w-full items-center gap-2.5 rounded-md px-2 py-1.5 text-left text-sm text-[var(--accent)] transition-colors hover:bg-[var(--bg-hover)]/75 cursor-pointer"
+                className="group -mx-2 flex w-full items-center gap-2.5 rounded-md px-2 py-1.5 text-left text-sm font-medium text-[var(--ink-primary)] transition-colors hover:bg-[var(--bg-hover)]/80 cursor-pointer"
               >
-                <Upload className="h-4 w-4 shrink-0 opacity-85 transition-opacity group-hover:opacity-100" strokeWidth={1.65} />
+                <Upload className="h-4 w-4 shrink-0 text-[var(--ink-secondary)] transition-colors group-hover:text-[var(--ink-primary)]" strokeWidth={1.65} />
                 <span>{t('front.importProject')}</span>
               </button>
 
@@ -133,9 +133,9 @@ export function FrontPage({
                   setExportOutput('');
                   setExportOpen(true);
                 }}
-                className="group -mx-2 flex w-full items-center gap-2.5 rounded-md px-2 py-1.5 text-left text-sm text-[var(--accent)] transition-colors hover:bg-[var(--bg-hover)]/75 cursor-pointer"
+                className="group -mx-2 flex w-full items-center gap-2.5 rounded-md px-2 py-1.5 text-left text-sm font-medium text-[var(--ink-primary)] transition-colors hover:bg-[var(--bg-hover)]/80 cursor-pointer"
               >
-                <Download className="h-4 w-4 shrink-0 opacity-85 transition-opacity group-hover:opacity-100" strokeWidth={1.65} />
+                <Download className="h-4 w-4 shrink-0 text-[var(--ink-secondary)] transition-colors group-hover:text-[var(--ink-primary)]" strokeWidth={1.65} />
                 <span>{t('front.exportProject')}</span>
               </button>
             </div>
@@ -144,7 +144,7 @@ export function FrontPage({
           {/* Right: Flat Recent / All list sorted by most recent time */}
           <div className="space-y-2.5">
             <div className="flex items-center justify-between gap-3">
-              <h2 className="text-sm font-medium text-[var(--ink-secondary)]">{t('front.allHeading')}</h2>
+              <h2 className="text-sm font-medium text-[var(--ink-muted)]">{t('front.allHeading')}</h2>
               {sortedProjects.length > 0 && (
                 <button
                   type="button"
@@ -157,7 +157,7 @@ export function FrontPage({
               )}
             </div>
 
-            <div className="-mx-2 max-h-[260px] overflow-y-auto px-2">
+            <div className="-mx-2 max-h-[260px] overflow-y-auto pl-2 pr-3">
               {loading && sortedProjects.length === 0 ? (
                 <div className="space-y-1.5">
                   {[1, 2, 3].map(i => (
@@ -176,9 +176,9 @@ export function FrontPage({
                       key={p.id}
                       type="button"
                       onClick={() => onOpenProject(p.id)}
-                      className="group flex w-full items-center justify-between gap-4 rounded-md px-2 py-1.5 text-left transition-colors hover:bg-[var(--bg-hover)]/75 cursor-pointer"
+                      className="group flex w-full items-center justify-between gap-4 rounded-md px-2 py-1.5 text-left transition-colors hover:bg-[var(--bg-hover)]/80 cursor-pointer"
                     >
-                      <span className="truncate text-sm text-[var(--accent)] group-hover:underline">
+                      <span className="truncate text-sm font-medium text-[var(--ink-primary)] group-hover:underline">
                         {p.name || p.id}
                       </span>
                       <span className="shrink-0 text-xs text-[var(--ink-muted)]">
