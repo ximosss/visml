@@ -3,7 +3,7 @@ import {
   ChevronsLeft, ChevronsRight, GitBranch, GitCompare, LineChart,
   MessageSquareText, Package, Plus, Sparkles,
 } from 'lucide-react';
-import type { Api, Metric, Project, Run, RunGroup, XAxis } from '../../lib/api';
+import type { Api, EpisodeDetail, Metric, Project, Run, RunGroup, XAxis } from '../../lib/api';
 import type { ArtifactSubTab, WorkspaceTab } from '../../lib/liveRoute';
 import { cn } from '../../lib/cn';
 import { useI18n } from '../../lib/i18n';
@@ -32,6 +32,7 @@ interface WorkspaceViewProps {
   onOpenRunRollouts: (runId: string) => void;
   onGroupsChanged: () => void;
   onOpenResearch: (metricKey: string, runIds: string[], opts: { xAxis: XAxis; smooth: number; range: [number, number] | null }) => void;
+  onCollaborateRollout?: (detail: EpisodeDetail, runLabel: string) => void;
   onVisLink: (href: string) => void;
 }
 
@@ -54,6 +55,7 @@ export function WorkspaceView({
   onOpenRunRollouts,
   onGroupsChanged,
   onOpenResearch,
+  onCollaborateRollout,
   onVisLink,
 }: WorkspaceViewProps) {
   const { t } = useI18n();
@@ -219,11 +221,18 @@ export function WorkspaceView({
               api={api}
               projectId={project.id}
               runs={runs}
+              groups={groups}
+              catalog={catalog}
               revision={revision}
+              theme={theme}
+              activeGroupId={activeGroupId}
               initialRunId={episodeFilter.runId}
               initialStep={episodeFilter.step}
               initialEpisodeId={episodeFilter.episodeId}
+              onSelectGroup={onSelectGroup}
+              onGroupsChanged={onGroupsChanged}
               onInspectRun={onInspectRun}
+              onCollaborateRollout={onCollaborateRollout}
             />
           ) : (
             <ArtifactsView

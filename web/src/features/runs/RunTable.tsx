@@ -639,7 +639,7 @@ function GroupRows({
                 <button
                   type="button"
                   onClick={() => onInspectRun(run.id)}
-                  className={fullWidth ? 'max-w-[260px] truncate text-left font-medium hover:underline cursor-pointer' : 'max-w-[140px] truncate text-left font-medium hover:underline cursor-pointer'}
+                  className={fullWidth ? 'max-w-[260px] truncate text-left font-medium cursor-pointer' : 'max-w-[140px] truncate text-left font-medium cursor-pointer'}
                   style={{ color: checked ? 'var(--ink-primary)' : 'var(--ink-muted)' }}
                   title={`${run.name || run.id} (${run.id})`}
                 >

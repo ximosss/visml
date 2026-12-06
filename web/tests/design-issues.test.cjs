@@ -22,6 +22,7 @@ const {
   reorderItems,
 } = require('../.test-build/lib/runExplorer.js');
 const { notebookPanelsForSave } = require('../.test-build/lib/notebookLayout.js');
+const { formatRolloutSessionTitle, isRolloutSession } = require('../.test-build/lib/history.js');
 
 test('i18n supports EN default, zh-CN switching, interpolation, and font scales', () => {
   assert.deepEqual(SUPPORTED_LOCALES.map(l => l.id), ['en', 'zh-CN']);
@@ -34,6 +35,19 @@ test('i18n supports EN default, zh-CN switching, interpolation, and font scales'
   const nowSec = Math.floor(Date.now() / 1000) - 120;
   assert.equal(formatRelativeTime(nowSec, 'en'), '2m ago');
   assert.equal(formatRelativeTime(nowSec, 'zh-CN'), '2 分钟前');
+  assert.equal(translate('en', 'idea.newBoard'), 'New');
+  assert.equal(translate('zh-CN', 'idea.newBoard'), '新建');
+  assert.equal(translate('en', 'history.tab.rollouts'), 'Rollouts');
+  assert.equal(translate('zh-CN', 'history.tab.rollouts'), '采样');
+});
+
+test('history classifies rollout sessions separately from thought and note sessions', () => {
+  const title = formatRolloutSessionTitle('q-42', 120, 'grpo-v5');
+  assert.equal(title, 'Rollout: q-42 (grpo-v5 · step 120)');
+  assert.equal(isRolloutSession({ title, idea_path: null }), true);
+  assert.equal(isRolloutSession({ title: '采样: q-42', idea_path: null }), true);
+  assert.equal(isRolloutSession({ title, idea_path: 'projects/bird/cards/idea-1.md' }), false);
+  assert.equal(isRolloutSession({ title: '研究进度整理与笔记维护', idea_path: null }), false);
 });
 
 test('routes support home, all projects, and split-screen collab tabs', () => {

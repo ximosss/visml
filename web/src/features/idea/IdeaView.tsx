@@ -5,7 +5,7 @@ import {
   Plus, Save, Search, Trash2, X,
 } from 'lucide-react';
 import type {
-  Api, IdeaSnapshot, MaintenanceSession, NoteFile, NoteProposal,
+  Api, IdeaSnapshot, NoteFile, NoteProposal,
   NoteSearchHit, RunGroup,
 } from '../../lib/api';
 import { buildThoughtBlocks, type ThoughtBlock } from '../../lib/thoughtBlocks';
@@ -25,7 +25,6 @@ import { Tabs, TabsList, TabsTrigger } from '../../components/ui/tabs';
 import { RunStatusDot } from '../../components/notebook/StatusGlyph';
 import { LiveMarkdownEditor } from '../../components/notebook/LiveMarkdownEditor';
 import { ThoughtBlockPeek } from './ThoughtBlockPeek';
-import { MaintenanceView } from './MaintenanceView';
 
 interface IdeaViewProps {
   api: Api;
@@ -35,7 +34,6 @@ interface IdeaViewProps {
   groups: RunGroup[];
   onRefresh: () => void;
   onOpenGroupInRuns: (groupId: string) => void;
-  onOpenCollabTab: (session: MaintenanceSession) => void;
   onStartCollabForPath: (docPath: string, title: string) => Promise<void>;
   onVisLink: (href: string) => void;
 }
@@ -52,12 +50,11 @@ export function IdeaView({
   groups,
   onRefresh,
   onOpenGroupInRuns,
-  onOpenCollabTab,
   onStartCollabForPath,
   onVisLink,
 }: IdeaViewProps) {
   const { t } = useI18n();
-  const [section, setSection] = useState<'blocks' | 'notes' | 'agents'>('blocks');
+  const [section, setSection] = useState<'blocks' | 'notes'>('blocks');
   const [blockLayout, setBlockLayout] = useState<'board' | 'list' | 'lineage'>('board');
   const [selectedCardId, setSelectedCardId] = useState<string | null>(null);
   const [draggingCardId, setDraggingCardId] = useState<string | null>(null);
@@ -467,11 +464,10 @@ export function IdeaView({
       {/* Quiet Sub-Header */}
       <div className="flex h-11 shrink-0 items-center justify-between gap-4 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-6">
         <div className="flex min-w-0 items-center gap-4">
-          <Tabs value={section} onValueChange={v => setSection(v as 'blocks' | 'notes' | 'agents')}>
+          <Tabs value={section} onValueChange={v => setSection(v as 'blocks' | 'notes')}>
             <TabsList>
               <TabsTrigger value="blocks">{t('idea.tab.blocks')}</TabsTrigger>
               <TabsTrigger value="notes">{t('idea.tab.notes')} ({noteFiles.length})</TabsTrigger>
-              <TabsTrigger value="agents">{t('idea.tab.agents')}</TabsTrigger>
             </TabsList>
           </Tabs>
 
@@ -1072,17 +1068,6 @@ export function IdeaView({
             )}
           </section>
         </div>
-      )}
-
-      {/* SECTION 3: READ-ONLY AGENT SESSIONS ARCHIVE & PREVIEW */}
-      {section === 'agents' && (
-        <MaintenanceView
-          api={api}
-          projectId={projectId}
-          cards={snapshot?.cards ?? []}
-          onOpenInTab={onOpenCollabTab}
-          onVisLink={onVisLink}
-        />
       )}
 
       {/* Notion-style Center Peek for Thought Block */}

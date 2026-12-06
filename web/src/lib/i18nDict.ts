@@ -254,7 +254,7 @@ const en = {
   'idea.layout.list': 'List',
   'idea.layout.lineage': 'Lineage',
   'idea.newCard': 'New card',
-  'idea.newBoard': 'New board',
+  'idea.newBoard': 'New',
   'idea.renameBoard': 'Rename board',
   'idea.deleteBoard': 'Delete board',
   'idea.addColumn': 'Add column',
@@ -474,11 +474,14 @@ const en = {
 
   // History View
   'history.title': 'History',
-  'history.desc': 'Archive of metric research threads and Agent collaboration sessions across this project.',
+  'history.desc': 'Archive of metric research, rollout analysis, and thought/note Agent collaboration sessions across this project.',
   'history.empty': 'No recorded Agent or research sessions yet.',
+  'history.emptyRollouts': 'No rollout collaboration sessions yet. Open any rollout and click the Agent button to start one.',
   'history.tab.all': 'All',
   'history.tab.metrics': 'Metrics',
+  'history.tab.rollouts': 'Rollouts',
   'history.tab.sessions': 'Thoughts & Notes',
+  'history.rolloutScope': 'Rollout',
   'history.switchOpen': 'Switch to open tab',
   'history.restore': 'Restore',
   'history.openInTab': 'Open in tab',
@@ -493,6 +496,7 @@ const en = {
 
   // Rollouts / Artifacts / Run Detail common labels
   'rollouts.title': 'Rollouts',
+  'rollouts.selectRunHint': 'Show at least one run in the Runs Explorer to view rollouts.',
   'artifacts.model': 'Models',
   'artifacts.dataset': 'Datasets',
   'artifacts.lineage': 'Lineage',
@@ -725,7 +729,7 @@ const zhCN: Record<MessageKey, string> = {
   'idea.layout.list': '列表',
   'idea.layout.lineage': '谱系',
   'idea.newCard': '新建卡片',
-  'idea.newBoard': '新建看板',
+  'idea.newBoard': '新建',
   'idea.renameBoard': '重命名看板',
   'idea.deleteBoard': '删除看板',
   'idea.addColumn': '添加列',
@@ -945,11 +949,14 @@ const zhCN: Record<MessageKey, string> = {
 
   // History View
   'history.title': '历史',
-  'history.desc': '项目内所有指标研究与 Agent 协作会话的历史记录。',
+  'history.desc': '项目内所有指标研究、采样分析与思考笔记 Agent 协作会话的历史记录。',
   'history.empty': '暂无 Agent 或指标研究历史记录。',
+  'history.emptyRollouts': '暂无采样分析协作记录。打开任意采样并点击 Agent 按钮即可发起协作。',
   'history.tab.all': '全部',
   'history.tab.metrics': '指标研究',
+  'history.tab.rollouts': '采样',
   'history.tab.sessions': '思考与笔记',
+  'history.rolloutScope': '采样',
   'history.switchOpen': '切到已开标签',
   'history.restore': '恢复',
   'history.openInTab': '在新标签打开',
@@ -964,6 +971,7 @@ const zhCN: Record<MessageKey, string> = {
 
   // Rollouts / Artifacts
   'rollouts.title': '采样轨迹',
+  'rollouts.selectRunHint': '请在左侧实验列表中开启至少一个实验以查看采样轨迹。',
   'artifacts.model': '模型',
   'artifacts.dataset': '数据集',
   'artifacts.lineage': '血缘',

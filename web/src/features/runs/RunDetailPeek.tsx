@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft, ArrowUpRight, Copy, Download, Eye, GitBranch, Maximize2,
-  RefreshCw, Search, Terminal, X,
+  RefreshCw, Search, Terminal,
 } from 'lucide-react';
 import type {
   Api, Metric, MetricQueryResult, RunArtifactsResult, RunConsoleResult, RunDetail,
@@ -839,8 +839,8 @@ export function RunDetailPeek({
 
   return (
     <Dialog open={runId !== null} onOpenChange={open => { if (!open) onClose(); }}>
-      <DialogContent hideClose className="max-w-4xl">
-        <DialogHeader className="pr-6">
+      <DialogContent className="max-w-4xl">
+        <DialogHeader>
           <div className="flex items-center justify-between gap-3">
             <div className="flex min-w-0 items-center gap-2.5">
               <span className="h-2.5 w-2.5 shrink-0 rounded-full" style={{ background: color }} />
@@ -854,8 +854,8 @@ export function RunDetailPeek({
                 </Badge>
               )}
             </div>
-            <div className="flex shrink-0 items-center gap-1">
-              {runId && onOpenFullPage && (
+            {runId && onOpenFullPage && (
+              <div className="flex shrink-0 items-center gap-1">
                 <Button
                   size="icon-sm"
                   variant="ghost"
@@ -868,17 +868,8 @@ export function RunDetailPeek({
                 >
                   <Maximize2 className="h-4 w-4" strokeWidth={1.65} />
                 </Button>
-              )}
-              <Button
-                size="icon-sm"
-                variant="ghost"
-                onClick={onClose}
-                title={zh ? '关闭' : 'Close'}
-                aria-label={zh ? '关闭' : 'Close'}
-              >
-                <X className="h-4 w-4" strokeWidth={1.65} />
-              </Button>
-            </div>
+              </div>
+            )}
           </div>
           <DialogDescription className="font-mono-num">
             {runId}

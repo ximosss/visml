@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Bot, ChevronDown, ChevronRight, ExternalLink, LineChart, RotateCcw, Trash2 } from 'lucide-react';
+import { Bot, ChevronDown, ChevronRight, ExternalLink, LineChart, MessageSquareText, RotateCcw, Trash2 } from 'lucide-react';
 import type { Api, MaintenanceSession, PageRecord, ThreadEvent } from '../../lib/api';
 import { projectAcpTurns } from '../../lib/acpTurns';
 import { formatRelativeTime } from '../../lib/colors';
+import { isRolloutSession } from '../../lib/history';
 import { cn } from '../../lib/cn';
 import { useI18n } from '../../lib/i18n';
 import { Badge } from '../../components/ui/badge';
@@ -24,10 +25,11 @@ interface HistoryViewProps {
   onVisLink: (href: string) => void;
 }
 
-type HistoryFilter = 'all' | 'metrics' | 'sessions';
+type HistoryFilter = 'all' | 'metrics' | 'rollouts' | 'sessions';
 
 type UnifiedHistoryItem =
   | { kind: 'metric'; id: string; timestamp: number; page: PageRecord }
+  | { kind: 'rollout'; id: string; timestamp: number; session: MaintenanceSession }
   | { kind: 'session'; id: string; timestamp: number; session: MaintenanceSession };
 
 export function HistoryView({
@@ -62,14 +64,24 @@ export function HistoryView({
         });
       }
     }
-    if (filter === 'all' || filter === 'sessions') {
+    if (filter === 'all' || filter === 'rollouts' || filter === 'sessions') {
       for (const session of sessions) {
-        list.push({
-          kind: 'session',
-          id: `session:${session.id}`,
-          timestamp: session.created_at ?? 0,
-          session,
-        });
+        const rollout = isRolloutSession(session);
+        if (rollout && (filter === 'all' || filter === 'rollouts')) {
+          list.push({
+            kind: 'rollout',
+            id: `rollout:${session.id}`,
+            timestamp: session.created_at ?? 0,
+            session,
+          });
+        } else if (!rollout && (filter === 'all' || filter === 'sessions')) {
+          list.push({
+            kind: 'session',
+            id: `session:${session.id}`,
+            timestamp: session.created_at ?? 0,
+            session,
+          });
+        }
       }
     }
     return list.sort((a, b) => b.timestamp - a.timestamp);
@@ -116,6 +128,7 @@ export function HistoryView({
             {([
               ['all', t('history.tab.all')],
               ['metrics', t('history.tab.metrics')],
+              ['rollouts', t('history.tab.rollouts')],
               ['sessions', t('history.tab.sessions')],
             ] as const).map(([key, label]) => (
               <button
@@ -143,7 +156,7 @@ export function HistoryView({
 
         {items.length === 0 ? (
           <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-8 py-12 text-center text-sm text-[var(--ink-muted)]" style={{ boxShadow: 'var(--shadow-card)' }}>
-            {t('history.empty')}
+            {filter === 'rollouts' ? t('history.emptyRollouts') : t('history.empty')}
           </div>
         ) : (
           <div className="space-y-2">
@@ -213,6 +226,7 @@ export function HistoryView({
               }
 
               const { session } = item;
+              const isRollout = item.kind === 'rollout';
               const expanded = previewSessionId === session.id;
               return (
                 <div
@@ -226,7 +240,11 @@ export function HistoryView({
                       onClick={() => setPreviewSessionId(curr => (curr === session.id ? null : session.id))}
                       className="flex min-w-0 flex-1 items-start gap-2.5 text-left cursor-pointer"
                     >
-                      <Bot className="mt-0.5 h-4 w-4 shrink-0 text-[var(--ink-muted)]" strokeWidth={1.6} />
+                      {isRollout ? (
+                        <MessageSquareText className="mt-0.5 h-4 w-4 shrink-0 text-[var(--ink-muted)]" strokeWidth={1.6} />
+                      ) : (
+                        <Bot className="mt-0.5 h-4 w-4 shrink-0 text-[var(--ink-muted)]" strokeWidth={1.6} />
+                      )}
                       <div className="min-w-0 space-y-0.5">
                         <div className="flex items-center gap-2">
                           <span className="truncate text-sm font-medium">{session.title}</span>
@@ -238,7 +256,11 @@ export function HistoryView({
                           )}
                         </div>
                         <div className="truncate font-mono-num text-xs text-[var(--ink-muted)]">
-                          {session.idea_path ? session.idea_path.split('/').pop() : t('collab.projectScope')}
+                          {isRollout
+                            ? t('history.rolloutScope')
+                            : session.idea_path
+                            ? session.idea_path.split('/').pop()
+                            : t('collab.projectScope')}
                         </div>
                       </div>
                     </button>

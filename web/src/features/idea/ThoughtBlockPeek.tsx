@@ -35,7 +35,7 @@ interface ThoughtBlockPeekProps {
 /**
  * First-principles Thought Block modal:
  * Single spacious live-preview Markdown canvas. Zero frontmatter clutter, zero Edit/Preview split.
- * Universal icon-only top bar cleanly aligned with Close.
+ * Universal icon-only top bar; dismiss by clicking outside or pressing Escape.
  */
 export function ThoughtBlockPeek({
   api,
@@ -208,8 +208,8 @@ export function ThoughtBlockPeek({
 
   return (
     <Dialog open={true} onOpenChange={open => { if (!open) onClose(); }}>
-      <DialogContent hideClose className="max-w-3xl">
-        {/* Quiet Notion-like Top Bar: icon-only controls + aligned Close button */}
+      <DialogContent className="max-w-3xl">
+        {/* Quiet Notion-like Top Bar: icon-only controls */}
         <div className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-4">
           <div className="flex min-w-0 items-center gap-2">
             {card.cross_project && <Badge variant="accent">{card.source_project}</Badge>}
@@ -402,18 +402,6 @@ export function ThoughtBlockPeek({
                 <Bot className="h-4 w-4" strokeWidth={1.65} />
               </Button>
             )}
-
-            <div className="mx-1 h-4 w-px bg-[var(--border-subtle)]" />
-
-            <Button
-              size="icon-sm"
-              variant="ghost"
-              onClick={onClose}
-              title={t('common.close')}
-              aria-label={t('common.close')}
-            >
-              <X className="h-4 w-4" strokeWidth={1.65} />
-            </Button>
           </div>
         </div>
 

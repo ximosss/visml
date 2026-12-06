@@ -1,10 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ArrowDown, ArrowUp, ChevronDown, ChevronRight, Copy, ExternalLink, Info,
+  ArrowDown, ArrowUp, Bot, ChevronDown, ChevronRight, Copy, ExternalLink,
   Layers, Maximize2, MessageSquareText, MoreHorizontal, Search, Sparkles, Wrench, X,
 } from 'lucide-react';
 import type {
-  Api, EpisodeDetail, EpisodeStatus, EpisodeSummary, Run,
+  Api, EpisodeDetail, EpisodeStatus, EpisodeSummary, Metric, Run, RunGroup,
 } from '../../lib/api';
 import {
   computeTokenStreamStats, structureRolloutConversation, tokenStreamBgColor,
@@ -18,17 +18,25 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { Input } from '../../components/ui/input';
 import { Popover, PopoverContent, PopoverTrigger } from '../../components/ui/popover';
 import { Select } from '../../components/ui/select';
-import { RunStatusDot } from '../../components/notebook/StatusGlyph';
+import { RunExplorerSidebar } from '../runs/RunExplorerSidebar';
+import { RunCompareDialog } from '../runs/RunCompareDialog';
 
 interface RolloutsViewProps {
   api: Api;
   projectId: string;
   runs: Run[];
+  groups: RunGroup[];
+  catalog: Metric[];
   revision: number;
+  theme: 'light' | 'dark';
+  activeGroupId: string | null;
   initialRunId?: string | null;
   initialStep?: number | null;
   initialEpisodeId?: string | null;
+  onSelectGroup: (groupId: string | null) => void;
+  onGroupsChanged?: () => void;
   onInspectRun: (runId: string) => void;
+  onCollaborateRollout?: (detail: EpisodeDetail, runLabel: string) => void;
 }
 
 const PAGE_SIZE = 40;
@@ -40,6 +48,7 @@ interface RolloutInspectorBodyProps {
   defaultSystemExpanded: boolean;
   onCompareSample: (sampleId: string) => void;
   onInspectRun: (runId: string) => void;
+  onCollaborate?: () => void;
   onPopUp?: () => void;
 }
 
@@ -50,9 +59,10 @@ function RolloutInspectorBody({
   defaultSystemExpanded,
   onCompareSample,
   onInspectRun,
+  onCollaborate,
   onPopUp,
 }: RolloutInspectorBodyProps) {
-  const { locale } = useI18n();
+  const { locale, t } = useI18n();
   const zh = locale === 'zh-CN';
   const [systemOpen, setSystemOpen] = useState(defaultSystemExpanded);
   const [viewMode, setViewMode] = useState<'conversation' | 'tokens'>('conversation');
@@ -91,16 +101,13 @@ function RolloutInspectorBody({
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
       {/* Top Action Strip with Pop up button (Sketch 6 top-right) */}
-      <div className={cn(
-        'flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-subtle)]/55 px-4 py-2 text-xs',
-        !onPopUp && 'pr-12',
-      )}>
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-subtle)]/55 px-4 py-2 text-xs">
         <div className="flex flex-wrap items-center gap-2 font-mono-num">
           <span className="h-2 w-2 rounded-full" style={{ background: runDotColor }} />
           <button
             type="button"
             onClick={() => onInspectRun(detail.run_id)}
-            className="font-medium text-[var(--ink-primary)] hover:text-[var(--accent)] hover:underline cursor-pointer"
+            className="font-medium text-[var(--ink-primary)] hover:text-[var(--accent)] cursor-pointer"
           >
             {runLabel}
           </button>
@@ -152,6 +159,18 @@ function RolloutInspectorBody({
             <Layers className="h-3.5 w-3.5" />
             <span>{zh ? '同题对比' : 'Compare sample'}</span>
           </Button>
+
+          {onCollaborate && (
+            <Button
+              size="icon-sm"
+              variant="ghost"
+              onClick={onCollaborate}
+              title={t('block.collaborate')}
+              aria-label={t('block.collaborate')}
+            >
+              <Bot className="h-4 w-4" strokeWidth={1.65} />
+            </Button>
+          )}
 
           {onPopUp && (
             <Button
@@ -448,13 +467,20 @@ export function RolloutsView({
   api,
   projectId,
   runs,
+  groups,
+  catalog,
   revision,
+  theme,
+  activeGroupId,
   initialRunId = null,
   initialStep = null,
   initialEpisodeId = null,
+  onSelectGroup,
+  onGroupsChanged,
   onInspectRun,
+  onCollaborateRollout,
 }: RolloutsViewProps) {
-  const { locale } = useI18n();
+  const { locale, t } = useI18n();
   const zh = locale === 'zh-CN';
   const zhRef = useRef(zh);
   zhRef.current = zh;
@@ -468,9 +494,20 @@ export function RolloutsView({
     return status;
   };
 
-  // Left Runs sidebar selection (empty set = All Runs)
-  const [selectedRunIds, setSelectedRunIds] = useState<Set<string>>(() => (initialRunId ? new Set([initialRunId]) : new Set()));
-  const [runSearch, setRunSearch] = useState('');
+  // Shared Metrics-style Run Explorer state
+  const [viewMode, setViewMode] = useState<'explorer' | 'full-table'>('explorer');
+  const [selectedRunIds, setSelectedRunIds] = useState<Set<string>>(() =>
+    initialRunId ? new Set([initialRunId]) : new Set(runs.map(r => r.id)),
+  );
+  const selectionInitialized = useRef(Boolean(initialRunId) || runs.length > 0);
+  const previousGroup = useRef<string | null>(null);
+  const [compareOpen, setCompareOpen] = useState(false);
+  const [compareInitial, setCompareInitial] = useState<[string, string] | null>(null);
+
+  const activeGroup = useMemo(
+    () => (activeGroupId ? groups.find(g => g.id === activeGroupId) ?? null : null),
+    [activeGroupId, groups],
+  );
 
   // Top filter bar state
   const [sampleFilter, setSampleFilter] = useState('');
@@ -497,10 +534,31 @@ export function RolloutsView({
 
   useEffect(() => {
     if (initialRunId) {
+      selectionInitialized.current = true;
       setSelectedRunIds(new Set([initialRunId]));
       setOffset(0);
     }
   }, [initialRunId]);
+
+  useEffect(() => {
+    const changed = (activeGroup?.id ?? null) !== previousGroup.current;
+    previousGroup.current = activeGroup?.id ?? null;
+    if (activeGroup && changed) {
+      selectionInitialized.current = true;
+      setSelectedRunIds(new Set(activeGroup.runs.slice(0, 200)));
+      setOffset(0);
+      return;
+    }
+    if (!runs.length) return;
+    const valid = new Set(runs.map(run => run.id));
+    const chooseDefaults = !selectionInitialized.current;
+    selectionInitialized.current = true;
+    setSelectedRunIds(ids => {
+      if (chooseDefaults) return new Set(runs.map(run => run.id));
+      const kept = [...ids].filter(id => valid.has(id));
+      return kept.length === ids.size ? ids : new Set(kept);
+    });
+  }, [activeGroup, runs]);
 
   useEffect(() => {
     if (initialStep !== null && initialStep !== undefined) {
@@ -515,6 +573,12 @@ export function RolloutsView({
     }
   }, [initialEpisodeId]);
 
+  const runColorMap = useMemo(() => {
+    const map = new Map<string, string>();
+    runs.forEach((r, idx) => map.set(r.id, runColor(r.id, idx)));
+    return map;
+  }, [runs]);
+
   const runMetaMap = useMemo(() => {
     const map = new Map<string, { label: string; color: string }>();
     runs.forEach((r, idx) => {
@@ -523,16 +587,20 @@ export function RolloutsView({
     return map;
   }, [runs]);
 
-  const filteredSidebarRuns = useMemo(() => {
-    const q = runSearch.trim().toLowerCase();
-    if (!q) return runs;
-    return runs.filter(r => (r.name || '').toLowerCase().includes(q) || r.id.toLowerCase().includes(q));
-  }, [runs, runSearch]);
-
-  const selectedRunList = useMemo(() => [...selectedRunIds], [selectedRunIds]);
+  const selectedRunList = useMemo(
+    () => runs.filter(r => selectedRunIds.has(r.id)).map(r => r.id),
+    [runs, selectedRunIds],
+  );
 
   // Fetch rollouts list (POST /episodes/query)
   useEffect(() => {
+    if (runs.length > 0 && selectedRunList.length === 0) {
+      setItems([]);
+      setTotal(0);
+      setLoading(false);
+      setError(null);
+      return;
+    }
     const ctrl = new AbortController();
     setLoading(true);
     setError(null);
@@ -545,7 +613,7 @@ export function RolloutsView({
       .queryEpisodes(
         projectId,
         {
-          run_ids: selectedRunList.length > 0 ? selectedRunList : null,
+          run_ids: selectedRunList.length > 0 && selectedRunList.length < runs.length ? selectedRunList : null,
           sample_id: sampleFilter.trim() || null,
           status: statusFilter || null,
           step: parsedStep,
@@ -568,7 +636,7 @@ export function RolloutsView({
         if (!ctrl.signal.aborted) setLoading(false);
       });
     return () => ctrl.abort();
-  }, [api, projectId, selectedRunList, sampleFilter, statusFilter, stepFilter, sortBy, descending, offset, revision]);
+  }, [api, projectId, runs.length, selectedRunList, sampleFilter, statusFilter, stepFilter, sortBy, descending, offset, revision]);
 
   // Fetch expanded rollout detail on demand (GET /episodes/{id})
   useEffect(() => {
@@ -592,11 +660,12 @@ export function RolloutsView({
   }, [api, projectId, expandedId, detailCache]);
 
   function toggleRunSelection(runId: string) {
+    onSelectGroup(null);
     setOffset(0);
     setSelectedRunIds(prev => {
       const next = new Set(prev);
       if (next.has(runId)) next.delete(runId);
-      else next.add(runId);
+      else if (next.size < 200) next.add(runId);
       return next;
     });
   }
@@ -607,99 +676,34 @@ export function RolloutsView({
 
   return (
     <div className="flex min-h-0 flex-1 overflow-hidden">
-      {/* Inner Left Runs Sidebar (Sketch 5: runs 1, runs 2, ...) */}
-      <aside className="flex w-[248px] shrink-0 flex-col border-r border-[var(--border-subtle)] bg-[var(--bg-surface)]">
-        <div className="flex h-11 shrink-0 items-center justify-between border-b border-[var(--border-subtle)] px-3.5">
-          <div className="flex items-center gap-1.5 text-xs">
-            <span className="font-medium text-[var(--ink-muted)]">{zh ? '实验' : 'Runs'}</span>
-            <span className="font-mono-num text-[var(--ink-muted)]">
-              {selectedRunIds.size === 0
-                ? (zh ? `全部 (${runs.length})` : `All (${runs.length})`)
-                : `${selectedRunIds.size}/${runs.length}`}
-            </span>
-          </div>
-          {selectedRunIds.size > 0 && (
-            <button
-              type="button"
-              onClick={() => { setSelectedRunIds(new Set()); setOffset(0); }}
-              className="text-[11px] text-[var(--accent)] hover:underline cursor-pointer"
-            >
-              {zh ? '全部' : 'All'}
-            </button>
-          )}
-        </div>
-
-        <div className="border-b border-[var(--border-subtle)] px-2.5 py-2">
-          <Input
-            value={runSearch}
-            onChange={e => setRunSearch(e.target.value)}
-            placeholder={zh ? '筛选实验…' : 'Filter runs…'}
-            className="h-7 text-xs"
-          />
-        </div>
-
-        <div className="flex-1 overflow-y-auto p-2 space-y-0.5">
-          <button
-            type="button"
-            onClick={() => { setSelectedRunIds(new Set()); setOffset(0); }}
-            className={cn(
-              'flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors cursor-pointer',
-              selectedRunIds.size === 0
-                ? 'bg-[var(--bg-subtle)] font-medium text-[var(--ink-primary)]'
-                : 'text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]',
-            )}
-          >
-            <span>{zh ? '全部实验' : 'All Runs'}</span>
-            <span className="font-mono-num text-[11px] text-[var(--ink-muted)]">{runs.length}</span>
-          </button>
-
-          {filteredSidebarRuns.map((run, idx) => {
-            const active = selectedRunIds.has(run.id);
-            const color = runMetaMap.get(run.id)?.color ?? runColor(run.id, idx);
-            return (
-              <div
-                key={run.id}
-                className={cn(
-                  'group flex items-center justify-between gap-1.5 rounded-lg px-2 py-1.5 transition-colors',
-                  active ? 'bg-[var(--bg-subtle)]' : 'hover:bg-[var(--bg-hover)]',
-                )}
-              >
-                <button
-                  type="button"
-                  onClick={() => toggleRunSelection(run.id)}
-                  className="flex min-w-0 flex-1 items-center gap-2 text-left cursor-pointer"
-                >
-                  <span
-                    className="h-2.5 w-2.5 shrink-0 rounded-full transition-opacity"
-                    style={{ background: color, opacity: selectedRunIds.size === 0 || active ? 1 : 0.25 }}
-                  />
-                  <div className="min-w-0 flex-1">
-                    <div className="truncate text-[13px] text-[var(--ink-primary)]" title={run.name || run.id}>
-                      {shortRunLabel(run.name, run.id)}
-                    </div>
-                    <div className="font-mono-num text-[11px] text-[var(--ink-muted)]">
-                      {zh ? `第 ${run.last_step ?? 0} 步` : `step ${run.last_step ?? 0}`}
-                    </div>
-                  </div>
-                </button>
-                <div className="flex shrink-0 items-center gap-0.5">
-                  <RunStatusDot status={run.status} />
-                  <button
-                    type="button"
-                    onClick={() => onInspectRun(run.id)}
-                    className="inline-flex h-6 w-6 items-center justify-center rounded-md text-[var(--ink-muted)] opacity-0 transition-opacity hover:bg-[var(--bg-active)] hover:text-[var(--ink-primary)] group-hover:opacity-100 cursor-pointer"
-                    title={zh ? '查看实验详情' : 'Inspect run details'}
-                  >
-                    <Info className="h-3.5 w-3.5" />
-                  </button>
-                </div>
-              </div>
-            );
-          })}
-        </div>
-      </aside>
+      {/* Shared Metrics Run Explorer Sidebar OR Full-Width Table */}
+      <RunExplorerSidebar
+        api={api}
+        projectId={projectId}
+        runs={runs}
+        groups={groups}
+        revision={revision}
+        activeGroupId={activeGroupId}
+        selectedRunIds={selectedRunIds}
+        runColorMap={runColorMap}
+        viewMode={viewMode}
+        onChangeViewMode={setViewMode}
+        onSelectGroup={onSelectGroup}
+        onToggleRun={toggleRunSelection}
+        onSetSelectedRunIds={ids => {
+          setSelectedRunIds(ids);
+          setOffset(0);
+        }}
+        onInspectRun={onInspectRun}
+        onOpenCompare={pair => {
+          setCompareInitial(pair);
+          setCompareOpen(true);
+        }}
+        onGroupsChanged={onGroupsChanged}
+      />
 
       {/* Right Main Rollouts Table + Inline Expandable Inspector (Sketches 5 & 6) */}
+      {viewMode !== 'full-table' && (
       <section className="flex min-w-0 flex-1 flex-col overflow-hidden bg-[var(--bg-canvas)]">
         {/* Top Toolbar */}
         <div className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 text-xs">
@@ -801,7 +805,11 @@ export function RolloutsView({
             </div>
           )}
 
-          {loading && items.length === 0 ? (
+          {runs.length > 0 && selectedRunList.length === 0 ? (
+            <div className="mx-auto mt-10 max-w-lg rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-8 py-12 text-center text-sm text-[var(--ink-muted)]" style={{ boxShadow: 'var(--shadow-card)' }}>
+              {t('rollouts.selectRunHint')}
+            </div>
+          ) : loading && items.length === 0 ? (
             <div className="space-y-2">
               {[1, 2, 3, 4, 5].map(i => (
                 <div key={i} className="h-12 animate-pulse rounded-xl bg-[var(--bg-subtle)]" />
@@ -907,6 +915,7 @@ export function RolloutsView({
                                 defaultSystemExpanded={defaultSystemExpanded}
                                 onCompareSample={sid => { setSampleFilter(sid); setOffset(0); }}
                                 onInspectRun={onInspectRun}
+                                onCollaborate={onCollaborateRollout ? () => onCollaborateRollout(detail, meta.label) : undefined}
                                 onPopUp={() => setPopUpOpen(true)}
                               />
                             ) : (
@@ -942,6 +951,20 @@ export function RolloutsView({
           )}
         </div>
       </section>
+      )}
+
+      {/* Run Compare Dialog */}
+      <RunCompareDialog
+        api={api}
+        projectId={projectId}
+        runs={runs}
+        catalog={catalog}
+        theme={theme}
+        open={compareOpen}
+        onOpenChange={setCompareOpen}
+        initialLeftId={compareInitial?.[0]}
+        initialRightId={compareInitial?.[1]}
+      />
 
       {/* Pop-up Full Dialog Inspector (Sketch 6 top-right "pop up" button) */}
       <Dialog open={popUpOpen && expandedDetail !== null} onOpenChange={setPopUpOpen}>
@@ -967,6 +990,11 @@ export function RolloutsView({
                 setPopUpOpen(false);
                 onInspectRun(rid);
               }}
+              onCollaborate={onCollaborateRollout ? () => {
+                const label = runMetaMap.get(expandedDetail.run_id)?.label ?? expandedDetail.run_id;
+                setPopUpOpen(false);
+                onCollaborateRollout(expandedDetail, label);
+              } : undefined}
             />
           )}
         </DialogContent>

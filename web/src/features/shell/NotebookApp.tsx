@@ -1,9 +1,10 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Api, ApiError, type ConnectionStatus, type IdeaSnapshot, type MaintenanceSession,
+  Api, ApiError, type ConnectionStatus, type EpisodeDetail, type IdeaSnapshot, type MaintenanceSession,
   type Metric, type NoteProposal, type PageRecord, type Project, type ProjectPatchRequest,
   type Run, type RunGroup, type XAxis,
 } from '../../lib/api';
+import { formatRolloutSessionTitle } from '../../lib/history';
 import {
   liveHref, parseLiveRoute, resolveWorkspaceTab,
   type ArtifactSubTab, type LiveHrefOptions, type LiveRoute, type LiveSection, type WorkspaceTab,
@@ -388,6 +389,27 @@ export function NotebookApp() {
     }
   }
 
+  async function handleStartCollabForRollout(detail: EpisodeDetail, runLabel: string) {
+    if (!route.project) return;
+    const title = formatRolloutSessionTitle(detail.sample_id, detail.step, runLabel);
+    const existing = maintenanceSessions.find(
+      s => s.idea_path === null && s.title === title && s.status === 'open',
+    );
+    if (existing) {
+      handleOpenCollabTab(existing);
+      return;
+    }
+    try {
+      const created = await api.createMaintenanceSession(route.project, {
+        title,
+        idea_path: null,
+      });
+      handleOpenCollabTab(created);
+    } catch (err) {
+      setHistoryError(err instanceof Error ? err.message : 'Failed to start rollout collaboration');
+    }
+  }
+
   async function handleOpenResearch(
     metricKey: string,
     runIds: string[],
@@ -674,6 +696,7 @@ export function NotebookApp() {
                     }}
                     onGroupsChanged={() => void loadProjectData(activeProject.id)}
                     onOpenResearch={(metricKey, runIds, opts) => void handleOpenResearch(metricKey, runIds, opts)}
+                    onCollaborateRollout={(detail, label) => void handleStartCollabForRollout(detail, label)}
                     onVisLink={href => void handleVisLink(href)}
                   />
                 ) : route.page === 'run' && route.runId ? (
@@ -705,7 +728,6 @@ export function NotebookApp() {
                       setActiveGroupId(gid);
                       navigateHash(activeProject.id, 'workspace', { workspaceTab: 'metrics' });
                     }}
-                    onOpenCollabTab={handleOpenCollabTab}
                     onStartCollabForPath={handleStartCollabForPath}
                     onVisLink={href => void handleVisLink(href)}
                   />
