@@ -28,11 +28,52 @@ export interface LineageEdge {
   sizeBytes: number | null;
 }
 
+export interface LineageArtifactNode {
+  key: string;
+  name: string;
+  type: string;
+  versions: number[];
+  runs: string[];
+  aliases: string[];
+  sizeBytes: number | null;
+}
+
+export interface LineageRunNode {
+  id: string;
+  name: string;
+  status: string;
+  inputCount: number;
+  outputCount: number;
+}
+
 export interface LineageGraph {
-  inputs: { name: string; type: string; versions: number[]; runs: string[]; aliases: string[]; sizeBytes: number | null }[];
-  runs: { id: string; name: string; status: string; inputCount: number; outputCount: number }[];
-  outputs: { name: string; type: string; versions: number[]; runs: string[]; aliases: string[]; sizeBytes: number | null }[];
+  inputs: LineageArtifactNode[];
+  runs: LineageRunNode[];
+  outputs: LineageArtifactNode[];
   edges: LineageEdge[];
+}
+
+export interface ArtifactRunLink {
+  runId: string;
+  runName: string;
+  status: string;
+  versions: number[];
+}
+
+export type LineageSelection =
+  | { kind: 'input'; key: string }
+  | { kind: 'run'; runId: string }
+  | { kind: 'output'; key: string };
+
+export interface LineageHighlight {
+  inputKeys: Set<string>;
+  runIds: Set<string>;
+  outputKeys: Set<string>;
+  edgeIndices: Set<number>;
+}
+
+export function lineageNodeKey(type: string, name: string): string {
+  return `${type}:${name}`;
 }
 
 export function buildArtifactLineage(
@@ -42,7 +83,7 @@ export function buildArtifactLineage(
   const inputMap = new Map<string, { name: string; type: string; versions: Set<number>; runs: Set<string>; aliases: Set<string>; sizeBytes: number | null }>();
   const outputMap = new Map<string, { name: string; type: string; versions: Set<number>; runs: Set<string>; aliases: Set<string>; sizeBytes: number | null }>();
   const edges: LineageEdge[] = [];
-  const lineageRuns: LineageGraph['runs'] = [];
+  const lineageRuns: LineageRunNode[] = [];
 
   for (const run of runs) {
     const io = runArtifactsMap[run.id];
@@ -60,7 +101,7 @@ export function buildArtifactLineage(
     });
 
     for (const item of ins) {
-      const key = `${item.type}:${item.name}`;
+      const key = lineageNodeKey(item.type, item.name);
       const existing = inputMap.get(key) ?? {
         name: item.name,
         type: item.type,
@@ -88,7 +129,7 @@ export function buildArtifactLineage(
     }
 
     for (const item of outs) {
-      const key = `${item.type}:${item.name}`;
+      const key = lineageNodeKey(item.type, item.name);
       const existing = outputMap.get(key) ?? {
         name: item.name,
         type: item.type,
@@ -117,7 +158,8 @@ export function buildArtifactLineage(
   }
 
   return {
-    inputs: [...inputMap.values()].map(v => ({
+    inputs: [...inputMap.entries()].map(([key, v]) => ({
+      key,
       name: v.name,
       type: v.type,
       versions: [...v.versions].sort((a, b) => a - b),
@@ -126,7 +168,8 @@ export function buildArtifactLineage(
       sizeBytes: v.sizeBytes,
     })),
     runs: lineageRuns,
-    outputs: [...outputMap.values()].map(v => ({
+    outputs: [...outputMap.entries()].map(([key, v]) => ({
+      key,
       name: v.name,
       type: v.type,
       versions: [...v.versions].sort((a, b) => a - b),
@@ -138,56 +181,87 @@ export function buildArtifactLineage(
   };
 }
 
-export interface CodeCommitGroup {
-  commit: string;
-  shortCommit: string;
-  dirtyCount: number;
-  commands: string[];
-  runs: Run[];
+export function getArtifactRelatedRuns(
+  artifactName: string,
+  lineage: LineageGraph,
+): { producers: ArtifactRunLink[]; consumers: ArtifactRunLink[] } {
+  const statusByRun = new Map(lineage.runs.map(r => [r.id, r.status]));
+  const prodMap = new Map<string, { runName: string; versions: Set<number> }>();
+  const consMap = new Map<string, { runName: string; versions: Set<number> }>();
+
+  for (const edge of lineage.edges) {
+    if (edge.artifactName !== artifactName) continue;
+    const target = edge.direction === 'output' ? prodMap : consMap;
+    const entry = target.get(edge.runId) ?? { runName: edge.runName, versions: new Set<number>() };
+    entry.versions.add(edge.version);
+    target.set(edge.runId, entry);
+  }
+
+  const toLinks = (map: Map<string, { runName: string; versions: Set<number> }>): ArtifactRunLink[] =>
+    [...map.entries()].map(([runId, info]) => ({
+      runId,
+      runName: info.runName,
+      status: statusByRun.get(runId) ?? 'unknown',
+      versions: [...info.versions].sort((a, b) => a - b),
+    }));
+
+  return {
+    producers: toLinks(prodMap),
+    consumers: toLinks(consMap),
+  };
 }
 
-function readProvenanceString(provenance: Record<string, unknown> | undefined, keys: string[]): string | null {
-  if (!provenance || typeof provenance !== 'object') return null;
-  for (const key of keys) {
-    const val = provenance[key];
-    if (typeof val === 'string' && val.trim()) return val.trim();
-  }
-  return null;
-}
+export function computeLineageHighlight(
+  lineage: LineageGraph,
+  selection: LineageSelection | null,
+): LineageHighlight | null {
+  if (!selection) return null;
 
-function readProvenanceBool(provenance: Record<string, unknown> | undefined, keys: string[]): boolean {
-  if (!provenance || typeof provenance !== 'object') return false;
-  for (const key of keys) {
-    if (provenance[key] === true) return true;
-  }
-  return false;
-}
+  const inputKeys = new Set<string>();
+  const runIds = new Set<string>();
+  const outputKeys = new Set<string>();
+  const edgeIndices = new Set<number>();
 
-export function groupRunsByCodeCommit(runs: Run[]): CodeCommitGroup[] {
-  const map = new Map<string, CodeCommitGroup>();
-  for (const run of runs) {
-    const prov = run.provenance as Record<string, unknown> | undefined;
-    const commit = readProvenanceString(prov, ['git_commit', 'commit', 'sha']) ?? 'unknown';
-    const dirty = readProvenanceBool(prov, ['git_dirty', 'dirty']);
-    const command = readProvenanceString(prov, ['command', 'cmd']);
-
-    const entry = map.get(commit) ?? {
-      commit,
-      shortCommit: commit === 'unknown' ? 'unknown' : commit.slice(0, 10),
-      dirtyCount: 0,
-      commands: [],
-      runs: [],
-    };
-    entry.runs.push(run);
-    if (dirty) entry.dirtyCount += 1;
-    if (command && !entry.commands.includes(command)) entry.commands.push(command);
-    map.set(commit, entry);
+  if (selection.kind === 'input') {
+    inputKeys.add(selection.key);
+    lineage.edges.forEach((edge, idx) => {
+      if (edge.direction === 'input' && lineageNodeKey(edge.artifactType, edge.artifactName) === selection.key) {
+        runIds.add(edge.runId);
+        edgeIndices.add(idx);
+      }
+    });
+    lineage.edges.forEach((edge, idx) => {
+      if (edge.direction === 'output' && runIds.has(edge.runId)) {
+        outputKeys.add(lineageNodeKey(edge.artifactType, edge.artifactName));
+        edgeIndices.add(idx);
+      }
+    });
+  } else if (selection.kind === 'output') {
+    outputKeys.add(selection.key);
+    lineage.edges.forEach((edge, idx) => {
+      if (edge.direction === 'output' && lineageNodeKey(edge.artifactType, edge.artifactName) === selection.key) {
+        runIds.add(edge.runId);
+        edgeIndices.add(idx);
+      }
+    });
+    lineage.edges.forEach((edge, idx) => {
+      if (edge.direction === 'input' && runIds.has(edge.runId)) {
+        inputKeys.add(lineageNodeKey(edge.artifactType, edge.artifactName));
+        edgeIndices.add(idx);
+      }
+    });
+  } else {
+    runIds.add(selection.runId);
+    lineage.edges.forEach((edge, idx) => {
+      if (edge.runId !== selection.runId) return;
+      edgeIndices.add(idx);
+      const key = lineageNodeKey(edge.artifactType, edge.artifactName);
+      if (edge.direction === 'input') inputKeys.add(key);
+      else outputKeys.add(key);
+    });
   }
-  return [...map.values()].sort((a, b) => {
-    if (a.commit === 'unknown' && b.commit !== 'unknown') return 1;
-    if (b.commit === 'unknown' && a.commit !== 'unknown') return -1;
-    return b.runs.length - a.runs.length;
-  });
+
+  return { inputKeys, runIds, outputKeys, edgeIndices };
 }
 
 export function splitArtifactsByCategory(artifacts: ArtifactCatalogEntry[]): {

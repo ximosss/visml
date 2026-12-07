@@ -1,5 +1,5 @@
 export type WorkspaceTab = 'metrics' | 'rollouts' | 'artifacts';
-export type ArtifactSubTab = 'model' | 'dataset' | 'lineage' | 'code';
+export type ArtifactSubTab = 'model' | 'dataset' | 'lineage';
 export type LiveSection =
   | 'overview'
   | 'projects'
@@ -28,14 +28,14 @@ export interface LiveHrefOptions {
 }
 
 const WORKSPACE_TABS = new Set<WorkspaceTab>(['metrics', 'rollouts', 'artifacts']);
-const ARTIFACT_TABS = new Set<ArtifactSubTab>(['model', 'dataset', 'lineage', 'code']);
+const ARTIFACT_TABS = new Set<ArtifactSubTab>(['model', 'dataset', 'lineage']);
 
 export function parseLiveRoute(hash: string): LiveRoute {
   if (hash === '#/projects') {
     return { project: '', page: 'projects' };
   }
 
-  const wsMatch = /^#\/p\/([^/]+)\/workspace(?:\/(metrics|rollouts|artifacts)(?:\/(model|dataset|lineage|code))?)?$/.exec(hash);
+  const wsMatch = /^#\/p\/([^/]+)\/workspace(?:\/(metrics|rollouts|artifacts)(?:\/(model|dataset|lineage))?)?$/.exec(hash);
   try {
     if (wsMatch) {
       const project = decodeURIComponent(wsMatch[1]);

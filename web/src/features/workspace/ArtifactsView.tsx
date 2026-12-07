@@ -1,23 +1,22 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ArrowRight, Box, Code2, Database, ExternalLink, FileCode2, GitBranch,
-  GitCommit, GitCompare, Search, Terminal, X,
+  ArrowRight, ArrowUpRight, Box, Database, ExternalLink, GitBranch, Search, X,
 } from 'lucide-react';
 import type {
-  Api, ArtifactCatalogEntry, Project, Run, RunArtifactsResult, RunCompareResult, RunDetail,
+  Api, ArtifactCatalogEntry, Project, Run, RunArtifactsResult,
 } from '../../lib/api';
 import type { ArtifactSubTab } from '../../lib/liveRoute';
 import {
-  buildArtifactLineage, formatArtifactBytes, groupRunsByCodeCommit, splitArtifactsByCategory,
+  buildArtifactLineage, computeLineageHighlight, formatArtifactBytes,
+  getArtifactRelatedRuns, lineageNodeKey, splitArtifactsByCategory,
+  type LineageSelection,
 } from '../../lib/artifacts';
 import { runColor, shortRunLabel } from '../../lib/colors';
 import { cn } from '../../lib/cn';
 import { useI18n } from '../../lib/i18n';
 import { Badge } from '../../components/ui/badge';
 import { Button } from '../../components/ui/button';
-import { Select } from '../../components/ui/select';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '../../components/ui/table';
-import { DiffView } from '../../components/notebook/DiffView';
 import { RunStatusDot } from '../../components/notebook/StatusGlyph';
 
 interface ArtifactsViewProps {
@@ -32,6 +31,11 @@ interface ArtifactsViewProps {
 }
 
 const MAX_LINEAGE_RUNS = 24;
+
+function isSameSelection(a: LineageSelection | null, b: LineageSelection): boolean {
+  if (!a || a.kind !== b.kind) return false;
+  return a.kind === 'run' && b.kind === 'run' ? a.runId === b.runId : 'key' in a && 'key' in b && a.key === b.key;
+}
 
 export function ArtifactsView({
   api,
@@ -55,19 +59,25 @@ export function ArtifactsView({
   const [includeOthers, setIncludeOthers] = useState(true);
   const [selectedArtifactName, setSelectedArtifactName] = useState<string | null>(null);
 
-  // Lineage state: per-run input/output artifacts
+  // Lineage state: per-run input/output artifacts (shared between Lineage tab & detail drawer)
   const [runArtifactsMap, setRunArtifactsMap] = useState<Record<string, RunArtifactsResult>>({});
   const [lineageLoading, setLineageLoading] = useState(false);
+  const loadedLineageKeyRef = useRef<string>('');
+  const [lineageSelection, setLineageSelection] = useState<LineageSelection | null>(null);
 
-  // Code tab state: selected run detail (origins + dirty diff) & 2-run code compare
-  const [selectedCodeRunId, setSelectedCodeRunId] = useState<string | null>(() => runs[0]?.id ?? null);
-  const [codeRunDetail, setCodeRunDetail] = useState<RunDetail | null>(null);
-  const [codeRunLoading, setCodeRunLoading] = useState(false);
-  const [compareLeftId, setCompareLeftId] = useState<string>('');
-  const [compareRightId, setCompareRightId] = useState<string>('');
-  const [codeCompare, setCodeCompare] = useState<RunCompareResult | null>(null);
-  const [codeCompareLoading, setCodeCompareLoading] = useState(false);
-  const [codeCompareError, setCodeCompareError] = useState<string | null>(null);
+  const runsSlice = useMemo(() => runs.slice(0, MAX_LINEAGE_RUNS), [runs]);
+  const lineageCacheKey = useMemo(
+    () => `${project.id}:${revision}:${runsSlice.map(r => r.id).join(',')}`,
+    [project.id, revision, runsSlice],
+  );
+
+  // Reset per-project selection when switching projects
+  useEffect(() => {
+    setSelectedArtifactName(null);
+    setLineageSelection(null);
+    setRunArtifactsMap({});
+    loadedLineageKeyRef.current = '';
+  }, [project.id]);
 
   useEffect(() => {
     const ctrl = new AbortController();
@@ -88,14 +98,15 @@ export function ArtifactsView({
     return () => ctrl.abort();
   }, [api, project.id, revision]);
 
-  // Lazily fetch run input/output links when Lineage tab or artifact detail needs it
+  // Lazily fetch run input/output links when Lineage tab is open or an artifact detail drawer is inspected
+  const needsLineageData = activeTab === 'lineage' || selectedArtifactName !== null;
   useEffect(() => {
-    if (activeTab !== 'lineage' || runs.length === 0) return;
+    if (!needsLineageData || runsSlice.length === 0) return;
+    if (loadedLineageKeyRef.current === lineageCacheKey) return;
     const ctrl = new AbortController();
     setLineageLoading(true);
-    const slice = runs.slice(0, MAX_LINEAGE_RUNS);
     Promise.all(
-      slice.map(r =>
+      runsSlice.map(r =>
         api
           .runArtifacts(project.id, r.id, ctrl.signal)
           .then(res => [r.id, res] as const)
@@ -107,45 +118,13 @@ export function ArtifactsView({
         const map: Record<string, RunArtifactsResult> = {};
         for (const [id, res] of entries) map[id] = res;
         setRunArtifactsMap(map);
+        loadedLineageKeyRef.current = lineageCacheKey;
       })
       .finally(() => {
         if (!ctrl.signal.aborted) setLineageLoading(false);
       });
     return () => ctrl.abort();
-  }, [api, project.id, activeTab, runs, revision]);
-
-  // Keep a valid selectedCodeRunId when runs update
-  useEffect(() => {
-    if (runs.length === 0) {
-      setSelectedCodeRunId(null);
-      return;
-    }
-    if (!selectedCodeRunId || !runs.some(r => r.id === selectedCodeRunId)) {
-      setSelectedCodeRunId(runs[0].id);
-    }
-    if (!compareLeftId && runs[0]) setCompareLeftId(runs[0].id);
-    if (!compareRightId && runs[1]) setCompareRightId(runs[1].id);
-  }, [runs, selectedCodeRunId, compareLeftId, compareRightId]);
-
-  // Fetch selected run detail for Code tab (origins, provenance, git diff)
-  useEffect(() => {
-    if (activeTab !== 'code' || !selectedCodeRunId) {
-      setCodeRunDetail(null);
-      return;
-    }
-    const ctrl = new AbortController();
-    setCodeRunLoading(true);
-    api
-      .run(project.id, selectedCodeRunId, ctrl.signal)
-      .then(detail => setCodeRunDetail(detail))
-      .catch(() => {
-        if (!ctrl.signal.aborted) setCodeRunDetail(null);
-      })
-      .finally(() => {
-        if (!ctrl.signal.aborted) setCodeRunLoading(false);
-      });
-    return () => ctrl.abort();
-  }, [api, project.id, activeTab, selectedCodeRunId, revision]);
+  }, [api, project.id, needsLineageData, runsSlice, lineageCacheKey]);
 
   const { models, datasets, others } = useMemo(
     () => splitArtifactsByCategory(artifacts),
@@ -179,55 +158,63 @@ export function ArtifactsView({
     [runs, runArtifactsMap],
   );
 
-  const commitGroups = useMemo(() => groupRunsByCodeCommit(runs), [runs]);
+  const relatedRuns = useMemo(
+    () => (selectedArtifact ? getArtifactRelatedRuns(selectedArtifact.name, lineage) : null),
+    [selectedArtifact, lineage],
+  );
 
-  async function handleRunCodeCompare() {
-    if (!compareLeftId || !compareRightId || compareLeftId === compareRightId) return;
-    setCodeCompareLoading(true);
-    setCodeCompareError(null);
-    try {
-      const res = await api.compareRuns(project.id, {
-        left_run_id: compareLeftId,
-        right_run_id: compareRightId,
-        metric_keys: [],
-        include_code: true,
-        max_diff_bytes: 200000,
-      });
-      setCodeCompare(res);
-    } catch (err) {
-      setCodeCompareError(err instanceof Error ? err.message : (zhRef.current ? '代码对比失败' : 'Failed to compare code'));
-    } finally {
-      setCodeCompareLoading(false);
-    }
+  const lineageHighlight = useMemo(
+    () => computeLineageHighlight(lineage, lineageSelection),
+    [lineage, lineageSelection],
+  );
+
+  const visibleEdges = useMemo(() => {
+    if (!lineageHighlight) return lineage.edges;
+    return lineage.edges.filter((_, idx) => lineageHighlight.edgeIndices.has(idx));
+  }, [lineage.edges, lineageHighlight]);
+
+  const runIndexMap = useMemo(() => {
+    const map = new Map<string, number>();
+    runs.forEach((r, idx) => map.set(r.id, idx));
+    return map;
+  }, [runs]);
+
+  function toggleLineageSelection(next: LineageSelection) {
+    setLineageSelection(prev => (isSameSelection(prev, next) ? null : next));
   }
+
+  function jumpArtifactToLineage(art: ArtifactCatalogEntry) {
+    const key = lineageNodeKey(art.type, art.name);
+    if (lineage.outputs.some(n => n.key === key)) {
+      setLineageSelection({ kind: 'output', key });
+    } else if (lineage.inputs.some(n => n.key === key)) {
+      setLineageSelection({ kind: 'input', key });
+    } else {
+      setLineageSelection(null);
+    }
+    onChangeTab('lineage');
+  }
+
+  const selectionLabel = useMemo(() => {
+    if (!lineageSelection) return null;
+    if (lineageSelection.kind === 'run') {
+      const r = lineage.runs.find(item => item.id === lineageSelection.runId);
+      return r ? shortRunLabel(r.name, r.id) : lineageSelection.runId;
+    }
+    const list = lineageSelection.kind === 'input' ? lineage.inputs : lineage.outputs;
+    const node = list.find(item => item.key === lineageSelection.key);
+    return node ? `${node.name} (${node.type})` : lineageSelection.key;
+  }, [lineageSelection, lineage]);
 
   const subTabs: { id: ArtifactSubTab; label: string; icon: typeof Box; count?: number }[] = [
     { id: 'model', label: zh ? '模型' : 'Model', icon: Box, count: models.length },
     { id: 'dataset', label: zh ? '数据集' : 'Dataset', icon: Database, count: datasets.length + (includeOthers ? others.length : 0) },
     { id: 'lineage', label: zh ? '血缘' : 'Lineage', icon: GitBranch, count: lineage.edges.length > 0 ? lineage.edges.length : undefined },
-    { id: 'code', label: zh ? '代码' : 'Code', icon: Code2, count: commitGroups.length },
   ];
-
-  const provRecord = (codeRunDetail?.provenance ?? {}) as Record<string, unknown>;
-  const dirtyDiff = typeof provRecord.git_diff === 'string'
-    ? provRecord.git_diff
-    : typeof provRecord.diff === 'string'
-    ? provRecord.diff
-    : null;
-  const runCommand = typeof provRecord.command === 'string'
-    ? provRecord.command
-    : typeof provRecord.cmd === 'string'
-    ? provRecord.cmd
-    : null;
-  const runCommit = typeof provRecord.git_commit === 'string'
-    ? provRecord.git_commit
-    : typeof provRecord.commit === 'string'
-    ? provRecord.commit
-    : null;
 
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-[var(--bg-canvas)]">
-      {/* Sketch 7 Top Horizontal Sub-Tab Bar: model | dataset | lineage | code -> */}
+      {/* Top Horizontal Sub-Tab Bar: model | dataset | lineage */}
       <div className="flex h-11 shrink-0 items-center justify-between gap-3 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4">
         <div className="flex items-center gap-1.5 overflow-x-auto">
           {subTabs.map(tab => {
@@ -377,7 +364,7 @@ export function ArtifactsView({
                               ) : (
                                 <button
                                   type="button"
-                                  onClick={e => { e.stopPropagation(); onChangeTab('lineage'); }}
+                                  onClick={e => { e.stopPropagation(); jumpArtifactToLineage(art); }}
                                   className="text-[11px] text-[var(--ink-muted)] hover:text-[var(--accent)] hover:underline cursor-pointer"
                                 >
                                   {zh ? '查看血缘 →' : 'View lineage →'}
@@ -441,6 +428,100 @@ export function ArtifactsView({
                   </div>
                 </div>
 
+                {/* Linked Runs (Producers & Consumers) */}
+                <div className="space-y-3 border-t border-[var(--border-subtle)] pt-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] font-medium text-[var(--ink-muted)]">
+                      {zh ? '关联实验' : 'Linked Runs'}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => jumpArtifactToLineage(selectedArtifact)}
+                      className="text-[11px] text-[var(--accent)] hover:underline cursor-pointer"
+                    >
+                      {zh ? '在血缘中查看 →' : 'View in lineage →'}
+                    </button>
+                  </div>
+
+                  {lineageLoading && !relatedRuns?.producers.length && !relatedRuns?.consumers.length ? (
+                    <div className="h-12 animate-pulse rounded-lg bg-[var(--bg-subtle)]" />
+                  ) : (
+                    <>
+                      <div className="space-y-1.5">
+                        <div className="text-[10.5px] uppercase tracking-wider text-[var(--ink-muted)]">
+                          {zh ? `产出实验 (${relatedRuns?.producers.length ?? 0})` : `Produced by (${relatedRuns?.producers.length ?? 0})`}
+                        </div>
+                        {relatedRuns && relatedRuns.producers.length > 0 ? (
+                          <div className="space-y-1">
+                            {relatedRuns.producers.map(link => (
+                              <button
+                                key={`prod-${link.runId}`}
+                                type="button"
+                                onClick={() => onInspectRun(link.runId)}
+                                className="flex w-full items-center justify-between gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-left transition-colors hover:border-[var(--accent)] cursor-pointer"
+                              >
+                                <span className="flex min-w-0 items-center gap-1.5">
+                                  <span
+                                    className="h-2 w-2 shrink-0 rounded-full"
+                                    style={{ background: runColor(link.runId, runIndexMap.get(link.runId) ?? 0) }}
+                                  />
+                                  <span className="truncate font-mono-num text-[11px] font-medium text-[var(--ink-primary)]">
+                                    {shortRunLabel(link.runName, link.runId)}
+                                  </span>
+                                </span>
+                                <span className="flex shrink-0 items-center gap-1.5 font-mono-num text-[10.5px] text-[var(--ink-muted)]">
+                                  <span>v{link.versions.join(', v')}</span>
+                                  <RunStatusDot status={link.status} />
+                                </span>
+                              </button>
+                            ))}
+                          </div>
+                        ) : (
+                          <div className="text-[11px] text-[var(--ink-muted)]">
+                            {zh ? '无记录' : 'None recorded'}
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <div className="text-[10.5px] uppercase tracking-wider text-[var(--ink-muted)]">
+                          {zh ? `使用实验 (${relatedRuns?.consumers.length ?? 0})` : `Used by (${relatedRuns?.consumers.length ?? 0})`}
+                        </div>
+                        {relatedRuns && relatedRuns.consumers.length > 0 ? (
+                          <div className="space-y-1">
+                            {relatedRuns.consumers.map(link => (
+                              <button
+                                key={`cons-${link.runId}`}
+                                type="button"
+                                onClick={() => onInspectRun(link.runId)}
+                                className="flex w-full items-center justify-between gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-left transition-colors hover:border-[var(--accent)] cursor-pointer"
+                              >
+                                <span className="flex min-w-0 items-center gap-1.5">
+                                  <span
+                                    className="h-2 w-2 shrink-0 rounded-full"
+                                    style={{ background: runColor(link.runId, runIndexMap.get(link.runId) ?? 0) }}
+                                  />
+                                  <span className="truncate font-mono-num text-[11px] font-medium text-[var(--ink-primary)]">
+                                    {shortRunLabel(link.runName, link.runId)}
+                                  </span>
+                                </span>
+                                <span className="flex shrink-0 items-center gap-1.5 font-mono-num text-[10.5px] text-[var(--ink-muted)]">
+                                  <span>v{link.versions.join(', v')}</span>
+                                  <RunStatusDot status={link.status} />
+                                </span>
+                              </button>
+                            ))}
+                          </div>
+                        ) : (
+                          <div className="text-[11px] text-[var(--ink-muted)]">
+                            {zh ? '无记录' : 'None recorded'}
+                          </div>
+                        )}
+                      </div>
+                    </>
+                  )}
+                </div>
+
                 {selectedArtifact.moved_producers && selectedArtifact.moved_producers.length > 0 && (
                   <div className="space-y-1.5 border-t border-[var(--border-subtle)] pt-3">
                     <div className="text-[11px] font-medium text-[var(--ink-muted)]">
@@ -475,15 +556,27 @@ export function ArtifactsView({
                   </h2>
                   <p className="text-xs text-[var(--ink-muted)]">
                     {zh
-                      ? `展示数据集与上游输入 → 实验 → 产出模型与检查点的完整引用链路${runs.length > MAX_LINEAGE_RUNS ? `（当前展示最近 ${MAX_LINEAGE_RUNS} 个实验）` : ''}。`
-                      : `Trace how input datasets and upstream artifacts flow through runs into output models and checkpoints${runs.length > MAX_LINEAGE_RUNS ? ` (showing latest ${MAX_LINEAGE_RUNS} runs)` : ''}.`}
+                      ? `点击任意节点高亮其上下游关联链路${runs.length > MAX_LINEAGE_RUNS ? `（当前展示最近 ${MAX_LINEAGE_RUNS} 个实验）` : ''}。`
+                      : `Click any node to highlight its upstream and downstream path${runs.length > MAX_LINEAGE_RUNS ? ` (showing latest ${MAX_LINEAGE_RUNS} runs)` : ''}.`}
                   </p>
                 </div>
-                <span className="font-mono-num text-xs text-[var(--ink-muted)]">
-                  {zh
-                    ? `${lineage.inputs.length} 项输入 · ${lineage.runs.length} 个实验 · ${lineage.outputs.length} 项产出`
-                    : `${lineage.inputs.length} inputs · ${lineage.runs.length} runs · ${lineage.outputs.length} outputs`}
-                </span>
+                <div className="flex items-center gap-2">
+                  {lineageSelection && selectionLabel && (
+                    <button
+                      type="button"
+                      onClick={() => setLineageSelection(null)}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--accent)] bg-[var(--accent-soft)] px-2.5 py-1 text-xs font-medium text-[var(--accent)] cursor-pointer"
+                    >
+                      <span className="max-w-[220px] truncate font-mono-num">{selectionLabel}</span>
+                      <X className="h-3 w-3 shrink-0" />
+                    </button>
+                  )}
+                  <span className="font-mono-num text-xs text-[var(--ink-muted)]">
+                    {zh
+                      ? `${lineage.inputs.length} 项输入 · ${lineage.runs.length} 个实验 · ${lineage.outputs.length} 项产出`
+                      : `${lineage.inputs.length} inputs · ${lineage.runs.length} runs · ${lineage.outputs.length} outputs`}
+                  </span>
+                </div>
               </div>
 
               {lineageLoading ? (
@@ -517,19 +610,35 @@ export function ArtifactsView({
                           {zh ? '无输入产物' : 'No input artifacts'}
                         </div>
                       ) : (
-                        lineage.inputs.map(node => (
-                          <div key={`in-${node.type}-${node.name}`} className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-2.5 text-xs">
-                            <div className="flex items-center justify-between gap-2">
-                              <span className="truncate font-mono-num font-medium">{node.name}</span>
-                              <Badge variant="neutral">{node.type}</Badge>
-                            </div>
-                            <div className="mt-1 font-mono-num text-[11px] text-[var(--ink-muted)]">
-                              {zh
-                                ? `v${node.versions.join(', v')} · 被 ${node.runs.length} 个实验使用`
-                                : `v${node.versions.join(', v')} · used by ${node.runs.length} run${node.runs.length === 1 ? '' : 's'}`}
-                            </div>
-                          </div>
-                        ))
+                        lineage.inputs.map(node => {
+                          const isSelected = lineageSelection?.kind === 'input' && lineageSelection.key === node.key;
+                          const isRelated = !lineageHighlight || lineageHighlight.inputKeys.has(node.key);
+                          return (
+                            <button
+                              key={`in-${node.key}`}
+                              type="button"
+                              onClick={() => toggleLineageSelection({ kind: 'input', key: node.key })}
+                              className={cn(
+                                'w-full rounded-xl border bg-[var(--bg-canvas)] p-2.5 text-left text-xs transition-all cursor-pointer',
+                                isSelected
+                                  ? 'border-[var(--accent)] ring-1 ring-[var(--accent)]'
+                                  : isRelated
+                                  ? 'border-[var(--border-subtle)] hover:border-[var(--accent)]'
+                                  : 'border-[var(--border-subtle)] opacity-35 hover:opacity-75',
+                              )}
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="truncate font-mono-num font-medium">{node.name}</span>
+                                <Badge variant="neutral">{node.type}</Badge>
+                              </div>
+                              <div className="mt-1 font-mono-num text-[11px] text-[var(--ink-muted)]">
+                                {zh
+                                  ? `v${node.versions.join(', v')} · 被 ${node.runs.length} 个实验使用`
+                                  : `v${node.versions.join(', v')} · used by ${node.runs.length} run${node.runs.length === 1 ? '' : 's'}`}
+                              </div>
+                            </button>
+                          );
+                        })
                       )}
                     </div>
 
@@ -541,22 +650,46 @@ export function ArtifactsView({
                       <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--ink-muted)]">
                         {zh ? `实验 (${lineage.runs.length})` : `Runs (${lineage.runs.length})`}
                       </div>
-                      {lineage.runs.map((r, idx) => (
-                        <button
-                          key={r.id}
-                          type="button"
-                          onClick={() => onInspectRun(r.id)}
-                          className="flex w-full items-center justify-between gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-2.5 text-left text-xs transition-colors hover:border-[var(--accent)] cursor-pointer"
-                        >
-                          <div className="flex min-w-0 items-center gap-2">
-                            <span className="h-2 w-2 shrink-0 rounded-full" style={{ background: runColor(r.id, idx) }} />
-                            <span className="truncate font-mono-num font-medium">{shortRunLabel(r.name, r.id)}</span>
+                      {lineage.runs.map((r, idx) => {
+                        const isSelected = lineageSelection?.kind === 'run' && lineageSelection.runId === r.id;
+                        const isRelated = !lineageHighlight || lineageHighlight.runIds.has(r.id);
+                        return (
+                          <div
+                            key={r.id}
+                            className={cn(
+                              'flex w-full items-center justify-between gap-1.5 rounded-xl border bg-[var(--bg-canvas)] p-2.5 text-xs transition-all',
+                              isSelected
+                                ? 'border-[var(--accent)] ring-1 ring-[var(--accent)]'
+                                : isRelated
+                                ? 'border-[var(--border-subtle)] hover:border-[var(--accent)]'
+                                : 'border-[var(--border-subtle)] opacity-35 hover:opacity-75',
+                            )}
+                          >
+                            <button
+                              type="button"
+                              onClick={() => toggleLineageSelection({ kind: 'run', runId: r.id })}
+                              className="flex min-w-0 flex-1 items-center justify-between gap-2 text-left cursor-pointer"
+                            >
+                              <span className="flex min-w-0 items-center gap-2">
+                                <span className="h-2 w-2 shrink-0 rounded-full" style={{ background: runColor(r.id, runIndexMap.get(r.id) ?? idx) }} />
+                                <span className="truncate font-mono-num font-medium">{shortRunLabel(r.name, r.id)}</span>
+                              </span>
+                              <span className="shrink-0 font-mono-num text-[10.5px] text-[var(--ink-muted)]">
+                                {zh ? `${r.inputCount} 入 / ${r.outputCount} 出` : `${r.inputCount} in / ${r.outputCount} out`}
+                              </span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => onInspectRun(r.id)}
+                              title={zh ? '查看实验详情' : 'Inspect run details'}
+                              aria-label={zh ? '查看实验详情' : 'Inspect run details'}
+                              className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
+                            >
+                              <ArrowUpRight className="h-3.5 w-3.5" />
+                            </button>
                           </div>
-                          <span className="shrink-0 font-mono-num text-[10.5px] text-[var(--ink-muted)]">
-                            {zh ? `${r.inputCount} 输入 / ${r.outputCount} 产出` : `${r.inputCount} in / ${r.outputCount} out`}
-                          </span>
-                        </button>
-                      ))}
+                        );
+                      })}
                     </div>
 
                     <div className="hidden h-full items-center justify-center pt-12 text-[var(--ink-muted)] md:flex">
@@ -572,23 +705,55 @@ export function ArtifactsView({
                           {zh ? '无产出产物' : 'No output artifacts'}
                         </div>
                       ) : (
-                        lineage.outputs.map(node => (
-                          <div key={`out-${node.type}-${node.name}`} className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-2.5 text-xs">
-                            <div className="flex items-center justify-between gap-2">
-                              <span className="truncate font-mono-num font-medium">{node.name}</span>
-                              <Badge variant="accent">{node.type}</Badge>
-                            </div>
-                            <div className="mt-1 font-mono-num text-[11px] text-[var(--ink-muted)]">
-                              v{node.versions.join(', v')} · {formatArtifactBytes(node.sizeBytes)}
-                            </div>
-                          </div>
-                        ))
+                        lineage.outputs.map(node => {
+                          const isSelected = lineageSelection?.kind === 'output' && lineageSelection.key === node.key;
+                          const isRelated = !lineageHighlight || lineageHighlight.outputKeys.has(node.key);
+                          return (
+                            <button
+                              key={`out-${node.key}`}
+                              type="button"
+                              onClick={() => toggleLineageSelection({ kind: 'output', key: node.key })}
+                              className={cn(
+                                'w-full rounded-xl border bg-[var(--bg-canvas)] p-2.5 text-left text-xs transition-all cursor-pointer',
+                                isSelected
+                                  ? 'border-[var(--accent)] ring-1 ring-[var(--accent)]'
+                                  : isRelated
+                                  ? 'border-[var(--border-subtle)] hover:border-[var(--accent)]'
+                                  : 'border-[var(--border-subtle)] opacity-35 hover:opacity-75',
+                              )}
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="truncate font-mono-num font-medium">{node.name}</span>
+                                <Badge variant="accent">{node.type}</Badge>
+                              </div>
+                              <div className="mt-1 font-mono-num text-[11px] text-[var(--ink-muted)]">
+                                v{node.versions.join(', v')} · {formatArtifactBytes(node.sizeBytes)}
+                              </div>
+                            </button>
+                          );
+                        })
                       )}
                     </div>
                   </div>
 
                   {/* Detailed Edges Table */}
                   <div className="overflow-x-auto rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]" style={{ boxShadow: 'var(--shadow-card)' }}>
+                    {lineageHighlight && (
+                      <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-4 py-2 text-xs text-[var(--ink-muted)]">
+                        <span>
+                          {zh
+                            ? `已筛选关联边：${visibleEdges.length} / ${lineage.edges.length}`
+                            : `Filtered lineage edges: ${visibleEdges.length} / ${lineage.edges.length}`}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setLineageSelection(null)}
+                          className="text-[var(--accent)] hover:underline cursor-pointer"
+                        >
+                          {zh ? '显示全部' : 'Show all'}
+                        </button>
+                      </div>
+                    )}
                     <Table>
                       <TableHeader>
                         <TableRow>
@@ -600,7 +765,7 @@ export function ArtifactsView({
                         </TableRow>
                       </TableHeader>
                       <TableBody>
-                        {lineage.edges.map((edge, idx) => (
+                        {visibleEdges.map((edge, idx) => (
                           <TableRow key={`${edge.direction}-${edge.runId}-${edge.artifactName}-${edge.version}-${idx}`}>
                             <TableCell>
                               <Badge variant={edge.direction === 'output' ? 'ok' : 'accent'}>
@@ -629,242 +794,6 @@ export function ArtifactsView({
                     </Table>
                   </div>
                 </>
-              )}
-            </div>
-          </div>
-        )}
-
-        {/* Code Tab (Commits, Commands, Dirty Diffs, Metric Origins, 2-Run Code Compare) */}
-        {activeTab === 'code' && (
-          <div className="flex min-h-0 flex-1 overflow-hidden">
-            {/* Left: Commits & Runs Index */}
-            <aside className="flex w-[300px] shrink-0 flex-col border-r border-[var(--border-subtle)] bg-[var(--bg-surface)]">
-              <div className="border-b border-[var(--border-subtle)] px-4 py-3 text-xs">
-                <div className="font-medium text-[var(--ink-primary)]">
-                  {zh ? '代码版本与实验来源' : 'Code Versions & Run Provenance'}
-                </div>
-                <div className="mt-0.5 truncate font-mono-num text-[11px] text-[var(--ink-muted)]">
-                  {zh ? `仓库：${project.repo || '未登记'}` : `repo: ${project.repo || 'Not set'}`}
-                </div>
-              </div>
-
-              <div className="flex-1 overflow-y-auto p-3 space-y-3">
-                {commitGroups.length === 0 ? (
-                  <div className="py-8 text-center text-xs text-[var(--ink-muted)]">
-                    {zh ? '暂无实验代码来源记录' : 'No run code provenance recorded'}
-                  </div>
-                ) : (
-                  commitGroups.map(group => (
-                    <div key={group.commit} className="space-y-1.5">
-                      <div className="flex items-center justify-between gap-2 px-1 text-[11px]">
-                        <span className="flex items-center gap-1 font-mono-num font-medium text-[var(--ink-secondary)]">
-                          <GitCommit className="h-3.5 w-3.5 text-[var(--accent)]" />
-                          <span>{group.shortCommit}</span>
-                        </span>
-                        <div className="flex items-center gap-1">
-                          {group.dirtyCount > 0 && (
-                            <Badge variant="warn">
-                              {zh ? `未提交 ×${group.dirtyCount}` : `dirty ×${group.dirtyCount}`}
-                            </Badge>
-                          )}
-                          <span className="font-mono-num text-[var(--ink-muted)]">
-                            {zh ? `${group.runs.length} 个实验` : `${group.runs.length} run${group.runs.length === 1 ? '' : 's'}`}
-                          </span>
-                        </div>
-                      </div>
-                      <div className="space-y-0.5">
-                        {group.runs.map((run, idx) => {
-                          const active = selectedCodeRunId === run.id;
-                          return (
-                            <button
-                              key={run.id}
-                              type="button"
-                              onClick={() => setSelectedCodeRunId(run.id)}
-                              className={cn(
-                                'flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors cursor-pointer',
-                                active
-                                  ? 'bg-[var(--bg-subtle)] font-medium text-[var(--ink-primary)]'
-                                  : 'text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]',
-                              )}
-                            >
-                              <span className="flex min-w-0 items-center gap-2">
-                                <span className="h-2 w-2 shrink-0 rounded-full" style={{ background: runColor(run.id, idx) }} />
-                                <span className="truncate font-mono-num">{shortRunLabel(run.name, run.id)}</span>
-                              </span>
-                              <RunStatusDot status={run.status} />
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  ))
-                )}
-              </div>
-            </aside>
-
-            {/* Right: Selected Run Code Snapshot + 2-Run Code Diff */}
-            <div className="flex-1 overflow-y-auto p-6 space-y-6">
-              {codeRunLoading && !codeRunDetail ? (
-                <div className="h-40 animate-pulse rounded-2xl bg-[var(--bg-subtle)]" />
-              ) : codeRunDetail ? (
-                <section className="space-y-4 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5" style={{ boxShadow: 'var(--shadow-card)' }}>
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="space-y-0.5">
-                      <div className="flex items-center gap-2">
-                        <FileCode2 className="h-4 w-4 text-[var(--accent)]" />
-                        <span className="font-mono-num text-sm font-semibold text-[var(--ink-primary)]">
-                          {codeRunDetail.name || codeRunDetail.id}
-                        </span>
-                        {runCommit && <Badge variant="neutral">{runCommit.slice(0, 12)}</Badge>}
-                        {provRecord.git_dirty === true && (
-                          <Badge variant="warn">{zh ? '存在未提交改动' : 'dirty working tree'}</Badge>
-                        )}
-                      </div>
-                      <div className="text-xs text-[var(--ink-muted)]">
-                        {zh ? (
-                          <>启动命令、未提交差异与 <code className="font-mono-num">log()</code> 指标源码调用位置</>
-                        ) : (
-                          <>Startup command, uncommitted diff, and <code className="font-mono-num">log()</code> metric source call sites</>
-                        )}
-                      </div>
-                    </div>
-                    <Button size="sm" variant="outline" onClick={() => onInspectRun(codeRunDetail.id)}>
-                      {zh ? '打开实验完整详情' : 'Open full run details'}
-                    </Button>
-                  </div>
-
-                  {runCommand && (
-                    <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--code-bg)] p-3 font-mono-num text-xs">
-                      <div className="mb-1 flex items-center gap-1.5 text-[10.5px] text-[var(--ink-muted)]">
-                        <Terminal className="h-3 w-3" />
-                        <span>{zh ? '启动命令' : 'Startup Command'}</span>
-                      </div>
-                      <pre className="overflow-x-auto whitespace-pre-wrap">{runCommand}</pre>
-                    </div>
-                  )}
-
-                  {dirtyDiff ? (
-                    <div className="space-y-1.5">
-                      <div className="text-xs font-medium text-[var(--ink-secondary)]">
-                        {zh ? '未提交代码差异' : 'Uncommitted Git Diff'}
-                      </div>
-                      <DiffView diff={dirtyDiff} />
-                    </div>
-                  ) : (
-                    <div className="rounded-xl bg-[var(--bg-subtle)]/55 px-4 py-3 text-xs text-[var(--ink-muted)]">
-                      {runCommit
-                        ? (zh ? '该实验未记录未提交代码改动（工作区干净或未捕获差异）。' : 'No uncommitted changes recorded for this run (clean working tree or diff not captured).')
-                        : (zh ? '该实验无版本信息（非代码仓库或外部导入数据）。' : 'No version info recorded for this run (not a Git repository or imported externally).')}
-                    </div>
-                  )}
-
-                  {codeRunDetail.origins && codeRunDetail.origins.length > 0 && (
-                    <div className="space-y-2 border-t border-[var(--border-subtle)] pt-4">
-                      <div className="text-xs font-medium text-[var(--ink-secondary)]">
-                        {zh ? (
-                          <>指标 <code className="font-mono-num">log()</code> 调用位置 ({codeRunDetail.origins.length})</>
-                        ) : (
-                          <>Metric <code className="font-mono-num">log()</code> call sites ({codeRunDetail.origins.length})</>
-                        )}
-                      </div>
-                      <div className="max-h-56 overflow-y-auto rounded-xl border border-[var(--border-subtle)]">
-                        <Table>
-                          <TableHeader>
-                            <TableRow>
-                              <TableHead>{zh ? '指标键' : 'Metric Key'}</TableHead>
-                              <TableHead>{zh ? '源文件 : 行号' : 'Source File : Line'}</TableHead>
-                            </TableRow>
-                          </TableHeader>
-                          <TableBody>
-                            {codeRunDetail.origins.slice(0, 60).map((origin, idx) => (
-                              <TableRow key={`${origin.metric_key}-${idx}`}>
-                                <TableCell className="font-mono-num text-xs">{origin.metric_key}</TableCell>
-                                <TableCell className="font-mono-num text-xs text-[var(--ink-secondary)]">
-                                  {origin.file ? `${origin.file}${origin.line !== null ? `:${origin.line}` : ''}` : '—'}
-                                </TableCell>
-                              </TableRow>
-                            ))}
-                          </TableBody>
-                        </Table>
-                      </div>
-                    </div>
-                  )}
-                </section>
-              ) : (
-                <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-8 py-10 text-center text-xs text-[var(--ink-muted)]">
-                  {zh
-                    ? '选择左侧实验以查看代码版本、启动命令、未提交差异与指标调用位置。'
-                    : 'Select a run on the left to inspect its code version, startup command, uncommitted diff, and metric call sites.'}
-                </div>
-              )}
-
-              {/* 2-Run Code Diff Comparer (W&B Code Comparer) */}
-              {runs.length >= 2 && (
-                <section className="space-y-3 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5" style={{ boxShadow: 'var(--shadow-card)' }}>
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-1.5 text-xs font-semibold text-[var(--ink-primary)]">
-                      <GitCompare className="h-3.5 w-3.5 text-[var(--accent)]" />
-                      <span>{zh ? '代码对比 · 比较两个实验的代码差异' : 'Code Comparer · Diff two runs'}</span>
-                    </div>
-                    <div className="flex flex-wrap items-center gap-2 text-xs">
-                      <Select
-                        size="sm"
-                        mono
-                        value={compareLeftId}
-                        onValueChange={setCompareLeftId}
-                        options={runs.map(r => ({ value: r.id, label: shortRunLabel(r.name, r.id) }))}
-                        className="max-w-[200px]"
-                      />
-                      <span className="text-[var(--ink-muted)]">{zh ? '对比' : 'vs'}</span>
-                      <Select
-                        size="sm"
-                        mono
-                        value={compareRightId}
-                        onValueChange={setCompareRightId}
-                        options={runs.map(r => ({ value: r.id, label: shortRunLabel(r.name, r.id) }))}
-                        className="max-w-[200px]"
-                      />
-                      <Button
-                        size="sm"
-                        disabled={codeCompareLoading || !compareLeftId || !compareRightId || compareLeftId === compareRightId}
-                        onClick={() => void handleRunCodeCompare()}
-                      >
-                        {codeCompareLoading ? (zh ? '对比中…' : 'Comparing…') : (zh ? '对比代码' : 'Compare code')}
-                      </Button>
-                    </div>
-                  </div>
-
-                  {codeCompareError && (
-                    <div className="rounded-lg px-3 py-2 text-xs" style={{ background: 'var(--status-err-soft)', color: 'var(--status-err)' }}>
-                      {codeCompareError}
-                    </div>
-                  )}
-
-                  {codeCompare && (
-                    <div className="space-y-2 border-t border-[var(--border-subtle)] pt-3 text-xs">
-                      <div className="flex flex-wrap items-center gap-2 font-mono-num">
-                        <Badge variant="neutral">
-                          {zh ? `状态：${codeCompare.code.status}` : `status: ${codeCompare.code.status}`}
-                        </Badge>
-                        {codeCompare.code.commits && codeCompare.code.commits.length > 0 && (
-                          <span className="text-[var(--ink-muted)]">
-                            {zh ? '提交：' : 'commits: '}
-                            {codeCompare.code.commits.map(c => c.slice(0, 10)).join(' → ')}
-                          </span>
-                        )}
-                      </div>
-                      {codeCompare.code.diff ? (
-                        <DiffView diff={codeCompare.code.diff} />
-                      ) : (
-                        <div className="rounded-lg bg-[var(--bg-subtle)]/55 px-3 py-2.5 text-[var(--ink-muted)]">
-                          {zh
-                            ? '两个实验的历史提交之间无可用文本差异（可能提交相同、缺少本地仓库或为外部导入实验）。'
-                            : 'No text diff available between these two runs (commits may match, local Git repo may be missing, or runs were imported).'}
-                        </div>
-                      )}
-                    </div>
-                  )}
-                </section>
               )}
             </div>
           </div>

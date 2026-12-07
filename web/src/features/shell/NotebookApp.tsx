@@ -87,6 +87,7 @@ export function NotebookApp() {
   const [openCollabTabIds, setOpenCollabTabIds] = useState<string[]>([]);
   const [lastWorkspaceTab, setLastWorkspaceTab] = useState<WorkspaceTab>('metrics');
   const [lastArtifactTab, setLastArtifactTab] = useState<ArtifactSubTab>('model');
+  const [pendingIdeaNotePath, setPendingIdeaNotePath] = useState<string | null>(null);
   const [episodeFilter, setEpisodeFilter] = useState<{ runId?: string | null; step?: number | null; episodeId?: string | null; rolloutTab?: 'traces' | 'samples' | null }>({});
   const [resolvedModal, setResolvedModal] = useState<{ title: string; content: string } | null>(null);
   const [historyBusyId, setHistoryBusyId] = useState<string | null>(null);
@@ -319,6 +320,7 @@ export function NotebookApp() {
 
   async function handleSelectProject(id: string) {
     setActiveGroupId(null);
+    setPendingIdeaNotePath(null);
     try {
       await api.openProject(id);
     } catch { /* Non-blocking last_opened tracking */ }
@@ -536,6 +538,15 @@ export function NotebookApp() {
         }
       }
       if (resolved.kind === 'note' || resolved.kind === 'idea') {
+        if (
+          resolved.kind === 'note'
+          && typeof resolved.data === 'object'
+          && resolved.data !== null
+          && 'path' in resolved.data
+          && typeof resolved.data.path === 'string'
+        ) {
+          setPendingIdeaNotePath(resolved.data.path);
+        }
         navigateHash(targetProj, 'idea');
         return;
       }
@@ -664,6 +675,10 @@ export function NotebookApp() {
                       navigateHash(activeProject.id, 'workspace', { workspaceTab: 'artifacts', artifactTab: subTab });
                     }}
                     onOpenIdea={() => navigateHash(activeProject.id, 'idea')}
+                    onOpenIdeaNote={notePath => {
+                      setPendingIdeaNotePath(notePath);
+                      navigateHash(activeProject.id, 'idea');
+                    }}
                     onInspectRun={rid => setInspectRunId(rid)}
                     onOpenRunPage={rid => navigateHash(activeProject.id, 'run', rid)}
                     onVisLink={href => void handleVisLink(href)}
@@ -729,6 +744,9 @@ export function NotebookApp() {
                   <IdeaView
                     api={api}
                     projectId={activeProject.id}
+                    project={activeProject}
+                    initialNotePath={pendingIdeaNotePath}
+                    onConsumedInitialNote={() => setPendingIdeaNotePath(null)}
                     snapshot={ideaSnapshot}
                     proposals={proposals}
                     groups={groups}

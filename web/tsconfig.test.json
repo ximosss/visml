@@ -22,6 +22,7 @@
     "src/lib/panelBank.ts",
     "src/lib/notebookLayout.ts",
     "src/lib/artifacts.ts",
+    "src/lib/codeMap.ts",
     "src/lib/rollouts.ts",
     "src/lib/colors.ts",
     "src/lib/i18nDict.ts",

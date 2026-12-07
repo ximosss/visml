@@ -5,9 +5,15 @@ const {
   classifyArtifactType,
   splitArtifactsByCategory,
   buildArtifactLineage,
-  groupRunsByCodeCommit,
+  getArtifactRelatedRuns,
+  computeLineageHighlight,
+  lineageNodeKey,
   formatArtifactBytes,
 } = require('../.test-build/lib/artifacts.js');
+const {
+  codeMapNotePath,
+  buildCodeMapTemplate,
+} = require('../.test-build/lib/codeMap.js');
 const {
   structureRolloutConversation,
   computeTokenStreamStats,
@@ -23,12 +29,16 @@ test('workspace routes round-trip metrics, rollouts and artifact subtabs cleanly
     parseLiveRoute(liveHref('bird/rl', 'workspace', { workspaceTab: 'rollouts' })),
     { project: 'bird/rl', page: 'workspace', workspaceTab: 'rollouts' },
   );
-  for (const sub of ['model', 'dataset', 'lineage', 'code']) {
+  for (const sub of ['model', 'dataset', 'lineage']) {
     assert.deepEqual(
       parseLiveRoute(liveHref('bird/rl', 'workspace', { workspaceTab: 'artifacts', artifactTab: sub })),
       { project: 'bird/rl', page: 'workspace', workspaceTab: 'artifacts', artifactTab: sub },
     );
   }
+  assert.deepEqual(parseLiveRoute('#/p/bird/workspace/artifacts/code'), {
+    project: '',
+    page: 'overview',
+  });
   assert.deepEqual(parseLiveRoute('#/p/bird/workspace'), {
     project: 'bird',
     page: 'workspace',
@@ -75,19 +85,61 @@ test('artifact classifier and lineage builder map models, datasets and run edges
       input: [{ name: 'bird-val', type: 'dataset', version: 1, aliases: ['v1'], size_bytes: 2048 }],
       output: [{ name: 'qwen-ckpt', type: 'model', version: 2, aliases: ['best'], size_bytes: 4096 }],
     },
+    r2: {
+      input: [
+        { name: 'bird-val', type: 'dataset', version: 1, aliases: ['v1'], size_bytes: 2048 },
+        { name: 'qwen-ckpt', type: 'model', version: 2, aliases: ['best'], size_bytes: 4096 },
+      ],
+      output: [{ name: 'qwen-rl', type: 'model', version: 1, aliases: ['latest'], size_bytes: 4096 }],
+    },
   });
-  assert.equal(lineage.inputs.length, 1);
-  assert.equal(lineage.runs.length, 1);
-  assert.equal(lineage.outputs.length, 1);
-  assert.equal(lineage.edges.length, 2);
+  assert.equal(lineage.inputs.length, 2);
+  assert.equal(lineage.runs.length, 2);
+  assert.equal(lineage.outputs.length, 2);
+  assert.equal(lineage.edges.length, 5);
 
-  const commits = groupRunsByCodeCommit(runs);
-  assert.equal(commits.length, 2);
-  assert.equal(commits[0].shortCommit, 'abcdef1234');
-  assert.equal(commits[0].dirtyCount, 1);
-  assert.equal(commits[1].commit, 'unknown');
+  const ckptRuns = getArtifactRelatedRuns('qwen-ckpt', lineage);
+  assert.equal(ckptRuns.producers.length, 1);
+  assert.equal(ckptRuns.producers[0].runId, 'r1');
+  assert.deepEqual(ckptRuns.producers[0].versions, [2]);
+  assert.equal(ckptRuns.consumers.length, 1);
+  assert.equal(ckptRuns.consumers[0].runId, 'r2');
+
+  const inputHl = computeLineageHighlight(lineage, {
+    kind: 'input',
+    key: lineageNodeKey('model', 'qwen-ckpt'),
+  });
+  assert.deepEqual([...inputHl.runIds], ['r2']);
+  assert.deepEqual([...inputHl.outputKeys], [lineageNodeKey('model', 'qwen-rl')]);
+
+  const outputHl = computeLineageHighlight(lineage, {
+    kind: 'output',
+    key: lineageNodeKey('model', 'qwen-ckpt'),
+  });
+  assert.deepEqual([...outputHl.runIds], ['r1']);
+  assert.deepEqual([...outputHl.inputKeys], [lineageNodeKey('dataset', 'bird-val')]);
+
+  const runHl = computeLineageHighlight(lineage, { kind: 'run', runId: 'r1' });
+  assert.equal(runHl.edgeIndices.size, 2);
+  assert.equal(computeLineageHighlight(lineage, null), null);
+
   assert.equal(formatArtifactBytes(1500), '1.5 KB');
   assert.equal(formatArtifactBytes(null), '—');
+});
+
+test('code map note path and templates include agent region and repo context', () => {
+  assert.equal(codeMapNotePath('bird-rl'), 'projects/bird-rl/notes/code-map.md');
+  const zhDoc = buildCodeMapTemplate({ id: 'bird-rl', name: 'BIRD RL', repo: '~/code/bird-rl' }, 'zh-CN');
+  assert.match(zhDoc, /<!-- visml:agent:start -->/);
+  assert.match(zhDoc, /<!-- visml:agent:end -->/);
+  assert.match(zhDoc, /~\/code\/bird-rl/);
+  assert.match(zhDoc, /Rollout/);
+  assert.match(zhDoc, /Reward/);
+
+  const enDoc = buildCodeMapTemplate({ id: 'bird-rl', name: null, repo: null }, 'en');
+  assert.match(enDoc, /Code Map · bird-rl/);
+  assert.match(enDoc, /<!-- visml:agent:start -->/);
+  assert.match(enDoc, /Metrics Logging/);
 });
 
 test('rollout conversation structuring separates system prompt and pairs tool calls with responses', () => {

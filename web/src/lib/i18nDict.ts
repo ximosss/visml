@@ -192,6 +192,8 @@ const en = {
   // Overview
   'overview.noBrief': 'No description yet. Use the menu to add project notes or a repository path.',
   'overview.metaRepo': 'Repo',
+  'overview.codeMapOpen': 'Code map',
+  'overview.codeMapCreate': 'Create code map',
   'overview.metaLastOpened': 'Last opened',
   'overview.metaRuns': 'Runs',
   'overview.metaMetrics': 'Metrics',
@@ -304,6 +306,7 @@ const en = {
   'notes.collapseSidebar': 'Collapse notes sidebar',
   'notes.expandSidebar': 'Expand notes sidebar',
   'notes.newNote': 'New note',
+  'notes.codeMap': 'Project code map',
   'notes.newFolder': 'New folder',
   'notes.newFolderTitle': 'New Folder',
   'notes.newFolderPlaceholder': 'e.g. ablations or notes/eval',
@@ -680,6 +683,8 @@ const zhCN: Record<MessageKey, string> = {
   // Overview
   'overview.noBrief': '暂无简介。可通过右上角菜单补充项目说明或仓库路径。',
   'overview.metaRepo': '仓库',
+  'overview.codeMapOpen': '代码地图',
+  'overview.codeMapCreate': '创建代码地图',
   'overview.metaLastOpened': '最近打开',
   'overview.metaRuns': '实验数',
   'overview.metaMetrics': '指标数',
@@ -792,6 +797,7 @@ const zhCN: Record<MessageKey, string> = {
   'notes.collapseSidebar': '收起笔记导航栏',
   'notes.expandSidebar': '展开笔记导航栏',
   'notes.newNote': '新建笔记',
+  'notes.codeMap': '项目代码地图',
   'notes.newFolder': '新建文件夹',
   'notes.newFolderTitle': '新建文件夹',
   'notes.newFolderPlaceholder': '例如：ablations 或 notes/eval',

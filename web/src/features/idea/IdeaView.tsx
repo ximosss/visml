@@ -1,13 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Bot, ChevronDown, ChevronLeft, ChevronRight, Code2, FilePlus, FileText, Folder,
+  Bot, ChevronDown, ChevronLeft, ChevronRight, Code2, FileCode2, FilePlus, FileText, Folder,
   FolderPlus, GitFork, Kanban, List, PanelLeftClose, PanelLeftOpen,
   Plus, Save, Search, Trash2, X,
 } from 'lucide-react';
 import type {
   Api, IdeaSnapshot, NoteFile, NoteProposal,
-  NoteSearchHit, RunGroup,
+  NoteSearchHit, Project, RunGroup,
 } from '../../lib/api';
+import { buildCodeMapTemplate, codeMapNotePath } from '../../lib/codeMap';
 import { buildThoughtBlocks, type ThoughtBlock } from '../../lib/thoughtBlocks';
 import {
   boardsNotePath, buildNoteTree, defaultProjectBoards, isInternalBoardNote,
@@ -29,6 +30,9 @@ import { ThoughtBlockPeek } from './ThoughtBlockPeek';
 interface IdeaViewProps {
   api: Api;
   projectId: string;
+  project?: Project | null;
+  initialNotePath?: string | null;
+  onConsumedInitialNote?: () => void;
   snapshot: IdeaSnapshot | null;
   proposals: NoteProposal[];
   groups: RunGroup[];
@@ -45,6 +49,9 @@ function makeShortId(prefix: string): string {
 export function IdeaView({
   api,
   projectId,
+  project,
+  initialNotePath,
+  onConsumedInitialNote,
   snapshot,
   proposals,
   groups,
@@ -53,7 +60,7 @@ export function IdeaView({
   onStartCollabForPath,
   onVisLink,
 }: IdeaViewProps) {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
   const [section, setSection] = useState<'blocks' | 'notes'>('blocks');
   const [blockLayout, setBlockLayout] = useState<'board' | 'list' | 'lineage'>('board');
   const [selectedCardId, setSelectedCardId] = useState<string | null>(null);
@@ -185,6 +192,24 @@ export function IdeaView({
     () => (selectedCardId ? blocks.find(b => b.card.id === selectedCardId) ?? null : null),
     [blocks, selectedCardId],
   );
+
+  // Open a requested note directly (e.g., Code Map shortcut from Overview or vis:// note link)
+  useEffect(() => {
+    if (!initialNotePath) return;
+    setSection('notes');
+    setSelectedNotePath(initialNotePath);
+    setCollapsedDirs(prev => {
+      const next = new Set(prev);
+      const parts = initialNotePath.split('/');
+      let cur = '';
+      for (let i = 0; i < parts.length - 1; i += 1) {
+        cur = cur ? `${cur}/${parts[i]}` : parts[i];
+        next.delete(cur);
+      }
+      return next;
+    });
+    onConsumedInitialNote?.();
+  }, [initialNotePath, onConsumedInitialNote]);
 
   // Auto-select first note in current project when opening Notes tab
   useEffect(() => {
@@ -402,6 +427,42 @@ export function IdeaView({
       onRefresh();
     } catch (err) {
       setNoteError(err instanceof Error ? err.message : 'Failed to create note');
+    } finally {
+      setSavingNote(false);
+    }
+  }
+
+  async function handleOpenOrCreateCodeMap() {
+    const path = codeMapNotePath(projectId);
+    const exists = noteFiles.some(f => f.path === path);
+    if (exists) {
+      setSelectedNotePath(path);
+      return;
+    }
+    setSavingNote(true);
+    setNoteError(null);
+    try {
+      const template = buildCodeMapTemplate(
+        { id: projectId, name: project?.name ?? null, repo: project?.repo ?? null },
+        locale,
+      );
+      const created = await api.writeNote(path, template, null);
+      setSelectedNotePath(created.path);
+      setNoteFile(created);
+      setNoteRawDraft(created.text);
+      setNoteBodyDraft(splitFrontmatter(created.text).body);
+      onRefresh();
+    } catch {
+      try {
+        const existing = await api.readNote(path);
+        setSelectedNotePath(existing.path);
+        setNoteFile(existing);
+        setNoteRawDraft(existing.text);
+        setNoteBodyDraft(splitFrontmatter(existing.text).body);
+        onRefresh();
+      } catch (err) {
+        setNoteError(err instanceof Error ? err.message : 'Failed to create code map');
+      }
     } finally {
       setSavingNote(false);
     }
@@ -899,6 +960,16 @@ export function IdeaView({
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-medium text-[var(--ink-muted)]">{t('notes.sidebarTitle')}</span>
                   <div className="flex items-center gap-0.5">
+                    <Button
+                      size="icon-sm"
+                      variant="ghost"
+                      disabled={savingNote}
+                      onClick={() => void handleOpenOrCreateCodeMap()}
+                      title={t('notes.codeMap')}
+                      aria-label={t('notes.codeMap')}
+                    >
+                      <FileCode2 className="h-3.5 w-3.5" />
+                    </Button>
                     <Button size="icon-sm" variant="ghost" onClick={() => setNewNoteOpen(true)} title={t('notes.newNote')} aria-label={t('notes.newNote')}>
                       <FilePlus className="h-3.5 w-3.5" />
                     </Button>
