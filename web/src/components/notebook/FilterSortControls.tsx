@@ -1,0 +1,307 @@
+import { useEffect, useState } from 'react';
+import { ArrowDown, ArrowUp, ArrowUpDown, Filter, Plus, X } from 'lucide-react';
+import type { StructuredFilterOp, StructuredFilterRule } from '../../lib/extendedTypes';
+import { formatFilterOp } from '../../lib/tables';
+import { cn } from '../../lib/cn';
+import { useI18n } from '../../lib/i18n';
+import { Button } from '../ui/button';
+import { Input } from '../ui/input';
+import { Popover, PopoverContent, PopoverTrigger } from '../ui/popover';
+import { Select } from '../ui/select';
+
+export interface FieldOption {
+  value: string;
+  label: string;
+}
+
+const OP_OPTIONS: Array<{ value: StructuredFilterOp; label: string }> = [
+  { value: 'eq', label: '=' },
+  { value: 'ne', label: '≠' },
+  { value: 'contains', label: 'contains' },
+  { value: 'gte', label: '≥' },
+  { value: 'gt', label: '>' },
+  { value: 'lte', label: '≤' },
+  { value: 'lt', label: '<' },
+];
+
+export interface UniversalFilterPopoverProps {
+  fields: FieldOption[];
+  filters: StructuredFilterRule[];
+  onChangeFilters: (next: StructuredFilterRule[]) => void;
+}
+
+export function UniversalFilterPopover({
+  fields,
+  filters,
+  onChangeFilters,
+}: UniversalFilterPopoverProps) {
+  const { locale } = useI18n();
+  const zh = locale === 'zh-CN';
+  const [open, setOpen] = useState(false);
+  const [fieldDraft, setFieldDraft] = useState(() => fields[0]?.value ?? '');
+  const [opDraft, setOpDraft] = useState<StructuredFilterOp>('eq');
+  const [valueDraft, setValueDraft] = useState('');
+
+  useEffect(() => {
+    if (fields.length > 0 && !fields.some(f => f.value === fieldDraft)) {
+      setFieldDraft(fields[0].value);
+    }
+  }, [fields, fieldDraft]);
+
+  function handleAdd() {
+    const field = fieldDraft || fields[0]?.value || '';
+    const value = valueDraft.trim();
+    if (!field || !value) return;
+    onChangeFilters([
+      ...filters,
+      {
+        id: `flt-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+        field,
+        op: opDraft,
+        value,
+      },
+    ]);
+    setValueDraft('');
+  }
+
+  function handleRemove(id: string) {
+    onChangeFilters(filters.filter(f => f.id !== id));
+  }
+
+  return (
+    <Popover open={open} onOpenChange={setOpen}>
+      <PopoverTrigger asChild>
+        <Button
+          size="sm"
+          variant={filters.length > 0 ? 'secondary' : 'ghost'}
+          className={cn('h-7 gap-1 px-2 text-xs', filters.length > 0 && 'text-[var(--accent)]')}
+          title={zh ? '添加通用筛选条件' : 'Filter by any field'}
+        >
+          <Filter className="h-3.5 w-3.5" strokeWidth={1.65} />
+          <span>{zh ? '筛选' : 'Filter'}</span>
+          {filters.length > 0 && (
+            <span className="rounded bg-[var(--accent-soft)] px-1 font-mono-num text-[10px] font-semibold text-[var(--accent)]">
+              {filters.length}
+            </span>
+          )}
+        </Button>
+      </PopoverTrigger>
+      <PopoverContent align="start" className="w-80 space-y-3 p-3 text-xs">
+        <div className="flex items-center justify-between">
+          <span className="font-medium text-[var(--ink-primary)]">
+            {zh ? '筛选条件（全部满足）' : 'Filters (match all)'}
+          </span>
+          {filters.length > 0 && (
+            <button
+              type="button"
+              onClick={() => onChangeFilters([])}
+              className="text-[11px] text-[var(--ink-muted)] hover:text-[var(--ink-primary)] cursor-pointer"
+            >
+              {zh ? '清空' : 'Clear all'}
+            </button>
+          )}
+        </div>
+
+        {filters.length > 0 && (
+          <div className="space-y-1">
+            {filters.map(rule => (
+              <div
+                key={rule.id}
+                className="flex items-center justify-between gap-2 rounded-lg bg-[var(--bg-subtle)] px-2 py-1 font-mono-num text-[11px]"
+              >
+                <span className="truncate text-[var(--ink-primary)]">
+                  <span className="text-[var(--ink-secondary)]">{rule.field}</span>{' '}
+                  <span className="text-[var(--accent)]">{formatFilterOp(rule.op)}</span>{' '}
+                  <span>{rule.value}</span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => handleRemove(rule.id)}
+                  className="shrink-0 text-[var(--ink-muted)] hover:text-[var(--ink-primary)] cursor-pointer"
+                  aria-label={zh ? '移除条件' : 'Remove filter'}
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+
+        <form
+          onSubmit={e => {
+            e.preventDefault();
+            handleAdd();
+          }}
+          className="space-y-2 border-t border-[var(--border-subtle)] pt-2.5"
+        >
+          <div className="grid grid-cols-[1fr_84px] gap-1.5">
+            <Select
+              size="sm"
+              mono
+              value={fieldDraft}
+              onValueChange={setFieldDraft}
+              ariaLabel={zh ? '筛选字段' : 'Filter field'}
+              options={fields}
+            />
+            <Select
+              size="sm"
+              mono
+              value={opDraft}
+              onValueChange={v => setOpDraft(v as StructuredFilterOp)}
+              ariaLabel={zh ? '运算符' : 'Operator'}
+              options={OP_OPTIONS}
+            />
+          </div>
+          <div className="flex items-center gap-1.5">
+            <Input
+              value={valueDraft}
+              onChange={e => setValueDraft(e.target.value)}
+              placeholder={zh ? '输入值后回车…' : 'Value…'}
+              className="h-7 flex-1 font-mono-num text-xs"
+            />
+            <Button
+              type="submit"
+              size="sm"
+              variant="secondary"
+              disabled={!fieldDraft || !valueDraft.trim()}
+              className="h-7 shrink-0 px-2"
+            >
+              <Plus className="h-3.5 w-3.5" />
+              <span>{zh ? '添加' : 'Add'}</span>
+            </Button>
+          </div>
+        </form>
+      </PopoverContent>
+    </Popover>
+  );
+}
+
+export interface UniversalSortPopoverProps {
+  fields: FieldOption[];
+  sortBy: string;
+  descending: boolean;
+  onChangeSort: (field: string, descending: boolean) => void;
+}
+
+export function UniversalSortPopover({
+  fields,
+  sortBy,
+  descending,
+  onChangeSort,
+}: UniversalSortPopoverProps) {
+  const { locale } = useI18n();
+  const zh = locale === 'zh-CN';
+  const activeLabel = fields.find(f => f.value === sortBy)?.label ?? sortBy;
+
+  return (
+    <Popover>
+      <PopoverTrigger asChild>
+        <Button
+          size="sm"
+          variant="ghost"
+          className="h-7 gap-1 px-2 text-xs"
+          title={zh ? '排序' : 'Sort'}
+        >
+          <ArrowUpDown className="h-3.5 w-3.5" strokeWidth={1.65} />
+          <span className="max-w-[110px] truncate font-mono-num">{activeLabel}</span>
+          {descending ? <ArrowDown className="h-3 w-3 text-[var(--ink-muted)]" /> : <ArrowUp className="h-3 w-3 text-[var(--ink-muted)]" />}
+        </Button>
+      </PopoverTrigger>
+      <PopoverContent align="start" className="w-64 space-y-2.5 p-3 text-xs">
+        <div className="font-medium text-[var(--ink-primary)]">
+          {zh ? '排序属性' : 'Sort by'}
+        </div>
+        <Select
+          size="sm"
+          mono
+          value={sortBy}
+          onValueChange={next => onChangeSort(next, descending)}
+          ariaLabel={zh ? '排序字段' : 'Sort field'}
+          options={fields}
+          className="w-full"
+        />
+        <div className="grid grid-cols-2 gap-1.5">
+          <button
+            type="button"
+            onClick={() => onChangeSort(sortBy, true)}
+            className={cn(
+              'inline-flex items-center justify-center gap-1 rounded-lg border px-2 py-1 text-xs transition-colors cursor-pointer',
+              descending
+                ? 'border-[var(--accent-border)] bg-[var(--accent-soft)] font-medium text-[var(--accent)]'
+                : 'border-[var(--border-subtle)] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]',
+            )}
+          >
+            <ArrowDown className="h-3 w-3" />
+            <span>{zh ? '降序' : 'Desc'}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => onChangeSort(sortBy, false)}
+            className={cn(
+              'inline-flex items-center justify-center gap-1 rounded-lg border px-2 py-1 text-xs transition-colors cursor-pointer',
+              !descending
+                ? 'border-[var(--accent-border)] bg-[var(--accent-soft)] font-medium text-[var(--accent)]'
+                : 'border-[var(--border-subtle)] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]',
+            )}
+          >
+            <ArrowUp className="h-3 w-3" />
+            <span>{zh ? '升序' : 'Asc'}</span>
+          </button>
+        </div>
+      </PopoverContent>
+    </Popover>
+  );
+}
+
+export interface ActiveFilterChipsProps {
+  filters: StructuredFilterRule[];
+  onRemove: (id: string) => void;
+  onClearAll: () => void;
+  className?: string;
+}
+
+export function ActiveFilterChips({
+  filters,
+  onRemove,
+  onClearAll,
+  className,
+}: ActiveFilterChipsProps) {
+  const { locale } = useI18n();
+  const zh = locale === 'zh-CN';
+  if (filters.length === 0) return null;
+
+  return (
+    <div
+      className={cn(
+        'flex shrink-0 flex-wrap items-center gap-1.5 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 px-4 py-1.5 text-[11px]',
+        className,
+      )}
+    >
+      {filters.map(rule => (
+        <span
+          key={rule.id}
+          className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 font-mono-num"
+        >
+          <span className="text-[var(--ink-secondary)]">{rule.field}</span>
+          <span className="text-[var(--accent)]">{formatFilterOp(rule.op)}</span>
+          <span className="text-[var(--ink-primary)]">{rule.value}</span>
+          <button
+            type="button"
+            onClick={() => onRemove(rule.id)}
+            className="ml-0.5 text-[var(--ink-muted)] hover:text-[var(--ink-primary)] cursor-pointer"
+            aria-label={zh ? '移除筛选条件' : 'Remove filter'}
+          >
+            <X className="h-3 w-3" />
+          </button>
+        </span>
+      ))}
+      <button
+        type="button"
+        onClick={onClearAll}
+        className="px-1 text-[11px] text-[var(--ink-muted)] hover:text-[var(--ink-primary)] cursor-pointer"
+      >
+        {zh ? '全部清空' : 'Clear all'}
+      </button>
+    </div>
+  );
+}

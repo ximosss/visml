@@ -328,12 +328,12 @@ export function TopBar({
       {!project && <div className="flex-1" />}
 
       {/* Right Utility Strip: Connection Popover + concise [...] Menu */}
-      <div className="flex shrink-0 items-center gap-1 pl-2">
+      <div className="flex shrink-0 items-center gap-0.5 pl-2">
         <Popover open={statusOpen || connectionStatus === 'unauthorized'} onOpenChange={setStatusOpen}>
           <PopoverTrigger asChild>
             <button
               type="button"
-              className="inline-flex h-8 w-8 items-center justify-center rounded-lg transition-colors hover:bg-[var(--bg-hover)] cursor-pointer"
+              className="inline-flex h-7 w-7 items-center justify-center rounded-lg transition-colors hover:bg-[var(--bg-hover)] cursor-pointer"
               aria-label={t('nav.connectionStatus')}
               title={
                 connectionStatus === 'live'
@@ -345,7 +345,7 @@ export function TopBar({
             >
               <span
                 className={cn(
-                  'h-2 w-2 rounded-full',
+                  'h-1.5 w-1.5 rounded-full',
                   runningRuns.length > 0 && connectionStatus === 'live' && 'animate-pulse',
                 )}
                 style={{ background: dotColor }}
@@ -469,8 +469,8 @@ export function TopBar({
         {/* Concise [...] menu: Settings, Agents, Dark/Light mode, Refresh (no redundant Home) */}
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
-            <Button variant="ghost" size="icon" aria-label={t('nav.moreActions')} title={t('nav.moreActions')}>
-              <MoreHorizontal className="h-4 w-4" strokeWidth={1.65} />
+            <Button variant="ghost" size="icon-sm" aria-label={t('nav.moreActions')} title={t('nav.moreActions')}>
+              <MoreHorizontal className="h-3.5 w-3.5" strokeWidth={1.6} />
             </Button>
           </DropdownMenuTrigger>
           <DropdownMenuContent align="end" className="w-40">

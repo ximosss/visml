@@ -178,7 +178,7 @@ export function FrontPage({
                       onClick={() => onOpenProject(p.id)}
                       className="group flex w-full items-center justify-between gap-4 rounded-md px-2 py-1.5 text-left transition-colors hover:bg-[var(--bg-hover)]/80 cursor-pointer"
                     >
-                      <span className="truncate text-sm font-medium text-[var(--ink-primary)] group-hover:underline">
+                      <span className="truncate text-sm font-medium text-[var(--ink-primary)]">
                         {p.name || p.id}
                       </span>
                       <span className="shrink-0 text-xs text-[var(--ink-muted)]">

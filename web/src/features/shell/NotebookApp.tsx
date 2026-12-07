@@ -87,7 +87,7 @@ export function NotebookApp() {
   const [openCollabTabIds, setOpenCollabTabIds] = useState<string[]>([]);
   const [lastWorkspaceTab, setLastWorkspaceTab] = useState<WorkspaceTab>('metrics');
   const [lastArtifactTab, setLastArtifactTab] = useState<ArtifactSubTab>('model');
-  const [episodeFilter, setEpisodeFilter] = useState<{ runId?: string | null; step?: number | null; episodeId?: string | null }>({});
+  const [episodeFilter, setEpisodeFilter] = useState<{ runId?: string | null; step?: number | null; episodeId?: string | null; rolloutTab?: 'traces' | 'samples' | null }>({});
   const [resolvedModal, setResolvedModal] = useState<{ title: string; content: string } | null>(null);
   const [historyBusyId, setHistoryBusyId] = useState<string | null>(null);
   const [historyError, setHistoryError] = useState<string | null>(null);
@@ -691,7 +691,16 @@ export function NotebookApp() {
                     onInspectRun={rid => setInspectRunId(rid)}
                     onOpenRunPage={rid => navigateHash(activeProject.id, 'run', rid)}
                     onOpenRunRollouts={rid => {
-                      setEpisodeFilter({ runId: rid, step: null, episodeId: null });
+                      setEpisodeFilter({ runId: rid, step: null, episodeId: null, rolloutTab: null });
+                      navigateHash(activeProject.id, 'workspace', { workspaceTab: 'rollouts' });
+                    }}
+                    onOpenRolloutsAt={opts => {
+                      setEpisodeFilter({
+                        runId: opts.runId ?? null,
+                        step: opts.step ?? null,
+                        episodeId: null,
+                        rolloutTab: opts.rolloutTab ?? null,
+                      });
                       navigateHash(activeProject.id, 'workspace', { workspaceTab: 'rollouts' });
                     }}
                     onGroupsChanged={() => void loadProjectData(activeProject.id)}

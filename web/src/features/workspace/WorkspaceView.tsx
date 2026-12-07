@@ -24,12 +24,13 @@ interface WorkspaceViewProps {
   activeTab: WorkspaceTab;
   artifactTab: ArtifactSubTab;
   activeGroupId: string | null;
-  episodeFilter: { runId?: string | null; step?: number | null; episodeId?: string | null };
+  episodeFilter: { runId?: string | null; step?: number | null; episodeId?: string | null; rolloutTab?: 'traces' | 'samples' | null };
   onChangeTab: (tab: WorkspaceTab, artifactTab?: ArtifactSubTab) => void;
   onSelectGroup: (groupId: string | null) => void;
   onInspectRun: (runId: string) => void;
   onOpenRunPage: (runId: string) => void;
   onOpenRunRollouts: (runId: string) => void;
+  onOpenRolloutsAt?: (opts: { runId?: string | null; step?: number | null; rolloutTab?: 'traces' | 'samples' | null }) => void;
   onGroupsChanged: () => void;
   onOpenResearch: (metricKey: string, runIds: string[], opts: { xAxis: XAxis; smooth: number; range: [number, number] | null }) => void;
   onCollaborateRollout?: (detail: EpisodeDetail, runLabel: string) => void;
@@ -53,6 +54,7 @@ export function WorkspaceView({
   onInspectRun,
   onOpenRunPage,
   onOpenRunRollouts,
+  onOpenRolloutsAt,
   onGroupsChanged,
   onOpenResearch,
   onCollaborateRollout,
@@ -211,6 +213,7 @@ export function WorkspaceView({
               onInspectRun={onInspectRun}
               onOpenRunPage={onOpenRunPage}
               onOpenRunRollouts={onOpenRunRollouts}
+              onOpenRolloutsAt={onOpenRolloutsAt}
               onGroupsChanged={onGroupsChanged}
               openAddPanelSignal={addPanelSignal}
               openCompareSignal={compareSignal}
@@ -229,6 +232,7 @@ export function WorkspaceView({
               initialRunId={episodeFilter.runId}
               initialStep={episodeFilter.step}
               initialEpisodeId={episodeFilter.episodeId}
+              initialRolloutTab={episodeFilter.rolloutTab}
               onSelectGroup={onSelectGroup}
               onGroupsChanged={onGroupsChanged}
               onInspectRun={onInspectRun}

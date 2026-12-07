@@ -27,6 +27,7 @@
     "src/lib/i18nDict.ts",
     "src/lib/boards.ts",
     "src/lib/runExplorer.ts",
-    "src/lib/history.ts"
+    "src/lib/history.ts",
+    "src/lib/tables.ts"
   ]
 }

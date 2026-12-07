@@ -53,6 +53,8 @@ test('extended backend API methods align with visml/app.py routes, methods and e
     [() => api.cancelImportJob(p, 'imp /?', signal), 'POST', `/projects/${enc}/imports/imp%20%2F%3F/cancel`, {}],
     [() => api.artifacts(p, signal), 'GET', `/projects/${enc}/artifacts`, undefined],
     [() => api.runArtifacts(p, 'r /?', signal), 'GET', `/projects/${enc}/runs/r%20%2F%3F/artifacts`, undefined],
+    [() => api.tableCatalog(p, signal), 'GET', `/projects/${enc}/tables/catalog`, undefined],
+    [() => api.queryTables(p, { run_ids: ['r1'], keys: ['eval/samples'], limit: 50 }, signal), 'POST', `/projects/${enc}/tables/query`, { run_ids: ['r1'], keys: ['eval/samples'], limit: 50 }],
   ];
 
   for (const [invoke, method, expectedPath, expectedBody] of cases) {

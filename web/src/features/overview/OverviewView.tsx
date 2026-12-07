@@ -61,6 +61,7 @@ export function OverviewView({
 }: OverviewViewProps) {
   const { locale, t } = useI18n();
   const [editing, setEditing] = useState(false);
+  const [name, setName] = useState(project.name ?? '');
   const [brief, setBrief] = useState(project.brief ?? '');
   const [repo, setRepo] = useState(project.repo ?? '');
   const [saving, setSaving] = useState(false);
@@ -139,6 +140,7 @@ export function OverviewView({
   }, [runs]);
 
   function startEdit() {
+    setName(project.name ?? '');
     setBrief(project.brief ?? '');
     setRepo(project.repo ?? '');
     setError(null);
@@ -151,6 +153,7 @@ export function OverviewView({
     setError(null);
     try {
       await onSaveProject({
+        name: name.trim() || null,
         brief: brief.trim() || null,
         repo: repo.trim() || null,
       });
@@ -290,6 +293,16 @@ export function OverviewView({
 
           {editing && (
             <form onSubmit={handleSave} className="mt-5 space-y-4 border-t border-[var(--border-subtle)] pt-4">
+              <div className="space-y-1.5">
+                <label className="text-xs font-medium text-[var(--ink-secondary)]">
+                  {locale === 'zh-CN' ? '项目标题' : 'Project title'}
+                </label>
+                <Input
+                  value={name}
+                  onChange={e => setName(e.target.value)}
+                  placeholder={project.id}
+                />
+              </div>
               <div className="space-y-1.5">
                 <label className="text-xs font-medium text-[var(--ink-secondary)]">{t('overview.editBriefLabel')}</label>
                 <Textarea

@@ -1,18 +1,19 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle, ArrowDown, ArrowUp, ArrowUpRight, BarChart3,
-  ChevronDown, ChevronRight, FolderPlus,
+  ChevronDown, ChevronRight, FolderPlus, GalleryThumbnails,
   GripVertical, Layers, LayoutGrid, Maximize2,
   MoreHorizontal, Pin, Plus, Save, ScatterChart as ScatterIcon,
   Search, Settings2, Trash2, X,
 } from 'lucide-react';
 import type {
   Api, GroupAggregateResult, LayoutPanel, LayoutRecord, Metric,
-  Run, RunGroup, XAxis,
+  Run, RunGroup, TableCatalogEntry, TableRowRecord, XAxis,
 } from '../../lib/api';
 import { ApiError } from '../../lib/api';
 import { notebookMetricSearch, notebookPanelsForSave, splitNotebookPanels } from '../../lib/notebookLayout';
 import { orderMetricSections, reorderItems } from '../../lib/runExplorer';
+import { isSummaryTableEntry } from '../../lib/tables';
 import { formatCompactNumber, runColor, shortRunLabel } from '../../lib/colors';
 import { cn } from '../../lib/cn';
 import { useI18n } from '../../lib/i18n';
@@ -29,6 +30,8 @@ import { Slider } from '../../components/ui/slider';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '../../components/ui/table';
 import { NotebookChart, type NotebookBandSeries, type NotebookSeries } from '../../components/notebook/NotebookChart';
 import { BarPanelChart, ParallelCoordsChart, ScatterPanelChart } from '../../components/notebook/PanelCharts';
+import { CollapsibleTableSection } from '../../components/notebook/DataTablePanel';
+import { SampleRowsCompareDialog } from '../../components/notebook/RowCompareDialog';
 import { RunExplorerSidebar } from './RunExplorerSidebar';
 import { metricScopeKey, useWorkspaceMetrics, type PanelQuery } from './useWorkspaceMetrics';
 import { RunCompareDialog } from './RunCompareDialog';
@@ -46,6 +49,7 @@ interface RunsViewProps {
   onInspectRun: (runId: string) => void;
   onOpenRunPage?: (runId: string) => void;
   onOpenRunRollouts?: (runId: string) => void;
+  onOpenRolloutsAt?: (opts: { runId?: string | null; step?: number | null; rolloutTab?: 'traces' | 'samples' | null }) => void;
   onGroupsChanged?: () => void;
   openAddPanelSignal?: number;
   openCompareSignal?: number;
@@ -58,6 +62,13 @@ function prettyMetricTitle(key: string): string {
   const parts = key.split('/');
   if (parts.length <= 1) return key;
   return parts.slice(1).join(' / ');
+}
+
+function prettyTableTitle(key: string, sectionName: string): string {
+  if (key.startsWith(`${sectionName}/`)) {
+    return key.slice(sectionName.length + 1);
+  }
+  return key;
 }
 
 interface PanelLocalOverride {
@@ -77,6 +88,7 @@ export function RunsView({
   onSelectGroup,
   onInspectRun,
   onOpenRunPage,
+  onOpenRolloutsAt,
   onGroupsChanged,
   openAddPanelSignal,
   openCompareSignal,
@@ -85,7 +97,7 @@ export function RunsView({
   const { t } = useI18n();
   // Only Explorer + Charts (default) or Full-Width Table (no split-table mode!)
   const [viewMode, setViewMode] = useState<'explorer' | 'full-table'>('explorer');
-  const [selectedRunIds, setSelectedRunIds] = useState<Set<string>>(() => new Set(runs.slice(0, 6).map(r => r.id)));
+  const [selectedRunIds, setSelectedRunIds] = useState<Set<string>>(() => new Set(runs.slice(0, 200).map(r => r.id)));
   const selectionInitialized = useRef(runs.length > 0);
   const previousGroup = useRef<string | null>(null);
   const [hoverRunId, setHoverRunId] = useState<string | null>(null);
@@ -112,6 +124,7 @@ export function RunsView({
   const [dragItem, setDragItem] = useState<
     | { kind: 'section'; name: string }
     | { kind: 'metric'; key: string; fromSection: string }
+    | { kind: 'table'; key: string; fromSection: string }
     | { kind: 'pinned'; id: string }
     | null
   >(null);
@@ -138,6 +151,15 @@ export function RunsView({
   // Run Compare dialog
   const [compareOpen, setCompareOpen] = useState(false);
   const [compareInitial, setCompareInitial] = useState<[string, string] | null>(null);
+
+  // Logged Tables & Media catalog: Plan A keeps summary small tables inside matching metric sections, sample/media tables in Rollouts
+  const [tableCatalog, setTableCatalog] = useState<TableCatalogEntry[]>([]);
+  const [expandedSummaryTables, setExpandedSummaryTables] = useState<Record<string, boolean>>({});
+  const [summaryTableOrder, setSummaryTableOrder] = useState<string[]>([]);
+  const [tableSectionOverrides, setTableSectionOverrides] = useState<Record<string, string>>({});
+  const [pickedSummaryRows, setPickedSummaryRows] = useState<Record<string, TableRowRecord>>({});
+  const [summaryCompareState, setSummaryCompareState] = useState<{ title: string; rows: TableRowRecord[] } | null>(null);
+  const [clickedStepJump, setClickedStepJump] = useState<{ step: number; runId?: string } | null>(null);
 
   // Group Seed Aggregation
   const [aggregateEnabled, setAggregateEnabled] = useState(false);
@@ -227,7 +249,7 @@ export function RunsView({
     const chooseDefaults = !selectionInitialized.current;
     selectionInitialized.current = true;
     setSelectedRunIds(ids => {
-      if (chooseDefaults) return new Set(runs.slice(0, 6).map(run => run.id));
+      if (chooseDefaults) return new Set(runs.slice(0, 200).map(run => run.id));
       const kept = [...ids].filter(id => valid.has(id));
       return kept.length === ids.size ? ids : new Set(kept);
     });
@@ -236,6 +258,19 @@ export function RunsView({
   useEffect(() => {
     if (!activeGroupId) setAggregateEnabled(false);
   }, [activeGroupId]);
+
+  useEffect(() => {
+    const ctrl = new AbortController();
+    api
+      .tableCatalog(projectId, ctrl.signal)
+      .then(list => {
+        if (!ctrl.signal.aborted) setTableCatalog(list);
+      })
+      .catch(() => {
+        if (!ctrl.signal.aborted) setTableCatalog([]);
+      });
+    return () => ctrl.abort();
+  }, [api, projectId, revision]);
 
   function markLayoutDirty() {
     editRevision.current++;
@@ -271,21 +306,95 @@ export function RunsView({
     [runs, selectedRunIds],
   );
 
-  // Metrics sorted by user's drag-and-drop metricOrder (then catalog order)
+  // Metrics filtered by currently selected runs & search, sorted by drag-and-drop metricOrder
   const numericMetrics = useMemo(() => {
     const filter = notebookMetricSearch(search);
     const orderRank = new Map(metricOrder.map((key, idx) => [key, idx]));
     return catalog
       .filter(metric => {
         if (!metric.numeric) return false;
+        if (selectedRunIds.size > 0 && metric.runs.length > 0 && !metric.runs.some(r => selectedRunIds.has(r))) {
+          return false;
+        }
         if (!filter) return true;
         const effectiveSec = autoPanels.get(metric.key)?.section || metric.section || 'Metrics';
         return filter.test(metric.key) || filter.test(effectiveSec);
       })
       .sort((a, b) => (orderRank.get(a.key) ?? Infinity) - (orderRank.get(b.key) ?? Infinity));
-  }, [catalog, search, metricOrder, autoPanels]);
+  }, [catalog, selectedRunIds, search, metricOrder, autoPanels]);
 
-  // Sections ordered freely by pinnedSections + sectionOrder (supports custom sections + moving metrics across sections)
+  const matchingTableEntries = useMemo(() => {
+    const filter = notebookMetricSearch(search);
+    return tableCatalog.filter(entry => {
+      const hasSelectedRun = selectedRunIds.size === 0 || entry.runs.some(r => selectedRunIds.has(r));
+      if (!hasSelectedRun) return false;
+      if (!filter) return true;
+      return filter.test(entry.key) || filter.test(entry.section);
+    });
+  }, [tableCatalog, selectedRunIds, search]);
+
+  const summaryTableEntries = useMemo(() => {
+    const list = matchingTableEntries.filter(isSummaryTableEntry);
+    const rank = new Map(summaryTableOrder.map((k, idx) => [k, idx]));
+    return [...list].sort((a, b) => {
+      const ra = rank.get(a.key);
+      const rb = rank.get(b.key);
+      if (ra !== undefined && rb !== undefined) return ra - rb;
+      if (ra !== undefined) return -1;
+      if (rb !== undefined) return 1;
+      return a.key.localeCompare(b.key);
+    });
+  }, [matchingTableEntries, summaryTableOrder]);
+
+  const summaryTablesBySection = useMemo(() => {
+    const map = new Map<string, TableCatalogEntry[]>();
+    for (const entry of summaryTableEntries) {
+      const sec = tableSectionOverrides[entry.key] || entry.section || 'Metrics';
+      const arr = map.get(sec) ?? [];
+      arr.push(entry);
+      map.set(sec, arr);
+    }
+    return map;
+  }, [summaryTableEntries, tableSectionOverrides]);
+
+  const sampleTableEntries = useMemo(
+    () => matchingTableEntries.filter(entry => !isSummaryTableEntry(entry)),
+    [matchingTableEntries],
+  );
+  const pickedSummaryRowIds = useMemo(() => new Set(Object.keys(pickedSummaryRows)), [pickedSummaryRows]);
+  const runMetaMap = useMemo(() => {
+    const map = new Map<string, { label: string; color: string }>();
+    runs.forEach((r, idx) => {
+      map.set(r.id, { label: shortRunLabel(r.name, r.id), color: runColor(r.id, idx) });
+    });
+    return map;
+  }, [runs]);
+
+  useEffect(() => {
+    setExpandedSummaryTables(prev => {
+      let changed = false;
+      const next = { ...prev };
+      summaryTableEntries.forEach(entry => {
+        if (next[entry.key] === undefined) {
+          next[entry.key] = true;
+          changed = true;
+        }
+      });
+      return changed ? next : prev;
+    });
+  }, [summaryTableEntries]);
+
+  function moveSummaryTableBy(sectionName: string, key: string, delta: -1 | 1) {
+    const list = summaryTablesBySection.get(sectionName) ?? [];
+    const keys = list.map(e => e.key);
+    const idx = keys.indexOf(key);
+    const target = idx + delta;
+    if (idx < 0 || target < 0 || target >= keys.length) return;
+    const allKeys = summaryTableEntries.map(e => e.key);
+    setSummaryTableOrder(reorderItems(allKeys, keys[idx], keys[target]));
+  }
+
+  // Sections ordered freely by pinnedSections + sectionOrder (curves + matching summary tables share sections)
   const sections = useMemo(() => {
     const map = new Map<string, Metric[]>();
     for (const customSec of customSectionNames) {
@@ -298,9 +407,12 @@ export function RunsView({
       arr.push(metric);
       map.set(sec, arr);
     }
+    for (const sec of summaryTablesBySection.keys()) {
+      if (!map.has(sec)) map.set(sec, []);
+    }
     const orderedNames = orderMetricSections([...map.keys()], pinnedSections, sectionOrder);
     return orderedNames.map(name => [name, map.get(name) ?? []] as [string, Metric[]]);
-  }, [numericMetrics, autoPanels, pinnedSections, sectionOrder, customSectionNames]);
+  }, [numericMetrics, autoPanels, pinnedSections, sectionOrder, customSectionNames, summaryTablesBySection]);
 
   const allSectionNames = useMemo(() => sections.map(([n]) => n), [sections]);
 
@@ -448,6 +560,18 @@ export function RunsView({
     markLayoutDirty();
   }
 
+  function moveTableToSection(tableKey: string, targetSection: string, beforeKey?: string) {
+    setTableSectionOverrides(prev => ({ ...prev, [tableKey]: targetSection }));
+    setSummaryTableOrder(prev => {
+      const base = prev.length > 0 ? [...prev] : summaryTableEntries.map(e => e.key);
+      if (!base.includes(tableKey)) base.push(tableKey);
+      if (beforeKey && beforeKey !== tableKey && base.includes(beforeKey)) {
+        return reorderItems(base, tableKey, beforeKey);
+      }
+      return base;
+    });
+  }
+
   function handleDropOnSection(targetSection: string) {
     if (!dragItem) return;
     if (dragItem.kind === 'section' && dragItem.name !== targetSection) {
@@ -459,6 +583,22 @@ export function RunsView({
       markLayoutDirty();
     } else if (dragItem.kind === 'metric' && dragItem.fromSection !== targetSection) {
       moveMetricToSection(dragItem.key, targetSection);
+    } else if (dragItem.kind === 'table' && dragItem.fromSection !== targetSection) {
+      moveTableToSection(dragItem.key, targetSection);
+    }
+    setDragItem(null);
+  }
+
+  function handleDropOnTable(targetKey: string, targetSection: string) {
+    if (!dragItem) return;
+    if (dragItem.kind === 'table' && dragItem.key !== targetKey) {
+      moveTableToSection(dragItem.key, targetSection, targetKey);
+    } else if (dragItem.kind === 'metric' && dragItem.fromSection !== targetSection) {
+      moveMetricToSection(dragItem.key, targetSection);
+    } else if (dragItem.kind === 'section' && dragItem.name !== targetSection) {
+      const nextOrder = reorderItems(allSectionNames, dragItem.name, targetSection);
+      setSectionOrder(nextOrder);
+      markLayoutDirty();
     }
     setDragItem(null);
   }
@@ -763,6 +903,32 @@ export function RunsView({
                 </button>
               )}
 
+              {clickedStepJump && onOpenRolloutsAt && (
+                <span className="inline-flex items-center gap-1 rounded-md border border-[var(--accent-border)] bg-[var(--accent-soft)] px-2 py-0.5 text-xs text-[var(--accent)]">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onOpenRolloutsAt({
+                        step: clickedStepJump.step,
+                        rolloutTab: sampleTableEntries.length > 0 ? 'samples' : 'traces',
+                      });
+                    }}
+                    className="inline-flex items-center gap-1 font-mono-num font-medium cursor-pointer"
+                  >
+                    <span>{t('metrics.inspectSamplesAtStep', { step: clickedStepJump.step })}</span>
+                    <ArrowUpRight className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setClickedStepJump(null)}
+                    className="ml-0.5 opacity-70 hover:opacity-100 cursor-pointer"
+                    aria-label={t('common.close')}
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                </span>
+              )}
+
               <Popover>
                 <PopoverTrigger asChild>
                   <Button variant="ghost" size="icon-sm" aria-label={t('metrics.settings')} title={t('metrics.settings')}>
@@ -904,9 +1070,20 @@ export function RunsView({
               <div className="py-16 text-center text-sm text-[var(--ink-muted)]">
                 {t('metrics.selectRunHint')}
               </div>
-            ) : sections.length === 0 && customPanels.length === 0 && vizPanels.length === 0 ? (
-              <div className="py-16 text-center text-sm text-[var(--ink-muted)]">
-                {catalog.length === 0 ? t('metrics.noNumericMetrics') : t('metrics.noMatchingMetrics')}
+            ) : sections.length === 0 && customPanels.length === 0 && vizPanels.length === 0 && summaryTableEntries.length === 0 ? (
+              <div className="py-16 text-center text-sm text-[var(--ink-muted)] space-y-3">
+                <div>{catalog.length === 0 && summaryTableEntries.length === 0 ? t('metrics.noNumericMetrics') : t('metrics.noMatchingMetrics')}</div>
+                {sampleTableEntries.length > 0 && onOpenRolloutsAt && (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => onOpenRolloutsAt({ rolloutTab: 'samples' })}
+                  >
+                    <GalleryThumbnails className="h-3.5 w-3.5" />
+                    <span>{t('metrics.samplesInRollouts', { n: sampleTableEntries.length })}</span>
+                    <ArrowUpRight className="h-3.5 w-3.5" />
+                  </Button>
+                )}
               </div>
             ) : (
               <div className="flex flex-col gap-3">
@@ -971,7 +1148,7 @@ export function RunsView({
                         const effLogY = panel.log_y ?? logY;
                         const combinedSeries: NotebookSeries[] = [];
                         panel.metric_keys.forEach((mk, mIdx) => {
-                          const list = scope?.series.get(mk) ?? [];
+                          const list = (scope?.series.get(mk) ?? []).filter(s => s.points.length > 0);
                           list.forEach(s => {
                             combinedSeries.push({
                               runId: `${s.run_id}:${mk}`,
@@ -1084,13 +1261,107 @@ export function RunsView({
                   </div>
                 )}
 
-                {/* Freely Reorderable, Pinnable, Cross-Section Drag-and-Drop Metric Sections */}
+                {/* Freely Reorderable, Pinnable, Cross-Section Drag-and-Drop Metric Sections (curves + summary tables together) */}
                 {sections.map(([sectionName, metrics], sectionIdx) => {
                   const collapsed = collapsedSections.has(sectionName);
                   const isSectionPinned = pinnedSections.includes(sectionName);
                   const limit = sectionLimits[sectionName] ?? DEFAULT_SECTION_LIMIT;
                   const shown = metrics.slice(0, limit);
                   const remaining = metrics.length - shown.length;
+                  const sectionTables = summaryTablesBySection.get(sectionName) ?? [];
+                  const isStandaloneTableSection =
+                    metrics.length === 0
+                    && sectionTables.length === 1
+                    && !customSectionNames.includes(sectionName);
+
+                  if (isStandaloneTableSection) {
+                    const onlyTable = sectionTables[0];
+                    return (
+                      <div
+                        key={sectionName}
+                        onDragOver={e => e.preventDefault()}
+                        onDrop={() => handleDropOnSection(sectionName)}
+                        className="rounded-xl transition-colors"
+                      >
+                        <CollapsibleTableSection
+                          api={api}
+                          projectId={projectId}
+                          runs={runs}
+                          selectedRunIds={selectedRunList}
+                          hoverRunId={hoverRunId}
+                          entry={onlyTable}
+                          displayTitle={prettyTableTitle(onlyTable.key, sectionName)}
+                          revision={revision}
+                          expanded={!collapsed}
+                          onToggleExpanded={() => toggleSection(sectionName)}
+                          defaultGroupByRun
+                          defaultExpandOnlyFirstRunGroup
+                          selectedRowIds={pickedSummaryRowIds}
+                          onToggleSelectRow={row => {
+                            setPickedSummaryRows(prev => {
+                              const next = { ...prev };
+                              if (next[row.id]) delete next[row.id];
+                              else next[row.id] = row;
+                              return next;
+                            });
+                          }}
+                          onToggleSelectMany={(rowsToToggle, select) => {
+                            setPickedSummaryRows(prev => {
+                              const next = { ...prev };
+                              if (!select) {
+                                for (const r of rowsToToggle) delete next[r.id];
+                              } else {
+                                for (const r of rowsToToggle) next[r.id] = r;
+                              }
+                              return next;
+                            });
+                          }}
+                          onCompareRows={(title, rowsToCompare) => setSummaryCompareState({ title, rows: rowsToCompare })}
+                          onInspectRun={onInspectRun}
+                          draggableHeader
+                          onHeaderDragStart={() => setDragItem({ kind: 'table', key: onlyTable.key, fromSection: sectionName })}
+                          onHeaderDragEnd={() => setDragItem(null)}
+                          onSectionDrop={() => handleDropOnTable(onlyTable.key, sectionName)}
+                          headerPrefixExtra={
+                            isSectionPinned ? <Pin className="h-3 w-3 text-[var(--accent)]" strokeWidth={1.8} /> : undefined
+                          }
+                          headerActionsExtra={
+                            <div className="flex items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100">
+                              <button
+                                type="button"
+                                onClick={() => togglePinSection(sectionName)}
+                                title={isSectionPinned ? t('metrics.unpinSection') : t('metrics.pinSection')}
+                                className={cn(
+                                  'inline-flex h-6 w-6 items-center justify-center rounded-md hover:bg-[var(--bg-hover)] cursor-pointer',
+                                  isSectionPinned ? 'text-[var(--accent)]' : 'text-[var(--ink-muted)] hover:text-[var(--ink-primary)]',
+                                )}
+                              >
+                                <Pin className="h-3.5 w-3.5" strokeWidth={1.65} />
+                              </button>
+                              <button
+                                type="button"
+                                disabled={sectionIdx === 0}
+                                onClick={() => moveSectionBy(sectionName, -1)}
+                                title={t('metrics.moveSectionUp')}
+                                className="inline-flex h-6 w-6 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] disabled:opacity-30 cursor-pointer"
+                              >
+                                <ArrowUp className="h-3.5 w-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                disabled={sectionIdx === sections.length - 1}
+                                onClick={() => moveSectionBy(sectionName, 1)}
+                                title={t('metrics.moveSectionDown')}
+                                className="inline-flex h-6 w-6 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] disabled:opacity-30 cursor-pointer"
+                              >
+                                <ArrowDown className="h-3.5 w-3.5" />
+                              </button>
+                            </div>
+                          }
+                        />
+                      </div>
+                    );
+                  }
 
                   return (
                     <div
@@ -1116,7 +1387,7 @@ export function RunsView({
                           >
                             {collapsed ? <ChevronRight className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
                             <span>{sectionName}</span>
-                            <span className="font-mono-num text-xs opacity-70">{metrics.length}</span>
+                            <span className="font-mono-num text-xs opacity-70">{metrics.length + sectionTables.length}</span>
                           </button>
                           <GripVertical className="h-3.5 w-3.5 cursor-grab text-[var(--ink-muted)] opacity-0 transition-opacity group-hover:opacity-75" />
                           {isSectionPinned && (
@@ -1159,18 +1430,18 @@ export function RunsView({
 
                       {!collapsed && (
                         <>
-                          {shown.length === 0 ? (
+                          {shown.length === 0 && sectionTables.length === 0 ? (
                             <div className="rounded-xl border border-dashed border-[var(--border-subtle)] px-4 py-8 text-center text-xs text-[var(--ink-muted)]">
                               {t('idea.dropHere')}
                             </div>
-                          ) : (
+                          ) : shown.length > 0 ? (
                             <div className={cn('grid gap-3', gridClass)}>
                               {shown.map(metric => {
                                 const panel = autoPanels.get(metric.key);
                                 const spec = panelQuery(panel, [metric.key]);
                                 const ov = panelOverrides[metric.key];
                                 const effLogY = panel?.log_y ?? logY;
-                                const rawSeries = metricScope(spec)?.series.get(metric.key) ?? [];
+                                const rawSeries = (metricScope(spec)?.series.get(metric.key) ?? []).filter(s => s.points.length > 0);
                                 const showAggregate = aggregateEnabled && spec.axis === xAxis && xAxis !== 'record' && !appliedRange
                                   && aggregateResult?.x_axis === xAxis && aggByMetric.has(metric.key);
                                 const hasNaN = hasNonFinitePoints(rawSeries.map(s => s.points));
@@ -1314,13 +1585,22 @@ export function RunsView({
                                         showLegend={showLegend}
                                         brushRange={panelRange(spec.axis)}
                                         xLabel={resolveXAxisLabel(spec, metric.key)}
+                                        onPointClick={
+                                          onOpenRolloutsAt && (spec.axis === 'step' || spec.axis === 'defined')
+                                            ? info => {
+                                                if (Number.isInteger(info.x) && info.x >= 0) {
+                                                  setClickedStepJump({ step: info.x, runId: info.runId });
+                                                }
+                                              }
+                                            : undefined
+                                        }
                                       />
                                     )}
                                   </div>
                                 );
                               })}
                             </div>
-                          )}
+                          ) : null}
 
                           {remaining > 0 && (
                             <div className="mt-3 flex items-center justify-center gap-2">
@@ -1342,6 +1622,63 @@ export function RunsView({
                               )}
                             </div>
                           )}
+
+                          {sectionTables.length > 0 && (
+                            <div className={cn('space-y-3', shown.length > 0 && 'mt-3')}>
+                              {sectionTables.map((entry, tIdx) => (
+                                <CollapsibleTableSection
+                                  key={entry.key}
+                                  api={api}
+                                  projectId={projectId}
+                                  runs={runs}
+                                  selectedRunIds={selectedRunList}
+                                  hoverRunId={hoverRunId}
+                                  entry={entry}
+                                  displayTitle={prettyTableTitle(entry.key, sectionName)}
+                                  revision={revision}
+                                  expanded={expandedSummaryTables[entry.key] ?? true}
+                                  onToggleExpanded={() =>
+                                    setExpandedSummaryTables(prev => ({
+                                      ...prev,
+                                      [entry.key]: !(prev[entry.key] ?? true),
+                                    }))
+                                  }
+                                  defaultGroupByRun
+                                  defaultExpandOnlyFirstRunGroup
+                                  selectedRowIds={pickedSummaryRowIds}
+                                  onToggleSelectRow={row => {
+                                    setPickedSummaryRows(prev => {
+                                      const next = { ...prev };
+                                      if (next[row.id]) delete next[row.id];
+                                      else next[row.id] = row;
+                                      return next;
+                                    });
+                                  }}
+                                  onToggleSelectMany={(rowsToToggle, select) => {
+                                    setPickedSummaryRows(prev => {
+                                      const next = { ...prev };
+                                      if (!select) {
+                                        for (const r of rowsToToggle) delete next[r.id];
+                                      } else {
+                                        for (const r of rowsToToggle) next[r.id] = r;
+                                      }
+                                      return next;
+                                    });
+                                  }}
+                                  onCompareRows={(title, rowsToCompare) => setSummaryCompareState({ title, rows: rowsToCompare })}
+                                  onInspectRun={onInspectRun}
+                                  draggableHeader
+                                  onHeaderDragStart={() => setDragItem({ kind: 'table', key: entry.key, fromSection: sectionName })}
+                                  onHeaderDragEnd={() => setDragItem(null)}
+                                  onSectionDrop={() => handleDropOnTable(entry.key, sectionName)}
+                                  canMoveUp={tIdx > 0}
+                                  canMoveDown={tIdx < sectionTables.length - 1}
+                                  onMoveUp={sectionTables.length > 1 ? () => moveSummaryTableBy(sectionName, entry.key, -1) : undefined}
+                                  onMoveDown={sectionTables.length > 1 ? () => moveSummaryTableBy(sectionName, entry.key, 1) : undefined}
+                                />
+                              ))}
+                            </div>
+                          )}
                         </>
                       )}
                     </div>
@@ -1352,6 +1689,29 @@ export function RunsView({
           </div>
         </section>
       )}
+
+      {/* Summary Table Row Compare Dialog */}
+      <SampleRowsCompareDialog
+        api={api}
+        projectId={projectId}
+        open={summaryCompareState !== null}
+        onOpenChange={open => { if (!open) setSummaryCompareState(null); }}
+        title={summaryCompareState?.title ?? ''}
+        rows={summaryCompareState?.rows ?? []}
+        runMetaMap={runMetaMap}
+        onRemoveRow={id => {
+          setSummaryCompareState(prev => {
+            if (!prev) return null;
+            const nextRows = prev.rows.filter(r => r.id !== id);
+            return nextRows.length > 0 ? { ...prev, rows: nextRows } : null;
+          });
+          setPickedSummaryRows(prev => {
+            const next = { ...prev };
+            delete next[id];
+            return next;
+          });
+        }}
+      />
 
       {/* Run Compare Dialog */}
       {compareOpen && (
@@ -1411,18 +1771,37 @@ export function RunsView({
             <div className="flex items-center justify-between gap-3">
               <DialogTitle className="truncate font-mono-num text-sm">{expandedMetric?.title}</DialogTitle>
               {expandedMetric && (
-                <Button
-                  size="sm"
-                  disabled={!selectedRunList.length || !expandedScope}
-                  onClick={() => {
-                    const mk = expandedMetric.keys[0];
-                    setExpandedMetric(null);
-                    onOpenResearch(mk, selectedRunList, { xAxis: expandedMetric.axis, smooth: expandedMetric.smooth, range: panelRange(expandedMetric.axis) });
-                  }}
-                >
-                  <span>{t('metrics.openResearchPage')}</span>
-                  <ArrowUpRight className="h-3.5 w-3.5" />
-                </Button>
+                <div className="flex items-center gap-2">
+                  {clickedStepJump && onOpenRolloutsAt && (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={() => {
+                        const step = clickedStepJump.step;
+                        setExpandedMetric(null);
+                        onOpenRolloutsAt({
+                          step,
+                          rolloutTab: sampleTableEntries.length > 0 ? 'samples' : 'traces',
+                        });
+                      }}
+                    >
+                      <span>{t('metrics.inspectSamplesAtStep', { step: clickedStepJump.step })}</span>
+                      <ArrowUpRight className="h-3.5 w-3.5" />
+                    </Button>
+                  )}
+                  <Button
+                    size="sm"
+                    disabled={!selectedRunList.length || !expandedScope}
+                    onClick={() => {
+                      const mk = expandedMetric.keys[0];
+                      setExpandedMetric(null);
+                      onOpenResearch(mk, selectedRunList, { xAxis: expandedMetric.axis, smooth: expandedMetric.smooth, range: panelRange(expandedMetric.axis) });
+                    }}
+                  >
+                    <span>{t('metrics.openResearchPage')}</span>
+                    <ArrowUpRight className="h-3.5 w-3.5" />
+                  </Button>
+                </div>
               )}
             </div>
             <DialogDescription className="font-mono-num">
@@ -1435,7 +1814,9 @@ export function RunsView({
               {loadingMetrics && <p role="status" className="text-xs text-[var(--ink-muted)]">{t('common.loading')}</p>}
               <NotebookChart
                 series={expandedMetric.keys.flatMap((mk, mIdx) =>
-                  (expandedScope?.series.get(mk) ?? []).map(s => ({
+                  (expandedScope?.series.get(mk) ?? [])
+                    .filter(s => s.points.length > 0)
+                    .map(s => ({
                     runId: `${s.run_id}:${mk}`,
                     label: expandedMetric.keys.length > 1
                       ? `${runLabelMap.get(s.run_id) ?? s.run_id} · ${prettyMetricTitle(mk)}`
@@ -1453,6 +1834,15 @@ export function RunsView({
                 enableZoom
                 brushRange={panelRange(expandedMetric.axis)}
                 xLabel={resolveXAxisLabel(expandedMetric, expandedMetric.keys[0])}
+                onPointClick={
+                  onOpenRolloutsAt && (expandedMetric.axis === 'step' || expandedMetric.axis === 'defined')
+                    ? info => {
+                        if (Number.isInteger(info.x) && info.x >= 0) {
+                          setClickedStepJump({ step: info.x, runId: info.runId });
+                        }
+                      }
+                    : undefined
+                }
               />
 
               <div className="overflow-x-auto rounded-xl border border-[var(--border-subtle)]">

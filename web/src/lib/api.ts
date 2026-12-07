@@ -18,7 +18,7 @@ import type {
   GroupAggregateRequest, GroupAggregateResult, ImportJobRecord, LayoutRecord, LayoutSaveRequest,
   NoteVerifyResult, ProjectStateResult, ResolveRequest, ResolveResult, RunArtifactsResult,
   RunCompareRequest, RunCompareResult, RunConsoleResult, RunQueryRequest, RunResourceRecord,
-  RunSystemLogsResult,
+  RunSystemLogsResult, TableCatalogEntry, TableQueryRequest, TableQueryResult,
 } from './extendedTypes';
 export type * from './researchTypes';
 export type * from './ideaTypes';
@@ -235,6 +235,25 @@ export class Api {
 
   query(project: string, query: MetricQuery, signal?: AbortSignal): Promise<MetricQueryResult> {
     return this.request(`${projectPath(project)}/metrics/query`, signal, query);
+  }
+
+  tableCatalog(project: string, signal?: AbortSignal): Promise<TableCatalogEntry[]> {
+    return this.request(`${projectPath(project)}/tables/catalog`, signal);
+  }
+
+  queryTables(project: string, query: TableQueryRequest, signal?: AbortSignal): Promise<TableQueryResult> {
+    return this.request(`${projectPath(project)}/tables/query`, signal, query, 'POST');
+  }
+
+  async fetchProjectMedia(project: string, relativePath: string, signal?: AbortSignal): Promise<Blob> {
+    const response = await fetch(
+      `${base}${projectPath(project)}/media?path=${encodeURIComponent(relativePath)}`,
+      { headers: { Authorization: `Bearer ${this.token}` }, signal },
+    );
+    if (!response.ok) {
+      throw new ApiError(response.status, 'http_error', response.statusText || 'Media download failed');
+    }
+    return response.blob();
   }
 
   pages(project: string, signal?: AbortSignal): Promise<PageRecord[]> {

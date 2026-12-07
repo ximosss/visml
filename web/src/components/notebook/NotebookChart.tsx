@@ -41,6 +41,7 @@ interface NotebookChartProps {
   highlightRange?: [number, number] | null;
   evidenceRanges?: ChartRangeMark[];
   onBrush?: (range: [number, number]) => void;
+  onPointClick?: (info: { x: number; runId?: string; label?: string }) => void;
   connectGroup?: string;
   xLabel?: string;
 }
@@ -66,6 +67,7 @@ export function NotebookChart({
   highlightRange = null,
   evidenceRanges = [],
   onBrush,
+  onPointClick,
   connectGroup,
   xLabel,
 }: NotebookChartProps) {
@@ -73,6 +75,10 @@ export function NotebookChart({
   const chartRef = useRef<echarts.ECharts | null>(null);
   const onBrushRef = useRef(onBrush);
   onBrushRef.current = onBrush;
+  const onPointClickRef = useRef(onPointClick);
+  onPointClickRef.current = onPointClick;
+  const seriesRef = useRef(series);
+  seriesRef.current = series;
 
   useEffect(() => {
     const el = hostRef.current;
@@ -126,6 +132,57 @@ export function NotebookChart({
       zr.off('mouseup', handleUp);
     };
   }, [onBrush, series.length, bandSeries.length]);
+
+  // Point/step click support for lightweight jump to Rollouts @ step N
+  useEffect(() => {
+    const chart = chartRef.current;
+    if (!chart || !onPointClick) return;
+    const handleClick = (params: { data?: unknown; seriesName?: string }) => {
+      const data = params.data;
+      let clickedX: number | null = null;
+      if (Array.isArray(data) && typeof data[0] === 'number' && Number.isFinite(data[0])) {
+        clickedX = data[0];
+      }
+      if (clickedX === null) return;
+      const matched = seriesRef.current.find(s => s.label === params.seriesName);
+      onPointClickRef.current?.({
+        x: clickedX,
+        runId: matched?.runId,
+        label: matched?.label ?? params.seriesName,
+      });
+    };
+    const zr = chart.getZr();
+    const handleZrClick = (event: { offsetX: number; offsetY: number; target?: unknown }) => {
+      if (event.target) return;
+      if (!chart.containPixel('grid', [event.offsetX, event.offsetY])) return;
+      const converted = chart.convertFromPixel({ seriesIndex: 0 }, [event.offsetX, event.offsetY]);
+      if (!Array.isArray(converted) || !Number.isFinite(converted[0])) return;
+      // Snap to nearest actual logged X point across visible series
+      const targetX = converted[0];
+      let nearestX: number | null = null;
+      let bestDist = Infinity;
+      let nearestRunId: string | undefined;
+      for (const s of seriesRef.current) {
+        for (const p of s.points) {
+          const dist = Math.abs(p.x - targetX);
+          if (dist < bestDist) {
+            bestDist = dist;
+            nearestX = p.x;
+            nearestRunId = s.runId;
+          }
+        }
+      }
+      if (nearestX !== null) {
+        onPointClickRef.current?.({ x: nearestX, runId: nearestRunId });
+      }
+    };
+    chart.on('click', handleClick);
+    zr.on('click', handleZrClick);
+    return () => {
+      chart.off('click', handleClick);
+      zr.off('click', handleZrClick);
+    };
+  }, [onPointClick, series.length]);
 
   useEffect(() => {
     const chart = chartRef.current;

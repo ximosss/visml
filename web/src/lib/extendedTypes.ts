@@ -352,6 +352,34 @@ export interface CardChainResult {
 
 export type EpisodeStatus = 'normal' | 'error' | 'timeout' | 'truncated';
 
+export type MediaKind = 'image' | 'audio' | 'video';
+
+export interface MediaRef {
+  _type?: 'vis.media';
+  type?: 'media';
+  kind: MediaKind;
+  path?: string;
+  resource_id?: string;
+  mime?: string;
+  caption?: string | null;
+  meta?: Record<string, JsonValue>;
+}
+
+export type EpisodeContentPart =
+  | { type: 'text'; text: string }
+  | ({ type: 'media' } & MediaRef);
+
+export type EpisodeContent = string | EpisodeContentPart[];
+
+export type StructuredFilterOp = 'eq' | 'ne' | 'gt' | 'gte' | 'lt' | 'lte' | 'contains';
+
+export interface StructuredFilterRule {
+  id: string;
+  field: string;
+  op: StructuredFilterOp;
+  value: string;
+}
+
 export interface EpisodeSummary {
   id: string;
   run_id: string;
@@ -362,6 +390,7 @@ export interface EpisodeSummary {
   sample_index: number;
   reward: number | null;
   reward_components: Record<string, number>;
+  scores?: Record<string, number | boolean | string>;
   status: EpisodeStatus;
   num_turns: number;
   num_tokens: number;
@@ -372,8 +401,8 @@ export interface EpisodeSummary {
 export interface EpisodeMessage {
   turn: number;
   role: string;
-  content: string;
-  [key: string]: JsonValue | undefined;
+  content: EpisodeContent;
+  [key: string]: JsonValue | EpisodeContent | undefined;
 }
 
 export interface EpisodeToolEvent {
@@ -382,16 +411,17 @@ export interface EpisodeToolEvent {
   call_id?: string;
   name?: string;
   kind?: string;
-  content?: string;
+  content?: EpisodeContent;
   input?: JsonValue;
   output?: JsonValue;
   arguments?: JsonValue;
   result?: JsonValue;
   status?: string;
-  [key: string]: JsonValue | undefined;
+  [key: string]: JsonValue | EpisodeContent | undefined;
 }
 
 export interface EpisodeDetail extends EpisodeSummary {
+  scores?: Record<string, number | boolean | string>;
   messages: EpisodeMessage[];
   tool_events: EpisodeToolEvent[];
   tokens: string[];
@@ -410,7 +440,9 @@ export interface EpisodeQueryRequest {
   status?: EpisodeStatus | null;
   reward_min?: number | null;
   reward_max?: number | null;
-  sort_by?: 'step' | 'reward' | 'created_at' | 'num_turns' | 'num_tokens';
+  search?: string | null;
+  filters?: Array<{ field: string; op: StructuredFilterOp; value: string }> | null;
+  sort_by?: string;
   descending?: boolean;
   limit?: number;
   offset?: number;
@@ -432,6 +464,7 @@ export interface EpisodeWriteRequest {
   sample_index?: number;
   reward?: number | null;
   reward_components?: Record<string, number>;
+  scores?: Record<string, number | boolean | string> | null;
   status?: EpisodeStatus;
   num_turns?: number | null;
   num_tokens?: number | null;
@@ -439,6 +472,54 @@ export interface EpisodeWriteRequest {
   tool_events?: EpisodeToolEvent[] | null;
   tokens?: string[] | null;
   streams?: Record<string, number[]>;
+}
+
+export type TableCellValue = JsonValue | MediaRef | MediaRef[];
+
+export interface TableCatalogEntry {
+  key: string;
+  section: string;
+  kind: 'table' | 'media';
+  category?: 'sample' | 'summary';
+  media_kinds: MediaKind[];
+  runs: string[];
+  count: number;
+  columns: string[];
+  steps_by_run: Record<string, number[]>;
+}
+
+export interface TableRowRecord {
+  id: string;
+  run_id: string;
+  step: number;
+  key: string;
+  record_id: number;
+  timestamp: string | null;
+  row_index: number;
+  cells: Record<string, TableCellValue>;
+}
+
+export interface TableQueryRequest {
+  run_ids?: string[] | null;
+  keys?: string[] | null;
+  step?: number | null;
+  step_min?: number | null;
+  step_max?: number | null;
+  search?: string | null;
+  filters?: Array<{ field: string; op: StructuredFilterOp; value: string }> | null;
+  sort_by?: string;
+  descending?: boolean;
+  limit?: number;
+  offset?: number;
+}
+
+export interface TableQueryResult {
+  items: TableRowRecord[];
+  total: number;
+  columns: string[];
+  steps: number[];
+  limit: number;
+  offset: number;
 }
 
 export interface ArtifactMovedProducer {

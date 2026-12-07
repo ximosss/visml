@@ -1,7 +1,7 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import {
   ArrowDown, ArrowUp, ArrowUpDown, ChevronDown, ChevronLeft, ChevronRight,
-  Eye, EyeOff, Filter, GitCompare, Info, Layers, List, Pin, Search, Table2, X,
+  Eye, EyeOff, Filter, Focus, GitCompare, Info, Layers, List, Pin, Search, Table2, X,
 } from 'lucide-react';
 import type { Api, Run, RunGroup } from '../../lib/api';
 import {
@@ -72,6 +72,7 @@ export function RunExplorerSidebar({
   const [runSortDir, setRunSortDir] = useState<'asc' | 'desc'>('desc');
   const [pinnedRunIds, setPinnedRunIds] = useState<Set<string>>(() => new Set());
   const [runPage, setRunPage] = useState(0);
+  const preSoloSelectionRef = useRef<Set<string> | null>(null);
 
   const activeGroup = useMemo(
     () => (activeGroupId ? groups.find(g => g.id === activeGroupId) ?? null : null),
@@ -142,6 +143,28 @@ export function RunExplorerSidebar({
       else next.add(id);
       return next;
     });
+  }
+
+  function handleToggleSoloRun(runId: string) {
+    const isCurrentlySolo = runs.length > 1 && selectedRunIds.size === 1 && selectedRunIds.has(runId);
+    onSelectGroup(null);
+    if (isCurrentlySolo) {
+      const validIds = new Set(runs.map(r => r.id));
+      const saved = preSoloSelectionRef.current
+        ? [...preSoloSelectionRef.current].filter(id => validIds.has(id))
+        : [];
+      preSoloSelectionRef.current = null;
+      if (saved.length > 1) {
+        onSetSelectedRunIds(new Set(saved));
+      } else {
+        onSetSelectedRunIds(new Set(runs.slice(0, 200).map(r => r.id)));
+      }
+      return;
+    }
+    if (selectedRunIds.size > 1) {
+      preSoloSelectionRef.current = new Set(selectedRunIds);
+    }
+    onSetSelectedRunIds(new Set([runId]));
   }
 
   function toggleAllFilteredRuns() {
@@ -521,6 +544,7 @@ export function RunExplorerSidebar({
                           {grpRuns.map(run => {
                             const visible = selectedRunIds.has(run.id);
                             const pinned = pinnedRunIds.has(run.id);
+                            const soloed = runs.length > 1 && selectedRunIds.size === 1 && visible;
                             const color = runColorMap.get(run.id) ?? '#2563eb';
                             const fullName = run.name || run.id;
                             return (
@@ -558,11 +582,30 @@ export function RunExplorerSidebar({
                                   {fullName}
                                 </button>
 
+                                {soloed && (
+                                  <Focus className="h-3 w-3 shrink-0 text-[var(--accent)] transition-opacity group-hover:opacity-0" strokeWidth={1.75} />
+                                )}
                                 {pinned && (
                                   <Pin className="h-3 w-3 shrink-0 text-[var(--accent)] transition-opacity group-hover:opacity-0" strokeWidth={1.7} />
                                 )}
 
                                 <div className="pointer-events-none absolute right-1 top-1/2 flex -translate-y-1/2 items-center gap-0.5 rounded-md bg-[var(--bg-hover)] py-0.5 pl-2 opacity-0 shadow-[-10px_0_12px_var(--bg-hover)] transition-opacity group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100">
+                                  {runs.length > 1 && (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleToggleSoloRun(run.id)}
+                                      className={cn(
+                                        'inline-flex h-5 w-5 items-center justify-center rounded hover:bg-[var(--bg-active)] cursor-pointer',
+                                        soloed
+                                          ? 'text-[var(--accent)]'
+                                          : 'text-[var(--ink-muted)] hover:text-[var(--ink-primary)]',
+                                      )}
+                                      title={soloed ? t('runs.showAll') : t('runs.soloRun')}
+                                      aria-label={soloed ? t('runs.showAll') : t('runs.soloRun')}
+                                    >
+                                      <Focus className="h-3 w-3" strokeWidth={1.7} />
+                                    </button>
+                                  )}
                                   <button
                                     type="button"
                                     onClick={() => onInspectRun(run.id)}

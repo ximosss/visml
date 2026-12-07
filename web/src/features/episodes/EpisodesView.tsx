@@ -4,6 +4,7 @@ import type {
   Api, EpisodeDetail, EpisodeStatus, EpisodeSummary, Run,
 } from '../../lib/api';
 import { formatCompactNumber, shortRunLabel } from '../../lib/colors';
+import { flattenContentText } from '../../lib/rollouts';
 import { cn } from '../../lib/cn';
 import { Badge } from '../../components/ui/badge';
 import { Button } from '../../components/ui/button';
@@ -375,7 +376,7 @@ export function EpisodesView({
                           <div key={idx} className="space-y-1">
                             <Badge variant={m.role === 'assistant' ? 'accent' : 'neutral'}>{m.role}</Badge>
                             <pre className="whitespace-pre-wrap rounded-xl bg-[var(--bg-canvas)] p-3 text-[13px] leading-relaxed font-sans">
-                              {m.content}
+                              {flattenContentText(m.content)}
                             </pre>
                           </div>
                         ))}

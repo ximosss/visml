@@ -1,23 +1,27 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ArrowDown, ArrowUp, Bot, ChevronDown, ChevronRight, Copy, ExternalLink,
-  Layers, Maximize2, MessageSquareText, MoreHorizontal, Search, Sparkles, Wrench, X,
+  ArrowDown, ArrowUp, Columns3, GalleryThumbnails, GitCompare,
+  Layers, MessageSquareText, MoreHorizontal, Search, X,
 } from 'lucide-react';
 import type {
-  Api, EpisodeDetail, EpisodeStatus, EpisodeSummary, Metric, Run, RunGroup,
+  Api, EpisodeDetail, EpisodeSummary, Metric, Run, RunGroup,
+  StructuredFilterRule, TableCatalogEntry, TableRowRecord,
 } from '../../lib/api';
-import {
-  computeTokenStreamStats, structureRolloutConversation, tokenStreamBgColor,
-} from '../../lib/rollouts';
+import { reorderItems } from '../../lib/runExplorer';
+import { serializeFilterRules } from '../../lib/tables';
 import { formatCompactNumber, runColor, shortRunLabel } from '../../lib/colors';
 import { cn } from '../../lib/cn';
 import { useI18n } from '../../lib/i18n';
 import { Badge } from '../../components/ui/badge';
 import { Button } from '../../components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '../../components/ui/dialog';
-import { Input } from '../../components/ui/input';
 import { Popover, PopoverContent, PopoverTrigger } from '../../components/ui/popover';
-import { Select } from '../../components/ui/select';
+import { CollapsibleTableSection } from '../../components/notebook/DataTablePanel';
+import {
+  ActiveFilterChips, UniversalFilterPopover, UniversalSortPopover, type FieldOption,
+} from '../../components/notebook/FilterSortControls';
+import { SampleRowsCompareDialog, TraceRowsCompareDialog } from '../../components/notebook/RowCompareDialog';
+import { TraceInspector } from '../../components/notebook/TraceViewer';
 import { RunExplorerSidebar } from '../runs/RunExplorerSidebar';
 import { RunCompareDialog } from '../runs/RunCompareDialog';
 
@@ -33,6 +37,7 @@ interface RolloutsViewProps {
   initialRunId?: string | null;
   initialStep?: number | null;
   initialEpisodeId?: string | null;
+  initialRolloutTab?: 'traces' | 'samples' | null;
   onSelectGroup: (groupId: string | null) => void;
   onGroupsChanged?: () => void;
   onInspectRun: (runId: string) => void;
@@ -40,428 +45,8 @@ interface RolloutsViewProps {
 }
 
 const PAGE_SIZE = 40;
-
-interface RolloutInspectorBodyProps {
-  detail: EpisodeDetail;
-  runLabel: string;
-  runDotColor: string;
-  defaultSystemExpanded: boolean;
-  onCompareSample: (sampleId: string) => void;
-  onInspectRun: (runId: string) => void;
-  onCollaborate?: () => void;
-  onPopUp?: () => void;
-}
-
-function RolloutInspectorBody({
-  detail,
-  runLabel,
-  runDotColor,
-  defaultSystemExpanded,
-  onCompareSample,
-  onInspectRun,
-  onCollaborate,
-  onPopUp,
-}: RolloutInspectorBodyProps) {
-  const { locale, t } = useI18n();
-  const zh = locale === 'zh-CN';
-  const [systemOpen, setSystemOpen] = useState(defaultSystemExpanded);
-  const [viewMode, setViewMode] = useState<'conversation' | 'tokens'>('conversation');
-  const streamNames = useMemo(() => Object.keys(detail.streams ?? {}), [detail.streams]);
-  const [activeStream, setActiveStream] = useState<string>(() => streamNames[0] ?? '');
-  const [copiedId, setCopiedId] = useState<string | null>(null);
-
-  const statusLabel = (status: string) => {
-    if (!zh) return status;
-    if (status === 'normal') return '正常';
-    if (status === 'error') return '错误';
-    if (status === 'timeout') return '超时';
-    if (status === 'truncated') return '截断';
-    return status;
-  };
-
-  useEffect(() => {
-    setSystemOpen(defaultSystemExpanded);
-  }, [detail.id, defaultSystemExpanded]);
-
-  useEffect(() => {
-    setActiveStream(prev => (prev && streamNames.includes(prev) ? prev : streamNames[0] ?? ''));
-  }, [streamNames]);
-
-  const structured = useMemo(() => structureRolloutConversation(detail), [detail]);
-  const streamVals = activeStream ? detail.streams?.[activeStream] : undefined;
-  const streamStats = useMemo(() => computeTokenStreamStats(streamVals), [streamVals]);
-  const rewardEntries = useMemo(() => Object.entries(detail.reward_components ?? {}), [detail.reward_components]);
-
-  function handleCopy(id: string, text: string) {
-    void navigator.clipboard?.writeText(text);
-    setCopiedId(id);
-    window.setTimeout(() => setCopiedId(curr => (curr === id ? null : curr)), 1200);
-  }
-
-  return (
-    <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-      {/* Top Action Strip with Pop up button (Sketch 6 top-right) */}
-      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-subtle)]/55 px-4 py-2 text-xs">
-        <div className="flex flex-wrap items-center gap-2 font-mono-num">
-          <span className="h-2 w-2 rounded-full" style={{ background: runDotColor }} />
-          <button
-            type="button"
-            onClick={() => onInspectRun(detail.run_id)}
-            className="font-medium text-[var(--ink-primary)] hover:text-[var(--accent)] cursor-pointer"
-          >
-            {runLabel}
-          </button>
-          <span className="text-[var(--ink-muted)]">/</span>
-          <span className="font-semibold text-[var(--ink-primary)]">{detail.sample_id}</span>
-          <Badge variant={detail.status === 'normal' ? 'ok' : detail.status === 'error' ? 'err' : 'warn'}>
-            {statusLabel(detail.status)}
-          </Badge>
-          <span className="text-[var(--ink-muted)]">{zh ? `第 ${detail.step} 步` : `step ${detail.step}`}</span>
-        </div>
-
-        <div className="flex items-center gap-1.5">
-          {detail.tokens.length > 0 && (
-            <div className="inline-flex rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] p-0.5 text-[11px]">
-              <button
-                type="button"
-                onClick={() => setViewMode('conversation')}
-                className={cn(
-                  'rounded-md px-2 py-0.5 transition-colors cursor-pointer',
-                  viewMode === 'conversation'
-                    ? 'bg-[var(--bg-subtle)] font-medium text-[var(--ink-primary)]'
-                    : 'text-[var(--ink-muted)] hover:text-[var(--ink-primary)]',
-                )}
-              >
-                {zh ? '对话' : 'Conversation'}
-              </button>
-              <button
-                type="button"
-                onClick={() => setViewMode('tokens')}
-                className={cn(
-                  'inline-flex items-center gap-1 rounded-md px-2 py-0.5 transition-colors cursor-pointer',
-                  viewMode === 'tokens'
-                    ? 'bg-[var(--bg-subtle)] font-medium text-[var(--ink-primary)]'
-                    : 'text-[var(--ink-muted)] hover:text-[var(--ink-primary)]',
-                )}
-              >
-                <Sparkles className="h-3 w-3" />
-                <span>{zh ? `词元 (${detail.tokens.length})` : `Tokens (${detail.tokens.length})`}</span>
-              </button>
-            </div>
-          )}
-
-          <Button
-            size="sm"
-            variant="ghost"
-            onClick={() => onCompareSample(detail.sample_id)}
-            title={zh ? '筛选同一题目的跨步与跨实验结果' : 'Filter across steps and runs for the same sample'}
-          >
-            <Layers className="h-3.5 w-3.5" />
-            <span>{zh ? '同题对比' : 'Compare sample'}</span>
-          </Button>
-
-          {onCollaborate && (
-            <Button
-              size="icon-sm"
-              variant="ghost"
-              onClick={onCollaborate}
-              title={t('block.collaborate')}
-              aria-label={t('block.collaborate')}
-            >
-              <Bot className="h-4 w-4" strokeWidth={1.65} />
-            </Button>
-          )}
-
-          {onPopUp && (
-            <Button
-              size="sm"
-              variant="outline"
-              onClick={onPopUp}
-              title={zh ? '弹出大窗查看完整对话' : 'Open full conversation in dialog'}
-            >
-              <Maximize2 className="h-3.5 w-3.5" />
-              <span>{zh ? '弹窗查看' : 'Pop up'}</span>
-            </Button>
-          )}
-        </div>
-      </div>
-
-      {/* Sketch 6 Two-Column Body: Left "info" column + Right Conversation Timeline */}
-      <div className="grid min-h-0 flex-1 grid-cols-1 divide-y divide-[var(--border-subtle)] overflow-hidden lg:grid-cols-[230px_1fr] lg:divide-x lg:divide-y-0">
-        {/* Left Column: info */}
-        <aside className="space-y-4 overflow-y-auto bg-[var(--bg-canvas)]/55 p-4 text-xs">
-          <div className="space-y-2">
-            <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--ink-muted)]">
-              {zh ? '基本信息' : 'Info'}
-            </div>
-            <dl className="space-y-1.5 font-mono-num">
-              <div className="flex items-center justify-between gap-2">
-                <dt className="text-[var(--ink-muted)]">{zh ? '奖励' : 'reward'}</dt>
-                <dd className="font-semibold text-[var(--ink-primary)]">
-                  {detail.reward !== null ? formatCompactNumber(detail.reward, 4) : '—'}
-                </dd>
-              </div>
-              <div className="flex items-center justify-between gap-2">
-                <dt className="text-[var(--ink-muted)]">{zh ? '步数' : 'step'}</dt>
-                <dd>{detail.step}</dd>
-              </div>
-              <div className="flex items-center justify-between gap-2">
-                <dt className="text-[var(--ink-muted)]">{zh ? '划分' : 'split'}</dt>
-                <dd>{detail.split || '—'}</dd>
-              </div>
-              <div className="flex items-center justify-between gap-2">
-                <dt className="text-[var(--ink-muted)]">{zh ? '样本序号' : 'sample #'}</dt>
-                <dd>{detail.sample_index}</dd>
-              </div>
-              {detail.sampling_group && (
-                <div className="flex items-center justify-between gap-2">
-                  <dt className="text-[var(--ink-muted)]">{zh ? '分组' : 'group'}</dt>
-                  <dd className="truncate">{detail.sampling_group}</dd>
-                </div>
-              )}
-              <div className="flex items-center justify-between gap-2">
-                <dt className="text-[var(--ink-muted)]">{zh ? '轮数 / 词元' : 'turns / tok'}</dt>
-                <dd>{detail.num_turns} / {detail.num_tokens}</dd>
-              </div>
-            </dl>
-          </div>
-
-          {rewardEntries.length > 0 && (
-            <div className="space-y-2 border-t border-[var(--border-subtle)] pt-3">
-              <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--ink-muted)]">
-                {zh ? '奖励分量' : 'Reward Components'}
-              </div>
-              <div className="space-y-1.5">
-                {rewardEntries.map(([name, val]) => (
-                  <div key={name} className="space-y-0.5 font-mono-num text-[11px]">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="truncate text-[var(--ink-secondary)]" title={name}>{name}</span>
-                      <span className="font-medium text-[var(--ink-primary)]">{formatCompactNumber(val, 4)}</span>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
-
-          {streamNames.length > 0 && (
-            <div className="space-y-2 border-t border-[var(--border-subtle)] pt-3">
-              <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--ink-muted)]">
-                {zh ? '词元数值流' : 'Token Stream'}
-              </div>
-              <Select
-                size="sm"
-                mono
-                value={activeStream}
-                onValueChange={v => {
-                  setActiveStream(v);
-                  setViewMode('tokens');
-                }}
-                options={streamNames.map(s => ({ value: s, label: s }))}
-                className="w-full"
-              />
-              {streamStats && (
-                <div className="grid grid-cols-3 gap-1 rounded-lg bg-[var(--bg-subtle)] p-2 text-center font-mono-num text-[10px]">
-                  <div>
-                    <div className="text-[var(--ink-muted)]">{zh ? '最小' : 'min'}</div>
-                    <div>{formatCompactNumber(streamStats.min, 3)}</div>
-                  </div>
-                  <div>
-                    <div className="text-[var(--ink-muted)]">{zh ? '均值' : 'mean'}</div>
-                    <div>{formatCompactNumber(streamStats.mean, 3)}</div>
-                  </div>
-                  <div>
-                    <div className="text-[var(--ink-muted)]">{zh ? '最大' : 'max'}</div>
-                    <div>{formatCompactNumber(streamStats.max, 3)}</div>
-                  </div>
-                </div>
-              )}
-            </div>
-          )}
-
-          <div className="border-t border-[var(--border-subtle)] pt-3">
-            <button
-              type="button"
-              onClick={() => onInspectRun(detail.run_id)}
-              className="inline-flex items-center gap-1.5 text-[11px] text-[var(--accent)] hover:underline cursor-pointer"
-            >
-              <ExternalLink className="h-3 w-3" />
-              <span>{zh ? '查看实验配置与日志' : 'View run config & logs'}</span>
-            </button>
-          </div>
-        </aside>
-
-        {/* Right Column: Sketch 6 Conversation Timeline or Token Heatmap */}
-        <div className="overflow-y-auto bg-[var(--bg-surface)] p-5">
-          {viewMode === 'tokens' && detail.tokens.length > 0 ? (
-            <div className="space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-[var(--ink-muted)]">
-                {zh ? (
-                  <span>
-                    着色流：<code className="font-mono-num font-medium text-[var(--ink-primary)]">{activeStream || '无'}</code>
-                    （悬停单个词元查看精确数值）
-                  </span>
-                ) : (
-                  <span>
-                    Stream: <code className="font-mono-num font-medium text-[var(--ink-primary)]">{activeStream || 'none'}</code>{' '}
-                    (hover a token for exact value)
-                  </span>
-                )}
-                {streamStats && (
-                  <span className="font-mono-num text-[11px]">
-                    [{formatCompactNumber(streamStats.min, 4)}, {formatCompactNumber(streamStats.max, 4)}]
-                  </span>
-                )}
-              </div>
-              <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-4 font-mono-num text-[13px] leading-8">
-                {detail.tokens.map((tok, idx) => {
-                  const val = streamVals?.[idx];
-                  const bg = val !== undefined && streamStats
-                    ? tokenStreamBgColor(val, streamStats.min, streamStats.max)
-                    : 'transparent';
-                  return (
-                    <span
-                      key={idx}
-                      style={{ background: bg }}
-                      title={val !== undefined ? `#${idx} ${activeStream}=${val}` : `#${idx}`}
-                      className="inline whitespace-pre-wrap rounded-xs px-0.5 hover:ring-1 hover:ring-[var(--accent)]"
-                    >
-                      {tok}
-                    </span>
-                  );
-                })}
-              </div>
-            </div>
-          ) : (
-            <div className="space-y-4">
-              {/* Collapsible LLM system prompt (Sketch 6 top block) */}
-              {structured.systemPrompts.length > 0 && (
-                <div className="space-y-2">
-                  <button
-                    type="button"
-                    onClick={() => setSystemOpen(v => !v)}
-                    className="inline-flex items-center gap-1.5 text-xs font-semibold text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] cursor-pointer"
-                  >
-                    {systemOpen ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
-                    <span>{zh ? '系统提示词' : 'System prompt'}</span>
-                    <span className="font-mono-num text-[11px] font-normal text-[var(--ink-muted)]">
-                      ({structured.systemPrompts.length})
-                    </span>
-                  </button>
-
-                  {systemOpen && structured.systemPrompts.map((msg, idx) => (
-                    <div key={`sys-${idx}`} className="grid grid-cols-[1fr_104px] items-start gap-3">
-                      <div className="group relative rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3.5">
-                        <pre className="whitespace-pre-wrap font-sans text-[13px] leading-relaxed text-[var(--ink-secondary)]">
-                          {msg.content}
-                        </pre>
-                        <button
-                          type="button"
-                          onClick={() => handleCopy(`sys-${idx}`, msg.content)}
-                          className="absolute right-2 top-2 rounded-md bg-[var(--bg-surface)] px-1.5 py-1 text-[10px] text-[var(--ink-muted)] opacity-0 shadow-xs transition-opacity hover:text-[var(--ink-primary)] group-hover:opacity-100 cursor-pointer"
-                          title={zh ? '复制' : 'Copy'}
-                        >
-                          {copiedId === `sys-${idx}` ? (zh ? '已复制' : 'Copied') : <Copy className="h-3 w-3" />}
-                        </button>
-                      </div>
-                      <div className="pt-2 text-right font-mono-num text-[11px] font-medium text-[var(--ink-muted)]">
-                        {zh ? '系统' : 'system'}
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )}
-
-              {/* Chronological User / Assistant / Tools / Tool response blocks (Sketch 6 exact layout) */}
-              {structured.blocks.length === 0 ? (
-                <div className="py-10 text-center text-xs text-[var(--ink-muted)]">
-                  {zh ? '该采样记录未包含逐轮消息或工具事件。' : 'No per-turn messages or tool events recorded for this rollout.'}
-                </div>
-              ) : (
-                <div className="space-y-3">
-                  {structured.blocks.map(block => {
-                    const isTool = block.kind === 'tool_call' || block.kind === 'tool_response';
-                    const isAssistant = block.kind === 'assistant';
-                    const roleDisplay = zh
-                      ? (block.kind === 'assistant'
-                        ? '助手'
-                        : block.kind === 'tool_call'
-                        ? '工具调用'
-                        : block.kind === 'tool_response'
-                        ? '工具返回'
-                        : '用户')
-                      : block.roleLabel;
-                    const headingDisplay = block.heading === 'Tasks' ? (zh ? '任务' : 'Tasks') : block.heading;
-                    return (
-                      <div key={block.id} className="space-y-1">
-                        {headingDisplay && (
-                          <div className="flex items-center gap-1.5 text-xs font-medium text-[var(--ink-secondary)]">
-                            {block.kind === 'tool_call' && <Wrench className="h-3 w-3 text-[var(--accent)]" />}
-                            <span>{headingDisplay}</span>
-                            {block.status && <Badge variant="neutral">{block.status}</Badge>}
-                          </div>
-                        )}
-                        <div className="grid grid-cols-[1fr_104px] items-start gap-3">
-                          <div
-                            className={cn(
-                              'group relative rounded-xl border p-3.5',
-                              isTool
-                                ? 'border-[var(--border-subtle)] bg-[var(--code-bg)]'
-                                : isAssistant
-                                ? 'border-[var(--accent-border)] bg-[var(--bg-surface)]'
-                                : 'border-[var(--border-subtle)] bg-[var(--bg-canvas)]',
-                            )}
-                          >
-                            <pre
-                              className={cn(
-                                'max-h-96 overflow-auto whitespace-pre-wrap leading-relaxed',
-                                isTool ? 'font-mono-num text-[12px] text-[var(--ink-primary)]' : 'font-sans text-[13px] text-[var(--ink-primary)]',
-                              )}
-                            >
-                              {block.content}
-                            </pre>
-                            <button
-                              type="button"
-                              onClick={() => handleCopy(block.id, block.content)}
-                              className="absolute right-2 top-2 rounded-md bg-[var(--bg-surface)] px-1.5 py-1 text-[10px] text-[var(--ink-muted)] opacity-0 shadow-xs transition-opacity hover:text-[var(--ink-primary)] group-hover:opacity-100 cursor-pointer"
-                              title={zh ? '复制' : 'Copy'}
-                            >
-                              {copiedId === block.id ? (zh ? '已复制' : 'Copied') : <Copy className="h-3 w-3" />}
-                            </button>
-                          </div>
-
-                          <div className="flex flex-col items-end gap-1 pt-2 font-mono-num text-[11px]">
-                            <span
-                              className={cn(
-                                'rounded-md px-1.5 py-0.5 font-medium',
-                                block.kind === 'assistant'
-                                  ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
-                                  : block.kind === 'tool_call'
-                                  ? 'bg-[var(--status-warn-soft)] text-[var(--status-warn)]'
-                                  : block.kind === 'tool_response'
-                                  ? 'bg-[var(--status-ok-soft)] text-[var(--status-ok)]'
-                                  : 'bg-[var(--bg-subtle)] text-[var(--ink-secondary)]',
-                              )}
-                            >
-                              {roleDisplay}
-                            </span>
-                            <span className="text-[10px] text-[var(--ink-muted)]">
-                              {zh ? `第 ${block.turn} 轮` : `turn ${block.turn}`}
-                            </span>
-                          </div>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
-          )}
-        </div>
-      </div>
-    </div>
-  );
-}
+const MAX_COMPARE_TRACES = 6;
+const MAX_COMPARE_SAMPLES = 12;
 
 export function RolloutsView({
   api,
@@ -475,6 +60,7 @@ export function RolloutsView({
   initialRunId = null,
   initialStep = null,
   initialEpisodeId = null,
+  initialRolloutTab = null,
   onSelectGroup,
   onGroupsChanged,
   onInspectRun,
@@ -496,42 +82,73 @@ export function RolloutsView({
 
   // Shared Metrics-style Run Explorer state
   const [viewMode, setViewMode] = useState<'explorer' | 'full-table'>('explorer');
+  const [rolloutTab, setRolloutTab] = useState<'traces' | 'samples'>(() => initialRolloutTab ?? 'traces');
+  const userChoseTab = useRef(Boolean(initialRolloutTab));
+  const [tableCatalog, setTableCatalog] = useState<TableCatalogEntry[]>([]);
   const [selectedRunIds, setSelectedRunIds] = useState<Set<string>>(() =>
     initialRunId ? new Set([initialRunId]) : new Set(runs.map(r => r.id)),
   );
+  const [hoverRunId, setHoverRunId] = useState<string | null>(null);
   const selectionInitialized = useRef(Boolean(initialRunId) || runs.length > 0);
   const previousGroup = useRef<string | null>(null);
-  const [compareOpen, setCompareOpen] = useState(false);
-  const [compareInitial, setCompareInitial] = useState<[string, string] | null>(null);
+  const [compareRunsOpen, setCompareRunsOpen] = useState(false);
+  const [compareRunsInitial, setCompareRunsInitial] = useState<[string, string] | null>(null);
 
   const activeGroup = useMemo(
     () => (activeGroupId ? groups.find(g => g.id === activeGroupId) ?? null : null),
     [activeGroupId, groups],
   );
 
-  // Top filter bar state
-  const [sampleFilter, setSampleFilter] = useState('');
-  const [statusFilter, setStatusFilter] = useState<EpisodeStatus | ''>('');
-  const [stepFilter, setStepFilter] = useState(initialStep !== null && initialStep !== undefined ? String(initialStep) : '');
-  const [sortBy, setSortBy] = useState<'step' | 'reward' | 'num_turns' | 'num_tokens'>('step');
-  const [descending, setDescending] = useState(true);
+  // Unified Toolbar State (shared Search, independent per-table sort overrides in Samples)
+  const [search, setSearch] = useState('');
+  const [traceFilters, setTraceFilters] = useState<StructuredFilterRule[]>(() =>
+    initialStep !== null && initialStep !== undefined
+      ? [{ id: 'init-step', field: 'step', op: 'eq', value: String(initialStep) }]
+      : [],
+  );
+  const [sampleFilters, setSampleFilters] = useState<StructuredFilterRule[]>(() =>
+    initialStep !== null && initialStep !== undefined
+      ? [{ id: 'init-step', field: 'step', op: 'eq', value: String(initialStep) }]
+      : [],
+  );
+  const [traceSortBy, setTraceSortBy] = useState<string>('step');
+  const [traceDescending, setTraceDescending] = useState(true);
+  const [sampleGlobalSortBy, setSampleGlobalSortBy] = useState<string>('step');
+  const [sampleGlobalDescending, setSampleGlobalDescending] = useState(true);
+  const [perTableSorts, setPerTableSorts] = useState<Record<string, { field: string; descending: boolean }>>({});
   const [offset, setOffset] = useState(0);
 
-  // Settings popover options (Sketch 3/5 top-right ...)
-  const [defaultSystemExpanded, setDefaultSystemExpanded] = useState(true);
+  // Traces Table column visibility
+  const [hiddenTraceCols, setHiddenTraceCols] = useState<Set<string>>(() => new Set(['split']));
+  const [defaultSystemExpanded, setDefaultSystemExpanded] = useState(false);
 
-  // Data state
+  // Traces Data state
   const [items, setItems] = useState<EpisodeSummary[]>([]);
   const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  // Inline expanded row (Sketch 6) + Pop up modal (Sketch 6 top-right button)
-  const [expandedId, setExpandedId] = useState<string | null>(initialEpisodeId);
-  const [popUpOpen, setPopUpOpen] = useState(false);
+  // Direct Modal Trace Viewer (clicking a trace row opens full dialog directly)
+  const [openTraceId, setOpenTraceId] = useState<string | null>(initialEpisodeId);
   const [detailCache, setDetailCache] = useState<Record<string, EpisodeDetail>>({});
   const [detailLoadingId, setDetailLoadingId] = useState<string | null>(null);
 
+  // Samples collapsible sections, ordering & row snapshots
+  const [expandedTables, setExpandedTables] = useState<Record<string, boolean>>({});
+  const [tableOrder, setTableOrder] = useState<string[]>([]);
+  const [dragTableKey, setDragTableKey] = useState<string | null>(null);
+  const [tableRowSnapshots, setTableRowSnapshots] = useState<Record<string, { rows: TableRowRecord[]; total: number }>>({});
+
+  // Row-centric Compare State (Manual Pick + From Filter)
+  const [compareMenuOpen, setCompareMenuOpen] = useState(false);
+  const [pickedTraceMap, setPickedTraceMap] = useState<Record<string, EpisodeSummary>>({});
+  const [compareTraceIds, setCompareTraceIds] = useState<string[]>([]);
+  const [traceCompareOpen, setTraceCompareOpen] = useState(false);
+
+  const [pickedSampleRows, setPickedSampleRows] = useState<Record<string, TableRowRecord>>({});
+  const [compareSampleState, setCompareSampleState] = useState<{ title: string; rows: TableRowRecord[] } | null>(null);
+
+  // Sync external initial navigation intents
   useEffect(() => {
     if (initialRunId) {
       selectionInitialized.current = true;
@@ -539,6 +156,35 @@ export function RolloutsView({
       setOffset(0);
     }
   }, [initialRunId]);
+
+  useEffect(() => {
+    if (initialRolloutTab) {
+      userChoseTab.current = true;
+      setRolloutTab(initialRolloutTab);
+    }
+  }, [initialRolloutTab]);
+
+  useEffect(() => {
+    if (initialStep !== null && initialStep !== undefined) {
+      const rule: StructuredFilterRule = {
+        id: `jump-step-${initialStep}`,
+        field: 'step',
+        op: 'eq',
+        value: String(initialStep),
+      };
+      setTraceFilters(prev => [rule, ...prev.filter(r => r.field !== 'step')]);
+      setSampleFilters(prev => [rule, ...prev.filter(r => r.field !== 'step')]);
+      setOffset(0);
+    }
+  }, [initialStep]);
+
+  useEffect(() => {
+    if (initialEpisodeId) {
+      userChoseTab.current = true;
+      setRolloutTab('traces');
+      setOpenTraceId(initialEpisodeId);
+    }
+  }, [initialEpisodeId]);
 
   useEffect(() => {
     const changed = (activeGroup?.id ?? null) !== previousGroup.current;
@@ -560,19 +206,6 @@ export function RolloutsView({
     });
   }, [activeGroup, runs]);
 
-  useEffect(() => {
-    if (initialStep !== null && initialStep !== undefined) {
-      setStepFilter(String(initialStep));
-      setOffset(0);
-    }
-  }, [initialStep]);
-
-  useEffect(() => {
-    if (initialEpisodeId) {
-      setExpandedId(initialEpisodeId);
-    }
-  }, [initialEpisodeId]);
-
   const runColorMap = useMemo(() => {
     const map = new Map<string, string>();
     runs.forEach((r, idx) => map.set(r.id, runColor(r.id, idx)));
@@ -592,7 +225,84 @@ export function RolloutsView({
     [runs, selectedRunIds],
   );
 
-  // Fetch rollouts list (POST /episodes/query)
+  // Load Table & Media catalog
+  useEffect(() => {
+    const ctrl = new AbortController();
+    api
+      .tableCatalog(projectId, ctrl.signal)
+      .then(list => {
+        if (!ctrl.signal.aborted) setTableCatalog(list);
+      })
+      .catch(() => {
+        if (!ctrl.signal.aborted) setTableCatalog([]);
+      });
+    return () => ctrl.abort();
+  }, [api, projectId, revision]);
+
+  const matchingTableEntries = useMemo(() => {
+    const filtered = tableCatalog.filter(
+      entry => selectedRunIds.size === 0 || entry.runs.some(r => selectedRunIds.has(r)),
+    );
+    const rank = new Map(tableOrder.map((k, idx) => [k, idx]));
+    return [...filtered].sort((a, b) => {
+      const ra = rank.get(a.key);
+      const rb = rank.get(b.key);
+      if (ra !== undefined && rb !== undefined) return ra - rb;
+      if (ra !== undefined) return -1;
+      if (rb !== undefined) return 1;
+      return a.key.localeCompare(b.key);
+    });
+  }, [tableCatalog, selectedRunIds, tableOrder]);
+
+  useEffect(() => {
+    setExpandedTables(prev => {
+      let changed = false;
+      const next = { ...prev };
+      matchingTableEntries.forEach((entry, idx) => {
+        if (next[entry.key] === undefined) {
+          next[entry.key] = matchingTableEntries.length <= 3 ? true : idx < 2;
+          changed = true;
+        }
+      });
+      return changed ? next : prev;
+    });
+  }, [matchingTableEntries]);
+
+  function moveTableBy(key: string, delta: -1 | 1) {
+    const keys = matchingTableEntries.map(e => e.key);
+    const idx = keys.indexOf(key);
+    const target = idx + delta;
+    if (idx < 0 || target < 0 || target >= keys.length) return;
+    setTableOrder(reorderItems(keys, keys[idx], keys[target]));
+  }
+
+  function handleDropTable(targetKey: string) {
+    if (!dragTableKey || dragTableKey === targetKey) {
+      setDragTableKey(null);
+      return;
+    }
+    const keys = matchingTableEntries.map(e => e.key);
+    setTableOrder(reorderItems(keys, dragTableKey, targetKey));
+    setDragTableKey(null);
+  }
+
+  // Auto-select Samples when a project only has vision/audio sample tables and 0 traces
+  useEffect(() => {
+    if (
+      !userChoseTab.current
+      && !initialEpisodeId
+      && !loading
+      && total === 0
+      && matchingTableEntries.length > 0
+    ) {
+      setRolloutTab('samples');
+    }
+  }, [initialEpisodeId, loading, total, matchingTableEntries.length]);
+
+  // Query Traces (POST /episodes/query)
+  const serializedTraceFilters = useMemo(() => serializeFilterRules(traceFilters), [traceFilters]);
+  const traceFiltersKey = JSON.stringify(serializedTraceFilters);
+
   useEffect(() => {
     if (runs.length > 0 && selectedRunList.length === 0) {
       setItems([]);
@@ -605,20 +315,15 @@ export function RolloutsView({
     setLoading(true);
     setError(null);
 
-    const parsedStep = stepFilter.trim() !== '' && Number.isInteger(Number(stepFilter)) && Number(stepFilter) >= 0
-      ? Number(stepFilter)
-      : null;
-
     api
       .queryEpisodes(
         projectId,
         {
           run_ids: selectedRunList.length > 0 && selectedRunList.length < runs.length ? selectedRunList : null,
-          sample_id: sampleFilter.trim() || null,
-          status: statusFilter || null,
-          step: parsedStep,
-          sort_by: sortBy,
-          descending,
+          search: search.trim() || null,
+          filters: serializedTraceFilters,
+          sort_by: traceSortBy,
+          descending: traceDescending,
           limit: PAGE_SIZE,
           offset,
         },
@@ -630,34 +335,98 @@ export function RolloutsView({
       })
       .catch(err => {
         if (err instanceof Error && err.name === 'AbortError') return;
-        setError(err instanceof Error ? err.message : (zhRef.current ? '加载采样记录失败' : 'Failed to load rollouts'));
+        setError(err instanceof Error ? err.message : (zhRef.current ? '加载轨迹失败' : 'Failed to load traces'));
       })
       .finally(() => {
         if (!ctrl.signal.aborted) setLoading(false);
       });
     return () => ctrl.abort();
-  }, [api, projectId, runs.length, selectedRunList, sampleFilter, statusFilter, stepFilter, sortBy, descending, offset, revision]);
+  }, [api, projectId, runs.length, selectedRunList, search, traceFiltersKey, traceSortBy, traceDescending, offset, revision]);
 
-  // Fetch expanded rollout detail on demand (GET /episodes/{id})
+  // Fetch opened trace detail on demand
   useEffect(() => {
-    if (!expandedId) return;
-    if (detailCache[expandedId]) return;
+    if (!openTraceId) return;
+    if (detailCache[openTraceId]) return;
     const ctrl = new AbortController();
-    setDetailLoadingId(expandedId);
+    setDetailLoadingId(openTraceId);
     api
-      .getEpisode(projectId, expandedId, ctrl.signal)
+      .getEpisode(projectId, openTraceId, ctrl.signal)
       .then(ep => {
         setDetailCache(prev => ({ ...prev, [ep.id]: ep }));
       })
       .catch(err => {
         if (err instanceof Error && err.name === 'AbortError') return;
-        setError(err instanceof Error ? err.message : (zhRef.current ? '加载采样详情失败' : 'Failed to load rollout details'));
+        setError(err instanceof Error ? err.message : (zhRef.current ? '加载轨迹详情失败' : 'Failed to load trace details'));
       })
       .finally(() => {
-        if (!ctrl.signal.aborted) setDetailLoadingId(curr => (curr === expandedId ? null : curr));
+        if (!ctrl.signal.aborted) setDetailLoadingId(curr => (curr === openTraceId ? null : curr));
       });
     return () => ctrl.abort();
-  }, [api, projectId, expandedId, detailCache]);
+  }, [api, projectId, openTraceId, detailCache]);
+
+  // Dynamic fields for Traces Filter / Sort / Columns
+  const { dynamicTraceKeys, traceFilterFields, traceSortFields } = useMemo(() => {
+    const rcKeys = new Set<string>();
+    const scKeys = new Set<string>();
+    for (const item of items) {
+      for (const k of Object.keys(item.reward_components ?? {})) rcKeys.add(k);
+      for (const k of Object.keys(item.scores ?? {})) scKeys.add(k);
+    }
+    const extra: string[] = [
+      ...[...rcKeys].sort().map(k => `reward_components.${k}`),
+      ...[...scKeys].sort().map(k => `scores.${k}`),
+    ];
+    const base: FieldOption[] = [
+      { value: 'step', label: 'step' },
+      { value: 'status', label: 'status' },
+      { value: 'reward', label: 'reward' },
+      { value: 'sample_id', label: 'sample_id' },
+      { value: 'num_turns', label: 'num_turns' },
+      { value: 'num_tokens', label: 'num_tokens' },
+      { value: 'split', label: 'split' },
+      { value: 'run_id', label: 'run_id' },
+      { value: 'sampling_group', label: 'sampling_group' },
+      ...extra.map(k => ({ value: k, label: k })),
+    ];
+    const sortable: FieldOption[] = base.filter(f => f.value !== 'sampling_group');
+    return { dynamicTraceKeys: extra, traceFilterFields: base, traceSortFields: sortable };
+  }, [items]);
+
+  // Dynamic fields for Samples Filter / Sort
+  const sampleFieldOptions = useMemo<FieldOption[]>(() => {
+    const seen = new Set<string>(['step', 'run_id']);
+    const out: FieldOption[] = [
+      { value: 'step', label: 'step' },
+      { value: 'run_id', label: 'run_id' },
+    ];
+    for (const entry of matchingTableEntries) {
+      for (const col of entry.columns) {
+        if (!seen.has(col)) {
+          seen.add(col);
+          out.push({ value: col, label: col });
+        }
+      }
+    }
+    return out;
+  }, [matchingTableEntries]);
+
+  // Trace column definitions
+  const traceAllColumns = useMemo(
+    () => [
+      { id: 'run_id', label: zh ? '实验' : 'Run' },
+      { id: 'step', label: zh ? '步数' : 'Step' },
+      { id: 'reward', label: zh ? '奖励' : 'Reward' },
+      { id: 'status', label: zh ? '状态' : 'Status' },
+      { id: 'turns', label: zh ? '轮数 / 词元' : 'Turns / Tok' },
+      { id: 'split', label: zh ? '划分' : 'Split' },
+      ...dynamicTraceKeys.map(k => ({ id: k, label: k.replace(/^(reward_components|scores)\./, '') })),
+    ],
+    [zh, dynamicTraceKeys],
+  );
+  const visibleTraceCols = useMemo(
+    () => traceAllColumns.filter(c => !hiddenTraceCols.has(c.id)),
+    [traceAllColumns, hiddenTraceCols],
+  );
 
   function toggleRunSelection(runId: string) {
     onSelectGroup(null);
@@ -670,9 +439,169 @@ export function RolloutsView({
     });
   }
 
-  const expandedDetail = expandedId ? detailCache[expandedId] ?? null : null;
+  function handleTraceSortHeader(col: string) {
+    const field = col === 'turns' ? 'num_turns' : col;
+    if (traceSortBy === field) {
+      setTraceDescending(d => !d);
+    } else {
+      setTraceSortBy(field);
+      setTraceDescending(true);
+    }
+    setOffset(0);
+  }
+
+  function toggleTraceColumn(colId: string) {
+    setHiddenTraceCols(prev => {
+      const next = new Set(prev);
+      if (next.has(colId)) next.delete(colId);
+      else next.add(colId);
+      return next;
+    });
+  }
+
+  // Row selection helpers (Traces)
+  const pickedTraceList = useMemo(() => Object.values(pickedTraceMap), [pickedTraceMap]);
+  const pickedTraceIdSet = useMemo(() => new Set(Object.keys(pickedTraceMap)), [pickedTraceMap]);
+  const allVisibleTracesPicked = items.length > 0 && items.every(ep => pickedTraceIdSet.has(ep.id));
+
+  function togglePickTrace(ep: EpisodeSummary) {
+    setPickedTraceMap(prev => {
+      const next = { ...prev };
+      if (next[ep.id]) delete next[ep.id];
+      else if (Object.keys(next).length < MAX_COMPARE_TRACES) next[ep.id] = ep;
+      return next;
+    });
+  }
+
+  function togglePickAllVisibleTraces() {
+    setPickedTraceMap(prev => {
+      const next = { ...prev };
+      if (allVisibleTracesPicked) {
+        for (const ep of items) delete next[ep.id];
+      } else {
+        for (const ep of items) {
+          if (Object.keys(next).length >= MAX_COMPARE_TRACES) break;
+          next[ep.id] = ep;
+        }
+      }
+      return next;
+    });
+  }
+
+  function openTraceCompare(list: EpisodeSummary[]) {
+    const sliced = list.slice(0, MAX_COMPARE_TRACES);
+    if (sliced.length < 2) return;
+    setPickedTraceMap(prev => {
+      const next = { ...prev };
+      for (const ep of sliced) next[ep.id] = ep;
+      return next;
+    });
+    setCompareTraceIds(sliced.map(e => e.id));
+    setCompareMenuOpen(false);
+    setTraceCompareOpen(true);
+  }
+
+  const compareTraceEpisodes = useMemo(
+    () =>
+      compareTraceIds
+        .map(id => pickedTraceMap[id] ?? items.find(ep => ep.id === id))
+        .filter((ep): ep is EpisodeSummary => Boolean(ep)),
+    [compareTraceIds, pickedTraceMap, items],
+  );
+
+  // Row selection helpers (Samples)
+  const pickedSampleRowList = useMemo(() => Object.values(pickedSampleRows), [pickedSampleRows]);
+  const pickedSampleRowIdSet = useMemo(() => new Set(Object.keys(pickedSampleRows)), [pickedSampleRows]);
+
+  const handleToggleSampleRow = useCallback((row: TableRowRecord) => {
+    setPickedSampleRows(prev => {
+      const next = { ...prev };
+      if (next[row.id]) delete next[row.id];
+      else if (Object.keys(next).length < MAX_COMPARE_SAMPLES) next[row.id] = row;
+      return next;
+    });
+  }, []);
+
+  const handleToggleManySampleRows = useCallback((rows: TableRowRecord[], select: boolean) => {
+    setPickedSampleRows(prev => {
+      const next = { ...prev };
+      if (!select) {
+        for (const row of rows) delete next[row.id];
+      } else {
+        for (const row of rows) {
+          if (Object.keys(next).length >= MAX_COMPARE_SAMPLES) break;
+          next[row.id] = row;
+        }
+      }
+      return next;
+    });
+  }, []);
+
+  const handleTableSnapshot = useCallback((key: string, rows: TableRowRecord[], snapTotal: number) => {
+    setTableRowSnapshots(prev => {
+      const curr = prev[key];
+      if (curr && curr.total === snapTotal && curr.rows.length === rows.length && curr.rows[0]?.id === rows[0]?.id) {
+        return prev;
+      }
+      return { ...prev, [key]: { rows, total: snapTotal } };
+    });
+  }, []);
+
+  function openSampleCompare(title: string, rows: TableRowRecord[]) {
+    const sliced = rows.slice(0, MAX_COMPARE_SAMPLES);
+    if (sliced.length < 2) return;
+    setCompareMenuOpen(false);
+    setCompareSampleState({ title, rows: sliced });
+  }
+
+  // Active tab aliases for the unified toolbar
+  const activeFilters = rolloutTab === 'traces' ? traceFilters : sampleFilters;
+  const setActiveFilters = rolloutTab === 'traces'
+    ? (next: StructuredFilterRule[]) => { setTraceFilters(next); setOffset(0); }
+    : setSampleFilters;
+  const activeFilterFields = rolloutTab === 'traces' ? traceFilterFields : sampleFieldOptions;
+  const activeSortFields = rolloutTab === 'traces' ? traceSortFields : sampleFieldOptions;
+  const activeSortBy = rolloutTab === 'traces' ? traceSortBy : sampleGlobalSortBy;
+  const activeDescending = rolloutTab === 'traces' ? traceDescending : sampleGlobalDescending;
+  const handleGlobalSortChange = (field: string, desc: boolean) => {
+    if (rolloutTab === 'traces') {
+      setTraceSortBy(field);
+      setTraceDescending(desc);
+      setOffset(0);
+    } else {
+      setSampleGlobalSortBy(field);
+      setSampleGlobalDescending(desc);
+      setPerTableSorts({});
+    }
+  };
+
+  const pickedCount = rolloutTab === 'traces' ? pickedTraceList.length : pickedSampleRowList.length;
+  const openedDetail = openTraceId ? detailCache[openTraceId] ?? null : null;
   const pageCount = Math.max(1, Math.ceil(total / PAGE_SIZE));
   const currentPage = Math.floor(offset / PAGE_SIZE) + 1;
+
+  const comparableSampleTables = useMemo(
+    () =>
+      matchingTableEntries
+        .map(entry => {
+          const snap = tableRowSnapshots[entry.key];
+          return { entry, rows: snap?.rows ?? [], total: snap?.total ?? entry.count };
+        })
+        .filter(item => item.rows.length >= 2),
+    [matchingTableEntries, tableRowSnapshots],
+  );
+
+  function readTraceCellValue(ep: EpisodeSummary, colId: string): string | number | boolean | null {
+    if (colId.startsWith('reward_components.')) {
+      const k = colId.slice('reward_components.'.length);
+      return ep.reward_components?.[k] ?? null;
+    }
+    if (colId.startsWith('scores.')) {
+      const k = colId.slice('scores.'.length);
+      return ep.scores?.[k] ?? null;
+    }
+    return null;
+  }
 
   return (
     <div className="flex min-h-0 flex-1 overflow-hidden">
@@ -695,262 +624,555 @@ export function RolloutsView({
           setOffset(0);
         }}
         onInspectRun={onInspectRun}
+        onHoverRun={setHoverRunId}
         onOpenCompare={pair => {
-          setCompareInitial(pair);
-          setCompareOpen(true);
+          setCompareRunsInitial(pair);
+          setCompareRunsOpen(true);
         }}
         onGroupsChanged={onGroupsChanged}
       />
 
-      {/* Right Main Rollouts Table + Inline Expandable Inspector (Sketches 5 & 6) */}
+      {/* Right Main Area */}
       {viewMode !== 'full-table' && (
-      <section className="flex min-w-0 flex-1 flex-col overflow-hidden bg-[var(--bg-canvas)]">
-        {/* Top Toolbar */}
-        <div className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 text-xs">
-          <div className="flex min-w-0 flex-1 items-center gap-2">
-            <div className="flex max-w-xs flex-1 items-center gap-1.5 rounded-lg border border-[var(--border-default)] bg-[var(--bg-canvas)] px-2.5 py-1">
-              <Search className="h-3.5 w-3.5 shrink-0 text-[var(--ink-muted)]" />
-              <input
-                type="text"
-                value={sampleFilter}
-                onChange={e => { setSampleFilter(e.target.value); setOffset(0); }}
-                placeholder={zh ? '按样本编号筛选或跨步对比…' : 'Filter by sample ID or compare across steps…'}
-                className="w-full bg-transparent font-mono-num text-xs focus:outline-none"
-              />
-              {sampleFilter && (
-                <button type="button" onClick={() => { setSampleFilter(''); setOffset(0); }} className="text-[var(--ink-muted)] hover:text-[var(--ink-primary)] cursor-pointer">
-                  <X className="h-3 w-3" />
-                </button>
-              )}
-            </div>
-
-            <Input
-              value={stepFilter}
-              onChange={e => { setStepFilter(e.target.value); setOffset(0); }}
-              placeholder={zh ? '步数' : 'step'}
-              className="h-7 w-20 font-mono-num text-xs"
-            />
-
-            <Select
-              size="sm"
-              value={statusFilter}
-              onValueChange={v => { setStatusFilter(v as EpisodeStatus | ''); setOffset(0); }}
-              ariaLabel={zh ? '采样状态' : 'Rollout status'}
-              options={[
-                { value: '', label: zh ? '全部状态' : 'All statuses' },
-                { value: 'normal', label: zh ? '正常' : 'normal' },
-                { value: 'error', label: zh ? '错误' : 'error' },
-                { value: 'timeout', label: zh ? '超时' : 'timeout' },
-                { value: 'truncated', label: zh ? '截断' : 'truncated' },
-              ]}
-            />
-
-            <Select
-              size="sm"
-              value={sortBy}
-              onValueChange={v => { setSortBy(v as 'step' | 'reward' | 'num_turns' | 'num_tokens'); setOffset(0); }}
-              ariaLabel={zh ? '排序字段' : 'Sort by'}
-              options={[
-                { value: 'step', label: zh ? '按步数' : 'By step' },
-                { value: 'reward', label: zh ? '按奖励' : 'By reward' },
-                { value: 'num_turns', label: zh ? '按轮数' : 'By turns' },
-                { value: 'num_tokens', label: zh ? '按词元数' : 'By tokens' },
-              ]}
-            />
-
-            <Button size="icon-sm" variant="ghost" onClick={() => setDescending(d => !d)} title={zh ? '切换升序或降序' : 'Toggle sort order'}>
-              {descending ? <ArrowDown className="h-3.5 w-3.5" /> : <ArrowUp className="h-3.5 w-3.5" />}
-            </Button>
-          </div>
-
-          <div className="flex shrink-0 items-center gap-2">
-            <span className="font-mono-num text-[11px] text-[var(--ink-muted)]">
-              {zh ? `共 ${total} 条采样` : `${total} rollouts`}
-            </span>
-            <Popover>
-              <PopoverTrigger asChild>
-                <Button size="icon-sm" variant="ghost" aria-label={zh ? '采样设置' : 'Rollout settings'} title={zh ? '采样设置' : 'Rollout settings'}>
-                  <MoreHorizontal className="h-4 w-4" strokeWidth={1.65} />
-                </Button>
-              </PopoverTrigger>
-              <PopoverContent className="w-64 space-y-3 text-xs">
-                <div className="font-medium text-[var(--ink-primary)]">{zh ? '查看选项' : 'View options'}</div>
-                <label className="flex items-center justify-between gap-2 cursor-pointer">
-                  <span className="text-[var(--ink-secondary)]">
-                    {zh ? '默认展开系统提示词' : 'Expand system prompt by default'}
-                  </span>
-                  <input
-                    type="checkbox"
-                    checked={defaultSystemExpanded}
-                    onChange={e => setDefaultSystemExpanded(e.target.checked)}
-                  />
-                </label>
-                <div className="border-t border-[var(--border-subtle)] pt-2 text-[11px] text-[var(--ink-muted)]">
-                  {zh ? (
-                    <>点击任意一行内联展开对话与工具流；点击右上角 <b>弹窗查看</b> 可弹出大窗阅读。</>
-                  ) : (
-                    <>Click any row to expand the conversation inline; click <b>Pop up</b> in the top right for a full dialog view.</>
+        <section className="flex min-w-0 flex-1 flex-col overflow-hidden bg-[var(--bg-canvas)]">
+          {/* Unified Top Toolbar — Fixed Structure across Traces & Samples */}
+          <div className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 text-xs">
+            <div className="flex min-w-0 flex-1 items-center gap-1.5">
+              {/* Entity Switcher: Traces | Samples */}
+              <div className="inline-flex shrink-0 rounded-lg bg-[var(--bg-subtle)] p-0.5 text-xs">
+                <button
+                  type="button"
+                  onClick={() => {
+                    userChoseTab.current = true;
+                    setRolloutTab('traces');
+                  }}
+                  className={cn(
+                    'inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 transition-colors cursor-pointer',
+                    rolloutTab === 'traces'
+                      ? 'bg-[var(--bg-surface)] font-medium text-[var(--ink-primary)] shadow-xs'
+                      : 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]',
                   )}
-                </div>
-              </PopoverContent>
-            </Popover>
-          </div>
-        </div>
-
-        {/* Rows List with Sketch 6 Inline Expansion */}
-        <div className="flex-1 overflow-y-auto p-4">
-          {error && (
-            <div className="mb-3 rounded-xl px-4 py-2.5 text-xs" style={{ background: 'var(--status-err-soft)', color: 'var(--status-err)' }}>
-              {error}
-            </div>
-          )}
-
-          {runs.length > 0 && selectedRunList.length === 0 ? (
-            <div className="mx-auto mt-10 max-w-lg rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-8 py-12 text-center text-sm text-[var(--ink-muted)]" style={{ boxShadow: 'var(--shadow-card)' }}>
-              {t('rollouts.selectRunHint')}
-            </div>
-          ) : loading && items.length === 0 ? (
-            <div className="space-y-2">
-              {[1, 2, 3, 4, 5].map(i => (
-                <div key={i} className="h-12 animate-pulse rounded-xl bg-[var(--bg-subtle)]" />
-              ))}
-            </div>
-          ) : items.length === 0 ? (
-            <div className="mx-auto mt-10 max-w-lg rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-8 py-12 text-center space-y-2.5" style={{ boxShadow: 'var(--shadow-card)' }}>
-              <MessageSquareText className="mx-auto h-7 w-7 text-[var(--ink-muted)]" strokeWidth={1.5} />
-              <div className="text-sm font-medium text-[var(--ink-primary)]">
-                {zh ? '暂无匹配的采样记录' : 'No matching rollouts'}
+                >
+                  <MessageSquareText className="h-3.5 w-3.5" strokeWidth={1.6} />
+                  <span>{t('rollouts.viewTraces')}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    userChoseTab.current = true;
+                    setRolloutTab('samples');
+                  }}
+                  className={cn(
+                    'inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 transition-colors cursor-pointer',
+                    rolloutTab === 'samples'
+                      ? 'bg-[var(--bg-surface)] font-medium text-[var(--ink-primary)] shadow-xs'
+                      : 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]',
+                  )}
+                >
+                  <GalleryThumbnails className="h-3.5 w-3.5" strokeWidth={1.6} />
+                  <span>{t('rollouts.viewSamples')}</span>
+                </button>
               </div>
-              <p className="text-xs leading-relaxed text-[var(--ink-muted)]">
-                {zh ? (
-                  <>训练脚本调用 <code className="rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono-num">visml.log_episode(...)</code> 记录多轮对话、工具调用、奖励分量与逐词元数值流后，可在此按实验筛选并展开查看。</>
-                ) : (
-                  <>Call <code className="rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono-num">visml.log_episode(...)</code> in your training script to log multi-turn conversations, tool calls, reward components, and per-token streams, then filter and inspect them here.</>
+
+              <span className="mx-0.5 h-4 w-px shrink-0 bg-[var(--border-subtle)]" />
+
+              {/* Compact Search Input */}
+              <div className="flex w-44 shrink-0 items-center gap-1.5 rounded-lg border border-[var(--border-default)] bg-[var(--bg-canvas)] px-2.5 py-1 sm:w-52">
+                <Search className="h-3.5 w-3.5 shrink-0 text-[var(--ink-muted)]" />
+                <input
+                  type="text"
+                  value={search}
+                  onChange={e => { setSearch(e.target.value); setOffset(0); }}
+                  placeholder={rolloutTab === 'traces' ? t('rollouts.searchTraces') : t('rollouts.searchSamples')}
+                  className="w-full bg-transparent font-mono-num text-xs focus:outline-none"
+                />
+                {search && (
+                  <button
+                    type="button"
+                    onClick={() => { setSearch(''); setOffset(0); }}
+                    className="text-[var(--ink-muted)] hover:text-[var(--ink-primary)] cursor-pointer"
+                    aria-label={zh ? '清空搜索' : 'Clear search'}
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
                 )}
-              </p>
-            </div>
-          ) : (
-            <div className="overflow-hidden rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]" style={{ boxShadow: 'var(--shadow-card)' }}>
-              {/* Table Header */}
-              <div className="grid grid-cols-[28px_minmax(150px,1.5fr)_minmax(110px,1fr)_72px_100px_86px_110px] items-center gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-subtle)]/55 px-3.5 py-2 text-[11px] font-medium text-[var(--ink-muted)]">
-                <span />
-                <span>{zh ? '样本 / 任务' : 'Sample / Task'}</span>
-                <span>{zh ? '实验' : 'Run'}</span>
-                <span className="text-right">{zh ? '步数' : 'Step'}</span>
-                <span className="text-right">{zh ? '奖励' : 'Reward'}</span>
-                <span className="text-center">{zh ? '状态' : 'Status'}</span>
-                <span className="text-right">{zh ? '轮数 / 词元' : 'Turns / Tok'}</span>
               </div>
 
-              <div className="divide-y divide-[var(--border-subtle)]">
-                {items.map(ep => {
-                  const isExpanded = expandedId === ep.id;
-                  const meta = runMetaMap.get(ep.run_id) ?? { label: ep.run_id, color: '#2563eb' };
-                  const detail = detailCache[ep.id];
-                  const isDetailLoading = detailLoadingId === ep.id;
+              {/* Universal Filter Popover */}
+              <UniversalFilterPopover
+                fields={activeFilterFields}
+                filters={activeFilters}
+                onChangeFilters={setActiveFilters}
+              />
 
-                  return (
-                    <div key={ep.id} className={cn(isExpanded && 'bg-[var(--bg-canvas)]/40')}>
-                      {/* Compact Rollout Row (Sketch 5) */}
-                      <button
-                        type="button"
-                        onClick={() => setExpandedId(prev => (prev === ep.id ? null : ep.id))}
-                        className={cn(
-                          'grid w-full grid-cols-[28px_minmax(150px,1.5fr)_minmax(110px,1fr)_72px_100px_86px_110px] items-center gap-2 px-3.5 py-2.5 text-left text-xs transition-colors cursor-pointer',
-                          isExpanded ? 'bg-[var(--bg-subtle)]/75' : 'hover:bg-[var(--bg-hover)]/60',
-                        )}
-                      >
-                        <span className="inline-flex items-center justify-center text-[var(--ink-muted)]">
-                          {isExpanded ? <ChevronDown className="h-4 w-4 text-[var(--accent)]" /> : <ChevronRight className="h-4 w-4" />}
-                        </span>
-                        <div className="min-w-0">
-                          <div className="flex items-center gap-1.5">
-                            <span className="truncate font-mono-num font-medium text-[var(--ink-primary)]">{ep.sample_id}</span>
-                            {ep.sampling_group && (
-                              <span className="shrink-0 rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono-num text-[10px] text-[var(--ink-muted)]">
-                                {ep.sampling_group}
-                              </span>
-                            )}
-                          </div>
-                        </div>
-                        <div className="flex min-w-0 items-center gap-1.5">
-                          <span className="h-2 w-2 shrink-0 rounded-full" style={{ background: meta.color }} />
-                          <span className="truncate font-mono-num text-[11.5px] text-[var(--ink-secondary)]">{meta.label}</span>
-                        </div>
-                        <span className="text-right font-mono-num text-[var(--ink-secondary)]">{ep.step}</span>
-                        <span className="text-right font-mono-num font-semibold text-[var(--ink-primary)]">
-                          {ep.reward !== null ? formatCompactNumber(ep.reward, 3) : '—'}
-                        </span>
-                        <div className="flex justify-center">
-                          <Badge variant={ep.status === 'normal' ? 'ok' : ep.status === 'error' ? 'err' : 'warn'}>
-                            {statusLabel(ep.status)}
-                          </Badge>
-                        </div>
-                        <span className="text-right font-mono-num text-[11px] text-[var(--ink-muted)]">
-                          {zh ? `${ep.num_turns} 轮 · ${formatCompactNumber(ep.num_tokens, 0)}` : `${ep.num_turns}t · ${formatCompactNumber(ep.num_tokens, 0)}`}
-                        </span>
-                      </button>
+              {/* Universal Sort Popover */}
+              <UniversalSortPopover
+                fields={activeSortFields}
+                sortBy={activeSortBy}
+                descending={activeDescending}
+                onChangeSort={handleGlobalSortChange}
+              />
 
-                      {/* Inline Expanded Card with Downward Connector (Sketch 6) */}
-                      {isExpanded && (
-                        <div className="border-t border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-4 pb-4 pt-2">
-                          <div className="mb-2 flex items-center justify-center">
-                            <span className="inline-flex h-5 w-5 items-center justify-center rounded-full bg-[var(--bg-subtle)] text-[var(--ink-muted)]">
-                              <ArrowDown className="h-3 w-3" />
-                            </span>
-                          </div>
-                          <div
-                            className="flex max-h-[540px] flex-col overflow-hidden rounded-2xl border border-[var(--border-default)] bg-[var(--bg-surface)]"
-                            style={{ boxShadow: 'var(--shadow-card)' }}
-                          >
-                            {isDetailLoading && !detail ? (
-                              <div className="p-8 text-center text-xs text-[var(--ink-muted)]">
-                                {zh ? '正在加载采样对话与词元流…' : 'Loading rollout conversation and token streams…'}
-                              </div>
-                            ) : detail ? (
-                              <RolloutInspectorBody
-                                detail={detail}
-                                runLabel={meta.label}
-                                runDotColor={meta.color}
-                                defaultSystemExpanded={defaultSystemExpanded}
-                                onCompareSample={sid => { setSampleFilter(sid); setOffset(0); }}
-                                onInspectRun={onInspectRun}
-                                onCollaborate={onCollaborateRollout ? () => onCollaborateRollout(detail, meta.label) : undefined}
-                                onPopUp={() => setPopUpOpen(true)}
-                              />
-                            ) : (
-                              <div className="p-8 text-center text-xs text-[var(--ink-muted)]">
-                                {zh ? '无法加载采样详情。' : 'Unable to load rollout details.'}
-                              </div>
-                            )}
-                          </div>
-                        </div>
+              {/* Simplified Row-Centric Compare Popover */}
+              <Popover open={compareMenuOpen} onOpenChange={setCompareMenuOpen}>
+                <PopoverTrigger asChild>
+                  <Button
+                    size="sm"
+                    variant={pickedCount >= 2 ? 'secondary' : 'ghost'}
+                    className={cn('h-7 gap-1 px-2 text-xs', pickedCount >= 2 && 'text-[var(--accent)]')}
+                    title={t('rollouts.compareTitle')}
+                  >
+                    <Layers className="h-3.5 w-3.5" strokeWidth={1.65} />
+                    <span>{t('rollouts.compare')}</span>
+                    {pickedCount > 0 && (
+                      <span className="rounded bg-[var(--accent-soft)] px-1 font-mono-num text-[10px] font-semibold text-[var(--accent)]">
+                        {pickedCount}
+                      </span>
+                    )}
+                  </Button>
+                </PopoverTrigger>
+                <PopoverContent align="start" className="w-64 space-y-2.5 p-2.5 text-xs">
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between text-[11px] font-medium text-[var(--ink-muted)]">
+                      <span>{zh ? '已选行' : 'Selected'}</span>
+                      {pickedCount > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (rolloutTab === 'traces') setPickedTraceMap({});
+                            else setPickedSampleRows({});
+                          }}
+                          className="text-[11px] text-[var(--ink-muted)] hover:text-[var(--ink-primary)] cursor-pointer"
+                        >
+                          {zh ? '清空' : 'Clear'}
+                        </button>
                       )}
                     </div>
-                  );
-                })}
-              </div>
-
-              {/* Pagination Footer */}
-              {total > PAGE_SIZE && (
-                <div className="flex items-center justify-between border-t border-[var(--border-subtle)] bg-[var(--bg-subtle)]/40 px-4 py-2 text-xs">
-                  <span className="font-mono-num text-[var(--ink-muted)]">
-                    {zh ? `第 ${currentPage} / ${pageCount} 页 · 共 ${total} 条` : `Page ${currentPage} of ${pageCount} · ${total} total`}
-                  </span>
-                  <div className="flex items-center gap-1.5">
-                    <Button size="sm" variant="outline" disabled={offset === 0} onClick={() => setOffset(o => Math.max(0, o - PAGE_SIZE))}>
-                      {zh ? '上一页' : 'Previous'}
-                    </Button>
-                    <Button size="sm" variant="outline" disabled={offset + PAGE_SIZE >= total} onClick={() => setOffset(o => o + PAGE_SIZE)}>
-                      {zh ? '下一页' : 'Next'}
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      className="h-7 w-full justify-between text-xs"
+                      disabled={pickedCount < 2}
+                      onClick={() => {
+                        if (rolloutTab === 'traces') {
+                          openTraceCompare(pickedTraceList);
+                        } else {
+                          openSampleCompare(zh ? '已选样本行' : 'Selected rows', pickedSampleRowList);
+                        }
+                      }}
+                    >
+                      <span className="inline-flex items-center gap-1.5">
+                        <GitCompare className="h-3.5 w-3.5" />
+                        <span>{zh ? '对比所选' : 'Compare selected'}</span>
+                      </span>
+                      <span className="font-mono-num text-[11px]">{pickedCount}</span>
                     </Button>
                   </div>
+
+                  <div className="space-y-1.5 border-t border-[var(--border-subtle)] pt-2">
+                    <div className="text-[11px] font-medium text-[var(--ink-muted)]">
+                      {zh ? '当前筛选' : 'Filtered'}
+                    </div>
+                    {rolloutTab === 'traces' ? (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        className="h-7 w-full justify-between text-xs"
+                        disabled={items.length < 2}
+                        onClick={() => openTraceCompare(items)}
+                      >
+                        <span>{zh ? '对比筛选结果' : 'Compare filtered'}</span>
+                        <span className="font-mono-num text-[11px] text-[var(--ink-muted)]">
+                          {Math.min(items.length, MAX_COMPARE_TRACES)} / {total}
+                        </span>
+                      </Button>
+                    ) : comparableSampleTables.length === 0 ? (
+                      <div className="px-1 py-1 text-[11px] text-[var(--ink-muted)]">
+                        {zh ? '暂无可对比的已展开表格' : 'No expanded table with 2+ rows'}
+                      </div>
+                    ) : (
+                      <div className="max-h-40 space-y-1 overflow-y-auto">
+                        {comparableSampleTables.map(({ entry, rows: snapRows, total: snapTotal }) => (
+                          <button
+                            key={entry.key}
+                            type="button"
+                            onClick={() => openSampleCompare(entry.key, snapRows)}
+                            className="flex w-full items-center justify-between gap-2 rounded-lg border border-[var(--border-subtle)] px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)] cursor-pointer"
+                          >
+                            <span className="truncate font-mono-num text-[11.5px] text-[var(--ink-primary)]">{entry.key}</span>
+                            <span className="shrink-0 font-mono-num text-[10.5px] text-[var(--accent)]">
+                              {Math.min(snapRows.length, MAX_COMPARE_SAMPLES)} / {snapTotal}
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </PopoverContent>
+              </Popover>
+
+              {/* Columns Picker (for Traces main table) */}
+              {rolloutTab === 'traces' && (
+                <Popover>
+                  <PopoverTrigger asChild>
+                    <Button size="sm" variant="ghost" className="h-7 gap-1 px-2 text-xs" title={t('tables.columns')}>
+                      <Columns3 className="h-3.5 w-3.5" strokeWidth={1.65} />
+                      <span>{t('tables.columns')}</span>
+                    </Button>
+                  </PopoverTrigger>
+                  <PopoverContent align="start" className="w-56 space-y-1.5 text-xs">
+                    <div className="flex items-center justify-between pb-1">
+                      <span className="font-medium text-[var(--ink-secondary)]">{t('tables.columns')}</span>
+                      {hiddenTraceCols.size > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setHiddenTraceCols(new Set())}
+                          className="text-[11px] text-[var(--accent)] cursor-pointer"
+                        >
+                          {t('runs.showAll')}
+                        </button>
+                      )}
+                    </div>
+                    <div className="max-h-56 space-y-1 overflow-y-auto pr-1">
+                      {traceAllColumns.map(col => (
+                        <label key={col.id} className="flex items-center gap-2 rounded px-1.5 py-1 hover:bg-[var(--bg-hover)] cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={!hiddenTraceCols.has(col.id)}
+                            onChange={() => toggleTraceColumn(col.id)}
+                            className="accent-[var(--accent)]"
+                          />
+                          <span className="truncate font-mono-num">{col.label}</span>
+                        </label>
+                      ))}
+                    </div>
+                  </PopoverContent>
+                </Popover>
+              )}
+            </div>
+
+            {/* Right Status Count + Overflow Menu (Traces only) */}
+            <div className="flex shrink-0 items-center gap-2">
+              <span className="font-mono-num text-[11px] text-[var(--ink-muted)]">
+                {rolloutTab === 'traces'
+                  ? (zh ? `共 ${total} 条轨迹` : `${total} traces`)
+                  : (zh ? `共 ${matchingTableEntries.length} 张表` : `${matchingTableEntries.length} tables`)}
+              </span>
+              {rolloutTab === 'traces' && (
+                <Popover>
+                  <PopoverTrigger asChild>
+                    <Button size="icon-sm" variant="ghost" aria-label={zh ? '选项' : 'Options'} title={zh ? '选项' : 'Options'}>
+                      <MoreHorizontal className="h-4 w-4" strokeWidth={1.65} />
+                    </Button>
+                  </PopoverTrigger>
+                  <PopoverContent align="end" className="w-60 space-y-2.5 text-xs">
+                    <div className="font-medium text-[var(--ink-primary)]">{zh ? '轨迹查看选项' : 'Trace options'}</div>
+                    <label className="flex items-center justify-between gap-2 cursor-pointer">
+                      <span className="text-[var(--ink-secondary)]">
+                        {zh ? '默认展开 SYSTEM 提示词' : 'Expand SYSTEM prompt by default'}
+                      </span>
+                      <input
+                        type="checkbox"
+                        checked={defaultSystemExpanded}
+                        onChange={e => setDefaultSystemExpanded(e.target.checked)}
+                        className="accent-[var(--accent)]"
+                      />
+                    </label>
+                  </PopoverContent>
+                </Popover>
+              )}
+            </div>
+          </div>
+
+          {/* Active Universal Filter Chips Strip */}
+          <ActiveFilterChips
+            filters={activeFilters}
+            onRemove={id => setActiveFilters(activeFilters.filter(r => r.id !== id))}
+            onClearAll={() => setActiveFilters([])}
+          />
+
+          {/* Main Content: Samples (Vertically Stacked Reorderable Collapsible Tables) OR Traces (Click -> Modal) */}
+          {rolloutTab === 'samples' ? (
+            <div className="flex-1 overflow-y-auto p-4">
+              {runs.length > 0 && selectedRunList.length === 0 ? (
+                <div className="mx-auto mt-10 max-w-lg rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-8 py-12 text-center text-sm text-[var(--ink-muted)]" style={{ boxShadow: 'var(--shadow-card)' }}>
+                  {t('rollouts.selectRunHint')}
+                </div>
+              ) : matchingTableEntries.length === 0 ? (
+                <div className="mx-auto mt-10 max-w-lg rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-8 py-12 text-center space-y-2" style={{ boxShadow: 'var(--shadow-card)' }}>
+                  <GalleryThumbnails className="mx-auto h-7 w-7 text-[var(--ink-muted)]" strokeWidth={1.5} />
+                  <div className="text-sm font-medium text-[var(--ink-primary)]">{t('tables.emptyTitle')}</div>
+                  <p className="text-xs leading-relaxed text-[var(--ink-muted)]">{t('tables.emptyDesc')}</p>
+                </div>
+              ) : (
+                <div className="space-y-4">
+                  {/* Visible Section Controls Strip (matches Metrics Expand all · Collapse all) */}
+                  {matchingTableEntries.length > 1 && (
+                    <div className="flex items-center justify-between text-xs text-[var(--ink-muted)]">
+                      <span className="font-mono-num">
+                        {zh ? `${matchingTableEntries.length} 张表` : `${matchingTableEntries.length} tables`}
+                      </span>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const next: Record<string, boolean> = {};
+                            for (const e of matchingTableEntries) next[e.key] = true;
+                            setExpandedTables(next);
+                          }}
+                          className="hover:text-[var(--ink-primary)] cursor-pointer"
+                        >
+                          {t('metrics.expandAll')}
+                        </button>
+                        <span>·</span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const next: Record<string, boolean> = {};
+                            for (const e of matchingTableEntries) next[e.key] = false;
+                            setExpandedTables(next);
+                          }}
+                          className="hover:text-[var(--ink-primary)] cursor-pointer"
+                        >
+                          {t('metrics.collapseAll')}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {matchingTableEntries.map((entry, idx) => {
+                    const localSort = perTableSorts[entry.key];
+                    return (
+                      <CollapsibleTableSection
+                        key={entry.key}
+                        api={api}
+                        projectId={projectId}
+                        runs={runs}
+                        selectedRunIds={selectedRunList}
+                        hoverRunId={hoverRunId}
+                        entry={entry}
+                        revision={revision}
+                        expanded={expandedTables[entry.key] ?? false}
+                        onToggleExpanded={() =>
+                          setExpandedTables(prev => ({ ...prev, [entry.key]: !(prev[entry.key] ?? false) }))
+                        }
+                        defaultGroupByRun={false}
+                        search={search}
+                        filters={sampleFilters}
+                        sortBy={localSort ? localSort.field : sampleGlobalSortBy}
+                        descending={localSort ? localSort.descending : sampleGlobalDescending}
+                        onSortChange={(field, desc) => {
+                          setPerTableSorts(prev => ({ ...prev, [entry.key]: { field, descending: desc } }));
+                        }}
+                        selectedRowIds={pickedSampleRowIdSet}
+                        onToggleSelectRow={handleToggleSampleRow}
+                        onToggleSelectMany={handleToggleManySampleRows}
+                        onCompareRows={openSampleCompare}
+                        onRowsSnapshot={handleTableSnapshot}
+                        onInspectRun={onInspectRun}
+                        canMoveUp={idx > 0}
+                        canMoveDown={idx < matchingTableEntries.length - 1}
+                        onMoveUp={() => moveTableBy(entry.key, -1)}
+                        onMoveDown={() => moveTableBy(entry.key, 1)}
+                        draggableHeader={matchingTableEntries.length > 1}
+                        onHeaderDragStart={() => setDragTableKey(entry.key)}
+                        onHeaderDragEnd={() => setDragTableKey(null)}
+                        onSectionDrop={() => handleDropTable(entry.key)}
+                      />
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          ) : (
+            <div className="flex-1 overflow-y-auto p-4">
+              {error && (
+                <div className="mb-3 rounded-xl px-4 py-2.5 text-xs" style={{ background: 'var(--status-err-soft)', color: 'var(--status-err)' }}>
+                  {error}
+                </div>
+              )}
+
+              {runs.length > 0 && selectedRunList.length === 0 ? (
+                <div className="mx-auto mt-10 max-w-lg rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-8 py-12 text-center text-sm text-[var(--ink-muted)]" style={{ boxShadow: 'var(--shadow-card)' }}>
+                  {t('rollouts.selectRunHint')}
+                </div>
+              ) : loading && items.length === 0 ? (
+                <div className="space-y-2">
+                  {[1, 2, 3, 4, 5].map(i => (
+                    <div key={i} className="h-12 animate-pulse rounded-xl bg-[var(--bg-subtle)]" />
+                  ))}
+                </div>
+              ) : items.length === 0 ? (
+                <div className="mx-auto mt-10 max-w-lg rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-8 py-12 text-center space-y-2.5" style={{ boxShadow: 'var(--shadow-card)' }}>
+                  <MessageSquareText className="mx-auto h-7 w-7 text-[var(--ink-muted)]" strokeWidth={1.5} />
+                  <div className="text-sm font-medium text-[var(--ink-primary)]">
+                    {zh ? '暂无匹配的轨迹记录' : 'No matching traces'}
+                  </div>
+                  <p className="text-xs leading-relaxed text-[var(--ink-muted)]">
+                    {zh ? (
+                      <>训练脚本调用 <code className="rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono-num">visml.log_episode(...)</code> 记录多轮对话、工具调用、奖励分量与样本指标后，可在此筛选、点击查看与对比。</>
+                    ) : (
+                      <>Call <code className="rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono-num">visml.log_episode(...)</code> to log multi-turn traces, tool calls, rewards, and scores, then filter and inspect them here.</>
+                    )}
+                  </p>
+                </div>
+              ) : (
+                <div className="overflow-hidden rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]" style={{ boxShadow: 'var(--shadow-card)' }}>
+                  <div className="overflow-x-auto">
+                    <table className="w-full border-collapse text-left text-xs">
+                      <thead>
+                        <tr className="border-b border-[var(--border-subtle)] bg-[var(--bg-subtle)]/55 text-[11px] font-medium text-[var(--ink-muted)]">
+                          <th className="w-9 px-3 py-2">
+                            <input
+                              type="checkbox"
+                              checked={allVisibleTracesPicked}
+                              onChange={togglePickAllVisibleTraces}
+                              aria-label={zh ? '勾选本页轨迹' : 'Select visible traces'}
+                              className="accent-[var(--accent)] cursor-pointer"
+                            />
+                          </th>
+                          <th className="whitespace-nowrap px-3 py-2">
+                            <button
+                              type="button"
+                              onClick={() => handleTraceSortHeader('sample_id')}
+                              className="inline-flex items-center gap-1 hover:text-[var(--ink-primary)] cursor-pointer"
+                            >
+                              <span>{zh ? '样本 / 任务' : 'Sample / Task'}</span>
+                              {traceSortBy === 'sample_id' && (traceDescending ? <ArrowDown className="h-3 w-3" /> : <ArrowUp className="h-3 w-3" />)}
+                            </button>
+                          </th>
+                          {visibleTraceCols.map(col => {
+                            const sortKey = col.id === 'turns' ? 'num_turns' : col.id;
+                            const isRight = col.id === 'step' || col.id === 'reward' || col.id === 'turns' || col.id.startsWith('reward_components.') || col.id.startsWith('scores.');
+                            return (
+                              <th key={col.id} className={cn('whitespace-nowrap px-3 py-2', isRight && 'text-right')}>
+                                <button
+                                  type="button"
+                                  onClick={() => handleTraceSortHeader(col.id)}
+                                  className="inline-flex items-center gap-1 font-mono-num hover:text-[var(--ink-primary)] cursor-pointer"
+                                >
+                                  <span>{col.label}</span>
+                                  {traceSortBy === sortKey && (traceDescending ? <ArrowDown className="h-3 w-3" /> : <ArrowUp className="h-3 w-3" />)}
+                                </button>
+                              </th>
+                            );
+                          })}
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-[var(--border-subtle)]">
+                        {items.map(ep => {
+                          const isOpened = openTraceId === ep.id;
+                          const isPicked = pickedTraceIdSet.has(ep.id);
+                          const dimmed = hoverRunId !== null && hoverRunId !== ep.run_id;
+                          const meta = runMetaMap.get(ep.run_id) ?? { label: ep.run_id, color: '#2563eb' };
+
+                          return (
+                            <tr
+                              key={ep.id}
+                              onClick={() => setOpenTraceId(ep.id)}
+                              className={cn(
+                                'cursor-pointer transition-all',
+                                isOpened
+                                  ? 'bg-[var(--bg-subtle)]/75'
+                                  : isPicked
+                                  ? 'bg-[var(--accent-soft)]/25 hover:bg-[var(--accent-soft)]/35'
+                                  : 'hover:bg-[var(--bg-hover)]/60',
+                                dimmed && 'opacity-35',
+                              )}
+                            >
+                              <td className="px-3 py-2.5" onClick={e => e.stopPropagation()}>
+                                <input
+                                  type="checkbox"
+                                  checked={isPicked}
+                                  onChange={() => togglePickTrace(ep)}
+                                  aria-label={zh ? '勾选轨迹用于对比' : 'Select trace to compare'}
+                                  className="accent-[var(--accent)] cursor-pointer"
+                                />
+                              </td>
+                              <td className="max-w-[260px] px-3 py-2.5">
+                                <div className="flex items-center gap-1.5">
+                                  <span className="truncate font-mono-num font-medium text-[var(--ink-primary)]">{ep.sample_id}</span>
+                                  {ep.sampling_group && (
+                                    <span className="shrink-0 rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono-num text-[10px] text-[var(--ink-muted)]">
+                                      {ep.sampling_group}
+                                    </span>
+                                  )}
+                                </div>
+                              </td>
+                              {visibleTraceCols.map(col => {
+                                if (col.id === 'run_id') {
+                                  return (
+                                    <td key={col.id} className="whitespace-nowrap px-3 py-2.5">
+                                      <div className="flex items-center gap-1.5">
+                                        <span className="h-2 w-2 shrink-0 rounded-full" style={{ background: meta.color }} />
+                                        <span className="max-w-[150px] truncate font-mono-num text-[11.5px] text-[var(--ink-secondary)]">{meta.label}</span>
+                                      </div>
+                                    </td>
+                                  );
+                                }
+                                if (col.id === 'step') {
+                                  return <td key={col.id} className="whitespace-nowrap px-3 py-2.5 text-right font-mono-num text-[var(--ink-secondary)]">{ep.step}</td>;
+                                }
+                                if (col.id === 'reward') {
+                                  return (
+                                    <td key={col.id} className="whitespace-nowrap px-3 py-2.5 text-right font-mono-num font-semibold text-[var(--ink-primary)]">
+                                      {ep.reward !== null ? formatCompactNumber(ep.reward, 3) : '—'}
+                                    </td>
+                                  );
+                                }
+                                if (col.id === 'status') {
+                                  return (
+                                    <td key={col.id} className="whitespace-nowrap px-3 py-2.5">
+                                      <Badge variant={ep.status === 'normal' ? 'ok' : ep.status === 'error' ? 'err' : 'warn'}>
+                                        {statusLabel(ep.status)}
+                                      </Badge>
+                                    </td>
+                                  );
+                                }
+                                if (col.id === 'turns') {
+                                  return (
+                                    <td key={col.id} className="whitespace-nowrap px-3 py-2.5 text-right font-mono-num text-[11px] text-[var(--ink-muted)]">
+                                      {zh ? `${ep.num_turns} 轮 · ${formatCompactNumber(ep.num_tokens, 0)}` : `${ep.num_turns}t · ${formatCompactNumber(ep.num_tokens, 0)}`}
+                                    </td>
+                                  );
+                                }
+                                if (col.id === 'split') {
+                                  return <td key={col.id} className="whitespace-nowrap px-3 py-2.5 font-mono-num text-[var(--ink-secondary)]">{ep.split || '—'}</td>;
+                                }
+                                const dynVal = readTraceCellValue(ep, col.id);
+                                return (
+                                  <td key={col.id} className="whitespace-nowrap px-3 py-2.5 text-right font-mono-num text-[var(--ink-primary)]">
+                                    {dynVal === null ? '—' : typeof dynVal === 'number' ? formatCompactNumber(dynVal, 3) : String(dynVal)}
+                                  </td>
+                                );
+                              })}
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+
+                  {total > PAGE_SIZE && (
+                    <div className="flex items-center justify-between border-t border-[var(--border-subtle)] bg-[var(--bg-subtle)]/40 px-4 py-2 text-xs">
+                      <span className="font-mono-num text-[var(--ink-muted)]">
+                        {zh ? `第 ${currentPage} / ${pageCount} 页 · 共 ${total} 条` : `Page ${currentPage} of ${pageCount} · ${total} total`}
+                      </span>
+                      <div className="flex items-center gap-1.5">
+                        <Button size="sm" variant="outline" disabled={offset === 0} onClick={() => setOffset(o => Math.max(0, o - PAGE_SIZE))}>
+                          {zh ? '上一页' : 'Previous'}
+                        </Button>
+                        <Button size="sm" variant="outline" disabled={offset + PAGE_SIZE >= total} onClick={() => setOffset(o => o + PAGE_SIZE)}>
+                          {zh ? '下一页' : 'Next'}
+                        </Button>
+                      </div>
+                    </div>
+                  )}
                 </div>
               )}
             </div>
           )}
-        </div>
-      </section>
+        </section>
       )}
 
       {/* Run Compare Dialog */}
@@ -960,45 +1182,93 @@ export function RolloutsView({
         runs={runs}
         catalog={catalog}
         theme={theme}
-        open={compareOpen}
-        onOpenChange={setCompareOpen}
-        initialLeftId={compareInitial?.[0]}
-        initialRightId={compareInitial?.[1]}
+        open={compareRunsOpen}
+        onOpenChange={setCompareRunsOpen}
+        initialLeftId={compareRunsInitial?.[0]}
+        initialRightId={compareRunsInitial?.[1]}
       />
 
-      {/* Pop-up Full Dialog Inspector (Sketch 6 top-right "pop up" button) */}
-      <Dialog open={popUpOpen && expandedDetail !== null} onOpenChange={setPopUpOpen}>
+      {/* Direct Full Trace Dialog on Row Click (no top-right X button) */}
+      <Dialog open={openTraceId !== null} onOpenChange={open => { if (!open) setOpenTraceId(null); }}>
         <DialogContent className="flex h-[88vh] max-w-5xl flex-col overflow-hidden p-0">
           <DialogHeader className="sr-only">
-            <DialogTitle>{expandedDetail?.sample_id ?? (zh ? '采样检视器' : 'Rollout Inspector')}</DialogTitle>
+            <DialogTitle>{openedDetail?.sample_id ?? (zh ? '轨迹检视器' : 'Trace Inspector')}</DialogTitle>
             <DialogDescription>
-              {zh ? '完整采样对话、工具调用与逐词元数值流' : 'Full rollout conversation, tool calls, and per-token streams'}
+              {zh ? '完整原始轨迹对话、工具调用与逐词元数值流' : 'Full raw trace conversation, tool calls, and per-token streams'}
             </DialogDescription>
           </DialogHeader>
-          {expandedDetail && (
-            <RolloutInspectorBody
-              detail={expandedDetail}
-              runLabel={runMetaMap.get(expandedDetail.run_id)?.label ?? expandedDetail.run_id}
-              runDotColor={runMetaMap.get(expandedDetail.run_id)?.color ?? '#2563eb'}
+          {detailLoadingId === openTraceId && !openedDetail ? (
+            <div className="flex flex-1 items-center justify-center p-10 text-xs text-[var(--ink-muted)]">
+              {zh ? '正在加载轨迹…' : 'Loading trace…'}
+            </div>
+          ) : openedDetail ? (
+            <TraceInspector
+              api={api}
+              projectId={projectId}
+              detail={openedDetail}
+              runLabel={runMetaMap.get(openedDetail.run_id)?.label ?? openedDetail.run_id}
+              runDotColor={runMetaMap.get(openedDetail.run_id)?.color ?? '#2563eb'}
               defaultSystemExpanded={defaultSystemExpanded}
-              onCompareSample={sid => {
-                setSampleFilter(sid);
-                setOffset(0);
-                setPopUpOpen(false);
-              }}
               onInspectRun={rid => {
-                setPopUpOpen(false);
+                setOpenTraceId(null);
                 onInspectRun(rid);
               }}
               onCollaborate={onCollaborateRollout ? () => {
-                const label = runMetaMap.get(expandedDetail.run_id)?.label ?? expandedDetail.run_id;
-                setPopUpOpen(false);
-                onCollaborateRollout(expandedDetail, label);
+                const label = runMetaMap.get(openedDetail.run_id)?.label ?? openedDetail.run_id;
+                setOpenTraceId(null);
+                onCollaborateRollout(openedDetail, label);
               } : undefined}
             />
+          ) : (
+            <div className="flex flex-1 items-center justify-center p-10 text-xs text-[var(--ink-muted)]">
+              {zh ? '无法加载轨迹详情。' : 'Unable to load trace details.'}
+            </div>
           )}
         </DialogContent>
       </Dialog>
+
+      {/* Row-Centric Side-by-Side Trace Comparison Dialog */}
+      <TraceRowsCompareDialog
+        api={api}
+        projectId={projectId}
+        open={traceCompareOpen}
+        onOpenChange={setTraceCompareOpen}
+        episodes={compareTraceEpisodes}
+        detailCache={detailCache}
+        onLoadedDetail={ep => setDetailCache(prev => ({ ...prev, [ep.id]: ep }))}
+        runMetaMap={runMetaMap}
+        onRemoveEpisode={id => {
+          setCompareTraceIds(prev => prev.filter(item => item !== id));
+          setPickedTraceMap(prev => {
+            const next = { ...prev };
+            delete next[id];
+            return next;
+          });
+        }}
+      />
+
+      {/* Row-Centric Side-by-Side Sample Rows Comparison Dialog */}
+      <SampleRowsCompareDialog
+        api={api}
+        projectId={projectId}
+        open={compareSampleState !== null}
+        onOpenChange={open => { if (!open) setCompareSampleState(null); }}
+        title={compareSampleState?.title ?? ''}
+        rows={compareSampleState?.rows ?? []}
+        runMetaMap={runMetaMap}
+        onRemoveRow={id => {
+          setCompareSampleState(prev => {
+            if (!prev) return null;
+            const nextRows = prev.rows.filter(r => r.id !== id);
+            return nextRows.length > 0 ? { ...prev, rows: nextRows } : null;
+          });
+          setPickedSampleRows(prev => {
+            const next = { ...prev };
+            delete next[id];
+            return next;
+          });
+        }}
+      />
     </div>
   );
 }
