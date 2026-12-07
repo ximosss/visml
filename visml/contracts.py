@@ -204,6 +204,7 @@ class EpisodeWrite(RequestModel):
     sample_index: int = Field(default=0, ge=0, strict=True)
     reward: StrictFloat | None = None
     reward_components: dict[str, StrictFloat] = Field(default_factory=dict)
+    scores: dict[str, Any] | None = None
     status: Literal["normal", "error", "timeout", "truncated"] = "normal"
     num_turns: int | None = Field(default=None, ge=0, strict=True)
     num_tokens: int | None = Field(default=None, ge=0, strict=True)
@@ -225,9 +226,25 @@ class EpisodeQuery(RequestModel):
     status: Literal["normal", "error", "timeout", "truncated"] | None = None
     reward_min: StrictFloat | None = None
     reward_max: StrictFloat | None = None
-    sort_by: Literal["step", "reward", "created_at", "num_turns", "num_tokens"] = "step"
+    search: str | None = Field(default=None, max_length=500)
+    filters: list[dict[str, Any]] | None = Field(default=None, max_length=30)
+    sort_by: str = "step"
     descending: bool = False
     limit: int = Field(default=100, ge=1, le=500)
+    offset: int = Field(default=0, ge=0)
+
+
+class TableQuery(RequestModel):
+    run_ids: list[str] | None = Field(default=None, min_length=1, max_length=200)
+    keys: list[str] | None = Field(default=None, min_length=1, max_length=100)
+    step: int | None = Field(default=None, ge=0, strict=True)
+    step_min: int | None = Field(default=None, ge=0, strict=True)
+    step_max: int | None = Field(default=None, ge=0, strict=True)
+    search: str | None = Field(default=None, max_length=500)
+    filters: list[dict[str, Any]] | None = Field(default=None, max_length=30)
+    sort_by: str = "step"
+    descending: bool = True
+    limit: int = Field(default=200, ge=1, le=500)
     offset: int = Field(default=0, ge=0)
 
 

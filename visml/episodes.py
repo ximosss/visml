@@ -27,8 +27,10 @@ MAX_BYTES = 2_000_000
 MAX_TOKENS = 100_000
 MAX_STREAMS = 64
 MAX_EVENTS = 10_000
+MAX_CONTENT_PARTS = 64
 MAX_PAGE_SIZE = 500
 STATUSES = ("normal", "error", "timeout", "truncated")
+MEDIA_KINDS = ("image", "audio", "video")
 
 
 class Conflict(ValueError):
@@ -90,6 +92,61 @@ def _fields(item, required, optional, name):
         raise ValueError(f"Invalid {name} fields")
 
 
+def _validate_media_part(part):
+    _fields(
+        part,
+        {"type", "kind"},
+        {"path", "resource_id", "mime", "caption", "meta"},
+        "media part",
+    )
+    if part["kind"] not in MEDIA_KINDS:
+        raise ValueError(f"media kind must be one of {MEDIA_KINDS}")
+    if "path" not in part and "resource_id" not in part:
+        raise ValueError("media part requires path or resource_id")
+    if "path" in part and part["path"] is not None:
+        raw_path = _text(part["path"], "media.path", maximum=2048)
+        if (
+            "\\" in raw_path
+            or "\x00" in raw_path
+            or any(seg in ("", ".", "..") for seg in raw_path.split("/"))
+        ):
+            raise ValueError("Unsafe media.path")
+    if "resource_id" in part and part["resource_id"] is not None:
+        _text(part["resource_id"], "media.resource_id")
+    if "mime" in part and part["mime"] is not None:
+        _text(part["mime"], "media.mime", maximum=128)
+    if "caption" in part and part["caption"] is not None:
+        if not isinstance(part["caption"], str) or len(part["caption"].encode()) > 4096:
+            raise ValueError("media.caption must be bounded text")
+    if "meta" in part and part["meta"] is not None:
+        meta = part["meta"]
+        if not isinstance(meta, dict) or len(meta) > 32:
+            raise ValueError("media.meta must be a bounded mapping")
+        for k, v in meta.items():
+            _text(k, "media.meta key", maximum=128)
+            if v is not None and not isinstance(v, (bool, str)):
+                _number(v, f"media.meta.{k}")
+
+
+def _validate_content(content, name):
+    if isinstance(content, str):
+        return
+    if not isinstance(content, list) or not 1 <= len(content) <= MAX_CONTENT_PARTS:
+        raise ValueError(f"{name} must be text or 1..{MAX_CONTENT_PARTS} content parts")
+    for part in content:
+        if not isinstance(part, dict):
+            raise ValueError(f"{name} parts must be objects")
+        part_type = part.get("type")
+        if part_type == "text":
+            _fields(part, {"type", "text"}, set(), "text part")
+            if not isinstance(part["text"], str):
+                raise ValueError("text part.text must be text")
+        elif part_type == "media":
+            _validate_media_part(part)
+        else:
+            raise ValueError("Content part type must be text or media")
+
+
 def _conversation(messages, tool_events):
     last = -1
     turns = set()
@@ -102,8 +159,7 @@ def _conversation(messages, tool_events):
         turns.add(turn)
         if message["role"] not in ("system", "user", "assistant", "tool"):
             raise ValueError("Invalid message role")
-        if not isinstance(message["content"], str):
-            raise ValueError("message.content must be text")
+        _validate_content(message["content"], "message.content")
     calls = {}
     results = set()
     last = -1
@@ -115,8 +171,8 @@ def _conversation(messages, tool_events):
         last = turn
         turns.add(turn)
         call_id = _text(event["call_id"], "call_id")
-        if "content" in event and not isinstance(event["content"], str):
-            raise ValueError("tool event.content must be text")
+        if "content" in event:
+            _validate_content(event["content"], "tool event.content")
         if "name" in event:
             _text(event["name"], "tool name")
         if event["type"] == "tool_call":
@@ -125,13 +181,32 @@ def _conversation(messages, tool_events):
             calls[call_id] = event.get("name")
         elif event["type"] == "tool_result":
             if call_id not in calls or call_id in results or "content" not in event:
-                raise ValueError("Tool results need a preceding call and text content")
+                raise ValueError("Tool results need a preceding call and content")
             if "name" in event and event["name"] != calls[call_id]:
                 raise ValueError("Tool result name does not match call")
             results.add(call_id)
         else:
             raise ValueError("Invalid tool event type")
     return len(turns)
+
+
+def _normalize_scores(scores) -> dict[str, float | bool | str] | None:
+    if scores is None:
+        return None
+    if not isinstance(scores, dict) or len(scores) > MAX_STREAMS:
+        raise ValueError("scores must be a bounded mapping")
+    normalized: dict[str, float | bool | str] = {}
+    for k, v in scores.items():
+        key = _text(k, "score key")
+        if isinstance(v, bool):
+            normalized[key] = v
+        elif isinstance(v, str):
+            if len(v.encode()) > 512:
+                raise ValueError(f"score {key} string exceeds 512 bytes")
+            normalized[key] = v
+        else:
+            normalized[key] = _number(v, f"score {key}")
+    return normalized
 
 
 def record_episode(
@@ -146,6 +221,7 @@ def record_episode(
     sample_index=0,
     reward=None,
     reward_components=None,
+    scores=None,
     status="normal",
     num_turns=None,
     num_tokens=None,
@@ -178,6 +254,7 @@ def record_episode(
         _text(k, "reward component"): _number(v, "reward component")
         for k, v in components.items()
     }
+    normalized_scores = _normalize_scores(scores)
     has_conversation = messages is not None or tool_events is not None
     messages = [] if messages is None else messages
     tool_events = [] if tool_events is None else tool_events
@@ -227,6 +304,8 @@ def record_episode(
         tokens=tokens,
         streams=normalized_streams,
     )
+    if normalized_scores is not None:
+        payload["scores"] = normalized_scores
     encoded = dumps(payload)
     if len(encoded.encode()) > MAX_BYTES:
         raise ValueError(f"Episode exceeds {MAX_BYTES} bytes")
@@ -318,6 +397,139 @@ def get_episode(project, episode_id, *, run_id=None):
         return _detail(row)
 
 
+_EPISODE_SQL_SORT_KEYS = frozenset(
+    {
+        "step",
+        "reward",
+        "created_at",
+        "num_turns",
+        "num_tokens",
+        "sample_id",
+        "status",
+        "run_id",
+        "split",
+    }
+)
+_EPISODE_FILTER_OPS = frozenset({"eq", "ne", "gt", "gte", "lt", "lte", "contains"})
+
+
+def _valid_episode_sort_key(sort_by: str) -> bool:
+    if not isinstance(sort_by, str) or not sort_by or len(sort_by) > 256:
+        return False
+    if sort_by in _EPISODE_SQL_SORT_KEYS:
+        return True
+    if sort_by.startswith("reward_components.") and len(sort_by) > len(
+        "reward_components."
+    ):
+        return True
+    return sort_by.startswith("scores.") and len(sort_by) > len("scores.")
+
+
+def _episode_field_value(item: dict, field: str):
+    if field in ("run", "run_id"):
+        return item.get("run_id")
+    if field in (
+        "step",
+        "sample_id",
+        "split",
+        "sampling_group",
+        "sample_index",
+        "reward",
+        "status",
+        "num_turns",
+        "num_tokens",
+        "created_at",
+    ):
+        return item.get(field)
+    if field.startswith("reward_components."):
+        sub = field[len("reward_components.") :]
+        rc = item.get("reward_components")
+        return rc.get(sub) if isinstance(rc, dict) else None
+    if field.startswith("scores."):
+        sub = field[len("scores.") :]
+        sc = item.get("scores")
+        return sc.get(sub) if isinstance(sc, dict) else None
+    return None
+
+
+def _ep_float(value) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return float(value) if math.isfinite(value) else None
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            f = float(text)
+            return f if math.isfinite(f) else None
+        except ValueError:
+            return None
+    return None
+
+
+def _episode_matches_filter(item: dict, field: str, op: str, target) -> bool:
+    target_str = "" if target is None else str(target).strip()
+    if not target_str:
+        return True
+    raw = _episode_field_value(item, field)
+    if op == "contains":
+        return raw is not None and target_str.lower() in str(raw).lower()
+    if op in ("eq", "ne"):
+        if isinstance(raw, bool):
+            low = target_str.lower()
+            if low in ("true", "1", "yes"):
+                equal = raw is True
+            elif low in ("false", "0", "no"):
+                equal = raw is False
+            else:
+                equal = False
+            return equal if op == "eq" else not equal
+        rn = _ep_float(raw)
+        tn = _ep_float(target)
+        if rn is not None and tn is not None:
+            equal = rn == tn
+        else:
+            equal = raw is not None and str(raw).lower() == target_str.lower()
+        return equal if op == "eq" else not equal
+    rn = _ep_float(raw)
+    tn = _ep_float(target)
+    if rn is None or tn is None:
+        return False
+    if op == "gt":
+        return rn > tn
+    if op == "gte":
+        return rn >= tn
+    if op == "lt":
+        return rn < tn
+    return rn <= tn
+
+
+def _summary_from_row(row: sqlite3.Row) -> dict:
+    raw = dict(row)
+    scores_json = raw.pop("scores_json", None)
+    item = {
+        **raw,
+        "reward_components": json.loads(raw["reward_components"]),
+    }
+    if scores_json is not None:
+        parsed = json.loads(scores_json)
+        if isinstance(parsed, dict):
+            item["scores"] = parsed
+    return item
+
+
+def _episode_sort_key(val) -> tuple[int, float, str]:
+    if val is None:
+        return (2, 0.0, "")
+    if isinstance(val, bool):
+        return (0, 1.0 if val else 0.0, "")
+    if isinstance(val, (int, float)):
+        return (0, float(val), "")
+    return (1, 0.0, str(val).lower())
+
+
 def list_episodes(
     project,
     *,
@@ -332,6 +544,8 @@ def list_episodes(
     status=None,
     reward_min=None,
     reward_max=None,
+    search=None,
+    filters=None,
     sort_by="step",
     descending=False,
     limit=100,
@@ -340,10 +554,10 @@ def list_episodes(
     """Return {items: summaries, total, limit, offset}; deterministic ID tie-break.
 
     reward bounds exclude unscored episodes; reward sorting places nulls last in
-    both directions. sort_by: step/reward/created_at/num_turns/num_tokens.
+    both directions. sort_by supports core columns plus reward_components.* / scores.*.
     Offset pagination is deterministic for an unchanged dataset, not a snapshot.
     """
-    if sort_by not in ("step", "reward", "created_at", "num_turns", "num_tokens"):
+    if not _valid_episode_sort_key(sort_by):
         raise ValueError("Invalid episode sort key")
     if type(descending) is not bool:
         raise ValueError("descending must be bool")
@@ -351,6 +565,23 @@ def list_episodes(
     _integer(offset, "offset")
     if not 1 <= limit <= MAX_PAGE_SIZE:
         raise ValueError(f"limit must be 1..{MAX_PAGE_SIZE}")
+    norm_filters: list[tuple[str, str, object]] = []
+    if filters is not None:
+        if not isinstance(filters, list) or len(filters) > 30:
+            raise ValueError("filters must be a list of at most 30 rules")
+        for rule in filters:
+            if not isinstance(rule, dict):
+                raise ValueError("Each filter rule must be an object")
+            field = rule.get("field")
+            op = rule.get("op")
+            if not isinstance(field, str) or not field.strip() or len(field) > 256:
+                raise ValueError("Invalid filter field")
+            if not isinstance(op, str) or op not in _EPISODE_FILTER_OPS:
+                raise ValueError(f"Invalid filter op: {op}")
+            norm_filters.append((field.strip(), op, rule.get("value")))
+    needle = (
+        search.strip().lower() if isinstance(search, str) and search.strip() else None
+    )
     clauses, args = [], []
     if run_ids is not None:
         if not isinstance(run_ids, list) or not 1 <= len(run_ids) <= 100:
@@ -387,34 +618,83 @@ def list_episodes(
     if reward_min is not None and reward_max is not None and reward_min > reward_max:
         raise ValueError("reward_min exceeds reward_max")
     where = " WHERE " + " AND ".join(clauses) if clauses else ""
-    order = f"{sort_by} {'DESC' if descending else 'ASC'},id ASC"
-    if sort_by == "reward":
-        order = "reward IS NULL ASC," + order
+    select_cols = (
+        "id,run_id,step,split,sample_id,sampling_group,sample_index,"
+        "reward,reward_components,status,num_turns,num_tokens,created_at,"
+        "json_extract(payload, '$.scores') AS scores_json"
+    )
+    use_sql_fast_path = (
+        needle is None and not norm_filters and sort_by in _EPISODE_SQL_SORT_KEYS
+    )
     with db(project) as conn:
         ensure_schema(conn)
         # Keep total and page in one read snapshot when concurrent writers append.
         conn.execute("SAVEPOINT vis_episode_query")
         try:
-            total = conn.execute(
-                "SELECT COUNT(*) FROM vis_episodes" + where, args
-            ).fetchone()[0]
+            if use_sql_fast_path:
+                order = f"{sort_by} {'DESC' if descending else 'ASC'},id ASC"
+                if sort_by == "reward":
+                    order = "reward IS NULL ASC," + order
+                total = conn.execute(
+                    "SELECT COUNT(*) FROM vis_episodes" + where, args
+                ).fetchone()[0]
+                rows = conn.execute(
+                    f"SELECT {select_cols} FROM vis_episodes"
+                    + where
+                    + " ORDER BY "
+                    + order
+                    + " LIMIT ? OFFSET ?",
+                    [*args, limit, offset],
+                ).fetchall()
+                items = [_summary_from_row(row) for row in rows]
+                return dict(items=items, total=total, limit=limit, offset=offset)
+
             rows = conn.execute(
-                "SELECT id,run_id,step,split,sample_id,sampling_group,sample_index,"
-                "reward,reward_components,status,num_turns,num_tokens,created_at FROM vis_episodes"
-                + where
-                + " ORDER BY "
-                + order
-                + " LIMIT ? OFFSET ?",
-                [*args, limit, offset],
+                f"SELECT {select_cols} FROM vis_episodes" + where + " ORDER BY id ASC",
+                args,
             ).fetchall()
         finally:
             conn.execute("RELEASE vis_episode_query")
-        # Do not fetch/decode large conversation/token payloads for summary pages.
-        items = [
-            {**dict(row), "reward_components": json.loads(row["reward_components"])}
-            for row in rows
-        ]
-        return dict(items=items, total=total, limit=limit, offset=offset)
+
+    matched: list[dict] = []
+    for row in rows:
+        item = _summary_from_row(row)
+        if needle is not None:
+            hay = " ".join(
+                str(part)
+                for part in (
+                    item.get("sample_id", ""),
+                    item.get("run_id", ""),
+                    item.get("split", ""),
+                    item.get("sampling_group") or "",
+                    item.get("status", ""),
+                    str(item.get("step", "")),
+                )
+            ).lower()
+            if needle not in hay:
+                continue
+        if norm_filters and not all(
+            _episode_matches_filter(item, field, op, value_target)
+            for field, op, value_target in norm_filters
+        ):
+            continue
+        matched.append(item)
+
+    non_null: list[dict] = []
+    null_items: list[dict] = []
+    for item in matched:
+        if _episode_field_value(item, sort_by) is None:
+            null_items.append(item)
+        else:
+            non_null.append(item)
+    non_null.sort(
+        key=lambda item: _episode_sort_key(_episode_field_value(item, sort_by)),
+        reverse=descending,
+    )
+    ordered = non_null + null_items
+    total = len(ordered)
+    page = ordered[offset : offset + limit]
+    return dict(items=page, total=total, limit=limit, offset=offset)
 
 
 def compare_episodes(

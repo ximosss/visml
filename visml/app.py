@@ -38,6 +38,7 @@ from visml import (
     resources,
     run_moves,
     subscriptions,
+    tables,
     tracking,
 )
 from visml import contracts as c
@@ -364,6 +365,30 @@ def create_app(
         lambda req, p, **kw: tracking.metric_query(p, **kw),
         c.MetricQuery,
     )
+    route(
+        "/projects/{p}/tables/catalog",
+        "GET",
+        lambda req, p: tables.table_catalog(p),
+    )
+    route(
+        "/projects/{p}/tables/query",
+        "POST",
+        lambda req, p, **kw: tables.query_tables(p, **kw),
+        c.TableQuery,
+    )
+
+    def serve_media(req, p):
+        data, mime = tables.read_media(p, req.query_params.get("path", ""))
+        return Response(
+            data,
+            media_type=mime,
+            headers={
+                "Cache-Control": "private, max-age=300",
+                "X-Content-Type-Options": "nosniff",
+            },
+        )
+
+    route("/projects/{p}/media", "GET", serve_media)
     route("/projects/{p}/groups", "GET", lambda req, p: tracking.groups(p))
     route(
         "/projects/{p}/groups",
