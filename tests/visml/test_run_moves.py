@@ -14,7 +14,7 @@ import pytest
 
 import trackio
 from trackio.sqlite_storage import SQLiteStorage
-from visml import episodes, research
+from visml import episodes
 from visml import run_moves as m
 from visml.storage import db, project_path
 
@@ -82,8 +82,6 @@ def sdk_root(isolated_storage):
             (RID, "image", "assets", json.dumps(payload), metric["id"], "image"),
         )
     episodes.record_episode(SOURCE, RID, step=0, sample_id="q1", reward=1)
-    page = research.open_page(SOURCE, "loss", [RID])
-    research.compile_context(SOURCE, page["id"], "frozen evidence")
     # WAL-only committed rows must survive snapshotting/normalization.
     with contextlib.closing(
         sqlite3.connect(SQLiteStorage.get_project_db_path(SOURCE))
@@ -136,7 +134,6 @@ def assert_moved(root):
     assert producer_redirects[0]["target_project"] == TARGET
     assert producer_redirects[0]["target_run_id"] == RID
     assert producer_redirects[0]["source_run_id"] == RID
-    assert rows(SOURCE, "vis_pages")[0]["status"] == "closed"
     for stream in ("stdout", "stderr"):
         assert (root / f"runs/{TARGET}/{RID}/{stream}.log").read_bytes() == (
             root / f"runs/{SOURCE}/{RID}/{stream}.log"
@@ -167,7 +164,6 @@ def test_move_preserves_facts_evidence_resources_and_redirect(sdk_root):
         f"runs/{SOURCE}/{RID}/{stream}.log" for stream in ("stdout", "stderr")
     ]
     assert f"media/{SOURCE}/display/a.png" in report["resource_paths"]
-    assert report["retained_source_pages"][0]["kind"] == "singleton"
     assert m.recover_run_moves(data_dir=sdk_root) is None
     with pytest.raises(m.RunMoveError, match="moved"):
         trackio.init(

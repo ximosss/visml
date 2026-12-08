@@ -41,7 +41,6 @@ interface RolloutsViewProps {
   onSelectGroup: (groupId: string | null) => void;
   onGroupsChanged?: () => void;
   onInspectRun: (runId: string) => void;
-  onCollaborateRollout?: (detail: EpisodeDetail, runLabel: string) => void;
 }
 
 const PAGE_SIZE = 40;
@@ -64,7 +63,6 @@ export function RolloutsView({
   onSelectGroup,
   onGroupsChanged,
   onInspectRun,
-  onCollaborateRollout,
 }: RolloutsViewProps) {
   const { locale, t } = useI18n();
   const zh = locale === 'zh-CN';
@@ -1213,11 +1211,6 @@ export function RolloutsView({
                 setOpenTraceId(null);
                 onInspectRun(rid);
               }}
-              onCollaborate={onCollaborateRollout ? () => {
-                const label = runMetaMap.get(openedDetail.run_id)?.label ?? openedDetail.run_id;
-                setOpenTraceId(null);
-                onCollaborateRollout(openedDetail, label);
-              } : undefined}
             />
           ) : (
             <div className="flex flex-1 items-center justify-center p-10 text-xs text-[var(--ink-muted)]">

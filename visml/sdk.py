@@ -158,9 +158,10 @@ def provenance(capture_git=True):
         value["untracked"] = git(
             root, "ls-files", "--others", "--exclude-standard"
         ).splitlines()
-        if value["untracked"] or len(diff) > 2_000_000:
+        max_diff_bytes = 256_000
+        if value["untracked"] or len(diff) > max_diff_bytes:
             value["capture_status"] = "partial"
-        value["diff"] = diff[:2_000_000].decode("utf-8", errors="replace")
+        value["diff"] = diff[:max_diff_bytes].decode("utf-8", errors="replace")
         import hashlib
 
         value["diff_hash"] = hashlib.sha256(diff).hexdigest()

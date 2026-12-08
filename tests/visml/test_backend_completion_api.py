@@ -1,13 +1,10 @@
-import json
-
 import pytest
 from starlette.testclient import TestClient
 
 import trackio
 from trackio.sqlite_storage import SQLiteStorage
-from visml import log_episode, notes, research, tracking
+from visml import log_episode, notes, tracking
 from visml.app import create_app
-from visml.storage import db
 
 
 @pytest.fixture
@@ -19,7 +16,7 @@ def client():
         yield api
 
 
-def test_idea_and_maintenance_http(experiment, client):
+def test_idea_direct_update_http(experiment, client):
     group = tracking.groups("test-project")[0]
     response = client.post(
         "/api/vis/v1/projects/test-project/ideas",
@@ -33,34 +30,15 @@ def test_idea_and_maintenance_http(experiment, client):
     card = response.json()
     board = client.get("/api/vis/v1/projects/test-project/ideas").json()
     assert board["cards"][0]["progress"]["fraction"] == 0.49
-    proposal = client.post(
-        "/api/vis/v1/projects/test-project/ideas/proposals",
+    patched = client.patch(
+        "/api/vis/v1/ideas/properties",
         json={
             "path": card["path"],
-            "base_hash": card["hash"],
             "patch": {"status": "doing", "conclusion": "Needs more evidence"},
         },
     )
-    assert proposal.status_code == 200, proposal.text
-    assert notes.read_note(card["path"])["hash"] == card["hash"]
-    assert len(client.get("/api/vis/v1/projects/test-project/note-changes").json()) == 1
-    applied = client.post(f"/api/vis/v1/note-changes/{proposal.json()['id']}/apply")
-    assert applied.status_code == 200, applied.text
+    assert patched.status_code == 200, patched.text
     assert notes.read_note(card["path"])["frontmatter"]["status"] == "doing"
-    session = client.post(
-        "/api/vis/v1/projects/test-project/maintenance",
-        json={"idea_path": card["path"]},
-    )
-    assert session.status_code == 200, session.text
-    preview = client.post(
-        "/api/vis/v1/projects/test-project/maintenance/contexts/compile",
-        json={
-            "session_id": session.json()["id"],
-            "message": "Review this experiment",
-        },
-    )
-    assert preview.status_code == 200, preview.text
-    assert preview.json()["payload"]["scope"] == "maintenance"
 
 
 def test_episode_http_address_idempotency_and_deletion(experiment, client):
@@ -121,56 +99,6 @@ def test_sdk_episode_disabled_failure_and_current_run():
         run.finish()
     with pytest.raises(ValueError, match="finishing"):
         log_episode(run=run, step=1, sample_id="after", strict=True)
-
-
-def test_default_context_links_only_relevant_notes_and_ideas(experiment):
-    group = tracking.groups("test-project")[0]
-    from visml.ideas import create_card
-
-    create_card(
-        "test-project", "Linked", groups=[f"vis://test-project/group/{group['id']}"]
-    )
-    notes.write_note(
-        "relevant.md", "[loss](vis://test-project/metric/train/loss)", None
-    )
-    notes.write_note("unrelated.md", "Nothing about this metric", None)
-    page = research.open_page("test-project", "train/loss", ["r1"])
-    snap = research.compile_context("test-project", page["id"], "Review")
-    blocks = {block["kind"]: block["content"] for block in snap["payload"]["blocks"]}
-    assert [note["path"] for note in blocks["notes"]] == ["relevant.md"]
-    assert blocks["ideas"][0]["frontmatter"]["title"] == "Linked"
-    analysis = research.analysis_propose(
-        "test-project",
-        {
-            "page_id": page["id"],
-            "snapshot_id": snap["id"],
-            "conclusion": "Observed",
-            "evidence": [
-                {
-                    "run_id": "r1",
-                    "metric_key": "train/loss",
-                    "statistic": "mean",
-                    "value": snap["payload"]["data"]["series"][0]["statistics"]["mean"],
-                }
-            ],
-            "uncertainty": "Not causal",
-            "next": "Repeat",
-        },
-    )
-    with db("test-project") as conn:
-        conn.execute(
-            "INSERT INTO metrics(run_id,run_name,step,timestamp,metrics) VALUES(?,?,?,?,?)",
-            (
-                "r1",
-                "first",
-                50,
-                "2026-11-26T00:00:00",
-                json.dumps({"train/loss": 0.01}),
-            ),
-        )
-    status = research.analysis_status("test-project", analysis["id"])
-    assert status["stale"] and status["data_changes"]["r1"]["added_steps"] == 1
-    assert status["data_changes"]["r1"]["added_rows"] == 1
 
 
 def test_project_recent_open_does_not_change_analysis_metadata(experiment, client):

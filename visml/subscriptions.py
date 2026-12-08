@@ -4,7 +4,7 @@ A digest is a state token, not a monotonic counter. Clients re-fetch projections
 it changes. No filesystem watcher or transient queue is required to recover after restart.
 """
 
-from visml import ideas, maintenance, notes, research, tracking
+from visml import ideas, notes, tracking
 from visml.storage import db, digest
 
 
@@ -12,22 +12,6 @@ def state(project):
     info = tracking.project_info(project)
     runs = tracking.runs(project)
     with db(project) as conn:
-        cards = [
-            tuple(row)
-            for row in conn.execute(
-                "SELECT id,source_identity FROM vis_metric_cards ORDER BY id"
-            )
-        ]
-        analyses = [
-            tuple(row)
-            for row in conn.execute(
-                "SELECT id,snapshot_id FROM vis_analyses ORDER BY id"
-            )
-        ]
-        comments = [
-            tuple(row)
-            for row in conn.execute("SELECT id,revision FROM vis_comments ORDER BY id")
-        ]
         layouts = [
             tuple(row)
             for row in conn.execute("SELECT id,revision FROM vis_layouts ORDER BY id")
@@ -58,16 +42,10 @@ def state(project):
         "project": digest(info),
         "runs": digest(runs),
         "groups": digest(tracking.groups(project)),
-        "pages": digest(research.pages(project)),
         "notes": digest(notes.list_notes(project)),
-        "cards": digest(cards),
-        "analyses": digest(analyses),
-        "maintenance": digest(maintenance.sessions(project)),
         "ideas": ideas.snapshot(project)["revision"],
-        "proposals": digest(ideas.proposals(project)),
         "episodes": digest(episode_state),
         "imports": digest(import_state),
-        "comments": digest(comments),
         "layouts": digest(layouts),
         "resources": digest(resources),
     }

@@ -395,9 +395,11 @@ export function ArtifactsView({
                       </span>
                     </div>
                   </div>
-                  <Button size="icon-sm" variant="ghost" onClick={() => setSelectedArtifactName(null)}>
-                    <X className="h-3.5 w-3.5" />
-                  </Button>
+                  <div className="flex shrink-0 items-center gap-0.5">
+                    <Button size="icon-sm" variant="ghost" onClick={() => setSelectedArtifactName(null)}>
+                      <X className="h-3.5 w-3.5" />
+                    </Button>
+                  </div>
                 </div>
 
                 {selectedArtifact.description && (

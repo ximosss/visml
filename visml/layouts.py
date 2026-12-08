@@ -18,13 +18,30 @@ def ensure_schema(conn):
     )
 
 
+def _finite_number(value, name: str):
+    if type(value) not in (int, float) or not math.isfinite(value):
+        raise ValueError(f"{name} must be a finite number")
+
+
 def _validate(value):
     fields = {
         "panels",
+        "viz_panels",
+        "custom_sections",
         "collapsed_sections",
         "section_order",
         "pinned_sections",
+        "hidden_metrics",
         "global_smooth",
+        "global_smooth_method",
+        "ignore_outliers",
+        "point_aggregation",
+        "max_runs",
+        "use_grouping",
+        "group_agg",
+        "show_legend",
+        "grid_cols",
+        "x_axis",
         "filter_regex",
     }
     if not isinstance(value, dict) or "panels" not in value or set(value) - fields:
@@ -33,17 +50,38 @@ def _validate(value):
     if not isinstance(panels, list) or len(panels) > 500:
         raise ValueError("Layout supports at most 500 panels")
     ids = set()
+    allowed_panel_fields = {
+        "id",
+        "metric_keys",
+        "title",
+        "section",
+        "pinned",
+        "custom",
+        "hidden",
+        "x_axis",
+        "x_metric",
+        "x_min",
+        "x_max",
+        "y_min",
+        "y_max",
+        "x_label",
+        "y_label",
+        "log_x",
+        "log_y",
+        "smooth",
+        "smooth_method",
+        "chart_type",
+        "chart_style",
+        "ignore_outliers",
+        "max_runs",
+        "group_agg",
+        "show_legend",
+        "legend_position",
+        "font_size",
+        "color_by_metric",
+    }
     for panel in panels:
-        if not isinstance(panel, dict) or set(panel) - {
-            "id",
-            "metric_keys",
-            "title",
-            "section",
-            "pinned",
-            "x_axis",
-            "smooth",
-            "log_y",
-        }:
+        if not isinstance(panel, dict) or set(panel) - allowed_panel_fields:
             raise ValueError("Invalid panel fields")
         identity, keys = panel.get("id"), panel.get("metric_keys")
         if (
@@ -63,16 +101,29 @@ def _validate(value):
             or len(set(keys)) != len(keys)
         ):
             raise ValueError("Panel requires 1..50 distinct metric names")
-        if "title" in panel and (
-            not isinstance(panel["title"], str) or len(panel["title"]) > 500
+        for str_key, limit in (
+            ("title", 500),
+            ("section", 2000),
+            ("x_metric", 2000),
+            ("x_label", 200),
+            ("y_label", 200),
         ):
-            raise ValueError("Invalid panel title")
-        if "section" in panel and (
-            not isinstance(panel["section"], str) or len(panel["section"]) > 2000
+            if str_key in panel and (
+                not isinstance(panel[str_key], str) or len(panel[str_key]) > limit
+            ):
+                raise ValueError(f"Invalid panel {str_key}")
+        for bool_key in (
+            "pinned",
+            "custom",
+            "hidden",
+            "log_x",
+            "log_y",
+            "ignore_outliers",
+            "show_legend",
+            "color_by_metric",
         ):
-            raise ValueError("Invalid panel section")
-        if any(type(panel[k]) is not bool for k in ("pinned", "log_y") if k in panel):
-            raise ValueError("Panel flags must be booleans")
+            if bool_key in panel and type(panel[bool_key]) is not bool:
+                raise ValueError("Panel flags must be booleans")
         if panel.get("x_axis", "step") not in (
             "step",
             "record",
@@ -80,9 +131,127 @@ def _validate(value):
             "defined",
         ):
             raise ValueError("Invalid panel axis")
+        for bound_key in ("x_min", "x_max", "y_min", "y_max"):
+            if bound_key in panel and panel[bound_key] is not None:
+                _finite_number(panel[bound_key], bound_key)
         if "smooth" in panel:
             _smooth(panel["smooth"])
-    for list_key in ("collapsed_sections", "section_order", "pinned_sections"):
+        if "smooth_method" in panel and panel["smooth_method"] not in (
+            "ema",
+            "running_avg",
+            "gaussian",
+        ):
+            raise ValueError("Invalid panel smooth_method")
+        if "chart_type" in panel and panel["chart_type"] not in (
+            "auto",
+            "line",
+            "bar",
+        ):
+            raise ValueError("Invalid panel chart_type")
+        if "chart_style" in panel and panel["chart_style"] not in (
+            "line",
+            "area",
+            "stacked_area",
+        ):
+            raise ValueError("Invalid panel chart_style")
+        if "max_runs" in panel and (
+            type(panel["max_runs"]) is not int or not 1 <= panel["max_runs"] <= 200
+        ):
+            raise ValueError("Invalid panel max_runs")
+        if "group_agg" in panel and panel["group_agg"] not in (
+            "none",
+            "mean",
+            "min",
+            "max",
+        ):
+            raise ValueError("Invalid panel group_agg")
+        if "legend_position" in panel and panel["legend_position"] not in (
+            "north",
+            "south",
+            "east",
+            "west",
+        ):
+            raise ValueError("Invalid panel legend_position")
+        if "font_size" in panel and panel["font_size"] not in (
+            "small",
+            "medium",
+            "large",
+            "auto",
+        ):
+            raise ValueError("Invalid panel font_size")
+    viz_panels = value.get("viz_panels", [])
+    if not isinstance(viz_panels, list) or len(viz_panels) > 100:
+        raise ValueError("Layout supports at most 100 analysis viz panels")
+    viz_ids = set()
+    allowed_viz_kinds = {
+        "scatter",
+        "bar",
+        "parallel",
+        "pie",
+        "histogram",
+        "boxplot",
+        "heatmap",
+        "radar",
+        "importance",
+    }
+    allowed_viz_fields = {
+        "id",
+        "kind",
+        "title",
+        "section",
+        "xPath",
+        "yPath",
+        "colorPath",
+        "sizePath",
+        "valuePath",
+        "targetPath",
+        "groupBy",
+        "dimensions",
+        "metricPaths",
+        "logX",
+        "logY",
+        "showTrendline",
+        "orientation",
+        "sort",
+        "mode",
+        "donut",
+        "bins",
+        "normalize",
+        "method",
+    }
+    for vp in viz_panels:
+        if not isinstance(vp, dict) or set(vp) - allowed_viz_fields:
+            raise ValueError("Invalid viz panel fields")
+        vid = vp.get("id")
+        if not isinstance(vid, str) or not vid or len(vid) > 200 or vid in viz_ids:
+            raise ValueError("Viz panel IDs must be unique nonempty strings")
+        viz_ids.add(vid)
+        if vp.get("kind") not in allowed_viz_kinds:
+            raise ValueError("Invalid viz panel kind")
+        if not isinstance(vp.get("title"), str) or len(vp["title"]) > 500:
+            raise ValueError("Invalid viz panel title")
+        if "section" in vp and (
+            not isinstance(vp["section"], str) or len(vp["section"]) > 2000
+        ):
+            raise ValueError("Invalid viz panel section")
+        for list_field in ("dimensions", "metricPaths"):
+            if list_field in vp:
+                arr = vp[list_field]
+                if (
+                    not isinstance(arr, list)
+                    or len(arr) > 30
+                    or any(not isinstance(item, str) or len(item) > 500 for item in arr)
+                ):
+                    raise ValueError(f"Invalid viz panel {list_field}")
+        if "bins" in vp and (type(vp["bins"]) is not int or not 2 <= vp["bins"] <= 100):
+            raise ValueError("Viz panel bins must be an integer in 2..100")
+    for list_key in (
+        "custom_sections",
+        "collapsed_sections",
+        "section_order",
+        "pinned_sections",
+        "hidden_metrics",
+    ):
         items = value.get(list_key, [])
         if (
             not isinstance(items, list)
@@ -94,6 +263,37 @@ def _validate(value):
             raise ValueError(f"Invalid {list_key}")
     if "global_smooth" in value:
         _smooth(value["global_smooth"])
+    if "global_smooth_method" in value and value["global_smooth_method"] not in (
+        "ema",
+        "running_avg",
+        "gaussian",
+    ):
+        raise ValueError("Invalid global_smooth_method")
+    for bool_key in ("ignore_outliers", "use_grouping", "show_legend"):
+        if bool_key in value and type(value[bool_key]) is not bool:
+            raise ValueError(f"Invalid {bool_key}")
+    if "point_aggregation" in value and value["point_aggregation"] not in (
+        "full",
+        "random",
+    ):
+        raise ValueError("Invalid point_aggregation")
+    if "max_runs" in value and (
+        type(value["max_runs"]) is not int or not 1 <= value["max_runs"] <= 200
+    ):
+        raise ValueError("Invalid max_runs")
+    if "group_agg" in value and value["group_agg"] not in ("mean", "min", "max"):
+        raise ValueError("Invalid group_agg")
+    if "grid_cols" in value and (
+        type(value["grid_cols"]) is not int or value["grid_cols"] not in (1, 2, 3, 4)
+    ):
+        raise ValueError("Invalid grid_cols")
+    if "x_axis" in value and value["x_axis"] not in (
+        "step",
+        "record",
+        "timestamp",
+        "defined",
+    ):
+        raise ValueError("Invalid x_axis")
     expression = value.get("filter_regex", "")
     if not isinstance(expression, str) or len(expression) > 500:
         raise ValueError("Filter regex exceeds 500 characters")

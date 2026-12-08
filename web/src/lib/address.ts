@@ -1,7 +1,9 @@
-import { PROJECT } from '../data/sample';
-import type { Selection } from '../types';
+export interface Selection {
+  from: number;
+  to: number;
+}
 
-const P = PROJECT.id;
+const P = 'demo';
 
 export const metricAddr = (key: string) => `vis://${P}/metric/${key}`;
 export const runAddr = (id: string) => `vis://${P}/run/${id}`;

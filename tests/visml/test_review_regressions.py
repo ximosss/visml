@@ -1,6 +1,5 @@
 """Regressions for shared ownership, late definitions and frozen chart axes."""
 
-import json
 import os
 import subprocess
 import sys
@@ -9,9 +8,8 @@ import time
 import pytest
 
 import trackio
-from visml import research, tracking
+from visml import tracking
 from visml.sdk import RunModeError
-from visml.storage import db, digest, dumps
 
 
 def shared_settings(**kwargs):
@@ -180,44 +178,35 @@ def test_shared_definition_read_failure_is_nonfatal(monkeypatch):
     assert detail["row_count"] == 1 and detail["summary"]["loss"] == 2
 
 
-def make_axis_analysis():
+def test_axis_definition_changes_update_metric_query_without_new_points():
     run = trackio.init(
         project="axis-change", id="job", auto_log_cpu=False, auto_log_gpu=False
     )
     run.define_metric("*", step_metric="axis_a")
     run.log({"loss": 1, "axis_a": 10, "axis_b": 100})
     assert run.flush()
-    page = research.open_page(
+    initial = tracking.metric_query(
         "axis-change",
-        "loss",
         ["job"],
-        view={"x_axis": "defined", "selection": [5, 15]},
+        ["loss"],
+        x_axis="defined",
+        range=[5, 15],
+        max_points=200,
     )
-    snap = research.compile_context("axis-change", page["id"], "analyze")
-    analysis = research.analysis_propose(
-        "axis-change",
-        {
-            "page_id": page["id"],
-            "snapshot_id": snap["id"],
-            "conclusion": "checked",
-            "evidence": [
-                {"run_id": "job", "metric_key": "loss", "statistic": "mean", "value": 1}
-            ],
-            "uncertainty": ["one sample"],
-            "next": ["repeat"],
-        },
-    )
-    return run, snap, analysis
-
-
-def test_axis_definition_changes_invalidate_analysis_without_new_points():
-    run, snap, analysis = make_axis_analysis()
-    assert snap["payload"]["data"]["axis_definitions"] == {"job": {"loss": "axis_a"}}
-    assert not research.analysis_status("axis-change", analysis["id"])["stale"]
-    # Changes outside the analyzed metric do not invalidate its effective axis.
+    assert initial["axis_definitions"] == {"job": {"loss": "axis_a"}}
+    assert initial["series"][0]["original_count"] == 1
+    # Changes outside the queried metric do not change its effective axis.
     run.define_metric("unrelated", step_metric="axis_b")
     assert run.flush()
-    assert not research.analysis_status("axis-change", analysis["id"])["stale"]
+    unchanged = tracking.metric_query(
+        "axis-change",
+        ["job"],
+        ["loss"],
+        x_axis="defined",
+        range=[5, 15],
+        max_points=200,
+    )
+    assert unchanged["axis_definitions"] == {"job": {"loss": "axis_a"}}
     # An exact definition now overrides the original wildcard.
     run.define_metric("loss", step_metric="axis_b")
     assert run.flush()
@@ -229,7 +218,7 @@ def test_axis_definition_changes_invalidate_analysis_without_new_points():
         range=[5, 15],
         max_points=200,
     )
-    assert current["watermark"] == snap["payload"]["data"]["watermark"]
+    assert current["watermark"] == initial["watermark"]
     assert current["series"][0]["original_count"] == 0
     assert current["axis_definitions"] == {"job": {"loss": "axis_b"}}
     assert (
@@ -242,26 +231,5 @@ def test_axis_definition_changes_invalidate_analysis_without_new_points():
             max_points=200,
         )
         == current
-    )  # Cached receipts carry the same frozen definition.
-    status = research.analysis_status("axis-change", analysis["id"])
-    assert status["stale"]
-    assert any("axis definition changed" in reason for reason in status["reasons"])
-    assert research.snapshot("axis-change", snap["id"])["payload"] == snap["payload"]
-    run.finish()
-
-
-def test_legacy_defined_axis_snapshot_is_conservatively_stale():
-    run, snap, analysis = make_axis_analysis()
-    payload = json.loads(dumps(snap["payload"]))
-    del payload["data"]["axis_definitions"]
-    with db("axis-change") as conn:
-        conn.execute(
-            "UPDATE vis_context_snapshots SET payload=?,hash=? WHERE id=?",
-            (dumps(payload), digest(payload), snap["id"]),
-        )
-    status = research.analysis_status("axis-change", analysis["id"])
-    assert status["stale"]
-    assert any(
-        "axis definitions were not captured" in reason for reason in status["reasons"]
     )
     run.finish()

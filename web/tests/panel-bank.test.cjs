@@ -9,6 +9,19 @@ const {
   extractRunColumns,
   runsToCsv,
   formatBytes,
+  shouldAutoBarChart,
+  computeGroupedBarData,
+  computeHistogramBins,
+  computeBoxPlotStats,
+  computeHeatmapGrid,
+  computeLinearCorrelation,
+  computeParameterImportance,
+  computePieSlices,
+  parseSavedVizPanels,
+  alignMetricXYSeries,
+  applySeriesSmoothing,
+  applyPointSampling,
+  computeAggregatedBandPoints,
 } = require('../.test-build/lib/panelBank.js');
 
 test('single-run full-page route round-trips encoded run IDs cleanly', () => {
@@ -92,4 +105,164 @@ test('extractRunColumns flattens nested configs, detects differing keys, and exp
   ]);
   assert.equal(csv, 'name,lr,acc\nrun-a,0.00001,0.71\n"run, ""b""",0.00003,0.84');
   assert.equal(formatBytes(2048), '2.00 KB');
+});
+
+test('W&B chart helpers compute auto-bar, grouped bars, histogram, boxplot, heatmap, pie, and importance', () => {
+  assert.equal(
+    shouldAutoBarChart([
+      { points: [{ y: 12.4 }], original_count: 1 },
+      { points: [{ y: 20.1 }], original_count: 1 },
+    ]),
+    true,
+  );
+  assert.equal(
+    shouldAutoBarChart([
+      { points: [{ y: 12.4 }, { y: 11.2 }], original_count: 2 },
+    ]),
+    false,
+  );
+  assert.equal(
+    shouldAutoBarChart([], [{ points: [{ mean: 15.0 }] }]),
+    true,
+  );
+
+  const mkRun = (id, method, lr, wd, acc, status = 'finished') => ({
+    id,
+    name: id,
+    status,
+    source: 'sdk',
+    row_count: 10,
+    last_step: 10,
+    last_timestamp: null,
+    revision: 1,
+    exit_code: 0,
+    shared: null,
+    tags: [],
+    notes: '',
+    groups: [method],
+    provenance: {},
+    config: { method, lr, wd },
+    summary: { 'eval/acc': acc },
+  });
+
+  const runs = [
+    mkRun('r1', 'simclr', 1e-4, 0.01, 0.70, 'finished'),
+    mkRun('r2', 'simclr', 2e-4, 0.02, 0.74, 'finished'),
+    mkRun('r3', 'byol', 3e-4, 0.01, 0.82, 'finished'),
+    mkRun('r4', 'byol', 4e-4, 0.02, 0.86, 'failed'),
+  ];
+
+  // Grouped bar with sample std
+  const grouped = computeGroupedBarData(runs, 'summary.eval/acc', 'config.method', 'desc');
+  assert.equal(grouped.length, 2);
+  assert.equal(grouped[0].label, 'byol');
+  assert.ok(Math.abs(grouped[0].value - 0.84) < 1e-9);
+  assert.ok(grouped[0].std !== null && grouped[0].std > 0);
+
+  // Histogram bins
+  const hist = computeHistogramBins([1, 2, 2, 3, 4, 5, 10], 4);
+  assert.ok(hist !== null);
+  assert.equal(hist.bins.length, 4);
+  assert.equal(hist.bins.reduce((s, b) => s + b.count, 0), 7);
+  assert.equal(hist.median, 3);
+
+  // Box plot with outlier detection
+  const box = computeBoxPlotStats('byol', [10, 11, 12, 13, 14, 15, 50]);
+  assert.ok(box !== null);
+  assert.equal(box.outliers.length, 1);
+  assert.equal(box.outliers[0], 50);
+  assert.equal(box.box[2], 13);
+
+  // 2D Heatmap grid
+  const grid = computeHeatmapGrid(runs, 'config.lr', 'config.wd', 'summary.eval/acc');
+  assert.ok(grid !== null);
+  assert.equal(grid.xLabels.length, 4);
+  assert.deepEqual(grid.yLabels, ['0.01', '0.02']);
+  assert.equal(grid.cells.length, 4);
+
+  // Correlation & parameter importance
+  const corr = computeLinearCorrelation([1, 2, 3, 4], [2, 4, 6, 8]);
+  assert.ok(corr !== null && Math.abs(corr.r - 1) < 1e-9 && Math.abs(corr.rho - 1) < 1e-9);
+  const imp = computeParameterImportance(runs, 'summary.eval/acc', 'pearson');
+  assert.ok(imp.length >= 1);
+  assert.equal(imp[0].label, 'lr');
+  assert.ok(imp[0].correlation > 0.95);
+
+  // Pie breakdown
+  const statusPie = computePieSlices(runs, { mode: 'count', groupBy: 'status' });
+  assert.deepEqual(statusPie, [
+    { name: 'finished', value: 3 },
+    { name: 'failed', value: 1 },
+  ]);
+
+  // Saved viz panels parser filters invalid entries cleanly
+  assert.equal(
+    parseSavedVizPanels([
+      { id: 'v1', kind: 'heatmap', title: 'Grid' },
+      { id: 'bad', kind: 'nonexistent', title: 'Bad' },
+    ]).length,
+    1,
+  );
+});
+
+test('XY alignment, multi-method smoothing, point sampling, and cross-run aggregation work accurately', () => {
+  // Align metric X vs metric Y on step
+  const xPts = [
+    { x: 1, y: 100, step: 1, record_id: 1, timestamp: null, nonfinite: null },
+    { x: 2, y: 250, step: 2, record_id: 2, timestamp: null, nonfinite: null },
+    { x: 3, y: 400, step: 3, record_id: 3, timestamp: null, nonfinite: null },
+  ];
+  const yPts = [
+    { x: 1, y: 0.9, step: 1, record_id: 1, timestamp: null, nonfinite: null },
+    { x: 3, y: 0.4, step: 3, record_id: 3, timestamp: null, nonfinite: null },
+  ];
+  const aligned = alignMetricXYSeries(xPts, yPts);
+  assert.deepEqual(
+    aligned.map(p => [p.x, p.y]),
+    [[100, 0.9], [400, 0.4]],
+  );
+
+  // Smoothing methods preserve raw_y and damp spikes
+  const noisy = [0, 1, 2, 3, 4, 5, 6].map((i) => ({
+    x: i,
+    y: i === 3 ? 10 : 1,
+    step: i,
+    record_id: i,
+    timestamp: null,
+    nonfinite: null,
+  }));
+  for (const method of ['ema', 'running_avg', 'gaussian']) {
+    const smoothed = applySeriesSmoothing(noisy, 0.7, method);
+    assert.equal(smoothed.length, noisy.length);
+    assert.equal(smoothed[3].raw_y, 10);
+    assert.ok(smoothed[3].y < 10 && smoothed[3].y > 1);
+  }
+
+  // Point sampling caps at threshold in random mode and preserves in full mode
+  const dense = Array.from({ length: 1500 }, (_, i) => ({
+    x: i,
+    y: i * 0.5,
+    step: i,
+    record_id: i,
+    timestamp: null,
+    nonfinite: null,
+  }));
+  assert.equal(applyPointSampling(dense, 'full').length, 1500);
+  assert.equal(applyPointSampling(dense, 'random').length, 1000);
+
+  // Cross-run Mean / Min / Max aggregation with [low, high] envelope
+  const rA = [
+    { x: 1, y: 2, step: 1, record_id: 1, timestamp: null, nonfinite: null },
+    { x: 2, y: 4, step: 2, record_id: 2, timestamp: null, nonfinite: null },
+  ];
+  const rB = [
+    { x: 1, y: 6, step: 1, record_id: 1, timestamp: null, nonfinite: null },
+    { x: 2, y: 8, step: 2, record_id: 2, timestamp: null, nonfinite: null },
+  ];
+  const meanAgg = computeAggregatedBandPoints([rA, rB], 'mean');
+  assert.equal(meanAgg[0].mean, 4);
+  assert.equal(meanAgg[0].low, 2);
+  assert.equal(meanAgg[0].high, 6);
+  assert.equal(computeAggregatedBandPoints([rA, rB], 'min')[1].mean, 4);
+  assert.equal(computeAggregatedBandPoints([rA, rB], 'max')[1].mean, 8);
 });

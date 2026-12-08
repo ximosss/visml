@@ -1,10 +1,9 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Api, ApiError, type ConnectionStatus, type EpisodeDetail, type IdeaSnapshot, type MaintenanceSession,
-  type Metric, type NoteProposal, type PageRecord, type Project, type ProjectPatchRequest,
-  type Run, type RunGroup, type XAxis,
+  Api, type ConnectionStatus,
+  type IdeaSnapshot, type Metric,
+  type Project, type ProjectPatchRequest, type Run, type RunGroup,
 } from '../../lib/api';
-import { formatRolloutSessionTitle } from '../../lib/history';
 import {
   liveHref, parseLiveRoute, resolveWorkspaceTab,
   type ArtifactSubTab, type LiveHrefOptions, type LiveRoute, type LiveSection, type WorkspaceTab,
@@ -25,25 +24,13 @@ const OverviewView = lazy(() => import('../overview/OverviewView').then(module =
 const WorkspaceView = lazy(() => import('../workspace/WorkspaceView').then(module => ({ default: module.WorkspaceView })));
 const RunDetailPeek = lazy(() => import('../runs/RunDetailPeek').then(module => ({ default: module.RunDetailPeek })));
 const RunWorkspacePage = lazy(() => import('../runs/RunDetailPeek').then(module => ({ default: module.RunWorkspacePage })));
-const ResearchView = lazy(() => import('../research/ResearchView').then(module => ({ default: module.ResearchView })));
 const IdeaView = lazy(() => import('../idea/IdeaView').then(module => ({ default: module.IdeaView })));
-const CollabTabView = lazy(() => import('../idea/CollabTabView').then(module => ({ default: module.CollabTabView })));
-const HistoryView = lazy(() => import('../history/HistoryView').then(module => ({ default: module.HistoryView })));
-
-interface ClosedConflictState {
-  project: string;
-  metricKey: string;
-  runIds: string[];
-  opts: { xAxis: XAxis; smooth: number; range: [number, number] | null };
-}
 
 export function NotebookApp() {
   const [theme, setTheme] = useState<'light' | 'dark'>('light');
   const [locale, setLocale] = useState<Locale>('en');
   const [fontScale, setFontScale] = useState<FontScaleId>('md');
-  const [token, setToken] = useState('');
-  const [session, setSession] = useState(0);
-  const [authError, setAuthError] = useState<string | null>(null);
+  const [connectionError, setConnectionError] = useState<string | null>(null);
   const [route, setRoute] = useState<LiveRoute>(() => parseLiveRoute(window.location.hash));
   const [connectionStatus, setConnectionStatus] = useState<ConnectionStatus>('connecting');
   const [autoRefresh, setAutoRefresh] = useState(true);
@@ -51,8 +38,8 @@ export function NotebookApp() {
   const autoRefreshRef = useRef(autoRefresh);
   autoRefreshRef.current = autoRefresh;
   const projectRequest = useRef<AbortController | null>(null);
-  const projectScope = useRef({ projectId: '', session: 0 });
-  projectScope.current = { projectId: route.project, session };
+  const projectScope = useRef({ projectId: '' });
+  projectScope.current = { projectId: route.project };
   const dirtyRef = useRef(false);
 
   const t = useCallback(
@@ -74,27 +61,20 @@ export function NotebookApp() {
   const [runs, setRuns] = useState<Run[]>([]);
   const [groups, setGroups] = useState<RunGroup[]>([]);
   const [catalog, setCatalog] = useState<Metric[]>([]);
-  const [pages, setPages] = useState<PageRecord[]>([]);
   const [ideaSnapshot, setIdeaSnapshot] = useState<IdeaSnapshot | null>(null);
-  const [proposals, setProposals] = useState<NoteProposal[]>([]);
-  const [maintenanceSessions, setMaintenanceSessions] = useState<MaintenanceSession[]>([]);
   const [revision, setRevision] = useState(0);
 
   // Cross-view UI state
   const [activeGroupId, setActiveGroupId] = useState<string | null>(null);
   const [inspectRunId, setInspectRunId] = useState<string | null>(null);
   const [openRunTabIds, setOpenRunTabIds] = useState<string[]>([]);
-  const [openCollabTabIds, setOpenCollabTabIds] = useState<string[]>([]);
   const [lastWorkspaceTab, setLastWorkspaceTab] = useState<WorkspaceTab>('metrics');
   const [lastArtifactTab, setLastArtifactTab] = useState<ArtifactSubTab>('model');
   const [pendingIdeaNotePath, setPendingIdeaNotePath] = useState<string | null>(null);
   const [episodeFilter, setEpisodeFilter] = useState<{ runId?: string | null; step?: number | null; episodeId?: string | null; rolloutTab?: 'traces' | 'samples' | null }>({});
   const [resolvedModal, setResolvedModal] = useState<{ title: string; content: string } | null>(null);
-  const [historyBusyId, setHistoryBusyId] = useState<string | null>(null);
-  const [historyError, setHistoryError] = useState<string | null>(null);
-  const [closedConflict, setClosedConflict] = useState<ClosedConflictState | null>(null);
 
-  const api = useMemo(() => new Api(token), [token]);
+  const api = useMemo(() => new Api(), []);
 
   // Apply theme & font scale to root element (memory-only, zero localStorage)
   useEffect(() => {
@@ -125,9 +105,6 @@ export function NotebookApp() {
     if (route.page === 'run' && route.runId) {
       setOpenRunTabIds(prev => (prev.includes(route.runId!) ? prev : [...prev, route.runId!]));
     }
-    if (route.page === 'collab' && route.collabId) {
-      setOpenCollabTabIds(prev => (prev.includes(route.collabId!) ? prev : [...prev, route.collabId!]));
-    }
   }, [route]);
 
   const navigateHash = useCallback((project: string, page: LiveSection, idOrOpts?: string | LiveHrefOptions) => {
@@ -147,22 +124,17 @@ export function NotebookApp() {
       if (signal?.aborted) return;
       setProjects(list);
       setProjectsError(null);
-      setAuthError(null);
-      if (!projectScope.current.projectId && token) {
+      setConnectionError(null);
+      if (!projectScope.current.projectId) {
         setConnectionStatus('live');
       }
     } catch (err) {
       if (err instanceof Error && err.name === 'AbortError') return;
-      if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
-        setConnectionStatus('unauthorized');
-        setAuthError(translate(locale, 'conn.authRequiredError'));
-      } else {
-        setProjectsError(err instanceof Error ? err.message : 'Failed to load projects');
-      }
+      setProjectsError(err instanceof Error ? err.message : 'Failed to load projects');
     } finally {
       if (!signal?.aborted) setProjectsLoading(false);
     }
-  }, [api, locale, token]);
+  }, [api]);
 
   useEffect(() => {
     const ctrl = new AbortController();
@@ -179,75 +151,52 @@ export function NotebookApp() {
     setRuns([]);
     setGroups([]);
     setCatalog([]);
-    setPages([]);
     setIdeaSnapshot(null);
-    setProposals([]);
-    setMaintenanceSessions([]);
     setPendingUpdates(false);
     setInspectRunId(null);
     setOpenRunTabIds([]);
-    setOpenCollabTabIds([]);
   }
 
   const loadProjectData = useCallback(async (projectId: string) => {
-    if (projectScope.current.projectId !== projectId || projectScope.current.session !== session) return;
+    if (projectScope.current.projectId !== projectId) return;
     projectRequest.current?.abort();
     const ctrl = new AbortController();
     projectRequest.current = ctrl;
     const { signal } = ctrl;
-    const current = () => !signal.aborted && projectScope.current.session === session && projectScope.current.projectId === projectId;
+    const current = () => !signal.aborted && projectScope.current.projectId === projectId;
     try {
-      const [runList, groupList, metricCatalog, pageList] = await Promise.all([
-        token ? api.runs(projectId, signal) : Promise.resolve([] as Run[]),
+      const [runList, groupList, metricCatalog] = await Promise.all([
+        api.runs(projectId, signal),
         api.groups(projectId, signal).catch(() => [] as RunGroup[]),
         api.catalog(projectId, signal),
-        token ? api.pages(projectId, signal) : Promise.resolve([] as PageRecord[]),
       ]);
       if (!current()) return;
       setRuns(runList);
       setGroups(groupList);
       setCatalog(metricCatalog);
-      setPages(pageList);
       setRevision(value => value + 1);
       setPendingUpdates(false);
-      setAuthError(null);
+      setConnectionError(null);
 
-      if (token) {
-        const [ideaData, proposalList, sessionList] = await Promise.all([
-          api.ideas(projectId, signal).catch(() => null),
-          api.noteChanges(projectId, undefined, signal).catch(() => [] as NoteProposal[]),
-          api.maintenanceSessions(projectId, signal).catch(() => [] as MaintenanceSession[]),
-        ]);
-        if (current()) {
-          setIdeaSnapshot(ideaData);
-          setProposals(proposalList);
-          setMaintenanceSessions(sessionList);
-        }
+      const ideaData = await api.ideas(projectId, signal).catch(() => null);
+      if (current()) {
+        setIdeaSnapshot(ideaData);
       }
     } catch (err) {
       if (!current()) return;
-      if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
-        setConnectionStatus('unauthorized');
-        setAuthError(translate(locale, 'conn.authFailedError'));
-      } else {
-        setAuthError(err instanceof Error ? err.message : 'Failed to load project data');
-      }
+      setConnectionError(err instanceof Error ? err.message : 'Failed to load project data');
     } finally {
       if (projectRequest.current === ctrl) projectRequest.current = null;
     }
-  }, [api, locale, session, token]);
+  }, [api]);
 
   useEffect(() => {
     clearProjectData();
-    setAuthError(null);
+    setConnectionError(null);
     if (!route.project) return;
     const projectId = route.project;
     dirtyRef.current = false;
     void loadProjectData(projectId);
-    if (!token) {
-      setConnectionStatus('unauthorized');
-      return () => projectRequest.current?.abort();
-    }
 
     const coalesceTimer = window.setInterval(() => {
       if (dirtyRef.current && autoRefreshRef.current && !projectRequest.current) {
@@ -264,8 +213,10 @@ export function NotebookApp() {
       },
       status => {
         setConnectionStatus(status);
-        if (status === 'unauthorized') setAuthError(translate(locale, 'conn.authFailedError'));
-        else if (status === 'live') { setAuthError(null); dirtyRef.current = true; }
+        if (status === 'live') {
+          setConnectionError(null);
+          dirtyRef.current = true;
+        }
       },
     );
     return () => {
@@ -273,16 +224,7 @@ export function NotebookApp() {
       projectRequest.current?.abort();
       unsub();
     };
-  }, [api, locale, route.project, loadProjectData, token]);
-
-  const openPages = useMemo(
-    () => pages.filter(p => p.status === 'open').sort((a, b) => a.position - b.position),
-    [pages],
-  );
-  const closedPages = useMemo(
-    () => pages.filter(p => p.status === 'closed').sort((a, b) => (b.closed_at ?? 0) - (a.closed_at ?? 0)),
-    [pages],
-  );
+  }, [api, route.project, loadProjectData]);
 
   const openRunTabs = useMemo(() => {
     const byId = new Map(runs.map(r => [r.id, r]));
@@ -305,18 +247,6 @@ export function NotebookApp() {
       provenance: {},
     });
   }, [openRunTabIds, runs]);
-
-  const openCollabTabs = useMemo(() => {
-    const byId = new Map(maintenanceSessions.map(s => [s.id, s]));
-    return openCollabTabIds
-      .map(id => byId.get(id))
-      .filter((s): s is MaintenanceSession => Boolean(s));
-  }, [openCollabTabIds, maintenanceSessions]);
-
-  const activeCollabSession = useMemo(
-    () => (route.collabId ? maintenanceSessions.find(s => s.id === route.collabId) ?? null : null),
-    [maintenanceSessions, route.collabId],
-  );
 
   async function handleSelectProject(id: string) {
     setActiveGroupId(null);
@@ -359,139 +289,6 @@ export function NotebookApp() {
     }
   }
 
-  function handleOpenCollabTab(sess: MaintenanceSession) {
-    if (!route.project) return;
-    setMaintenanceSessions(prev => (prev.some(s => s.id === sess.id) ? prev : [sess, ...prev]));
-    setOpenCollabTabIds(prev => (prev.includes(sess.id) ? prev : [...prev, sess.id]));
-    navigateHash(route.project, 'collab', sess.id);
-  }
-
-  function handleCloseCollabTab(sessionId: string) {
-    setOpenCollabTabIds(prev => prev.filter(id => id !== sessionId));
-    if (route.project && route.page === 'collab' && route.collabId === sessionId) {
-      navigateHash(route.project, 'idea');
-    }
-  }
-
-  async function handleStartCollabForPath(docPath: string, title: string) {
-    if (!route.project) return;
-    const existing = maintenanceSessions.find(s => s.idea_path === docPath && s.status === 'open');
-    if (existing) {
-      handleOpenCollabTab(existing);
-      return;
-    }
-    try {
-      const created = await api.createMaintenanceSession(route.project, {
-        title: title || docPath.split('/').pop() || 'Collab',
-        idea_path: docPath,
-      });
-      handleOpenCollabTab(created);
-    } catch (err) {
-      setHistoryError(err instanceof Error ? err.message : 'Failed to start collaboration');
-    }
-  }
-
-  async function handleStartCollabForRollout(detail: EpisodeDetail, runLabel: string) {
-    if (!route.project) return;
-    const title = formatRolloutSessionTitle(detail.sample_id, detail.step, runLabel);
-    const existing = maintenanceSessions.find(
-      s => s.idea_path === null && s.title === title && s.status === 'open',
-    );
-    if (existing) {
-      handleOpenCollabTab(existing);
-      return;
-    }
-    try {
-      const created = await api.createMaintenanceSession(route.project, {
-        title,
-        idea_path: null,
-      });
-      handleOpenCollabTab(created);
-    } catch (err) {
-      setHistoryError(err instanceof Error ? err.message : 'Failed to start rollout collaboration');
-    }
-  }
-
-  async function handleOpenResearch(
-    metricKey: string,
-    runIds: string[],
-    opts: { xAxis: XAxis; smooth: number; range: [number, number] | null },
-    choice?: 'restore' | 'new',
-    targetProject?: string,
-  ) {
-    const proj = targetProject ?? route.project;
-    if (!proj) return;
-    try {
-      if (!token || !runIds.length) return;
-      const view = { x_axis: opts.xAxis, smooth: opts.smooth, selection: opts.range, range: opts.range };
-      let opened = await api.openPage(proj, { metric_key: metricKey, run_ids: runIds, ...(choice ? { choice } : {}), view });
-      const nextView = { ...opened.view, ...view };
-      if (JSON.stringify(nextView) !== JSON.stringify(opened.view)) {
-        opened = await api.patchPage(proj, opened.id, { expected_revision: opened.revision, view: nextView });
-      }
-      setClosedConflict(null);
-      setHistoryError(null);
-      if (proj === route.project) {
-        setPages(prev => [opened, ...prev.filter(p => p.id !== opened.id)]);
-      }
-      navigateHash(proj, 'research', opened.id);
-    } catch (err) {
-      if (err instanceof ApiError && err.status === 409 && err.message.includes('choose new or restore') && !choice) {
-        setClosedConflict({ project: proj, metricKey, runIds, opts });
-        return;
-      }
-      setHistoryError(err instanceof Error ? err.message : 'Failed to open research page');
-    }
-  }
-
-  async function handleClosePage(page: PageRecord) {
-    if (!route.project) return;
-    try {
-      const closed = await api.patchPage(route.project, page.id, {
-        expected_revision: page.revision,
-        status: 'closed',
-      });
-      setPages(prev => prev.map(p => (p.id === closed.id ? closed : p)));
-      if (route.page === 'research' && route.pageId === page.id) {
-        navigateHash(route.project, 'workspace', { workspaceTab: 'metrics' });
-      }
-    } catch (err) {
-      setHistoryError(err instanceof Error ? err.message : 'Failed to close page');
-    }
-  }
-
-  async function handleRestoreHistory(page: PageRecord) {
-    if (!route.project) return;
-    setHistoryBusyId(page.id);
-    setHistoryError(null);
-    try {
-      const restored = await api.patchPage(route.project, page.id, {
-        expected_revision: page.revision,
-        status: 'open',
-      });
-      setPages(prev => prev.map(p => (p.id === restored.id ? restored : p)));
-      navigateHash(route.project, 'research', restored.id);
-    } catch (err) {
-      setHistoryError(err instanceof Error ? err.message : 'Failed to restore page');
-    } finally {
-      setHistoryBusyId(null);
-    }
-  }
-
-  async function handleDeleteHistory(page: PageRecord) {
-    if (!route.project) return;
-    setHistoryBusyId(page.id);
-    setHistoryError(null);
-    try {
-      await api.deletePage(route.project, page.id);
-      setPages(prev => prev.filter(p => p.id !== page.id));
-    } catch (err) {
-      setHistoryError(err instanceof Error ? err.message : 'Failed to delete history entry');
-    } finally {
-      setHistoryBusyId(null);
-    }
-  }
-
   async function handleVisLink(href: string) {
     let decoded = href;
     try { decoded = decodeURI(href); } catch { /* keep raw */ }
@@ -508,34 +305,24 @@ export function NotebookApp() {
         navigateHash(targetProj, 'workspace', { workspaceTab: 'metrics' });
         return;
       }
-      if (resolved.kind === 'page' && resolved.id) {
-        navigateHash(targetProj, 'research', resolved.id);
-        return;
-      }
       if (resolved.kind === 'episode' && resolved.id) {
         setEpisodeFilter({ runId: resolved.run_id ?? null, episodeId: resolved.id, step: null });
         navigateHash(targetProj, 'workspace', { workspaceTab: 'rollouts' });
         return;
       }
-      if ((resolved.kind === 'run_metric' || resolved.kind === 'group_metric' || resolved.kind === 'metric') && resolved.metric_key) {
-        let range: [number, number] | null = null;
-        if (resolved.selector && /^\d+(?:\.\.\d+)?$/.test(resolved.selector)) {
-          const parts = resolved.selector.split('..').map(Number);
-          range = [parts[0], parts[parts.length - 1]];
-        }
-        let targetRuns: string[] = [];
-        if (resolved.kind === 'run_metric' && resolved.id) {
-          targetRuns = [resolved.id];
-        } else if (resolved.kind === 'group_metric' && resolved.id) {
-          const grp = groups.find(g => g.id === resolved.id);
-          targetRuns = grp?.runs ?? [];
-        } else {
-          targetRuns = runs.slice(0, 4).map(r => r.id);
-        }
-        if (targetRuns.length > 0) {
-          await handleOpenResearch(resolved.metric_key, targetRuns, { xAxis: 'step', smooth: 0, range }, undefined, targetProj);
-          return;
-        }
+      if (resolved.kind === 'run_metric' && resolved.id) {
+        navigateHash(targetProj, 'workspace', { workspaceTab: 'metrics' });
+        setInspectRunId(resolved.id);
+        return;
+      }
+      if (resolved.kind === 'group_metric' && resolved.id) {
+        setActiveGroupId(resolved.id);
+        navigateHash(targetProj, 'workspace', { workspaceTab: 'metrics' });
+        return;
+      }
+      if (resolved.kind === 'metric') {
+        navigateHash(targetProj, 'workspace', { workspaceTab: 'metrics' });
+        return;
       }
       if (resolved.kind === 'note' || resolved.kind === 'idea') {
         if (
@@ -581,18 +368,13 @@ export function NotebookApp() {
             project={activeProject}
             projects={projects}
             activeSection={route.page}
-            activePageId={route.pageId ?? null}
             activeRunId={route.runId ?? null}
-            activeCollabId={route.collabId ?? null}
-            openPages={openPages}
             openRunTabs={openRunTabs}
-            openCollabTabs={openCollabTabs}
             runs={runs}
             connectionStatus={connectionStatus}
             autoRefresh={autoRefresh}
             pendingUpdates={pendingUpdates}
-            token={token}
-            authError={authError}
+            connectionError={connectionError}
             theme={theme}
             onToggleTheme={() => setTheme(curr => (curr === 'light' ? 'dark' : 'light'))}
             onToggleAutoRefresh={() => {
@@ -610,22 +392,11 @@ export function NotebookApp() {
             onShowAllProjects={() => navigateHash('', 'projects')}
             onOpenAbout={() => setAboutOpen(true)}
             onNavigate={handleNavigateStatic}
-            onSelectPage={pageId => route.project && navigateHash(route.project, 'research', pageId)}
-            onClosePage={p => void handleClosePage(p)}
             onSelectRunTab={rid => route.project && navigateHash(route.project, 'run', rid)}
             onCloseRunTab={handleCloseRunTab}
-            onSelectCollabTab={sid => route.project && navigateHash(route.project, 'collab', sid)}
-            onCloseCollabTab={handleCloseCollabTab}
             onOpenSettings={tab => {
               setSettingsTab(tab ?? 'general');
               setSettingsOpen(true);
-            }}
-            onApplyToken={nextToken => {
-              projectRequest.current?.abort();
-              clearProjectData();
-              setSession(value => value + 1);
-              setToken(nextToken);
-              setAuthError(null);
             }}
             onRefresh={() => {
               void loadProjects();
@@ -635,20 +406,20 @@ export function NotebookApp() {
 
           <Suspense fallback={<div className="p-5 text-xs text-[var(--ink-muted)]" role="status">{t('common.loading')}</div>}>
             <main className="flex min-h-0 flex-1 overflow-hidden">
-              <NotebookErrorBoundary key={JSON.stringify([route.project, session])}>
+              <NotebookErrorBoundary key={route.project || 'home'}>
                 {!activeProject ? (
                   route.page === 'projects' ? (
                     <AllProjectsPage
                       projects={projects}
                       loading={projectsLoading}
-                      error={projectsError ?? authError}
+                      error={projectsError ?? connectionError}
                       onOpenProject={id => void handleSelectProject(id)}
                     />
                   ) : (
                     <FrontPage
                       projects={projects}
                       loading={projectsLoading}
-                      error={projectsError ?? authError}
+                      error={projectsError ?? connectionError}
                       onOpenProject={id => void handleSelectProject(id)}
                       onShowAllProjects={() => navigateHash('', 'projects')}
                       onCreateProject={handleCreateProject}
@@ -663,7 +434,6 @@ export function NotebookApp() {
                     groups={groups}
                     catalog={catalog}
                     ideaSnapshot={ideaSnapshot}
-                    proposals={proposals}
                     revision={revision}
                     onSaveProject={handleSaveProject}
                     onRefresh={() => void loadProjectData(activeProject.id)}
@@ -675,10 +445,6 @@ export function NotebookApp() {
                       navigateHash(activeProject.id, 'workspace', { workspaceTab: 'artifacts', artifactTab: subTab });
                     }}
                     onOpenIdea={() => navigateHash(activeProject.id, 'idea')}
-                    onOpenIdeaNote={notePath => {
-                      setPendingIdeaNotePath(notePath);
-                      navigateHash(activeProject.id, 'idea');
-                    }}
                     onInspectRun={rid => setInspectRunId(rid)}
                     onOpenRunPage={rid => navigateHash(activeProject.id, 'run', rid)}
                     onVisLink={href => void handleVisLink(href)}
@@ -719,8 +485,6 @@ export function NotebookApp() {
                       navigateHash(activeProject.id, 'workspace', { workspaceTab: 'rollouts' });
                     }}
                     onGroupsChanged={() => void loadProjectData(activeProject.id)}
-                    onOpenResearch={(metricKey, runIds, opts) => void handleOpenResearch(metricKey, runIds, opts)}
-                    onCollaborateRollout={(detail, label) => void handleStartCollabForRollout(detail, label)}
                     onVisLink={href => void handleVisLink(href)}
                   />
                 ) : route.page === 'run' && route.runId ? (
@@ -738,71 +502,21 @@ export function NotebookApp() {
                       setEpisodeFilter({ runId, step: null, episodeId: null });
                       navigateHash(activeProject.id, 'workspace', { workspaceTab: 'rollouts' });
                     }}
-                    onOpenResearch={(metricKey, runIds, opts) => void handleOpenResearch(metricKey, runIds, opts)}
                   />
                 ) : route.page === 'idea' ? (
                   <IdeaView
                     api={api}
                     projectId={activeProject.id}
-                    project={activeProject}
                     initialNotePath={pendingIdeaNotePath}
                     onConsumedInitialNote={() => setPendingIdeaNotePath(null)}
                     snapshot={ideaSnapshot}
-                    proposals={proposals}
                     groups={groups}
                     onRefresh={() => void loadProjectData(activeProject.id)}
                     onOpenGroupInRuns={gid => {
                       setActiveGroupId(gid);
                       navigateHash(activeProject.id, 'workspace', { workspaceTab: 'metrics' });
                     }}
-                    onStartCollabForPath={handleStartCollabForPath}
                     onVisLink={href => void handleVisLink(href)}
-                  />
-                ) : route.page === 'collab' && activeCollabSession ? (
-                  <CollabTabView
-                    key={activeCollabSession.id}
-                    api={api}
-                    projectId={activeProject.id}
-                    session={activeCollabSession}
-                    cards={ideaSnapshot?.cards ?? []}
-                    proposals={proposals}
-                    onSessionUpdated={updated =>
-                      setMaintenanceSessions(prev => prev.map(s => (s.id === updated.id ? updated : s)))
-                    }
-                    onChanged={() => void loadProjectData(activeProject.id)}
-                    onVisLink={href => void handleVisLink(href)}
-                  />
-                ) : route.page === 'history' ? (
-                  <HistoryView
-                    api={api}
-                    projectId={activeProject.id}
-                    closedPages={closedPages}
-                    openPages={openPages}
-                    sessions={maintenanceSessions}
-                    busyId={historyBusyId}
-                    error={historyError}
-                    onRestore={p => void handleRestoreHistory(p)}
-                    onOpenExisting={pid => navigateHash(activeProject.id, 'research', pid)}
-                    onDelete={p => void handleDeleteHistory(p)}
-                    onOpenCollabSession={handleOpenCollabTab}
-                    onVisLink={href => void handleVisLink(href)}
-                  />
-                ) : route.page === 'research' && route.pageId ? (
-                  <ResearchView
-                    api={api}
-                    projectId={activeProject.id}
-                    key={route.pageId}
-                    pageId={route.pageId}
-                    runs={runs}
-                    revision={revision}
-                    theme={theme}
-                    onPageUpdated={updated => setPages(prev => prev.map(p => (p.id === updated.id ? updated : p)))}
-                    onProposalCreated={() => void loadProjectData(activeProject.id)}
-                    onVisLink={href => void handleVisLink(href)}
-                    onOpenEpisodes={(runId, step) => {
-                      setEpisodeFilter({ runId, step: step ?? null, episodeId: null });
-                      navigateHash(activeProject.id, 'workspace', { workspaceTab: 'rollouts' });
-                    }}
                   />
                 ) : null}
               </NotebookErrorBoundary>
@@ -824,7 +538,6 @@ export function NotebookApp() {
                   setEpisodeFilter({ runId, step: null, episodeId: null });
                   navigateHash(activeProject.id, 'workspace', { workspaceTab: 'rollouts' });
                 }}
-                onOpenResearch={(metricKey, runIds, opts) => void handleOpenResearch(metricKey, runIds, opts)}
               />
             )}
           </Suspense>
@@ -840,8 +553,6 @@ export function NotebookApp() {
             connectionStatus={connectionStatus}
             autoRefresh={autoRefresh}
             pendingUpdates={pendingUpdates}
-            token={token}
-            authError={authError}
             theme={theme}
             fontScale={fontScale}
             onToggleTheme={next => setTheme(curr => next ?? (curr === 'light' ? 'dark' : 'light'))}
@@ -856,13 +567,6 @@ export function NotebookApp() {
                 }
                 return next;
               });
-            }}
-            onApplyToken={nextToken => {
-              projectRequest.current?.abort();
-              clearProjectData();
-              setSession(value => value + 1);
-              setToken(nextToken);
-              setAuthError(null);
             }}
             onRefresh={() => {
               void loadProjects();
@@ -902,34 +606,6 @@ export function NotebookApp() {
             </DialogContent>
           </Dialog>
 
-          {/* History Restore vs New Research Page Conflict Dialog */}
-          <Dialog open={closedConflict !== null} onOpenChange={open => { if (!open) setClosedConflict(null); }}>
-            <DialogContent className="max-w-md">
-              <DialogHeader>
-                <DialogTitle>{t('conflict.title')}</DialogTitle>
-                <DialogDescription>{t('conflict.desc')}</DialogDescription>
-              </DialogHeader>
-              <div className="flex justify-end gap-2 p-6">
-                <Button
-                  variant="outline"
-                  onClick={() => {
-                    if (!closedConflict) return;
-                    void handleOpenResearch(closedConflict.metricKey, closedConflict.runIds, closedConflict.opts, 'new', closedConflict.project);
-                  }}
-                >
-                  {t('conflict.newPage')}
-                </Button>
-                <Button
-                  onClick={() => {
-                    if (!closedConflict) return;
-                    void handleOpenResearch(closedConflict.metricKey, closedConflict.runIds, closedConflict.opts, 'restore', closedConflict.project);
-                  }}
-                >
-                  {t('conflict.restorePage')}
-                </Button>
-              </div>
-            </DialogContent>
-          </Dialog>
         </div>
       </TooltipProvider>
     </I18nProvider>

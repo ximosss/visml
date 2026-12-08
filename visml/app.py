@@ -5,10 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import fcntl
-import hmac
 import json
-import os
-import secrets
 import sqlite3
 from contextlib import asynccontextmanager
 from urllib.parse import urlsplit
@@ -20,7 +17,6 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import BaseRoute, Route, WebSocketRoute
 from starlette.websockets import WebSocketDisconnect, WebSocketState
 
-from visml import annotations as chart_comments
 from visml import (
     comparison,
     context_index,
@@ -30,11 +26,8 @@ from visml import (
     import_jobs,
     layouts,
     lifecycle,
-    maintenance,
-    metric_chain,
-    note_evidence,
     notes,
-    research,
+    overview,
     resources,
     run_moves,
     subscriptions,
@@ -43,33 +36,15 @@ from visml import (
 )
 from visml import contracts as c
 from visml.address import resolve
-from visml.agents import AgentManager
 from visml.capture import captured_logs
 from visml.storage import data_root, db, uid
 
 API = "/api/vis/v1"
 
 
-def token_file():
-    path = data_root() / "service.token"
-    path.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, "w") as handle:
-            handle.write(secrets.token_urlsafe(32))
-    except FileExistsError:
-        pass
-    if path.stat().st_mode & 0o077:
-        raise PermissionError(
-            "service.token must not be readable by other users (chmod 600)"
-        )
-    return path.read_text().strip()
-
-
 class Security:
-    def __init__(self, app, token, allowed_hosts, agent_manager):
-        self.app, self.token, self.allowed_hosts = app, token, set(allowed_hosts)
-        self.agent_manager = agent_manager
+    def __init__(self, app, allowed_hosts):
+        self.app, self.allowed_hosts = app, set(allowed_hosts)
 
     async def __call__(self, scope, receive, send):
         if scope["type"] not in ("http", "websocket"):
@@ -79,27 +54,14 @@ class Security:
         origin = headers.get(b"origin", b"").decode()
         safe_origin = not origin or urlsplit(origin).hostname in self.allowed_hosts
         safe_host = host in self.allowed_hosts
-        auth = headers.get(b"authorization", b"").decode()
-        # Local read-only HTTP requests still validate Host and Origin; all mutations need a token.
-        authorized = (
-            scope["type"] == "websocket"
-            or scope.get("method") in ("GET", "HEAD", "OPTIONS")
-            or hmac.compare_digest(auth, "Bearer " + self.token)
-            or (
-                auth.startswith("Bearer ")
-                and self.agent_manager.permits(
-                    auth[7:], scope["path"], scope.get("method")
-                )
-            )
-        )
-        if not safe_host or not safe_origin or not authorized:
+        if not safe_host or not safe_origin:
             if scope["type"] == "websocket":
                 return await send({"type": "websocket.close", "code": 4403})
             response = JSONResponse(
                 {
                     "error": {
                         "code": "forbidden",
-                        "message": "Invalid host/origin or missing bearer token",
+                        "message": "Invalid host or origin",
                     }
                 },
                 status_code=403,
@@ -108,15 +70,11 @@ class Security:
         return await self.app(scope, receive, send)
 
 
-def create_app(
-    *, token=None, profiles=None, lock=True, allowed_hosts=None, permission_timeout=60
-):
+def create_app(*, token=None, lock=True, allowed_hosts=None):
+    del token
     from trackio.asgi_app import create_trackio_starlette_app
     from trackio.server import WRITE_APIS, _api_registry
     from trackio.sqlite_storage import SQLiteStorage
-
-    token = token or os.environ.get("VISML_TOKEN") or token_file()
-    manager = AgentManager(profiles=profiles, permission_timeout=permission_timeout)
 
     async def poll_inbox():
         from trackio.fragments import import_inbox_dir
@@ -141,8 +99,6 @@ def create_app(
         data_root().mkdir(parents=True, exist_ok=True)
         journal = data_root() / run_moves.JOURNAL
         if journal.exists() or journal.is_symlink():
-            # Recovery takes its own service/admission locks; do it BEFORE
-            # claiming the service lock, never accept half-published databases.
             await asyncio.to_thread(run_moves.recover_run_moves)
         handle = (data_root() / "service.lock").open("a")
         try:
@@ -154,7 +110,6 @@ def create_app(
                         "Another Vis-ML service owns this data directory; use one worker"
                     ) from None
             await asyncio.to_thread(SQLiteStorage.migrate_all_projects)
-            await manager.recover()
             poller = asyncio.create_task(poll_inbox())
             try:
                 yield
@@ -163,7 +118,6 @@ def create_app(
                 with contextlib.suppress(asyncio.CancelledError):
                     await poller
         finally:
-            await manager.close()
             handle.close()
 
     async def endpoint(request, fn, model=None):
@@ -202,7 +156,6 @@ def create_app(
                     exclude_unset=True
                 )
                 params.update(payload)
-            # Ordinary services perform blocking SQLite/files/git work in a worker thread.
             if asyncio.iscoroutinefunction(fn):
                 result = await fn(request, **params)
             else:
@@ -271,7 +224,6 @@ def create_app(
             "status": "ok",
             "version": "0.1.0",
             "backend": "trackio-0.45.1",
-            "agent_profiles": list(manager.profiles),
         },
     )
     route(
@@ -290,7 +242,6 @@ def create_app(
             check_storage=req.query_params.get("check_storage") == "1"
         ),
     )
-    route("/agents", "GET", lambda req: manager.public_profiles())
     route("/projects", "GET", lambda req: tracking.projects())
     route(
         "/projects",
@@ -299,6 +250,11 @@ def create_app(
         c.ProjectCreate,
     )
     route("/projects/{p}", "GET", lambda req, p: tracking.project_info(p))
+    route(
+        "/projects/{p}/overview",
+        "GET",
+        lambda req, p: overview.project_overview(p),
+    )
     route("/projects/{p}/state", "GET", lambda req, p: subscriptions.state(p))
     route("/projects/{p}/open", "POST", lambda req, p: tracking.open_project(p))
     route(
@@ -414,198 +370,6 @@ def create_app(
         c.ContextSearch,
     )
     route(
-        "/projects/{p}/pages",
-        "GET",
-        lambda req, p: research.pages(p, req.query_params.get("status")),
-    )
-    route(
-        "/projects/{p}/pages/open",
-        "POST",
-        lambda req, p, **kw: research.open_page(p, **kw),
-        c.PageOpen,
-    )
-    route(
-        "/projects/{p}/pages/{pid}/comments",
-        "GET",
-        lambda req, p, pid: chart_comments.list_comments(
-            p,
-            pid,
-            limit=int(req.query_params.get("limit", 100)),
-            offset=int(req.query_params.get("offset", 0)),
-        ),
-    )
-    route(
-        "/projects/{p}/pages/{pid}/comments",
-        "POST",
-        lambda req, p, pid, **kw: chart_comments.create_comment(p, pid, **kw),
-        c.CommentCreate,
-    )
-    route(
-        "/projects/{p}/comments/{identity}",
-        "GET",
-        lambda req, p, identity: chart_comments.get_comment(p, identity),
-    )
-    route(
-        "/projects/{p}/comments/{identity}",
-        "PATCH",
-        lambda req, p, identity, **kw: chart_comments.update_comment(p, identity, **kw),
-        c.CommentPatch,
-    )
-    route(
-        "/projects/{p}/comments/{identity}",
-        "DELETE",
-        lambda req, p, identity, **kw: chart_comments.delete_comment(p, identity, **kw),
-        c.Revision,
-    )
-    route(
-        "/projects/{p}/notes/verify",
-        "POST",
-        lambda req, p, **kw: chart_comments.verify_note(p, **kw),
-        c.NoteVerify,
-    )
-    route(
-        "/projects/{p}/pages/{pid}",
-        "GET",
-        lambda req, p, pid: research.get_page(p, pid),
-    )
-
-    async def patch_page(req, p, pid, **kw):
-        # Commit the CAS before any cancellation side effects. Turn admission
-        # rechecks the page under its write lock, so no new turn can slip past
-        # a committed close. Never hold that lock while awaiting cancellation.
-        page = await asyncio.to_thread(research.update_page, p, pid, **kw)
-        if kw.get("status") == "closed":
-            with db(p) as conn:
-                active = conn.execute(
-                    "SELECT id FROM vis_turns WHERE thread_id=? AND status IN ('queued','starting','running','waiting_permission','cancelling')",
-                    (page["thread_id"],),
-                ).fetchall()
-            for turn in active:
-                await manager.cancel(p, turn[0])
-        return page
-
-    route("/projects/{p}/pages/{pid}", "PATCH", patch_page, c.PagePatch)
-    route(
-        "/projects/{p}/pages/{pid}",
-        "DELETE",
-        lambda req, p, pid: research.delete_page(p, pid),
-    )
-
-    def compile_metric_context(req, p, **kw):
-        manager.prepare_preview(p, kw.get("agent", "codex"))
-        return research.compile_context(p, **kw)
-
-    def compile_maintenance_context(req, p, **kw):
-        manager.prepare_preview(p, kw.get("agent", "codex"))
-        return maintenance.compile_context(p, **kw)
-
-    route(
-        "/projects/{p}/contexts/compile",
-        "POST",
-        compile_metric_context,
-        c.ContextCompile,
-    )
-    route(
-        "/projects/{p}/contexts/{identity}",
-        "GET",
-        lambda req, p, identity: research.snapshot(p, identity),
-    )
-
-    async def start_turn(req, p, t, **kw):
-        return await manager.start(p, t, **kw)
-
-    async def cancel_turn(req, p, identity):
-        return await manager.cancel(p, identity)
-
-    async def permission(req, p, identity, option_id=None):
-        return manager.decide(p, identity, option_id)
-
-    route("/projects/{p}/threads/{t}/turns", "POST", start_turn, c.TurnStart)
-    route(
-        "/projects/{p}/threads/{t}/events",
-        "GET",
-        lambda req, p, t: research.events(
-            p,
-            t,
-            int(req.query_params.get("after", 0)),
-            int(req.query_params.get("limit", 500)),
-        ),
-    )
-    route("/projects/{p}/turns/{identity}/cancel", "POST", cancel_turn)
-    route(
-        "/projects/{p}/permissions/{identity}/decision",
-        "POST",
-        permission,
-        c.PermissionDecision,
-    )
-    route(
-        "/projects/{p}/cards",
-        "GET",
-        lambda req, p: research.cards(p, req.query_params.get("metric_key")),
-    )
-    route(
-        "/projects/{p}/cards/proposals",
-        "POST",
-        lambda req, p, payload: research.card_propose(p, payload),
-        c.Proposal,
-    )
-    route(
-        "/projects/{p}/cards/selection",
-        "POST",
-        lambda req, p, metric_key, run_ids: research.card_selection(
-            p, metric_key, run_ids
-        ),
-        c.CardSelection,
-    )
-    route(
-        "/projects/{p}/cards/{identity}",
-        "GET",
-        lambda req, p, identity: research.get_card(p, identity),
-    )
-    route(
-        "/projects/{p}/cards/{identity}/citations/{index:int}",
-        "GET",
-        lambda req, p, identity, index: research.card_citation_content(
-            p, identity, index
-        ),
-    )
-    route(
-        "/projects/{p}/cards/{identity}/runs/{r}",
-        "GET",
-        lambda req, p, identity, r: research.card_applicability(p, identity, r),
-    )
-    route(
-        "/projects/{p}/analyses/proposals",
-        "POST",
-        lambda req, p, payload: research.analysis_propose(p, payload),
-        c.Proposal,
-    )
-    route(
-        "/projects/{p}/analyses/{identity}",
-        "GET",
-        lambda req, p, identity: research.analysis_status(p, identity),
-    )
-    route(
-        "/projects/{p}/analyses/{identity}/note",
-        "POST",
-        lambda req, p, identity, **kw: research.save_analysis_note(p, identity, **kw),
-        c.AnalysisSaveNote,
-    )
-    route(
-        "/projects/{p}/threads/{t}/turns/{identity}/note",
-        "POST",
-        lambda req, p, t, identity, **kw: note_evidence.save_answer_note(
-            p, t, identity, **kw
-        ),
-        c.AnswerSaveNote,
-    )
-    route(
-        "/projects/{p}/cards/{identity}/chain",
-        "POST",
-        lambda req, p, identity, **kw: metric_chain.resolve_chain(p, identity, **kw),
-        c.ChainResolve,
-    )
-    route(
         "/projects/{p}/runs/{r}/resources",
         "GET",
         lambda req, p, r: resources.list_resources(p, r),
@@ -626,31 +390,16 @@ def create_app(
         "/notes", "GET", lambda req: notes.list_notes(req.query_params.get("project"))
     )
     route("/notes/{path:path}", "GET", lambda req, path: notes.read_note(path))
-    route(
-        "/notes/{path:path}",
-        "PUT",
-        lambda req, path, **kw: notes.write_note(path, **kw),
-        c.NoteWrite,
-    )
-    route(
-        "/note-changes",
-        "POST",
-        lambda req, **kw: ideas.propose_maintenance(name=kw.pop("path"), **kw),
-        c.NoteProposal,
-    )
-    route(
-        "/note-changes/{identity}", "GET", lambda req, identity: notes.change(identity)
-    )
-    route(
-        "/note-changes/{identity}/apply",
-        "POST",
-        lambda req, identity: notes.apply(identity),
-    )
-    route(
-        "/note-changes/{identity}/revert",
-        "POST",
-        lambda req, identity: notes.revert(identity),
-    )
+
+    # Preserve explicit expected_hash=null (create-only CAS) vs omitted expected_hash (direct write).
+    def put_note_handler(req, path, **kw):
+        text = kw["text"]
+        if kw.get("force") or "expected_hash" not in kw:
+            return notes.write_note(path, text, force=True)
+        return notes.write_note(path, text, kw["expected_hash"])
+
+    route("/notes/{path:path}", "PUT", put_note_handler, c.NoteWrite)
+    route("/notes/{path:path}", "DELETE", lambda req, path: notes.delete_note(path))
     route(
         "/projects/{p}/ideas",
         "POST",
@@ -667,29 +416,20 @@ def create_app(
             p, req.query_params.get("q", ""), int(req.query_params.get("limit", 100))
         ),
     )
-    route(
-        "/ideas/properties",
-        "PATCH",
-        lambda req, path, **kw: ideas.update_card(path, **kw),
-        c.IdeaPatch,
-    )
 
-    def idea_proposal(req, p, path, **kw):
-        if notes.read_note(path)["frontmatter"].get("project") != p:
-            raise ValueError("Idea property proposals must target the owning project")
-        return ideas.propose_update(path, **kw)
+    def patch_idea_handler(req, path, patch, **kw):
+        if kw.get("force") or "expected_hash" not in kw or kw["expected_hash"] is None:
+            return ideas.update_card(path, patch, force=True)
+        return ideas.update_card(path, patch, kw["expected_hash"])
 
-    route("/projects/{p}/ideas/proposals", "POST", idea_proposal, c.IdeaProposal)
-    route(
-        "/projects/{p}/note-changes",
-        "GET",
-        lambda req, p: ideas.proposals(p, req.query_params.get("status")),
-    )
-    route(
-        "/note-changes/{identity}/reject",
-        "POST",
-        lambda req, identity: ideas.reject_proposal(identity),
-    )
+    route("/ideas/properties", "PATCH", patch_idea_handler, c.IdeaPatch)
+
+    def status_idea_handler(req, path, status, **kw):
+        if kw.get("force") or "expected_hash" not in kw or kw["expected_hash"] is None:
+            return ideas.update_card(path, {"status": status}, force=True)
+        return ideas.update_card(path, {"status": status}, kw["expected_hash"])
+
+    route("/ideas/status", "POST", status_idea_handler, c.IdeaStatus)
     route(
         "/projects/{p}/episodes/query",
         "POST",
@@ -726,38 +466,6 @@ def create_app(
         lambda req, p, identity: import_jobs.cancel_import_job(p, identity),
     )
     route(
-        "/ideas/status",
-        "POST",
-        lambda req, path, status, expected_hash: ideas.update_card(
-            path, {"status": status}, expected_hash
-        ),
-        c.IdeaStatus,
-    )
-    route("/projects/{p}/maintenance", "GET", lambda req, p: maintenance.sessions(p))
-    route(
-        "/projects/{p}/maintenance",
-        "POST",
-        lambda req, p, **kw: maintenance.create_session(p, **kw),
-        c.MaintenanceCreate,
-    )
-    route(
-        "/projects/{p}/maintenance/contexts/compile",
-        "POST",
-        compile_maintenance_context,
-        c.MaintenanceCompile,
-    )
-    route(
-        "/projects/{p}/maintenance/{identity}",
-        "GET",
-        lambda req, p, identity: maintenance.get_session(p, identity),
-    )
-    route(
-        "/projects/{p}/maintenance/{identity}",
-        "PATCH",
-        lambda req, p, identity, **kw: maintenance.update_session(p, identity, **kw),
-        c.MaintenancePatch,
-    )
-    route(
         "/projects/{p}/artifacts", "GET", lambda req, p: lifecycle.artifact_catalog(p)
     )
     route(
@@ -771,7 +479,6 @@ def create_app(
             try:
                 await asyncio.wait_for(ws.send_json(message), 5)
             except RuntimeError:
-                # Only swallow socket state races, not errors in the poller.
                 if (
                     ws.client_state == WebSocketState.DISCONNECTED
                     or ws.application_state == WebSocketState.DISCONNECTED
@@ -780,34 +487,19 @@ def create_app(
                 raise
 
         async def disconnected():
-            # The hello is the only subscription input. Drain later frames without
-            # interpreting them, so idle peer/server closes are observed promptly.
             while (await ws.receive())["type"] != "websocket.disconnect":
                 pass
 
         await ws.accept()
         try:
             hello = await asyncio.wait_for(ws.receive_json(), 10)
-            if not hmac.compare_digest(str(hello.get("token", "")), token):
-                await ws.close(code=4403)
-                return
             project = hello["project"]
-            thread = hello.get("thread_id")
-            after = int(hello.get("after", 0))
             tracking.project_info(project)
 
             async def poll():
-                nonlocal after
                 watermark = None
                 workspace_revision = None
                 while True:
-                    if thread:
-                        batch = await asyncio.to_thread(
-                            research.events, project, thread, after, 500
-                        )
-                        for event in batch:
-                            await send({"type": "thread.event", "event": event})
-                            after = event["seq"]
                     with db(project) as conn:
                         current = dict(
                             conn.execute(
@@ -835,10 +527,6 @@ def create_app(
                 for task in done:
                     task.result()
             finally:
-                # Shield the join from AnyIO's repeated scope cancellation (e.g.
-                # TestClient close). Otherwise gather can replace that cancellation
-                # with a child's bare CancelledError, escaping the owning scope.
-                # Cancellation of the connected handler still propagates after join.
                 with anyio.CancelScope(shield=True):
                     for task in tasks:
                         task.cancel()
@@ -866,11 +554,8 @@ def create_app(
         mcp_lifespan=lifespan,
         allowed_file_roots=[data_root() / "media"],
     )
-    app.state.vis_agents = manager
     app.add_middleware(
         Security,
-        token=token,
         allowed_hosts=allowed_hosts or ["localhost", "127.0.0.1"],
-        agent_manager=manager,
     )
     return app

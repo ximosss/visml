@@ -1,5 +1,4 @@
 import type { JsonObject, JsonValue, MetricQueryResult, XAxis } from './api';
-import type { NoteProposal } from './researchTypes';
 
 export interface RunFilter {
   field: string;
@@ -153,23 +152,63 @@ export interface GroupAggregateResult {
   warnings: string[];
 }
 
+export type SmoothMethod = 'ema' | 'running_avg' | 'gaussian';
+export type ChartStyle = 'line' | 'area' | 'stacked_area';
+export type GroupAggMode = 'mean' | 'min' | 'max';
+export type PanelGroupAggMode = 'none' | GroupAggMode;
+export type LegendPosition = 'north' | 'south' | 'east' | 'west';
+export type ChartFontSize = 'small' | 'medium' | 'large' | 'auto';
+export type PointAggregationMethod = 'full' | 'random';
+
 export interface LayoutPanel {
   id: string;
   metric_keys: string[];
   title?: string;
   section?: string;
   pinned?: boolean;
+  custom?: boolean;
+  hidden?: boolean;
   x_axis?: XAxis;
-  smooth?: number;
+  x_metric?: string;
+  x_min?: number | null;
+  x_max?: number | null;
+  y_min?: number | null;
+  y_max?: number | null;
+  x_label?: string;
+  y_label?: string;
+  log_x?: boolean;
   log_y?: boolean;
+  smooth?: number;
+  smooth_method?: SmoothMethod;
+  chart_type?: 'auto' | 'line' | 'bar';
+  chart_style?: ChartStyle;
+  ignore_outliers?: boolean;
+  max_runs?: number;
+  group_agg?: PanelGroupAggMode;
+  show_legend?: boolean;
+  legend_position?: LegendPosition;
+  font_size?: ChartFontSize;
+  color_by_metric?: boolean;
 }
 
 export interface LayoutPayload {
   panels: LayoutPanel[];
+  viz_panels?: JsonObject[];
+  custom_sections?: string[];
   collapsed_sections?: string[];
   section_order?: string[];
   pinned_sections?: string[];
+  hidden_metrics?: string[];
   global_smooth?: number;
+  global_smooth_method?: SmoothMethod;
+  ignore_outliers?: boolean;
+  point_aggregation?: PointAggregationMethod;
+  max_runs?: number;
+  use_grouping?: boolean;
+  group_agg?: GroupAggMode;
+  show_legend?: boolean;
+  grid_cols?: 1 | 2 | 3 | 4;
+  x_axis?: XAxis;
   filter_regex?: string;
 }
 
@@ -188,43 +227,6 @@ export interface LayoutSaveRequest {
   expected_revision: number;
 }
 
-export interface ChartComment {
-  id: string;
-  page_id: string;
-  target: string;
-  body: string;
-  author: string;
-  revision: number;
-  created_at: number;
-  updated_at: number;
-}
-
-export interface ChartCommentCreateRequest {
-  target: string;
-  body: string;
-}
-
-export interface ChartCommentPatchRequest {
-  expected_revision: number;
-  body: string;
-}
-
-export interface NoteVerifyReferenceResult {
-  address: string;
-  expected: number | null;
-  statistic: string | null;
-  status: 'match' | 'mismatch' | 'unverifiable' | string;
-  actual: number | null;
-  revision: Record<string, number> | null;
-  reason: string | null;
-}
-
-export interface NoteVerifyResult {
-  path: string;
-  note_hash: string;
-  results: NoteVerifyReferenceResult[];
-}
-
 export type ContextSearchKind =
   | 'run'
   | 'group'
@@ -234,7 +236,7 @@ export type ContextSearchKind =
   | 'config'
   | 'code'
   | 'episode'
-  | 'thread';
+  | 'table';
 
 export interface ContextSearchRequest {
   query?: string;
@@ -260,94 +262,6 @@ export interface ContextSearchResult {
   revision: string;
   index_mode: string;
   total_is_lower_bound: boolean;
-}
-
-export interface AnalysisEvidenceItem {
-  run_id: string;
-  metric_key?: string;
-  range?: [number, number] | null;
-  step?: number | null;
-  revision?: number;
-  claim?: string;
-  value?: JsonValue;
-  address?: string;
-  [key: string]: JsonValue | undefined;
-}
-
-export interface AnalysisPayload {
-  page_id?: string;
-  snapshot_id?: string;
-  conclusion?: string;
-  summary?: string;
-  evidence?: AnalysisEvidenceItem[];
-  uncertainties?: string[];
-  uncertainty?: string | string[];
-  next_checks?: string[];
-  suggestions?: string[];
-  [key: string]: unknown;
-}
-
-export interface AnalysisStatusResult {
-  id: string;
-  stale: boolean;
-  reasons: string[];
-  data_changes: Record<string, {
-    before: { last_step: number | null; row_count: number; revision: number };
-    after: { last_step: number | null; row_count: number; revision: number } | null;
-    added_rows: number | null;
-    added_steps: number | null;
-    step_semantics: string;
-  }>;
-  snapshot_id: string;
-  payload: AnalysisPayload;
-}
-
-export interface AnalysisSaveNoteRequest {
-  path: string;
-  bindings?: JsonObject[];
-  preview?: boolean;
-  require_complete?: boolean;
-  allow_unverified?: boolean;
-}
-
-export interface CardCitationContent {
-  file: string;
-  commit: string;
-  start_line: number;
-  end_line: number;
-  text: string;
-  blob_hash: string;
-  [key: string]: JsonValue | undefined;
-}
-
-export interface CardApplicabilityResult {
-  status: string;
-  reason?: string;
-  changed_files?: string[];
-  [key: string]: JsonValue | undefined;
-}
-
-export interface CardChainResolvedNode {
-  id: string;
-  kind: 'metric' | 'code' | 'episodes';
-  label: string;
-  status: 'resolved' | 'unavailable';
-  reason?: string;
-  address?: string;
-  metric_key?: string;
-  citation_index?: number;
-  data?: JsonValue;
-}
-
-export interface CardChainResult {
-  card_id: string;
-  run_id?: string;
-  step?: number | null;
-  status?: string;
-  nodes: CardChainResolvedNode[];
-  edges: { from: string; to: string }[];
-  applicability?: CardApplicabilityResult;
-  caveat?: string;
 }
 
 export type EpisodeStatus = 'normal' | 'error' | 'timeout' | 'truncated';
@@ -620,4 +534,23 @@ export interface ProjectStateResult {
   [key: string]: JsonValue | undefined;
 }
 
-export type RevertProposalResult = NoteProposal;
+export interface ProjectOverviewRecord {
+  project: JsonObject;
+  head_commit: string | null;
+  counts: {
+    runs: number;
+    runs_by_status: Record<string, number>;
+    groups: number;
+    metrics: number;
+    tables: number;
+    episodes: number;
+    ideas: number;
+    notes: number;
+  };
+  recent_runs: JsonObject[];
+  metric_keys: string[];
+  groups: JsonObject[];
+  ideas: JsonObject[];
+  notes: { path: string; title: string }[];
+  tables: JsonObject[];
+}

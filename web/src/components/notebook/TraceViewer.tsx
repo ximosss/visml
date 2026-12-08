@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
-  Bot, Check, ChevronDown, ChevronRight, Copy, ExternalLink, Maximize2, Sparkles,
+  Check, ChevronDown, ChevronRight, Copy, ExternalLink, Maximize2, Sparkles,
 } from 'lucide-react';
 import type { Api, EpisodeContentPart, EpisodeDetail } from '../../lib/api';
 import {
@@ -290,7 +290,6 @@ export interface TraceInspectorProps {
   runDotColor: string;
   defaultSystemExpanded: boolean;
   onInspectRun: (runId: string) => void;
-  onCollaborate?: () => void;
   onPopUp?: () => void;
 }
 
@@ -302,10 +301,9 @@ export function TraceInspector({
   runDotColor,
   defaultSystemExpanded,
   onInspectRun,
-  onCollaborate,
   onPopUp,
 }: TraceInspectorProps) {
-  const { locale, t } = useI18n();
+  const { locale } = useI18n();
   const zh = locale === 'zh-CN';
   const [viewMode, setViewMode] = useState<'messages' | 'tokens'>('messages');
   const streamNames = useMemo(() => Object.keys(detail.streams ?? {}), [detail.streams]);
@@ -333,7 +331,7 @@ export function TraceInspector({
 
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-      {/* Compact Header Strip: Identity left + Collapse/Expand + Bot + Icon-only Pop up right */}
+      {/* Compact Header Strip: Identity left + Collapse/Expand + Icon-only Pop up right */}
       <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-subtle)]/55 px-3.5 py-2 text-xs">
         <div className="flex flex-wrap items-center gap-2 font-mono-num">
           <span className="h-2 w-2 rounded-full" style={{ background: runDotColor }} />
@@ -402,18 +400,6 @@ export function TraceInspector({
                 {zh ? '全部展开' : 'Expand'}
               </Button>
             </>
-          )}
-
-          {onCollaborate && (
-            <Button
-              size="icon-sm"
-              variant="ghost"
-              onClick={onCollaborate}
-              title={t('block.collaborate')}
-              aria-label={t('block.collaborate')}
-            >
-              <Bot className="h-4 w-4" strokeWidth={1.65} />
-            </Button>
           )}
 
           {onPopUp && (

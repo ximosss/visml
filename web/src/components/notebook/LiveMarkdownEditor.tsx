@@ -151,7 +151,7 @@ export function LiveMarkdownEditor({
   const [focusPos, setFocusPos] = useState<'start' | 'end'>('end');
   const lastEmittedRef = useRef<string>(value);
 
-  // Sync external document updates (e.g. switching cards or applying an Agent edit)
+  // Sync external document updates (e.g. switching cards or reloading a file)
   useEffect(() => {
     if (value === lastEmittedRef.current) return;
     lastEmittedRef.current = value;

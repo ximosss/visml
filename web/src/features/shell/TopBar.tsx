@@ -1,15 +1,16 @@
 import { useState } from 'react';
 import {
-  Activity, Bot, FolderKanban, Home, Info, KeyRound, Moon, MoreHorizontal,
+  Activity, FolderKanban, Home, Info, Moon, MoreHorizontal,
   Pause, Play, RefreshCw, Settings2, Sun, X,
 } from 'lucide-react';
-import type { ConnectionStatus, MaintenanceSession, PageRecord, Project, Run } from '../../lib/api';
+import type {
+  ConnectionStatus, Project, Run,
+} from '../../lib/api';
 import type { LiveSection } from '../../lib/liveRoute';
 import { shortRunLabel } from '../../lib/colors';
 import { cn } from '../../lib/cn';
 import { useI18n } from '../../lib/i18n';
 import { Button } from '../../components/ui/button';
-import { Input } from '../../components/ui/input';
 import { Popover, PopoverContent, PopoverTrigger } from '../../components/ui/popover';
 import {
   DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator,
@@ -17,24 +18,19 @@ import {
 } from '../../components/ui/dropdown-menu';
 import type { SettingsTabId } from './SettingsDialog';
 
-export type StaticTabId = 'overview' | 'idea' | 'workspace' | 'history';
+export type StaticTabId = 'overview' | 'idea' | 'workspace';
 
 interface TopBarProps {
   project: Project | null;
   projects: Project[];
   activeSection: LiveSection;
-  activePageId: string | null;
   activeRunId: string | null;
-  activeCollabId: string | null;
-  openPages: PageRecord[];
   openRunTabs: Run[];
-  openCollabTabs: MaintenanceSession[];
   runs: Run[];
   connectionStatus: ConnectionStatus;
   autoRefresh: boolean;
   pendingUpdates: boolean;
-  token: string;
-  authError: string | null;
+  connectionError: string | null;
   theme: 'light' | 'dark';
   onToggleTheme: () => void;
   onToggleAutoRefresh: () => void;
@@ -43,39 +39,23 @@ interface TopBarProps {
   onShowAllProjects: () => void;
   onOpenAbout: () => void;
   onNavigate: (section: StaticTabId) => void;
-  onSelectPage: (pageId: string) => void;
-  onClosePage: (page: PageRecord) => void;
   onSelectRunTab: (runId: string) => void;
   onCloseRunTab: (runId: string) => void;
-  onSelectCollabTab: (sessionId: string) => void;
-  onCloseCollabTab: (sessionId: string) => void;
   onOpenSettings: (tab?: SettingsTabId) => void;
-  onApplyToken: (token: string) => void;
   onRefresh: () => void;
-}
-
-function shortMetricTitle(key: string): string {
-  const parts = key.split('/');
-  if (parts.length <= 1) return key;
-  return parts.slice(1).join('/');
 }
 
 export function TopBar({
   project,
   projects,
   activeSection,
-  activePageId,
   activeRunId,
-  activeCollabId,
-  openPages,
   openRunTabs,
-  openCollabTabs,
   runs,
   connectionStatus,
   autoRefresh,
   pendingUpdates,
-  token,
-  authError,
+  connectionError,
   theme,
   onToggleTheme,
   onToggleAutoRefresh,
@@ -84,27 +64,19 @@ export function TopBar({
   onShowAllProjects,
   onOpenAbout,
   onNavigate,
-  onSelectPage,
-  onClosePage,
   onSelectRunTab,
   onCloseRunTab,
-  onSelectCollabTab,
-  onCloseCollabTab,
   onOpenSettings,
-  onApplyToken,
   onRefresh,
 }: TopBarProps) {
   const { t } = useI18n();
-  const [tokenDraft, setTokenDraft] = useState('');
-  const [fileError, setFileError] = useState('');
-  const [readingToken, setReadingToken] = useState(false);
   const [statusOpen, setStatusOpen] = useState(false);
 
   const runningRuns = runs.filter(r => r.status === 'running');
   const dotColor =
     connectionStatus === 'live'
       ? (autoRefresh ? 'var(--status-ok)' : 'var(--status-warn)')
-      : connectionStatus === 'unauthorized'
+      : connectionStatus === 'forbidden'
       ? 'var(--status-err)'
       : 'var(--status-warn)';
 
@@ -114,7 +86,6 @@ export function TopBar({
     { id: 'overview', label: t('nav.overview') },
     { id: 'idea', label: t('nav.idea') },
     { id: 'workspace', label: t('nav.workspace') },
-    { id: 'history', label: t('nav.history') },
   ];
 
   const isStaticActive = (id: StaticTabId): boolean => {
@@ -211,47 +182,12 @@ export function TopBar({
             })}
           </nav>
 
-          {(openPages.length > 0 || openRunTabs.length > 0 || openCollabTabs.length > 0) && (
+          {openRunTabs.length > 0 && (
             <div className="mx-1 h-4 w-px shrink-0 bg-[var(--border-default)]" />
           )}
 
-          {/* Dynamic Tabs: Metric Research + Run Detail + Agent Collab */}
+          {/* Dynamic Tabs: Run Detail */}
           <div className="no-scrollbar flex min-w-0 flex-1 items-center gap-1 overflow-x-auto py-0.5">
-            {openPages.map(page => {
-              const active = activeSection === 'research' && activePageId === page.id;
-              return (
-                <div
-                  key={`page-${page.id}`}
-                  onClick={() => onSelectPage(page.id)}
-                  className={cn(
-                    'group flex max-w-[210px] shrink-0 cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs transition-all',
-                    active
-                      ? 'border-[var(--border-default)] bg-[var(--bg-surface)] font-medium text-[var(--ink-primary)] shadow-xs'
-                      : 'border-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]',
-                  )}
-                  title={`${page.metric_key} (${page.runs.length})`}
-                >
-                  <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--accent)] opacity-75" />
-                  <span className="truncate">{shortMetricTitle(page.metric_key)}</span>
-                  <button
-                    type="button"
-                    onClick={event => {
-                      event.stopPropagation();
-                      onClosePage(page);
-                    }}
-                    className={cn(
-                      'inline-flex h-4 w-4 shrink-0 items-center justify-center rounded text-[var(--ink-muted)] transition-opacity hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer',
-                      active ? 'opacity-70 hover:opacity-100' : 'opacity-0 group-hover:opacity-75',
-                    )}
-                    aria-label={`${t('common.close')} ${page.metric_key}`}
-                    title={t('nav.closeToHistory')}
-                  >
-                    <X className="h-3 w-3" strokeWidth={1.8} />
-                  </button>
-                </div>
-              );
-            })}
-
             {openRunTabs.map(run => {
               const active = activeSection === 'run' && activeRunId === run.id;
               return (
@@ -286,41 +222,6 @@ export function TopBar({
                 </div>
               );
             })}
-
-            {openCollabTabs.map(session => {
-              const active = activeSection === 'collab' && activeCollabId === session.id;
-              return (
-                <div
-                  key={`collab-${session.id}`}
-                  onClick={() => onSelectCollabTab(session.id)}
-                  className={cn(
-                    'group flex max-w-[210px] shrink-0 cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs transition-all',
-                    active
-                      ? 'border-[var(--border-default)] bg-[var(--bg-surface)] font-medium text-[var(--ink-primary)] shadow-xs'
-                      : 'border-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]',
-                  )}
-                  title={session.title}
-                >
-                  <Bot className="h-3 w-3 shrink-0 text-[var(--accent)]" />
-                  <span className="truncate">{session.title}</span>
-                  <button
-                    type="button"
-                    onClick={event => {
-                      event.stopPropagation();
-                      onCloseCollabTab(session.id);
-                    }}
-                    className={cn(
-                      'inline-flex h-4 w-4 shrink-0 items-center justify-center rounded text-[var(--ink-muted)] transition-opacity hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer',
-                      active ? 'opacity-70 hover:opacity-100' : 'opacity-0 group-hover:opacity-75',
-                    )}
-                    aria-label={`${t('common.close')} ${session.title}`}
-                    title={t('nav.closeTab')}
-                  >
-                    <X className="h-3 w-3" strokeWidth={1.8} />
-                  </button>
-                </div>
-              );
-            })}
           </div>
         </>
       )}
@@ -328,8 +229,8 @@ export function TopBar({
       {!project && <div className="flex-1" />}
 
       {/* Right Utility Strip: Connection Popover + concise [...] Menu */}
-      <div className="flex shrink-0 items-center gap-0.5 pl-2">
-        <Popover open={statusOpen || connectionStatus === 'unauthorized'} onOpenChange={setStatusOpen}>
+      <div className="flex shrink-0 items-center gap-1 pl-2">
+        <Popover open={statusOpen} onOpenChange={setStatusOpen}>
           <PopoverTrigger asChild>
             <button
               type="button"
@@ -338,8 +239,8 @@ export function TopBar({
               title={
                 connectionStatus === 'live'
                   ? (autoRefresh ? t('conn.live') : t('conn.paused'))
-                  : connectionStatus === 'unauthorized'
-                  ? t('conn.unauthorized')
+                  : connectionStatus === 'reconnecting'
+                  ? t('conn.reconnecting')
                   : t('conn.connecting')
               }
             >
@@ -352,15 +253,13 @@ export function TopBar({
               />
             </button>
           </PopoverTrigger>
-          <PopoverContent className="w-80 space-y-3.5">
+          <PopoverContent className="w-72 space-y-3">
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2 text-sm font-medium">
                 <span className="h-2 w-2 rounded-full" style={{ background: dotColor }} />
                 <span>
                   {connectionStatus === 'live'
                     ? (autoRefresh ? t('conn.live') : t('conn.paused'))
-                    : connectionStatus === 'unauthorized'
-                    ? t('conn.unauthorized')
                     : connectionStatus === 'reconnecting'
                     ? t('conn.reconnecting')
                     : t('conn.connecting')}
@@ -402,67 +301,15 @@ export function TopBar({
               </div>
             )}
 
-            <form
-              className="space-y-2 border-t border-[var(--border-subtle)] pt-3"
-              onSubmit={event => {
-                event.preventDefault();
-                if (readingToken || !tokenDraft.trim()) return;
-                onApplyToken(tokenDraft.trim());
-                setTokenDraft('');
-                setStatusOpen(false);
-              }}
-            >
-              <label className="flex items-center gap-1.5 text-xs text-[var(--ink-secondary)]" htmlFor="visml-service-token">
-                <KeyRound className="h-3.5 w-3.5 text-[var(--ink-muted)]" strokeWidth={1.6} />
-                <span>{t('conn.tokenLabel')}</span>
-              </label>
-              <div className="flex items-center gap-1.5">
-                <Input
-                  id="visml-service-token"
-                  type="password"
-                  value={tokenDraft}
-                  autoComplete="off"
-                  disabled={readingToken}
-                  onChange={e => { setFileError(''); setTokenDraft(e.target.value); }}
-                  placeholder={t('conn.tokenPlaceholder')}
-                  className="font-mono-num text-xs"
-                />
-                <Button type="submit" size="sm" disabled={readingToken || !tokenDraft.trim()}>{t('common.apply')}</Button>
-              </div>
-              <label className="grid gap-1 text-xs text-[var(--ink-secondary)]">
-                <span>{t('conn.tokenFileLabel')}</span>
-                <Input type="file" disabled={readingToken} className="text-xs" onChange={async event => {
-                  const field = event.currentTarget;
-                  const file = field.files?.[0];
-                  if (!file) return;
-                  setFileError('');
-                  setTokenDraft('');
-                  setReadingToken(true);
-                  try {
-                    if (file.size > 4096) throw new Error(t('conn.tokenTooLarge'));
-                    const next = (await file.text()).trim();
-                    if (!next || /\s/.test(next)) throw new Error(t('conn.tokenInvalidFormat'));
-                    setTokenDraft(next);
-                  } catch (error) {
-                    setFileError(error instanceof Error ? error.message : t('conn.fileReadError'));
-                  } finally {
-                    field.value = '';
-                    setReadingToken(false);
-                  }
-                }} />
-              </label>
-              {(fileError || authError) && <p role="alert" className="text-xs text-[var(--status-err)]">{fileError || authError}</p>}
-              <div className="flex items-center justify-between pt-1">
-                {token ? (
-                  <Button type="button" variant="ghost" size="sm" onClick={() => {
-                    setTokenDraft(''); onApplyToken(''); setStatusOpen(false);
-                  }}>{t('conn.disconnect')}</Button>
-                ) : <span />}
-                <Button type="button" variant="ghost" size="sm" onClick={() => { setStatusOpen(false); onOpenSettings('auth'); }}>
-                  {t('conn.openSettings')}
-                </Button>
-              </div>
-            </form>
+            {connectionError && (
+              <p role="alert" className="text-xs text-[var(--status-err)]">{connectionError}</p>
+            )}
+
+            <div className="flex items-center justify-end border-t border-[var(--border-subtle)] pt-2">
+              <Button type="button" variant="ghost" size="sm" onClick={() => { setStatusOpen(false); onOpenSettings('general'); }}>
+                {t('conn.openSettings')}
+              </Button>
+            </div>
           </PopoverContent>
         </Popover>
 
@@ -477,10 +324,6 @@ export function TopBar({
             <DropdownMenuItem onSelect={() => onOpenSettings('general')}>
               <Settings2 className="h-3.5 w-3.5 text-[var(--ink-muted)]" strokeWidth={1.6} />
               <span>{t('nav.settings')}</span>
-            </DropdownMenuItem>
-            <DropdownMenuItem onSelect={() => onOpenSettings('agents')}>
-              <Bot className="h-3.5 w-3.5 text-[var(--ink-muted)]" strokeWidth={1.6} />
-              <span>{t('nav.agents')}</span>
             </DropdownMenuItem>
             <DropdownMenuSeparator />
             <DropdownMenuItem onSelect={onToggleTheme}>

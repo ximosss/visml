@@ -1,9 +1,9 @@
 import { useEffect, useState } from 'react';
 import {
-  Activity, Bot, Check, Globe, KeyRound, Moon, Pause, Play, RefreshCw, Settings2, ShieldAlert, Sun, Type, Wifi,
+  Activity, Check, Globe, Moon, Pause, Play, RefreshCw, Settings2, ShieldAlert, Sun, Type,
 } from 'lucide-react';
 import type {
-  AgentProfile, Api, ConnectionStatus, DiagnosticsReport, ImportJobRecord, Project, Run,
+  Api, ConnectionStatus, DiagnosticsReport, ImportJobRecord, Project, Run,
 } from '../../lib/api';
 import { cn } from '../../lib/cn';
 import {
@@ -12,10 +12,9 @@ import {
 import { Badge } from '../../components/ui/badge';
 import { Button } from '../../components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '../../components/ui/dialog';
-import { Input } from '../../components/ui/input';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '../../components/ui/tabs';
 
-export type SettingsTabId = 'general' | 'auth' | 'agents' | 'storage';
+export type SettingsTabId = 'general' | 'storage';
 
 interface SettingsDialogProps {
   open: boolean;
@@ -27,15 +26,12 @@ interface SettingsDialogProps {
   connectionStatus: ConnectionStatus;
   autoRefresh: boolean;
   pendingUpdates: boolean;
-  token: string;
-  authError: string | null;
   theme: 'light' | 'dark';
   fontScale: FontScaleId;
   onToggleTheme: (next?: 'light' | 'dark') => void;
   onChangeLocale: (locale: Locale) => void;
   onChangeFontScale: (scale: FontScaleId) => void;
   onToggleAutoRefresh: () => void;
-  onApplyToken: (token: string) => void;
   onRefresh: () => void;
 }
 
@@ -49,26 +45,16 @@ export function SettingsDialog({
   connectionStatus,
   autoRefresh,
   pendingUpdates,
-  token,
-  authError,
   theme,
   fontScale,
   onToggleTheme,
   onChangeLocale,
   onChangeFontScale,
   onToggleAutoRefresh,
-  onApplyToken,
   onRefresh,
 }: SettingsDialogProps) {
   const { locale, t } = useI18n();
   const [tab, setTab] = useState<SettingsTabId>(initialTab);
-  const [tokenDraft, setTokenDraft] = useState('');
-  const [fileError, setFileError] = useState('');
-  const [readingToken, setReadingToken] = useState(false);
-
-  const [agents, setAgents] = useState<AgentProfile[]>([]);
-  const [agentsLoading, setAgentsLoading] = useState(false);
-  const [agentsError, setAgentsError] = useState<string | null>(null);
 
   const [imports, setImports] = useState<ImportJobRecord[]>([]);
   const [diagnostics, setDiagnostics] = useState<DiagnosticsReport | null>(null);
@@ -80,21 +66,8 @@ export function SettingsDialog({
   }, [open, initialTab]);
 
   useEffect(() => {
-    if (!open || !token) return;
+    if (!open) return;
     const ctrl = new AbortController();
-    setAgentsLoading(true);
-    setAgentsError(null);
-    api
-      .agents(ctrl.signal)
-      .then(list => setAgents(list))
-      .catch(err => {
-        if (err instanceof Error && err.name === 'AbortError') return;
-        setAgentsError(err instanceof Error ? err.message : 'Failed to load agent profiles');
-      })
-      .finally(() => {
-        if (!ctrl.signal.aborted) setAgentsLoading(false);
-      });
-
     if (project) {
       api
         .importJobs(project.id, ctrl.signal)
@@ -104,7 +77,7 @@ export function SettingsDialog({
       setImports([]);
     }
     return () => ctrl.abort();
-  }, [api, open, token, project]);
+  }, [api, open, project]);
 
   async function handleRunDiagnostics(checkStorage: boolean) {
     setDiagBusy(true);
@@ -134,7 +107,7 @@ export function SettingsDialog({
   const dotColor =
     connectionStatus === 'live'
       ? (autoRefresh ? 'var(--status-ok)' : 'var(--status-warn)')
-      : connectionStatus === 'unauthorized'
+      : connectionStatus === 'forbidden'
       ? 'var(--status-err)'
       : 'var(--status-warn)';
 
@@ -153,8 +126,6 @@ export function SettingsDialog({
           <Tabs value={tab} onValueChange={value => setTab(value as SettingsTabId)} className="space-y-5">
             <TabsList className="w-full justify-start">
               <TabsTrigger value="general">{t('settings.tab.general')}</TabsTrigger>
-              <TabsTrigger value="auth">{t('settings.tab.auth')}</TabsTrigger>
-              <TabsTrigger value="agents">{t('settings.tab.agents')}</TabsTrigger>
               <TabsTrigger value="storage">{t('settings.tab.storage')}</TabsTrigger>
             </TabsList>
 
@@ -281,8 +252,6 @@ export function SettingsDialog({
                       <div className="text-sm font-medium text-[var(--ink-primary)]">
                         {connectionStatus === 'live'
                           ? (autoRefresh ? t('conn.live') : t('conn.paused'))
-                          : connectionStatus === 'unauthorized'
-                          ? t('conn.unauthorized')
                           : connectionStatus === 'reconnecting'
                           ? t('conn.reconnecting')
                           : t('conn.connecting')}
@@ -306,152 +275,6 @@ export function SettingsDialog({
               </div>
             </TabsContent>
 
-            {/* Auth & Token */}
-            <TabsContent value="auth" className="space-y-4">
-              <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)]/60 p-3.5 text-xs text-[var(--ink-secondary)]">
-                <div className="flex items-center gap-1.5 text-sm font-medium text-[var(--ink-primary)]">
-                  <Wifi className="h-3.5 w-3.5 text-[var(--accent)]" />
-                  <span>{t('settings.authBoundaryTitle')}</span>
-                </div>
-                <p className="mt-1 leading-relaxed">{t('settings.authBoundaryDesc')}</p>
-              </div>
-
-              <form
-                className="space-y-3"
-                onSubmit={event => {
-                  event.preventDefault();
-                  if (readingToken || !tokenDraft.trim()) return;
-                  onApplyToken(tokenDraft.trim());
-                  setTokenDraft('');
-                }}
-              >
-                <label className="flex items-center gap-1.5 text-xs font-medium text-[var(--ink-secondary)]" htmlFor="settings-service-token">
-                  <KeyRound className="h-3.5 w-3.5 text-[var(--ink-muted)]" />
-                  <span>{t('conn.tokenLabel')}</span>
-                </label>
-                <div className="flex items-center gap-2">
-                  <Input
-                    id="settings-service-token"
-                    type="password"
-                    value={tokenDraft}
-                    autoComplete="off"
-                    disabled={readingToken}
-                    onChange={e => { setFileError(''); setTokenDraft(e.target.value); }}
-                    placeholder={t('conn.tokenPlaceholder')}
-                    className="font-mono-num text-xs"
-                  />
-                  <Button type="submit" size="sm" disabled={readingToken || !tokenDraft.trim()}>
-                    {t('settings.applyToken')}
-                  </Button>
-                </div>
-
-                <label className="grid gap-1.5 text-xs font-medium text-[var(--ink-secondary)]">
-                  <span>{t('conn.tokenFileLabel')}</span>
-                  <Input
-                    type="file"
-                    disabled={readingToken}
-                    className="text-xs"
-                    onChange={async event => {
-                      const field = event.currentTarget;
-                      const file = field.files?.[0];
-                      if (!file) return;
-                      setFileError('');
-                      setTokenDraft('');
-                      setReadingToken(true);
-                      try {
-                        if (file.size > 4096) throw new Error(t('conn.tokenTooLarge'));
-                        const next = (await file.text()).trim();
-                        if (!next || /\s/.test(next)) throw new Error(t('conn.tokenInvalidFormat'));
-                        onApplyToken(next);
-                      } catch (error) {
-                        setFileError(error instanceof Error ? error.message : t('conn.fileReadError'));
-                      } finally {
-                        field.value = '';
-                        setReadingToken(false);
-                      }
-                    }}
-                  />
-                </label>
-
-                {(fileError || authError) && (
-                  <p role="alert" className="rounded-lg px-3 py-2 text-xs" style={{ background: 'var(--status-err-soft)', color: 'var(--status-err)' }}>
-                    {fileError || authError}
-                  </p>
-                )}
-
-                <div className="flex items-center justify-between border-t border-[var(--border-subtle)] pt-3 text-xs">
-                  <span className="text-[var(--ink-muted)]">
-                    {token ? t('conn.tokenStatusLoaded') : t('conn.tokenStatusEmpty')}
-                  </span>
-                  {token && (
-                    <Button
-                      type="button"
-                      variant="outline"
-                      size="sm"
-                      onClick={() => {
-                        setTokenDraft('');
-                        onApplyToken('');
-                      }}
-                    >
-                      {t('settings.clearToken')}
-                    </Button>
-                  )}
-                </div>
-              </form>
-            </TabsContent>
-
-            {/* Agent Profiles */}
-            <TabsContent value="agents" className="space-y-3">
-              {!token ? (
-                <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)]/50 p-5 text-center text-xs text-[var(--ink-muted)]">
-                  {t('settings.agentsNeedToken')}
-                </div>
-              ) : agentsLoading ? (
-                <div className="space-y-2">
-                  {[1, 2].map(i => <div key={i} className="h-14 animate-pulse rounded-xl bg-[var(--bg-subtle)]" />)}
-                </div>
-              ) : agentsError ? (
-                <div className="rounded-xl px-4 py-3 text-xs" style={{ background: 'var(--status-err-soft)', color: 'var(--status-err)' }}>
-                  {agentsError}
-                </div>
-              ) : agents.length === 0 ? (
-                <div className="space-y-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 text-xs">
-                  <div className="flex items-center gap-2 text-sm font-medium text-[var(--ink-primary)]">
-                    <Bot className="h-4 w-4 text-[var(--ink-muted)]" />
-                    <span>{t('settings.agentsEmptyTitle')}</span>
-                  </div>
-                  <p className="leading-relaxed text-[var(--ink-secondary)]">{t('settings.agentsEmptyDesc')}</p>
-                  <pre className="overflow-x-auto rounded-lg bg-[var(--code-bg)] p-3 font-mono-num text-xs">
-                    .venv/bin/vis serve --agent-profiles agent-profiles.local.json
-                  </pre>
-                </div>
-              ) : (
-                <div className="space-y-2">
-                  {agents.map(profile => (
-                    <div
-                      key={profile.id}
-                      className="flex items-center justify-between gap-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-3 text-xs"
-                    >
-                      <div className="min-w-0 space-y-0.5">
-                        <div className="flex items-center gap-2">
-                          <Bot className="h-3.5 w-3.5 text-[var(--accent)]" />
-                          <span className="text-sm font-medium text-[var(--ink-primary)]">{profile.label || profile.id}</span>
-                          <Badge variant="neutral">{profile.id}</Badge>
-                          {!profile.enabled && <Badge variant="warn">{t('settings.agentDisabled')}</Badge>}
-                        </div>
-                        <div className="font-mono-num text-xs text-[var(--ink-muted)]">
-                          {profile.reason} · resume: {profile.capabilities.native_resume} · usage: {profile.capabilities.usage}
-                        </div>
-                      </div>
-                      <Badge variant={profile.available ? 'ok' : 'err'}>
-                        {profile.available ? t('settings.agentReady') : t('settings.agentUnavailable')}
-                      </Badge>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </TabsContent>
-
             {/* Storage Diagnostics & Imports */}
             <TabsContent value="storage" className="space-y-4">
               <div className="flex items-center justify-between gap-2">
@@ -460,11 +283,11 @@ export function SettingsDialog({
                   <span>{t('settings.storageDiag')}</span>
                 </div>
                 <div className="flex items-center gap-1.5">
-                  <Button size="sm" variant="ghost" disabled={diagBusy || !token} onClick={() => void handleRunDiagnostics(false)}>
+                  <Button size="sm" variant="ghost" disabled={diagBusy} onClick={() => void handleRunDiagnostics(false)}>
                     <RefreshCw className="h-3.5 w-3.5" />
                     <span>{t('settings.quickDiag')}</span>
                   </Button>
-                  <Button size="sm" variant="outline" disabled={diagBusy || !token} onClick={() => void handleRunDiagnostics(true)}>
+                  <Button size="sm" variant="outline" disabled={diagBusy} onClick={() => void handleRunDiagnostics(true)}>
                     <ShieldAlert className="h-3.5 w-3.5" />
                     <span>{t('settings.integrityCheck')}</span>
                   </Button>

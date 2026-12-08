@@ -22,7 +22,6 @@ const {
   reorderItems,
 } = require('../.test-build/lib/runExplorer.js');
 const { notebookPanelsForSave } = require('../.test-build/lib/notebookLayout.js');
-const { formatRolloutSessionTitle, isRolloutSession } = require('../.test-build/lib/history.js');
 
 test('i18n supports EN default, zh-CN switching, interpolation, and font scales', () => {
   assert.deepEqual(SUPPORTED_LOCALES.map(l => l.id), ['en', 'zh-CN']);
@@ -37,29 +36,13 @@ test('i18n supports EN default, zh-CN switching, interpolation, and font scales'
   assert.equal(formatRelativeTime(nowSec, 'zh-CN'), '2 分钟前');
   assert.equal(translate('en', 'idea.newBoard'), 'New');
   assert.equal(translate('zh-CN', 'idea.newBoard'), '新建');
-  assert.equal(translate('en', 'history.tab.rollouts'), 'Rollouts');
-  assert.equal(translate('zh-CN', 'history.tab.rollouts'), '采样');
 });
 
-test('history classifies rollout sessions separately from thought and note sessions', () => {
-  const title = formatRolloutSessionTitle('q-42', 120, 'grpo-v5');
-  assert.equal(title, 'Rollout: q-42 (grpo-v5 · step 120)');
-  assert.equal(isRolloutSession({ title, idea_path: null }), true);
-  assert.equal(isRolloutSession({ title: '采样: q-42', idea_path: null }), true);
-  assert.equal(isRolloutSession({ title, idea_path: 'projects/bird/cards/idea-1.md' }), false);
-  assert.equal(isRolloutSession({ title: '研究进度整理与笔记维护', idea_path: null }), false);
-});
-
-test('routes support home, all projects, and split-screen collab tabs', () => {
+test('routes support home and all projects', () => {
   assert.deepEqual(parseLiveRoute('#/'), { project: '', page: 'overview' });
   assert.deepEqual(parseLiveRoute('#/projects'), { project: '', page: 'projects' });
   assert.equal(liveHref('', 'projects'), '#/projects');
   assert.equal(liveHref('', 'overview'), '#/');
-  assert.deepEqual(
-    parseLiveRoute(liveHref('bird/rl', 'collab', 'sess-123')),
-    { project: 'bird/rl', page: 'collab', collabId: 'sess-123' },
-  );
-  assert.throws(() => liveHref('bird', 'collab'), /session ID/);
 });
 
 test('multi-board serialization, frontmatter stripping, and current-project-first note tree', () => {

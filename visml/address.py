@@ -79,7 +79,11 @@ def parse(address):
             }
         if parts[0] == "run" and parts[2] == "config" and len(parts) > 3:
             return {**result, "kind": "config", "key": unquote("/".join(parts[3:]))}
-    if parts[0] == "code" and len(parts) > 2 and selector is None:
+    if parts[0] == "table" and len(parts) > 1 and selector is None:
+        return {**result, "kind": "table", "table_key": unquote("/".join(parts[1:]))}
+    if parts[0] == "code" and len(parts) > 2:
+        if selector is not None and not re.fullmatch(r"\d+(?:\.\.\d+)?", selector):
+            raise ValueError("Code selector must be line or start..end")
         return {
             **result,
             "kind": "code",
@@ -88,23 +92,7 @@ def parse(address):
         }
     if parts[0] == "episode" and len(parts) == 2 and selector is None:
         return {**result, "kind": "episode", "id": unquote(parts[1])}
-    if (
-        parts[0] == "context"
-        and len(parts) == 4
-        and parts[2] == "block"
-        and selector is None
-    ):
-        if not re.fullmatch(r"[0-9]{1,5}", parts[3]):
-            raise ValueError("Invalid context block index")
-        return {
-            **result,
-            "kind": "context_block",
-            "id": unquote(parts[1]),
-            "index": int(parts[3]),
-        }
-    if parts[0] == "thread" and len(parts) == 2 and selector is None:
-        return {**result, "kind": "thread", "id": unquote(parts[1])}
-    if parts[0] in ("note", "idea", "page", "context") and len(parts) > 1:
+    if parts[0] in ("note", "idea") and len(parts) > 1:
         return {**result, "kind": parts[0], "id": unquote("/".join(parts[1:]))}
     raise ValueError("Unsupported Vis-ML object type")
 
@@ -205,29 +193,36 @@ def resolve(address, run_ids=None, max_points=200, *, _visited=None):
         ):
             raise ValueError("Reference is not an Idea card")
         return {**target, "data": note}
-    if kind == "code":
-        from visml.context_index import historical_code
+    if kind == "table":
+        from visml.tables import query_tables
 
         return {
             **target,
-            "data": historical_code(project, target["commit"], target["file"]),
+            "data": query_tables(
+                project,
+                run_ids=run_ids,
+                keys=[target["table_key"]],
+                limit=min(50, max(1, max_points)),
+            ),
         }
-    if kind == "thread":
-        from visml.transcripts import summary
+    if kind == "code":
+        from visml.context_index import historical_code
 
-        return {**target, "data": summary(project, target["id"])}
-    if kind == "context_block":
-        from visml.research import context_block
-
-        return {**target, "data": context_block(project, target["id"], target["index"])}
-    if kind == "context":
-        from visml.research import snapshot
-
-        return {**target, "data": snapshot(project, target["id"])}
-    if kind == "page":
-        from visml.research import get_page
-
-        return {**target, "data": get_page(project, target["id"])}
+        code = historical_code(project, target["commit"], target["file"])
+        if target["selector"]:
+            bounds = list(map(int, target["selector"].split("..")))
+            start_line = bounds[0]
+            end_line = bounds[1] if len(bounds) == 2 else bounds[0]
+            lines = code["text"].splitlines()
+            if start_line < 1 or end_line < start_line or end_line > len(lines):
+                raise ValueError("Code line range out of bounds")
+            code = {
+                **code,
+                "start_line": start_line,
+                "end_line": end_line,
+                "text": "\n".join(lines[start_line - 1 : end_line]),
+            }
+        return {**target, "data": code}
     if kind in ("metric", "run_metric", "group_metric"):
         if kind == "run_metric":
             ids = [target["id"]]

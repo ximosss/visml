@@ -4,14 +4,14 @@ const { Api, ApiError } = require('../.test-build/lib/api.js');
 
 const query = { run_ids: ['r/1'], metric_keys: ['loss'], x_axis: 'step', max_points: 100, smooth: 0.4, range: [1, 10] };
 
-test('HTTP methods preserve backend shapes, encode path segments, and send bearer auth', async t => {
+test('HTTP methods preserve backend shapes and encode path segments without auth headers', async t => {
   const calls = [];
   const bodies = [[{ id: 'p' }], [{ id: 'r' }], { id: 'r', attempts: [] }, [{ key: 'loss' }], { series: [], watermark: {}, x_axis: 'step', axis_definitions: null, producer_ids: null, smooth: 0.4, read_at: 12 }];
   t.mock.method(globalThis, 'fetch', async (url, init) => {
     calls.push({ url, init });
     return Response.json(calls.length === 2 ? { items: bodies[1], total: 1, groups: null } : bodies[calls.length - 1]);
   });
-  const api = new Api('secret');
+  const api = new Api();
   const signal = new AbortController().signal;
   const actual = [await api.projects(signal), await api.runs('p /?#', signal), await api.run('p /?#', 'r/1?x', signal), await api.catalog('p /?#', signal), await api.query('p /?#', query, signal)];
   assert.deepEqual(actual, bodies);
@@ -22,10 +22,9 @@ test('HTTP methods preserve backend shapes, encode path segments, and send beare
     '/api/vis/v1/projects/p%20%2F%3F%23/metrics/catalog',
     '/api/vis/v1/projects/p%20%2F%3F%23/metrics/query',
   ]);
-  for (const { url, init } of calls) {
-    assert.equal(init.headers.Authorization, 'Bearer secret');
+  for (const { init } of calls) {
+    assert.equal(init.headers.Authorization, undefined);
     assert.equal(init.signal, signal);
-    assert.ok(!url.includes('secret'));
   }
   assert.deepEqual(calls.map(c => c.init.method), ['GET', 'POST', 'GET', 'GET', 'POST']);
   assert.equal(calls[1].init.headers['Content-Type'], 'application/json');
@@ -41,11 +40,11 @@ test('runs POST query unwraps a two-run backend response', async t => {
     calls.push({ url, init });
     assert.equal(url, '/api/vis/v1/projects/bird/runs/query');
     assert.equal(init.method, 'POST');
-    assert.equal(init.headers.Authorization, 'Bearer bird-token');
+    assert.equal(init.headers.Authorization, undefined);
     assert.deepEqual(JSON.parse(init.body), { offset: 0, limit: 500, sort_by: 'id' });
     return Response.json({ items, total: 2, groups: null });
   });
-  assert.deepEqual(await new Api('bird-token').runs('bird'), items);
+  assert.deepEqual(await new Api().runs('bird'), items);
   assert.equal(calls.length, 1);
 });
 
@@ -58,14 +57,14 @@ test('runs iterates all POST pages at the backend 500-run limit', async t => {
     offsets.push(offset);
     assert.equal(url, '/api/vis/v1/projects/bird/runs/query');
     assert.equal(init.method, 'POST');
-    assert.equal(init.headers.Authorization, 'Bearer secret');
+    assert.equal(init.headers.Authorization, undefined);
     assert.equal(init.headers['Content-Type'], 'application/json');
     assert.equal(init.signal, signal);
     assert.equal(limit, 500);
     assert.equal(sort_by, 'id');
     return Response.json({ items: items.slice(offset, offset + limit), total: items.length, groups: null });
   });
-  assert.deepEqual(await new Api('secret').runs('bird', signal), items);
+  assert.deepEqual(await new Api().runs('bird', signal), items);
   assert.deepEqual(offsets, [0, 500, 1000]);
 });
 
@@ -159,16 +158,16 @@ function sockets(t, protocol = 'https:') {
   } };
 }
 
-test('WS hello keeps token out of URL; changes, reconnect invalidation, and cleanup', t => {
+test('WS hello subscribes to project; handles changes, reconnect invalidation, and cleanup', t => {
   const env = sockets(t);
   const statuses = [];
   let changes = 0;
-  const stop = new Api('secret').subscribe('p /?', () => changes++, status => statuses.push(status));
+  const stop = new Api().subscribe('p /?', () => changes++, status => statuses.push(status));
   const first = env.instances[0];
   assert.equal(first.url, 'wss://localhost:8123/api/vis/v1/events');
   assert.deepEqual(statuses, ['connecting']);
   first.open();
-  assert.deepEqual(first.sent, [{ token: 'secret', project: 'p /?' }]);
+  assert.deepEqual(first.sent, [{ project: 'p /?' }]);
   assert.equal(changes, 1);
   first.onmessage({ data: 'invalid json' });
   first.message({ type: 'thread.event' });
@@ -242,10 +241,10 @@ test('WS constructor failure uses cancellable backoff', t => {
 test('WS 4403 is terminal and never schedules reconnect', t => {
   const env = sockets(t);
   const statuses = [];
-  const stop = new Api('bad-token').subscribe('p', () => {}, s => statuses.push(s));
+  const stop = new Api().subscribe('p', () => {}, s => statuses.push(s));
   env.instances[0].open();
   env.instances[0].end(4403);
-  assert.deepEqual(statuses, ['connecting', 'unauthorized']);
+  assert.deepEqual(statuses, ['connecting', 'forbidden']);
   assert.equal(env.timers.size, 0);
   assert.deepEqual(env.delays, []);
   stop();

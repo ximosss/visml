@@ -59,37 +59,6 @@ class GroupSave(RequestModel):
     meta: dict = Field(default_factory=dict)
 
 
-class PageOpen(RequestModel):
-    metric_key: str
-    run_ids: list[str] = Field(min_length=1, max_length=200)
-    choice: Literal["new", "restore"] | None = None
-    view: dict = Field(default_factory=dict)
-
-
-class PagePatch(RequestModel):
-    expected_revision: int = Field(ge=1)
-    view: dict | None = None
-    position: int | None = Field(default=None, ge=0)
-    status: Literal["open", "closed"] | None = None
-
-
-class ContextCompile(RequestModel):
-    page_id: str
-    message: str = Field(min_length=1, max_length=32000)
-    agent: str = "codex"
-    references: list[str] = Field(default_factory=list, max_length=30)
-    removed: list[str] = Field(default_factory=list, max_length=30)
-
-
-class TurnStart(RequestModel):
-    snapshot_id: str
-    request_key: str = Field(min_length=1, max_length=200)
-
-
-class PermissionDecision(RequestModel):
-    option_id: str | None = None
-
-
 class Resolve(RequestModel):
     address: str = Field(max_length=4096)
     run_ids: list[str] | None = None
@@ -98,13 +67,8 @@ class Resolve(RequestModel):
 
 class NoteWrite(RequestModel):
     text: str = Field(max_length=2_000_000)
-    expected_hash: str | None
-
-
-class NoteProposal(RequestModel):
-    path: str
-    text: str = Field(max_length=2_000_000)
-    base_hash: str | None
+    expected_hash: str | None = None
+    force: bool = False
 
 
 class IdeaCreate(RequestModel):
@@ -118,51 +82,16 @@ class IdeaCreate(RequestModel):
 
 class IdeaPatch(RequestModel):
     path: str
-    expected_hash: str
     patch: dict
-
-
-class IdeaProposal(RequestModel):
-    path: str
-    base_hash: str
-    patch: dict
+    expected_hash: str | None = None
+    force: bool = False
 
 
 class IdeaStatus(RequestModel):
     path: str
     status: Literal["idea", "doing", "done", "dropped"]
-    expected_hash: str
-
-
-class AnalysisSaveNote(RequestModel):
-    path: str
-    bindings: list[dict] = Field(default_factory=list, max_length=2000)
-    preview: bool = False
-    require_complete: bool = True
-    allow_unverified: bool = False
-
-
-class AnswerSaveNote(AnalysisSaveNote):
-    allow_partial: bool = False
-
-
-class NoteVerify(RequestModel):
-    path: str
-    requests: list[dict] | None = Field(default=None, max_length=200)
-
-
-class CommentCreate(RequestModel):
-    target: str = Field(max_length=4096)
-    body: str = Field(min_length=1, max_length=20000)
-
-
-class CommentPatch(RequestModel):
-    expected_revision: int = Field(ge=1)
-    body: str = Field(min_length=1, max_length=20000)
-
-
-class Revision(RequestModel):
-    expected_revision: int = Field(ge=1)
+    expected_hash: str | None = None
+    force: bool = False
 
 
 class LayoutSave(RequestModel):
@@ -184,15 +113,6 @@ class GroupAggregate(RequestModel):
     metric_keys: list[str] = Field(min_length=1, max_length=30)
     x_axis: Literal["step", "timestamp", "defined"] = "step"
     max_points: int = Field(default=1000, ge=1, le=10000)
-
-
-class ChainResolve(RequestModel):
-    run_id: str
-    step: int | None = Field(default=None, ge=0, strict=True)
-
-
-class Proposal(RequestModel):
-    payload: dict
 
 
 class EpisodeWrite(RequestModel):
@@ -248,11 +168,6 @@ class TableQuery(RequestModel):
     offset: int = Field(default=0, ge=0)
 
 
-class CardSelection(RequestModel):
-    metric_key: str = Field(min_length=1)
-    run_ids: list[str] = Field(min_length=1, max_length=200)
-
-
 class ContextSearch(RequestModel):
     query: str = Field(default="", max_length=500)
     kinds: (
@@ -266,26 +181,9 @@ class ContextSearch(RequestModel):
                 "config",
                 "code",
                 "episode",
-                "thread",
+                "table",
             ]
         ]
         | None
     ) = None
     limit: int = Field(default=50, ge=1, le=200)
-
-
-class MaintenanceCreate(RequestModel):
-    title: str = Field(default="Research maintenance", min_length=1, max_length=500)
-    idea_path: str | None = None
-
-
-class MaintenancePatch(RequestModel):
-    expected_revision: int = Field(ge=1)
-    status: Literal["open", "closed"]
-
-
-class MaintenanceCompile(RequestModel):
-    session_id: str
-    message: str = Field(min_length=1, max_length=32000)
-    agent: str = "codex"
-    references: list[str] = Field(default_factory=list, max_length=30)

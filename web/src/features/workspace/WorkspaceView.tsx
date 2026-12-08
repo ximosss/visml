@@ -3,7 +3,7 @@ import {
   ChevronsLeft, ChevronsRight, GitBranch, GitCompare, LineChart,
   MessageSquareText, Package, Plus, Sparkles,
 } from 'lucide-react';
-import type { Api, EpisodeDetail, Metric, Project, Run, RunGroup, XAxis } from '../../lib/api';
+import type { Api, Metric, Project, Run, RunGroup } from '../../lib/api';
 import type { ArtifactSubTab, WorkspaceTab } from '../../lib/liveRoute';
 import { cn } from '../../lib/cn';
 import { useI18n } from '../../lib/i18n';
@@ -32,8 +32,6 @@ interface WorkspaceViewProps {
   onOpenRunRollouts: (runId: string) => void;
   onOpenRolloutsAt?: (opts: { runId?: string | null; step?: number | null; rolloutTab?: 'traces' | 'samples' | null }) => void;
   onGroupsChanged: () => void;
-  onOpenResearch: (metricKey: string, runIds: string[], opts: { xAxis: XAxis; smooth: number; range: [number, number] | null }) => void;
-  onCollaborateRollout?: (detail: EpisodeDetail, runLabel: string) => void;
   onVisLink: (href: string) => void;
 }
 
@@ -56,8 +54,6 @@ export function WorkspaceView({
   onOpenRunRollouts,
   onOpenRolloutsAt,
   onGroupsChanged,
-  onOpenResearch,
-  onCollaborateRollout,
   onVisLink,
 }: WorkspaceViewProps) {
   const { t } = useI18n();
@@ -217,7 +213,6 @@ export function WorkspaceView({
               onGroupsChanged={onGroupsChanged}
               openAddPanelSignal={addPanelSignal}
               openCompareSignal={compareSignal}
-              onOpenResearch={onOpenResearch}
             />
           ) : activeTab === 'rollouts' ? (
             <RolloutsView
@@ -236,7 +231,6 @@ export function WorkspaceView({
               onSelectGroup={onSelectGroup}
               onGroupsChanged={onGroupsChanged}
               onInspectRun={onInspectRun}
-              onCollaborateRollout={onCollaborateRollout}
             />
           ) : (
             <ArtifactsView

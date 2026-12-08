@@ -1,14 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Bot, ChevronDown, ChevronLeft, ChevronRight, Code2, FileCode2, FilePlus, FileText, Folder,
+  ChevronDown, ChevronLeft, ChevronRight, Code2, FilePlus, FileText, Folder,
   FolderPlus, GitFork, Kanban, List, PanelLeftClose, PanelLeftOpen,
   Plus, Save, Search, Trash2, X,
 } from 'lucide-react';
 import type {
-  Api, IdeaSnapshot, NoteFile, NoteProposal,
-  NoteSearchHit, Project, RunGroup,
+  Api, IdeaSnapshot, NoteFile,
+  NoteSearchHit, RunGroup,
 } from '../../lib/api';
-import { buildCodeMapTemplate, codeMapNotePath } from '../../lib/codeMap';
 import { buildThoughtBlocks, type ThoughtBlock } from '../../lib/thoughtBlocks';
 import {
   boardsNotePath, buildNoteTree, defaultProjectBoards, isInternalBoardNote,
@@ -30,15 +29,12 @@ import { ThoughtBlockPeek } from './ThoughtBlockPeek';
 interface IdeaViewProps {
   api: Api;
   projectId: string;
-  project?: Project | null;
   initialNotePath?: string | null;
   onConsumedInitialNote?: () => void;
   snapshot: IdeaSnapshot | null;
-  proposals: NoteProposal[];
   groups: RunGroup[];
   onRefresh: () => void;
   onOpenGroupInRuns: (groupId: string) => void;
-  onStartCollabForPath: (docPath: string, title: string) => Promise<void>;
   onVisLink: (href: string) => void;
 }
 
@@ -49,18 +45,15 @@ function makeShortId(prefix: string): string {
 export function IdeaView({
   api,
   projectId,
-  project,
   initialNotePath,
   onConsumedInitialNote,
   snapshot,
-  proposals,
   groups,
   onRefresh,
   onOpenGroupInRuns,
-  onStartCollabForPath,
   onVisLink,
 }: IdeaViewProps) {
-  const { locale, t } = useI18n();
+  const { t } = useI18n();
   const [section, setSection] = useState<'blocks' | 'notes'>('blocks');
   const [blockLayout, setBlockLayout] = useState<'board' | 'list' | 'lineage'>('board');
   const [selectedCardId, setSelectedCardId] = useState<string | null>(null);
@@ -109,8 +102,8 @@ export function IdeaView({
   const [noteSearchHits, setNoteSearchHits] = useState<NoteSearchHit[] | null>(null);
 
   const blocks = useMemo(
-    () => buildThoughtBlocks(snapshot?.cards ?? [], proposals),
-    [snapshot, proposals],
+    () => buildThoughtBlocks(snapshot?.cards ?? []),
+    [snapshot],
   );
 
   // Load persisted project boards definition
@@ -427,42 +420,6 @@ export function IdeaView({
       onRefresh();
     } catch (err) {
       setNoteError(err instanceof Error ? err.message : 'Failed to create note');
-    } finally {
-      setSavingNote(false);
-    }
-  }
-
-  async function handleOpenOrCreateCodeMap() {
-    const path = codeMapNotePath(projectId);
-    const exists = noteFiles.some(f => f.path === path);
-    if (exists) {
-      setSelectedNotePath(path);
-      return;
-    }
-    setSavingNote(true);
-    setNoteError(null);
-    try {
-      const template = buildCodeMapTemplate(
-        { id: projectId, name: project?.name ?? null, repo: project?.repo ?? null },
-        locale,
-      );
-      const created = await api.writeNote(path, template, null);
-      setSelectedNotePath(created.path);
-      setNoteFile(created);
-      setNoteRawDraft(created.text);
-      setNoteBodyDraft(splitFrontmatter(created.text).body);
-      onRefresh();
-    } catch {
-      try {
-        const existing = await api.readNote(path);
-        setSelectedNotePath(existing.path);
-        setNoteFile(existing);
-        setNoteRawDraft(existing.text);
-        setNoteBodyDraft(splitFrontmatter(existing.text).body);
-        onRefresh();
-      } catch (err) {
-        setNoteError(err instanceof Error ? err.message : 'Failed to create code map');
-      }
     } finally {
       setSavingNote(false);
     }
@@ -960,16 +917,6 @@ export function IdeaView({
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-medium text-[var(--ink-muted)]">{t('notes.sidebarTitle')}</span>
                   <div className="flex items-center gap-0.5">
-                    <Button
-                      size="icon-sm"
-                      variant="ghost"
-                      disabled={savingNote}
-                      onClick={() => void handleOpenOrCreateCodeMap()}
-                      title={t('notes.codeMap')}
-                      aria-label={t('notes.codeMap')}
-                    >
-                      <FileCode2 className="h-3.5 w-3.5" />
-                    </Button>
                     <Button size="icon-sm" variant="ghost" onClick={() => setNewNoteOpen(true)} title={t('notes.newNote')} aria-label={t('notes.newNote')}>
                       <FilePlus className="h-3.5 w-3.5" />
                     </Button>
@@ -1078,16 +1025,6 @@ export function IdeaView({
 
                   <Button
                     size="icon-sm"
-                    variant="ghost"
-                    onClick={() => void onStartCollabForPath(noteFile.path, noteFile.path.split('/').pop() ?? noteFile.path)}
-                    title={t('notes.openWithAgent')}
-                    aria-label={t('notes.openWithAgent')}
-                  >
-                    <Bot className="h-4 w-4" strokeWidth={1.65} />
-                  </Button>
-
-                  <Button
-                    size="icon-sm"
                     variant={noteRawSource ? 'secondary' : 'ghost'}
                     onClick={() => setNoteRawSource(v => !v)}
                     title={t('notes.mode.source')}
@@ -1148,12 +1085,10 @@ export function IdeaView({
         block={activeBlock}
         allBlocks={blocks}
         groups={groups}
-        proposals={proposals}
         onClose={() => setSelectedCardId(null)}
         onSelectBlock={id => setSelectedCardId(id)}
         onChanged={onRefresh}
         onOpenGroupInRuns={onOpenGroupInRuns}
-        onCollaborate={(ideaPath, title) => void onStartCollabForPath(ideaPath, title)}
         onVisLink={onVisLink}
       />
 

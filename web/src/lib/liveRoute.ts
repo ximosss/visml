@@ -5,10 +5,7 @@ export type LiveSection =
   | 'projects'
   | 'idea'
   | 'workspace'
-  | 'history'
-  | 'research'
   | 'run'
-  | 'collab'
   | 'runs'
   | 'episodes';
 
@@ -17,9 +14,7 @@ export interface LiveRoute {
   page: LiveSection;
   workspaceTab?: WorkspaceTab;
   artifactTab?: ArtifactSubTab;
-  pageId?: string;
   runId?: string;
-  collabId?: string;
 }
 
 export interface LiveHrefOptions {
@@ -52,17 +47,11 @@ export function parseLiveRoute(hash: string): LiveRoute {
       };
     }
 
-    const match = /^#\/p\/([^/]+)\/(?:(overview|runs|idea|history|episodes)|page\/([^/]+)|run\/([^/]+)|collab\/([^/]+))$/.exec(hash);
+    const match = /^#\/p\/([^/]+)\/(?:(overview|runs|idea|episodes)|run\/([^/]+))$/.exec(hash);
     if (match) {
       const project = decodeURIComponent(match[1]);
       if (match[3]) {
-        return { project, page: 'research', pageId: decodeURIComponent(match[3]) };
-      }
-      if (match[4]) {
-        return { project, page: 'run', runId: decodeURIComponent(match[4]) };
-      }
-      if (match[5]) {
-        return { project, page: 'collab', collabId: decodeURIComponent(match[5]) };
+        return { project, page: 'run', runId: decodeURIComponent(match[3]) };
       }
       return { project, page: match[2] as LiveSection };
     }
@@ -75,17 +64,9 @@ export function liveHref(project: string, page: LiveSection, idOrOpts?: string |
     return page === 'projects' ? '#/projects' : '#/';
   }
   const encodedProject = encodeURIComponent(project);
-  if (page === 'research') {
-    if (typeof idOrOpts !== 'string' || !idOrOpts) throw new Error('A research route requires a page ID');
-    return `#/p/${encodedProject}/page/${encodeURIComponent(idOrOpts)}`;
-  }
   if (page === 'run') {
     if (typeof idOrOpts !== 'string' || !idOrOpts) throw new Error('A run route requires a run ID');
     return `#/p/${encodedProject}/run/${encodeURIComponent(idOrOpts)}`;
-  }
-  if (page === 'collab') {
-    if (typeof idOrOpts !== 'string' || !idOrOpts) throw new Error('A collab route requires a session ID');
-    return `#/p/${encodedProject}/collab/${encodeURIComponent(idOrOpts)}`;
   }
   if (page === 'workspace') {
     const opts = typeof idOrOpts === 'object' && idOrOpts ? idOrOpts : {};

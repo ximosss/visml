@@ -144,9 +144,7 @@ def test_table_catalog_query_and_media_serving(multimodal_project):
     assert audio_ref["kind"] == "audio"
     assert audio_ref["mime"] == "audio/wav"
 
-    with TestClient(
-        create_app(token="secret", lock=False, allowed_hosts=["testserver"])
-    ) as client:
+    with TestClient(create_app(lock=False, allowed_hosts=["testserver"])) as client:
         # Untrusted cross-origin media access must be rejected (403)
         bad_origin = client.get(
             f"/api/vis/v1/projects/{multimodal_project}/media",
@@ -155,18 +153,10 @@ def test_table_catalog_query_and_media_serving(multimodal_project):
         )
         assert bad_origin.status_code == 403
 
-        # Unauthenticated POST query must be rejected (403)
-        unauth_query = client.post(
-            f"/api/vis/v1/projects/{multimodal_project}/tables/query",
-            json={"keys": ["eval/samples"]},
-        )
-        assert unauth_query.status_code == 403
-
-        headers = {"Authorization": "Bearer secret"}
+        # Local media serving and table endpoints work without bearer tokens
         ok = client.get(
             f"/api/vis/v1/projects/{multimodal_project}/media",
             params={"path": audio_ref["path"]},
-            headers=headers,
         )
         assert ok.status_code == 200
         assert ok.headers["content-type"].startswith("audio/wav")
@@ -176,7 +166,6 @@ def test_table_catalog_query_and_media_serving(multimodal_project):
         # HTTP catalog and query endpoints
         cat_resp = client.get(
             f"/api/vis/v1/projects/{multimodal_project}/tables/catalog",
-            headers=headers,
         )
         assert cat_resp.status_code == 200
         assert [c["key"] for c in cat_resp.json()] == [
@@ -196,7 +185,6 @@ def test_table_catalog_query_and_media_serving(multimodal_project):
                 "limit": 2,
                 "offset": 0,
             },
-            headers=headers,
         )
         assert q_resp.status_code == 200
         q_body = q_resp.json()

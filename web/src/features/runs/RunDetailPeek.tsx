@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ArrowLeft, ArrowUpRight, Copy, Download, Eye, GitBranch, Maximize2,
+  ArrowLeft, Copy, Download, Eye, GitBranch, Maximize2,
   RefreshCw, Search, Terminal,
 } from 'lucide-react';
 import type {
@@ -32,7 +32,6 @@ interface SharedRunBodyProps {
   theme?: 'light' | 'dark';
   fullPage?: boolean;
   onOpenEpisodes?: (runId: string) => void;
-  onOpenResearch?: (metricKey: string, runIds: string[], opts: { xAxis: XAxis; smooth: number; range: [number, number] | null }) => void;
 }
 
 function resourceType(res: RunResourceRecord): string {
@@ -55,7 +54,6 @@ function RunDetailBody({
   revision = 0,
   theme = 'light',
   fullPage = false,
-  onOpenResearch,
 }: SharedRunBodyProps) {
   const { locale } = useI18n();
   const zh = locale === 'zh-CN';
@@ -461,15 +459,6 @@ function RunDetailBody({
                           <span className="font-mono-num text-[11px] text-[var(--ink-muted)]">
                             {s ? (zh ? `${s.original_count} 点` : `${s.original_count} pts`) : chartsLoading ? '…' : '0'}
                           </span>
-                          {onOpenResearch && (
-                            <button
-                              type="button"
-                              onClick={() => onOpenResearch(m.key, [runId], { xAxis: chartAxis, smooth: chartSmooth, range: null })}
-                              className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[11px] font-medium text-[var(--accent)] hover:bg-[var(--accent-soft)] cursor-pointer"
-                            >
-                              {zh ? '研究' : 'Research'}<ArrowUpRight className="h-3 w-3" />
-                            </button>
-                          )}
                         </div>
                       </div>
                       <NotebookChart
@@ -808,7 +797,6 @@ interface RunDetailPeekProps {
   onClose: () => void;
   onOpenEpisodes?: (runId: string) => void;
   onOpenFullPage?: (runId: string) => void;
-  onOpenResearch?: (metricKey: string, runIds: string[], opts: { xAxis: XAxis; smooth: number; range: [number, number] | null }) => void;
 }
 
 export function RunDetailPeek({
@@ -821,7 +809,6 @@ export function RunDetailPeek({
   theme = 'light',
   onClose,
   onOpenFullPage,
-  onOpenResearch,
 }: RunDetailPeekProps) {
   const { locale } = useI18n();
   const zh = locale === 'zh-CN';
@@ -894,14 +881,6 @@ export function RunDetailPeek({
               catalog={catalog}
               revision={revision}
               theme={theme}
-              onOpenResearch={
-                onOpenResearch
-                  ? (mk, rids, opts) => {
-                      onClose();
-                      onOpenResearch(mk, rids, opts);
-                    }
-                  : undefined
-              }
             />
           )}
         </div>
@@ -920,7 +899,6 @@ export function RunWorkspacePage({
   revision,
   theme,
   onBackToRuns,
-  onOpenResearch,
 }: {
   api: Api;
   projectId: string;
@@ -931,7 +909,6 @@ export function RunWorkspacePage({
   theme: 'light' | 'dark';
   onBackToRuns: () => void;
   onOpenEpisodes?: (runId: string) => void;
-  onOpenResearch: (metricKey: string, runIds: string[], opts: { xAxis: XAxis; smooth: number; range: [number, number] | null }) => void;
 }) {
   const { locale } = useI18n();
   const zh = locale === 'zh-CN';
@@ -984,7 +961,6 @@ export function RunWorkspacePage({
           revision={revision}
           theme={theme}
           fullPage
-          onOpenResearch={onOpenResearch}
         />
       </div>
     </div>

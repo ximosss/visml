@@ -157,6 +157,10 @@ def _run(conn, rid):
     ):
         flags.append("unknown_version")
     result["version_flags"] = flags
+    if isinstance(result["provenance"], dict) and "diff" in result["provenance"]:
+        result["provenance"] = {
+            k: v for k, v in result["provenance"].items() if k != "diff"
+        }
     return result
 
 

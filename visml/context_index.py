@@ -21,7 +21,7 @@ KINDS = {
     "config",
     "code",
     "episode",
-    "thread",
+    "table",
 }
 
 
@@ -104,6 +104,17 @@ def search(project, query="", kinds=None, limit=50):
     if "metric" in chosen:
         for metric in tracking.catalog(project):
             add("metric", metric["key"], metric_address(project, metric["key"]))
+    if "table" in chosen:
+        from visml.tables import table_catalog
+
+        for entry in table_catalog(project):
+            add(
+                "table",
+                entry["key"],
+                f"vis://{project}/table/{quote(entry['key'], safe='/')}",
+                category=entry["category"],
+                count=entry["count"],
+            )
     if chosen & {"note", "idea"}:
         for note in notes.list_notes(project):
             fm = note["frontmatter"]
@@ -136,17 +147,6 @@ def search(project, query="", kinds=None, limit=50):
                 f"vis://{project}/episode/{quote(row['id'], safe='')}",
                 run_id=row["run_id"],
                 step=row["step"],
-            )
-    if "thread" in chosen:
-        with db(project) as conn:
-            threads = conn.execute(
-                "SELECT id,title FROM vis_threads ORDER BY created_at DESC"
-            ).fetchall()
-        for thread in threads:
-            add(
-                "thread",
-                thread["title"],
-                f"vis://{project}/thread/{quote(thread['id'], safe='')}",
             )
     if "code" in chosen and info.get("repo"):
         try:

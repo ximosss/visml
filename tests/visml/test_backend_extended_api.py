@@ -5,7 +5,7 @@ import pytest
 from starlette.testclient import TestClient
 
 import trackio
-from visml import notes, research, resources
+from visml import resources
 from visml.app import create_app
 
 
@@ -18,9 +18,8 @@ def api():
         yield client
 
 
-def test_layout_comparison_and_public_agent_profiles(experiment, api):
+def test_layout_comparison_and_diagnostics(experiment, api):
     prefix = "/api/vis/v1/projects/test-project"
-    assert api.get("/api/vis/v1/agents").json() == []
     layout = {
         "panels": [
             {"id": "multi", "metric_keys": ["train/loss", "eval/avg@1"], "pinned": True}
@@ -53,58 +52,6 @@ def test_layout_comparison_and_public_agent_profiles(experiment, api):
     assert response.status_code == 200, response.text
     assert response.json()["metrics"][0]["left"]["n"] == 50
     assert api.get("/api/vis/v1/diagnostics?check_storage=1").json()["healthy"]
-
-
-def test_comment_crud_frozen_context_and_note_verification(experiment, api):
-    prefix = "/api/vis/v1/projects/test-project"
-    page = research.open_page("test-project", "train/loss", ["r1"])
-    response = api.post(
-        prefix + f"/pages/{page['id']}/comments",
-        json={
-            "target": "vis://test-project/run/r1/metric/train/loss@4..7",
-            "body": "Check this interval",
-        },
-    )
-    assert response.status_code == 200, response.text
-    comment = response.json()
-    snap = research.compile_context("test-project", page["id"], "Review this comment")
-    block = next(
-        block for block in snap["payload"]["blocks"] if block["kind"] == "comments"
-    )
-    assert block["content"][0]["body"] == "Check this interval"
-    assert (
-        api.patch(
-            prefix + f"/comments/{comment['id']}",
-            json={"expected_revision": 1, "body": "Updated"},
-        ).status_code
-        == 200
-    )
-    assert (
-        api.patch(
-            prefix + f"/comments/{comment['id']}",
-            json={"expected_revision": 1, "body": "Stale"},
-        ).status_code
-        == 409
-    )
-    response = api.request(
-        "DELETE", prefix + f"/comments/{comment['id']}", json={"expected_revision": 2}
-    )
-    assert response.status_code == 200
-    assert (
-        research.snapshot("test-project", snap["id"])["payload"]["blocks"]
-        == snap["payload"]["blocks"]
-    )
-    notes.write_note(
-        "numbers.md",
-        "[0.2](vis://test-project/run/r1/metric/train/loss@4) and [9](vis://test-project/run/r1/metric/train/loss@4)",
-        None,
-    )
-    response = api.post(prefix + "/notes/verify", json={"path": "numbers.md"})
-    assert response.status_code == 200, response.text
-    assert [item["status"] for item in response.json()["results"]] == [
-        "verified",
-        "mismatch",
-    ]
 
 
 def test_migrated_resources_are_addressed_by_ids_not_paths(experiment, api, tmp_path):

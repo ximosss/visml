@@ -1,4 +1,4 @@
-"""Plain markdown is authoritative. CAS writes and reviewed agent proposals."""
+"""Plain markdown is authoritative. Open direct writes with git versioning."""
 
 from __future__ import annotations
 
@@ -195,7 +195,7 @@ def git_commit(path):
         }
 
 
-def write_note(name, text, expected_hash):
+def write_note(name, text, expected_hash=None, *, force=False):
     if len(text.encode()) > 2_000_000:
         raise ValueError("Note exceeds 2 MB")
     parse(
@@ -204,9 +204,10 @@ def write_note(name, text, expected_hash):
     path = safe_path(name)
     with write_lock():
         _no_symlinks(name)
-        current = read_note(name)["hash"] if path.exists() else None
-        if current != expected_hash:
-            raise Conflict("Note changed since it was read; reload and merge")
+        if not force:
+            current = read_note(name)["hash"] if path.exists() else None
+            if current != expected_hash:
+                raise Conflict("Note changed since it was read; reload and merge")
         path.parent.mkdir(parents=True, exist_ok=True)
         # Recheck symlink resolution after directory creation.
         path = safe_path(name)
@@ -227,6 +228,59 @@ def write_note(name, text, expected_hash):
                 os.unlink(tmp)
         result = git_commit(path)
     return {**read_note(name), **result}
+
+
+def delete_note(name):
+    """Directly delete a note and record the removal in the notes git repository."""
+    path = safe_path(name)
+    with write_lock():
+        _no_symlinks(name)
+        if not path.is_file():
+            raise FileNotFoundError(f"Note not found: {name}")
+        relative = path.relative_to(root()).as_posix()
+        path.unlink()
+        try:
+            if (root() / ".git").exists():
+                subprocess.run(
+                    [
+                        "git",
+                        "-C",
+                        str(root()),
+                        "rm",
+                        "-q",
+                        "--ignore-unmatch",
+                        "--",
+                        relative,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    check=False,
+                )
+                subprocess.run(
+                    [
+                        "git",
+                        "-C",
+                        str(root()),
+                        "-c",
+                        "user.name=Vis-ML",
+                        "-c",
+                        "user.email=visml@localhost",
+                        "commit",
+                        "-q",
+                        "-m",
+                        f"Delete {relative}",
+                        "--",
+                        relative,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    check=False,
+                )
+        except subprocess.SubprocessError:
+            pass
+    return {"path": name, "deleted": True}
 
 
 def _no_symlinks(name):
@@ -530,11 +584,7 @@ def create_card(project, title, hypothesis="", groups=None, parent=None):
         "parent": parent,
         "conclusion": None,
     }
-    text = (
-        "---\n"
-        + yaml.safe_dump(fm, allow_unicode=True, sort_keys=False)
-        + "---\n\n<!-- visml:agent:start -->\n<!-- visml:agent:end -->\n"
-    )
+    text = "---\n" + yaml.safe_dump(fm, allow_unicode=True, sort_keys=False) + "---\n\n"
     return write_note(f"projects/{project}/cards/{identity}.md", text, None)
 
 

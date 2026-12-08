@@ -1,11 +1,9 @@
 import type { IdeaCard, IdeaStatus } from './ideaTypes';
-import type { NoteProposal } from './researchTypes';
 
 /**
- * OpenAI Symphony + Linear inspired Thought Block workflow stages.
+ * Thought Block workflow stages.
  * Persisted statuses remain canonical backend IdeaStatus ('idea' | 'doing' | 'done' | 'dropped').
- * 'review' is an explicit Symphony Human-Review gate derived from pending Agent proposals
- * or active blocks whose linked runs have all completed and await human verdict.
+ * 'review' flags active blocks whose linked runs have all completed and await a human conclusion.
  */
 export type ThoughtStage = 'backlog' | 'active' | 'review' | 'concluded' | 'archived';
 
@@ -14,7 +12,6 @@ export interface ThoughtBlock {
   code: string; // Stable short display code like THO-01
   stage: ThoughtStage;
   reviewReasons: string[];
-  pendingProposals: NoteProposal[];
   childIds: string[];
 }
 
@@ -39,7 +36,7 @@ export const STAGE_META: Record<ThoughtStage, {
   review: {
     label: '待验收',
     shortLabel: 'Review',
-    description: '实验已结束或 Agent 提交了提案，等待你的判断',
+    description: '关联实验已全部结束，等待总结结论',
     backendStatus: 'doing',
   },
   concluded: {
@@ -59,32 +56,17 @@ export const STAGE_META: Record<ThoughtStage, {
 export const PRIMARY_STAGES: ThoughtStage[] = ['backlog', 'active', 'review', 'concluded'];
 export const ALL_STAGES: ThoughtStage[] = ['backlog', 'active', 'review', 'concluded', 'archived'];
 
-export function deriveThoughtStage(card: IdeaCard, pendingProposals: NoteProposal[]): {
+export function deriveThoughtStage(card: IdeaCard): {
   stage: ThoughtStage;
   reviewReasons: string[];
 } {
   const status = card.frontmatter.status;
-  const reasons: string[] = [];
-
-  if (pendingProposals.length > 0) {
-    reasons.push(`${pendingProposals.length} 份 Agent 提案待审核`);
-  }
-
-  if (status === 'done') {
-    return pendingProposals.length > 0
-      ? { stage: 'review', reviewReasons: reasons }
-      : { stage: 'concluded', reviewReasons: [] };
-  }
-  if (status === 'dropped') {
-    return { stage: 'archived', reviewReasons: [] };
-  }
-  if (status === 'idea') {
-    return pendingProposals.length > 0
-      ? { stage: 'review', reviewReasons: reasons }
-      : { stage: 'backlog', reviewReasons: [] };
-  }
+  if (status === 'done') return { stage: 'concluded', reviewReasons: [] };
+  if (status === 'dropped') return { stage: 'archived', reviewReasons: [] };
+  if (status === 'idea') return { stage: 'backlog', reviewReasons: [] };
 
   // status === 'doing'
+  const reasons: string[] = [];
   const statusCounts = card.progress?.status_counts ?? {};
   const totalRuns = card.progress?.run_count ?? card.runs?.length ?? 0;
   const runningCount = statusCounts.running ?? 0;
@@ -99,15 +81,7 @@ export function deriveThoughtStage(card: IdeaCard, pendingProposals: NoteProposa
   return { stage: 'active', reviewReasons: [] };
 }
 
-export function buildThoughtBlocks(cards: IdeaCard[], proposals: NoteProposal[]): ThoughtBlock[] {
-  const pendingByPath = new Map<string, NoteProposal[]>();
-  for (const proposal of proposals) {
-    if (proposal.status !== 'proposed') continue;
-    const list = pendingByPath.get(proposal.path) ?? [];
-    list.push(proposal);
-    pendingByPath.set(proposal.path, list);
-  }
-
+export function buildThoughtBlocks(cards: IdeaCard[]): ThoughtBlock[] {
   const childrenMap = new Map<string, string[]>();
   for (const card of cards) {
     const parent = card.frontmatter.parent;
@@ -120,14 +94,12 @@ export function buildThoughtBlocks(cards: IdeaCard[], proposals: NoteProposal[])
 
   const sorted = [...cards].sort((a, b) => a.id.localeCompare(b.id));
   return sorted.map((card, idx) => {
-    const pending = pendingByPath.get(card.path) ?? [];
-    const { stage, reviewReasons } = deriveThoughtStage(card, pending);
+    const { stage, reviewReasons } = deriveThoughtStage(card);
     return {
       card,
       code: `THO-${String(idx + 1).padStart(2, '0')}`,
       stage,
       reviewReasons,
-      pendingProposals: pending,
       childIds: childrenMap.get(card.id) ?? [],
     };
   });

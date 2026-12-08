@@ -212,29 +212,33 @@ def create_card(
         _parent_check(fm, _inventory())
         return notes.write_note(
             f"projects/{project}/cards/{fm['id']}.md",
-            _render(fm, "\n<!-- visml:agent:start -->\n<!-- visml:agent:end -->\n"),
+            _render(fm, "\n"),
             None,
         )
 
 
-def update_card(name, patch, expected_hash):
-    """Patch editable frontmatter only, preserving body/unknown metadata; CAS hash.
+def update_card(name, patch, expected_hash=None, *, force=False):
+    """Patch editable frontmatter, preserving body/unknown metadata.
 
-    IDs and owning project are immutable. Existing dangling links must be repaired
-    before saving. Concurrent graph changes through this module are serialized.
+    When expected_hash is omitted or force=True, writes directly without CAS gating.
     """
     if not isinstance(patch, dict) or not patch or set(patch) - FIELDS:
         raise ValueError("Expected a nonempty patch of editable card properties")
     with _graph_lock():
         note = notes.read_note(name)
-        if note["hash"] != expected_hash:
+        if not force and expected_hash is not None and note["hash"] != expected_hash:
             raise notes.Conflict("Card changed; reload and merge")
         if note["parse_error"] or not _is_card(note):
             raise ValueError("Not a valid card")
         fm = {**note["frontmatter"], **patch}
         _validate(fm)
         _parent_check(fm, _inventory())
-        return notes.write_note(name, _render(fm, note["body"]), expected_hash)
+        return notes.write_note(
+            name,
+            _render(fm, note["body"]),
+            note["hash"] if (force or expected_hash is None) else expected_hash,
+            force=force or expected_hash is None,
+        )
 
 
 def _progress(rows, target_steps=None):

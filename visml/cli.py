@@ -1,4 +1,4 @@
-"""vis: the same domain services via HTTP; explicit offline reads/imports for maintenance."""
+"""vis: agent-friendly CLI for local-first ML experiment tracking and open Markdown knowledge."""
 
 from __future__ import annotations
 
@@ -12,14 +12,8 @@ from urllib.request import Request, urlopen
 
 
 def request(method, path, payload=None):
-    from visml.storage import data_root
-
-    token = os.environ.get("VISML_TOKEN")
-    if not token:
-        file = data_root() / "service.token"
-        token = file.read_text().strip() if file.is_file() else ""
     base = os.environ.get("VISML_URL", "http://127.0.0.1:7861").rstrip("/")
-    headers = {"Content-Type": "application/json", "Authorization": "Bearer " + token}
+    headers = {"Content-Type": "application/json"}
     data = json.dumps(payload).encode() if payload is not None else None
     req = Request(
         base + "/api/vis/v1" + path, data=data, headers=headers, method=method
@@ -31,44 +25,118 @@ def request(method, path, payload=None):
         raise ValueError(exc.read().decode()) from None
 
 
+def _read_text_input(file_path: Path | None, text: str | None) -> str:
+    if text is not None:
+        return text
+    if file_path is None:
+        raise ValueError("--file or --text is required")
+    if str(file_path) == "-":
+        return sys.stdin.read()
+    return file_path.read_text()
+
+
+def _read_json_input(file_path: Path) -> dict:
+    raw = sys.stdin.read() if str(file_path) == "-" else file_path.read_text()
+    data = json.loads(raw)
+    if not isinstance(data, dict):
+        raise ValueError("JSON payload must be an object")
+    return data
+
+
 def parser():
     p = argparse.ArgumentParser(
         prog="vis",
-        description="Local-first ML experiment tracking and evidence-backed research",
+        description="Local-first ML experiment tracking and open Markdown knowledge CLI",
     )
-    p.add_argument("--data-dir", help="Set TRACKIO_DIR before importing the SDK")
+    p.add_argument("--data-dir", help="Override TRACKIO_DIR storage root")
     sub = p.add_subparsers(dest="command", required=True)
-    s = sub.add_parser("serve")
+
+    s = sub.add_parser("serve", help="Start the local Vis-ML HTTP/WebSocket server")
     s.add_argument("--host", default="127.0.0.1")
     s.add_argument("--port", type=int, default=7861)
-    s.add_argument("--agent-profiles", type=Path)
-    s = sub.add_parser("doctor")
+
+    s = sub.add_parser("doctor", help="Inspect Python/SQLite/storage health")
     s.add_argument("--check-storage", action="store_true")
-    s = sub.add_parser("show")
+
+    s = sub.add_parser("projects", help="List all local projects")
+    s.add_argument("--offline", action="store_true")
+
+    s = sub.add_parser(
+        "overview",
+        help="One-command project summary (runs, metrics, tables, episodes, ideas, notes)",
+    )
+    s.add_argument("project")
+    s.add_argument("--offline", action="store_true")
+
+    s = sub.add_parser(
+        "search",
+        help="Search runs, groups, metrics, tables, episodes, notes, ideas, and code",
+    )
+    s.add_argument("project")
+    s.add_argument("query", nargs="?", default="")
+    s.add_argument("--kind", action="append")
+    s.add_argument("--limit", type=int, default=50)
+    s.add_argument("--offline", action="store_true")
+
+    s = sub.add_parser("show", help="Resolve any vis:// address")
     s.add_argument("address")
     s.add_argument("--runs")
     s.add_argument("--offline", action="store_true")
     s.add_argument("--json", action="store_true")
-    s = sub.add_parser("projects")
-    s.add_argument("--offline", action="store_true")
-    s = sub.add_parser("runs")
+
+    s = sub.add_parser("runs", help="List, filter, and sort runs in a project")
     s.add_argument("project")
     s.add_argument("--sort-by", default="name")
     s.add_argument("--descending", action="store_true")
     s.add_argument("--limit", type=int, default=50)
     s.add_argument("--filter", type=json.loads, default=[])
-    s = sub.add_parser("metrics")
+    s.add_argument("--offline", action="store_true")
+
+    s = sub.add_parser(
+        "run-info",
+        help="Inspect full detail for one run (config, summary, provenance, origins)",
+    )
     s.add_argument("project")
-    s.add_argument("--runs", required=True)
-    s.add_argument("--keys", required=True)
+    s.add_argument("run")
+    s.add_argument("--offline", action="store_true")
+
+    s = sub.add_parser("catalog", help="List all logged metric keys in a project")
+    s.add_argument("project")
+    s.add_argument("--offline", action="store_true")
+
+    s = sub.add_parser("metrics", help="Query metric series and exact raw statistics")
+    s.add_argument("project")
+    s.add_argument("--runs", required=True, help="Comma-separated run IDs")
+    s.add_argument("--keys", required=True, help="Comma-separated metric keys")
     s.add_argument("--producers", help="Comma-separated shared producer IDs")
-    s.add_argument("--range", type=float, nargs=2)
-    s.add_argument("--axis", default="step")
+    s.add_argument("--range", type=float, nargs=2, metavar=("START", "END"))
+    s.add_argument(
+        "--axis", default="step", choices=["step", "timestamp", "record", "defined"]
+    )
     s.add_argument("--max-points", type=int, default=1000)
     s.add_argument("--raw", action="store_true")
     s.add_argument("--after", type=int, default=0)
     s.add_argument("--offline", action="store_true")
-    s = sub.add_parser("group")
+
+    s = sub.add_parser(
+        "compare", help="Compare two runs (config diff, metric deltas, optional code)"
+    )
+    s.add_argument("project")
+    s.add_argument("left")
+    s.add_argument("right")
+    s.add_argument("--keys", required=True)
+    s.add_argument("--axis", default="step", choices=["step", "timestamp", "defined"])
+    s.add_argument("--include-code", action="store_true")
+    s.add_argument("--offline", action="store_true")
+
+    s = sub.add_parser("aggregate", help="Aggregate replicate runs inside a group")
+    s.add_argument("project")
+    s.add_argument("group")
+    s.add_argument("--keys", required=True)
+    s.add_argument("--axis", default="step", choices=["step", "timestamp", "defined"])
+    s.add_argument("--offline", action="store_true")
+
+    s = sub.add_parser("group", help="List or manage run groups")
     s.add_argument("action", choices=["list", "create", "add", "remove"])
     s.add_argument("project")
     s.add_argument("--name")
@@ -77,125 +145,106 @@ def parser():
     s.add_argument("--objective")
     s.add_argument("--goal", choices=["min", "max"])
     s.add_argument("--replicate-key")
-    s = sub.add_parser("page")
+    s.add_argument("--offline", action="store_true")
+
+    s = sub.add_parser("table", help="Inspect table catalog or query filtered rows")
+    s.add_argument("action", choices=["catalog", "query"])
     s.add_argument("project")
-    s.add_argument("--metric", required=True)
-    s.add_argument("--runs", required=True)
-    s.add_argument("--choice", choices=["new", "restore"])
-    s = sub.add_parser("context")
-    s.add_argument("project")
-    s.add_argument("--page", required=True)
-    s.add_argument("--message", required=True)
-    s.add_argument("--agent", default="codex")
-    s.add_argument("--ref", action="append", default=[])
-    s = sub.add_parser("turn")
-    s.add_argument("action", choices=["start", "events", "cancel"])
-    s.add_argument("project")
-    s.add_argument("id")
-    s.add_argument("--snapshot")
-    s.add_argument("--request-key")
-    s.add_argument("--after", type=int, default=0)
-    for name in ("card", "analysis"):
-        s = sub.add_parser(name)
-        s.add_argument(
-            "action",
-            choices=["show", "propose", "chain"]
-            if name == "card"
-            else ["show", "propose", "save"],
-        )
-        s.add_argument("project")
-        s.add_argument("--file", type=Path)
-        s.add_argument("--id")
-        if name == "card":
-            s.add_argument("--run")
-            s.add_argument("--step", type=int)
-    s = sub.add_parser("note")
-    s.add_argument(
-        "action", choices=["list", "show", "propose", "apply", "revert", "reject"]
-    )
-    s.add_argument("--path")
-    s.add_argument("--file", type=Path)
-    s.add_argument("--base-hash")
-    s.add_argument("--id")
-    s = sub.add_parser("idea")
-    s.add_argument(
-        "action",
-        choices=[
-            "list",
-            "create",
-            "update",
-            "propose",
-            "lineage",
-            "changes",
-            "tree",
-            "search",
-        ],
-    )
-    s.add_argument("project")
-    s.add_argument("--file", type=Path)
-    s.add_argument("--query", default="")
-    s = sub.add_parser("episode")
+    s.add_argument("--key")
+    s.add_argument("--runs")
+    s.add_argument("--search")
+    s.add_argument("--filters", type=json.loads)
+    s.add_argument("--sort-by", default="step")
+    s.add_argument("--descending", action="store_true")
+    s.add_argument("--limit", type=int, default=50)
+    s.add_argument("--offset", type=int, default=0)
+    s.add_argument("--offline", action="store_true")
+
+    s = sub.add_parser("episode", help="List, show, compare, or record rollout traces")
     s.add_argument("action", choices=["list", "put", "show", "compare"])
     s.add_argument("project")
     s.add_argument("--run")
     s.add_argument("--id")
     s.add_argument("--sample")
     s.add_argument("--runs")
+    s.add_argument("--search")
+    s.add_argument("--filters", type=json.loads)
+    s.add_argument("--sort-by", default="step")
+    s.add_argument("--descending", action="store_true")
     s.add_argument("--file", type=Path)
     s.add_argument("--limit", type=int, default=100)
     s.add_argument("--offset", type=int, default=0)
-    s = sub.add_parser("import-job")
+    s.add_argument("--offline", action="store_true")
+
+    s = sub.add_parser("console", help="Read captured stderr/stdout logs for a run")
+    s.add_argument("project")
+    s.add_argument("run")
+    s.add_argument("--stream", default="stderr", choices=["stderr", "stdout"])
+    s.add_argument("--offset", type=int, default=0)
+    s.add_argument("--limit", type=int, default=65536)
+    s.add_argument("--offline", action="store_true")
+
+    s = sub.add_parser("artifact", help="List project or run artifacts")
+    s.add_argument("action", choices=["list", "run"])
+    s.add_argument("project")
+    s.add_argument("--run")
+    s.add_argument("--offline", action="store_true")
+
+    s = sub.add_parser("note", help="List, read, write, or delete Markdown notes")
+    s.add_argument("action", choices=["list", "show", "write", "delete"])
+    s.add_argument("--path")
+    s.add_argument("--project")
+    s.add_argument("--file", type=Path, help="Read Markdown from file (or - for stdin)")
+    s.add_argument("--text", help="Inline Markdown content for write")
+    s.add_argument("--expected-hash", help="Optional CAS hash check")
+    s.add_argument("--offline", action="store_true")
+
+    s = sub.add_parser(
+        "idea", help="List, create, update, search, or inspect Idea lineage"
+    )
+    s.add_argument(
+        "action",
+        choices=["list", "create", "update", "lineage", "tree", "search"],
+    )
+    s.add_argument("project")
+    s.add_argument("--file", type=Path)
+    s.add_argument("--query", default="")
+    s.add_argument("--offline", action="store_true")
+
+    s = sub.add_parser("layout", help="Show or save dashboard panel layout")
+    s.add_argument("action", choices=["show", "save"])
+    s.add_argument("project")
+    s.add_argument("--name", default="runs")
+    s.add_argument("--file", type=Path)
+    s.add_argument("--expected-revision", type=int)
+
+    s = sub.add_parser("state", help="Get project invalidation state digest")
+    s.add_argument("project")
+
+    s = sub.add_parser("resources", help="List imported resources for a run")
+    s.add_argument("project")
+    s.add_argument("run")
+
+    s = sub.add_parser("import-resources", help="Import resource manifest for a run")
+    s.add_argument("project")
+    s.add_argument("run")
+    s.add_argument("--file", type=Path, required=True)
+
+    s = sub.add_parser("import-job", help="Manage resumable import jobs")
     s.add_argument("action", choices=["create", "run", "show", "list", "cancel"])
     s.add_argument("project")
     s.add_argument("--file", type=Path)
     s.add_argument("--id")
     s.add_argument("--batch-size", type=int, default=1000)
     s.add_argument("--max-batches", type=int)
-    s = sub.add_parser("backup")
+
+    s = sub.add_parser("backup", help="Create a verified local backup archive")
     s.add_argument("--output", type=Path, required=True)
-    s = sub.add_parser("restore")
+    s = sub.add_parser("restore", help="Restore a local backup archive")
     s.add_argument("--file", type=Path, required=True)
     s.add_argument("--destination", type=Path, required=True)
-    s = sub.add_parser("compare")
-    s.add_argument("project")
-    s.add_argument("left")
-    s.add_argument("right")
-    s.add_argument("--keys", required=True)
-    s.add_argument("--axis", default="step", choices=["step", "timestamp", "defined"])
-    s.add_argument("--include-code", action="store_true")
-    s = sub.add_parser("aggregate")
-    s.add_argument("project")
-    s.add_argument("group")
-    s.add_argument("--keys", required=True)
-    s.add_argument("--axis", default="step", choices=["step", "timestamp", "defined"])
-    s = sub.add_parser("layout")
-    s.add_argument("action", choices=["show", "save"])
-    s.add_argument("project")
-    s.add_argument("--name", default="runs")
-    s.add_argument("--file", type=Path)
-    s.add_argument("--expected-revision", type=int)
-    s = sub.add_parser("comment")
-    s.add_argument("action", choices=["list", "create", "update", "delete"])
-    s.add_argument("project")
-    s.add_argument("--page")
-    s.add_argument("--id")
-    s.add_argument("--target")
-    s.add_argument("--body")
-    s.add_argument("--expected-revision", type=int)
-    s = sub.add_parser("verify-note")
-    s.add_argument("project")
-    s.add_argument("path")
-    s = sub.add_parser("save-answer")
-    s.add_argument("project")
-    s.add_argument("thread")
-    s.add_argument("turn")
-    s.add_argument(
-        "--file",
-        type=Path,
-        required=True,
-        help="JSON: path, bindings, preview and verification options",
-    )
-    s = sub.add_parser("move-run")
+
+    s = sub.add_parser("move-run", help="Move a run cleanly to another project")
     s.add_argument("source_project")
     s.add_argument("run_id")
     s.add_argument("target_project")
@@ -204,56 +253,34 @@ def parser():
         action="store_true",
         help="Confirm service and all writers are stopped",
     )
-    sub.add_parser("recover-moves")
-    s = sub.add_parser("export-project")
+    sub.add_parser("recover-moves", help="Recover any interrupted run moves")
+
+    s = sub.add_parser("export-project", help="Export a self-contained project bundle")
     s.add_argument("project")
     s.add_argument("--output", type=Path, required=True)
-    s = sub.add_parser("import-project")
+    s = sub.add_parser("import-project", help="Import a project bundle")
     s.add_argument("--file", type=Path, required=True)
     s.add_argument("--destination", type=Path, required=True)
-    s = sub.add_parser("import-resources")
-    s.add_argument("project")
-    s.add_argument("run")
-    s.add_argument("--file", type=Path, required=True)
-    s = sub.add_parser("resources")
-    s.add_argument("project")
-    s.add_argument("run")
-    sub.add_parser("agents")
-    s = sub.add_parser("search")
-    s.add_argument("project")
-    s.add_argument("query", nargs="?", default="")
-    s.add_argument("--kind", action="append")
-    s.add_argument("--limit", type=int, default=50)
-    s = sub.add_parser("maintenance")
-    s.add_argument(
-        "action", choices=["list", "create", "show", "compile", "close", "reopen"]
-    )
-    s.add_argument("project")
-    s.add_argument("--id")
-    s.add_argument("--title", default="Research maintenance")
-    s.add_argument("--idea-path")
-    s.add_argument("--message")
-    s.add_argument("--agent", default="codex")
-    s.add_argument("--ref", action="append", default=[])
-    s.add_argument("--expected-revision", type=int)
-    s = sub.add_parser("state")
-    s.add_argument("project")
-    s = sub.add_parser("convert-export")
+
+    s = sub.add_parser("convert-export", help="Convert legacy W&B export format")
     s.add_argument("--file", type=Path, required=True)
     s.add_argument("--output", type=Path, required=True)
-    s = sub.add_parser("export-wandb")
+
+    s = sub.add_parser("export-wandb", help="Export a run from a local W&B server")
     s.add_argument("run_path")
     s.add_argument("--base-url", default="http://127.0.0.1:45873")
     s.add_argument("--output", type=Path, required=True)
     s.add_argument(
         "--jsonl", action="store_true", help="Stream a resumable JSONL export"
     )
-    s = sub.add_parser("import")
+
+    s = sub.add_parser("import", help="Import an exported run JSON/JSONL file")
     s.add_argument("project")
     s.add_argument("--file", type=Path, required=True)
     s.add_argument("--dry-run", action="store_true")
     s.add_argument("--verify", action="store_true")
-    s = sub.add_parser("run")
+
+    s = sub.add_parser("run", help="Run a command with captured stdout/stderr")
     s.add_argument("--project", required=True)
     s.add_argument("--id")
     s.add_argument("--name")
@@ -296,37 +323,26 @@ def main(argv=None):
 
 def execute(a):
     from visml import tracking
-    from visml.storage import data_root, uid
+    from visml.storage import data_root
 
     cmd = a.command
     if cmd == "serve":
         if a.host not in ("127.0.0.1", "localhost"):
             raise ValueError(
-                "This release serves loopback only; use an SSH tunnel instead of exposing agent execution"
+                "This release serves loopback only; use an SSH tunnel instead of binding publicly"
             )
-        profiles = (
-            json.loads(a.agent_profiles.read_text()) if a.agent_profiles else None
-        )
         import uvicorn
 
         from visml.app import create_app
 
         os.environ["VISML_URL"] = f"http://{a.host}:{a.port}"
-        uvicorn.run(create_app(profiles=profiles), host=a.host, port=a.port, workers=1)
+        uvicorn.run(create_app(), host=a.host, port=a.port, workers=1)
         return
     if cmd == "doctor":
-        import shutil
         import sqlite3
 
-        from visml.diagnostics import report
-
-        local_adapter = (
-            Path(__file__).parents[1] / "tools/codex-acp/node_modules/.bin/codex-acp"
-        )
-        adapter = shutil.which("codex-acp") or (
-            str(local_adapter) if local_adapter.is_file() else None
-        )
         import trackio
+        from visml.diagnostics import report
 
         return {
             "sdk_version": trackio.__version__,
@@ -335,10 +351,14 @@ def execute(a):
             "data_dir": str(data_root()),
             "writable": os.access(data_root(), os.W_OK),
             "trackio_baseline": "0.45.1",
-            "codex": shutil.which("codex"),
-            "codex_acp": adapter,
             "storage": report(check_storage=a.check_storage),
         }
+    if cmd == "overview":
+        if a.offline:
+            from visml import overview
+
+            return overview.project_overview(a.project)
+        return request("GET", f"/projects/{a.project}/overview")
     if cmd == "show":
         kw = {"address": a.address, "run_ids": a.runs.split(",") if a.runs else None}
         if a.offline:
@@ -349,15 +369,30 @@ def execute(a):
     if cmd == "projects":
         return tracking.projects() if a.offline else request("GET", "/projects")
     if cmd == "runs":
-        return request(
-            "POST",
-            f"/projects/{a.project}/runs/query",
-            {
-                "sort_by": a.sort_by,
-                "descending": a.descending,
-                "limit": a.limit,
-                "filters": a.filter,
-            },
+        kw = {
+            "sort_by": a.sort_by,
+            "descending": a.descending,
+            "limit": a.limit,
+            "filters": a.filter,
+        }
+        return (
+            tracking.query_runs(a.project, **kw)
+            if a.offline
+            else request("POST", f"/projects/{a.project}/runs/query", kw)
+        )
+    if cmd == "run-info":
+        from urllib.parse import quote
+
+        return (
+            tracking.run_detail(a.project, a.run)
+            if a.offline
+            else request("GET", f"/projects/{a.project}/runs/{quote(a.run, safe='')}")
+        )
+    if cmd == "catalog":
+        return (
+            tracking.catalog(a.project)
+            if a.offline
+            else request("GET", f"/projects/{a.project}/metrics/catalog")
         )
     if cmd == "metrics":
         kw = {
@@ -378,7 +413,7 @@ def execute(a):
     if cmd == "group":
         prefix = f"/projects/{a.project}/groups"
         if a.action == "list":
-            return request("GET", prefix)
+            return tracking.groups(a.project) if a.offline else request("GET", prefix)
         if a.action == "create":
             return request(
                 "POST",
@@ -394,85 +429,41 @@ def execute(a):
         return request(
             "PUT" if a.action == "add" else "DELETE", prefix + f"/{a.id}/runs/{a.run}"
         )
-    if cmd == "page":
-        return request(
-            "POST",
-            f"/projects/{a.project}/pages/open",
-            {"metric_key": a.metric, "run_ids": a.runs.split(","), "choice": a.choice},
-        )
-    if cmd == "context":
-        return request(
-            "POST",
-            f"/projects/{a.project}/contexts/compile",
-            {
-                "page_id": a.page,
-                "message": a.message,
-                "agent": a.agent,
-                "references": a.ref,
-            },
-        )
-    if cmd == "turn":
-        prefix = f"/projects/{a.project}"
-        if a.action == "start":
-            return request(
-                "POST",
-                prefix + f"/threads/{a.id}/turns",
-                {
-                    "snapshot_id": a.snapshot,
-                    "request_key": a.request_key or uid("request"),
-                },
-            )
-        if a.action == "events":
-            return request("GET", prefix + f"/threads/{a.id}/events?after={a.after}")
-        return request("POST", prefix + f"/turns/{a.id}/cancel")
-    if cmd in ("card", "analysis"):
-        plural = "cards" if cmd == "card" else "analyses"
-        prefix = f"/projects/{a.project}/{plural}"
-        if a.action in ("save", "chain"):
-            if not a.id:
-                raise ValueError("--id is required")
-            if a.action == "chain":
-                if not a.run:
-                    raise ValueError("--run is required")
-                return request(
-                    "POST", prefix + f"/{a.id}/chain", {"run_id": a.run, "step": a.step}
-                )
-            if not a.file:
-                raise ValueError("--file is required")
-            return request(
-                "POST", prefix + f"/{a.id}/note", json.loads(a.file.read_text())
-            )
-        if a.action == "propose":
-            if not a.file:
-                raise ValueError("--file is required")
-            return request(
-                "POST",
-                prefix + "/proposals",
-                {"payload": json.loads(a.file.read_text())},
-            )
-        return request("GET", prefix + ("/" + a.id if a.id else ""))
     if cmd == "note":
-        from urllib.parse import quote
+        from urllib.parse import quote, urlencode
+
+        from visml import notes
 
         if a.action == "list":
-            return request("GET", "/notes")
+            if a.offline:
+                return notes.list_notes(a.project)
+            qs = "?" + urlencode({"project": a.project}) if a.project else ""
+            return request("GET", "/notes" + qs)
+        if not a.path:
+            raise ValueError("--path is required")
         if a.action == "show":
-            if not a.path:
-                raise ValueError("--path is required")
-            return request("GET", "/notes/" + quote(a.path, safe="/"))
-        if a.action == "propose":
-            if not a.path or not a.file:
-                raise ValueError("--path and --file are required")
-            return request(
-                "POST",
-                "/note-changes",
-                {"path": a.path, "text": a.file.read_text(), "base_hash": a.base_hash},
+            return (
+                notes.read_note(a.path)
+                if a.offline
+                else request("GET", "/notes/" + quote(a.path, safe="/"))
             )
-        if not a.id:
-            raise ValueError("--id is required")
-        return request("POST", f"/note-changes/{a.id}/{a.action}")
-    if cmd == "agents":
-        return request("GET", "/agents")
+        if a.action == "delete":
+            return (
+                notes.delete_note(a.path)
+                if a.offline
+                else request("DELETE", "/notes/" + quote(a.path, safe="/"))
+            )
+        text = _read_text_input(a.file, a.text)
+        if a.offline:
+            if a.expected_hash is not None:
+                return notes.write_note(a.path, text, a.expected_hash)
+            return notes.write_note(a.path, text, force=True)
+        body: dict = {"text": text}
+        if a.expected_hash is not None:
+            body["expected_hash"] = a.expected_hash
+        else:
+            body["force"] = True
+        return request("PUT", "/notes/" + quote(a.path, safe="/"), body)
     if cmd == "move-run":
         from visml.run_moves import move_run
 
@@ -498,10 +489,30 @@ def execute(a):
     if cmd in ("compare", "aggregate"):
         payload = {"metric_keys": a.keys.split(","), "x_axis": a.axis}
         if cmd == "compare":
+            if a.offline:
+                from visml import comparison
+
+                return comparison.compare_runs(
+                    a.project,
+                    left_run_id=a.left,
+                    right_run_id=a.right,
+                    metric_keys=payload["metric_keys"],
+                    x_axis=a.axis,
+                    include_code=a.include_code,
+                )
             payload.update(
                 left_run_id=a.left, right_run_id=a.right, include_code=a.include_code
             )
             return request("POST", f"/projects/{a.project}/runs/compare", payload)
+        if a.offline:
+            from visml import comparison
+
+            return comparison.aggregate_group(
+                a.project,
+                a.group,
+                metric_keys=payload["metric_keys"],
+                x_axis=a.axis,
+            )
         return request(
             "POST", f"/projects/{a.project}/groups/{a.group}/aggregate", payload
         )
@@ -515,40 +526,9 @@ def execute(a):
             "PUT",
             prefix,
             {
-                "payload": json.loads(a.file.read_text()),
+                "payload": _read_json_input(a.file),
                 "expected_revision": a.expected_revision,
             },
-        )
-    if cmd == "comment":
-        prefix = f"/projects/{a.project}"
-        if a.action in ("list", "create"):
-            if not a.page:
-                raise ValueError("--page is required")
-            path = prefix + f"/pages/{a.page}/comments"
-            if a.action == "list":
-                return request("GET", path)
-            if not a.target or not a.body:
-                raise ValueError("--target and --body are required")
-            return request("POST", path, {"target": a.target, "body": a.body})
-        if not a.id or a.expected_revision is None:
-            raise ValueError("--id and --expected-revision are required")
-        payload = {"expected_revision": a.expected_revision}
-        if a.action == "update":
-            if not a.body:
-                raise ValueError("--body is required")
-            payload["body"] = a.body
-        return request(
-            "PATCH" if a.action == "update" else "DELETE",
-            prefix + f"/comments/{a.id}",
-            payload,
-        )
-    if cmd == "verify-note":
-        return request("POST", f"/projects/{a.project}/notes/verify", {"path": a.path})
-    if cmd == "save-answer":
-        return request(
-            "POST",
-            f"/projects/{a.project}/threads/{a.thread}/turns/{a.turn}/note",
-            json.loads(a.file.read_text()),
         )
     if cmd in ("backup", "restore"):
         from visml.backup import create_backup, restore_backup
@@ -580,57 +560,171 @@ def execute(a):
     if cmd == "idea":
         from urllib.parse import urlencode
 
+        from visml import ideas
+
         prefix = f"/projects/{a.project}"
-        reads = {
-            "list": "/ideas",
-            "lineage": "/ideas/lineage",
-            "changes": "/note-changes",
-            "tree": "/notes/tree",
-        }
-        if a.action in reads:
-            return request("GET", prefix + reads[a.action])
+        if a.action == "list":
+            return (
+                ideas.snapshot(a.project)
+                if a.offline
+                else request("GET", prefix + "/ideas")
+            )
+        if a.action == "lineage":
+            return (
+                ideas.lineage(a.project)
+                if a.offline
+                else request("GET", prefix + "/ideas/lineage")
+            )
+        if a.action == "tree":
+            return (
+                ideas.file_tree(a.project)
+                if a.offline
+                else request("GET", prefix + "/notes/tree")
+            )
         if a.action == "search":
-            return request("GET", prefix + "/notes/search?" + urlencode({"q": a.query}))
+            return (
+                ideas.search(a.project, a.query)
+                if a.offline
+                else request(
+                    "GET", prefix + "/notes/search?" + urlencode({"q": a.query})
+                )
+            )
         if not a.file:
             raise ValueError("--file is required")
-        payload = json.loads(a.file.read_text())
+        payload = _read_json_input(a.file)
         if a.action == "create":
-            return request("POST", prefix + "/ideas", payload)
-        return request(
-            "POST" if a.action == "propose" else "PATCH",
-            prefix + "/ideas/proposals"
-            if a.action == "propose"
-            else "/ideas/properties",
-            payload,
-        )
+            return (
+                ideas.create_card(a.project, **payload)
+                if a.offline
+                else request("POST", prefix + "/ideas", payload)
+            )
+        if a.offline:
+            expected_hash = payload.get("expected_hash")
+            force = payload.get("force", expected_hash is None)
+            return ideas.update_card(
+                payload["path"], payload["patch"], expected_hash, force=force
+            )
+        return request("PATCH", "/ideas/properties", payload)
     if cmd == "episode":
         from urllib.parse import quote
+
+        from visml import episodes
 
         prefix = f"/projects/{a.project}"
         if a.action == "show":
             if not a.id:
                 raise ValueError("--id is required")
-            return request("GET", prefix + "/episodes/" + quote(a.id, safe=""))
+            return (
+                episodes.get_episode(a.project, a.id)
+                if a.offline
+                else request("GET", prefix + "/episodes/" + quote(a.id, safe=""))
+            )
         if a.action == "put":
             if not a.run or not a.file:
                 raise ValueError("--run and --file are required")
-            return request(
-                "POST",
-                prefix + "/runs/" + quote(a.run, safe="") + "/episodes",
-                json.loads(a.file.read_text()),
+            payload = _read_json_input(a.file)
+            return (
+                episodes.record_episode(a.project, a.run, **payload)
+                if a.offline
+                else request(
+                    "POST",
+                    prefix + "/runs/" + quote(a.run, safe="") + "/episodes",
+                    payload,
+                )
             )
         if a.action == "compare" and not a.sample:
             raise ValueError("--sample is required")
-        query = json.loads(a.file.read_text()) if a.file else {}
-        query.update({"limit": a.limit, "offset": a.offset})
+        query = _read_json_input(a.file) if a.file else {}
+        query.update(
+            {
+                "limit": a.limit,
+                "offset": a.offset,
+                "sort_by": a.sort_by,
+                "descending": a.descending,
+            }
+        )
         if a.run:
             query["run_id"] = a.run
         if a.sample:
             query["sample_id"] = a.sample
         if a.runs:
             query["run_ids"] = a.runs.split(",")
-        return request("POST", prefix + "/episodes/query", query)
+        if a.search:
+            query["search"] = a.search
+        if a.filters is not None:
+            query["filters"] = a.filters
+        return (
+            episodes.list_episodes(a.project, **query)
+            if a.offline
+            else request("POST", prefix + "/episodes/query", query)
+        )
+    if cmd == "table":
+        from visml import tables
+
+        prefix = f"/projects/{a.project}"
+        if a.action == "catalog":
+            return (
+                tables.table_catalog(a.project)
+                if a.offline
+                else request("GET", prefix + "/tables/catalog")
+            )
+        query = {
+            "limit": a.limit,
+            "offset": a.offset,
+            "sort_by": a.sort_by,
+            "descending": a.descending,
+        }
+        if a.key:
+            query["keys"] = [k for k in a.key.split(",") if k]
+        if a.runs:
+            query["run_ids"] = [r for r in a.runs.split(",") if r]
+        if a.search:
+            query["search"] = a.search
+        if a.filters is not None:
+            query["filters"] = a.filters
+        return (
+            tables.query_tables(a.project, **query)
+            if a.offline
+            else request("POST", prefix + "/tables/query", query)
+        )
+    if cmd == "console":
+        from urllib.parse import quote, urlencode
+
+        if a.offline:
+            from visml.capture import captured_logs
+
+            return captured_logs(
+                a.project, a.run, stream=a.stream, offset=a.offset, limit=a.limit
+            )
+        qs = urlencode({"stream": a.stream, "offset": a.offset, "limit": a.limit})
+        return request(
+            "GET", f"/projects/{a.project}/runs/{quote(a.run, safe='')}/console?{qs}"
+        )
+    if cmd == "artifact":
+        from urllib.parse import quote
+
+        if a.action == "list":
+            if a.offline:
+                from visml import lifecycle
+
+                return lifecycle.artifact_catalog(a.project)
+            return request("GET", f"/projects/{a.project}/artifacts")
+        if not a.run:
+            raise ValueError("--run is required")
+        if a.offline:
+            from trackio.sqlite_storage import SQLiteStorage
+
+            return SQLiteStorage.get_run_artifacts(
+                a.project, run_name=None, run_id=a.run
+            )
+        return request(
+            "GET", f"/projects/{a.project}/runs/{quote(a.run, safe='')}/artifacts"
+        )
     if cmd == "search":
+        if a.offline:
+            from visml import context_index
+
+            return context_index.search(a.project, a.query, kinds=a.kind, limit=a.limit)
         return request(
             "POST",
             f"/projects/{a.project}/contexts/search",
@@ -642,39 +736,6 @@ def execute(a):
         )
     if cmd == "state":
         return request("GET", f"/projects/{a.project}/state")
-    if cmd == "maintenance":
-        prefix = f"/projects/{a.project}/maintenance"
-        if a.action == "list":
-            return request("GET", prefix)
-        if a.action == "create":
-            return request("POST", prefix, {"title": a.title, "idea_path": a.idea_path})
-        if not a.id:
-            raise ValueError("--id is required")
-        if a.action == "show":
-            return request("GET", prefix + "/" + a.id)
-        if a.action == "compile":
-            if not a.message:
-                raise ValueError("--message is required")
-            return request(
-                "POST",
-                prefix + "/contexts/compile",
-                {
-                    "session_id": a.id,
-                    "message": a.message,
-                    "agent": a.agent,
-                    "references": a.ref,
-                },
-            )
-        if a.expected_revision is None:
-            raise ValueError("--expected-revision is required")
-        return request(
-            "PATCH",
-            prefix + "/" + a.id,
-            {
-                "expected_revision": a.expected_revision,
-                "status": "closed" if a.action == "close" else "open",
-            },
-        )
     if cmd == "convert-export":
         from visml.imports import convert_export
 

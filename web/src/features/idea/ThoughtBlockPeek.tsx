@@ -1,8 +1,8 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
-  ArrowUpRight, Bot, Check, GitBranch, History, RotateCcw, Save, SlidersHorizontal, X,
+  ArrowUpRight, GitBranch, Save, SlidersHorizontal,
 } from 'lucide-react';
-import type { Api, NoteFile, NoteProposal, RunGroup } from '../../lib/api';
+import type { Api, NoteFile, RunGroup } from '../../lib/api';
 import type { ThoughtBlock } from '../../lib/thoughtBlocks';
 import { replaceNoteBody, splitFrontmatter } from '../../lib/boards';
 import { runColor, shortRunLabel } from '../../lib/colors';
@@ -15,7 +15,6 @@ import { Popover, PopoverContent, PopoverTrigger } from '../../components/ui/pop
 import { Select } from '../../components/ui/select';
 import { RunStatusDot } from '../../components/notebook/StatusGlyph';
 import { LiveMarkdownEditor } from '../../components/notebook/LiveMarkdownEditor';
-import { DiffView } from '../../components/notebook/DiffView';
 
 interface ThoughtBlockPeekProps {
   api: Api;
@@ -23,12 +22,10 @@ interface ThoughtBlockPeekProps {
   block: ThoughtBlock | null;
   allBlocks: ThoughtBlock[];
   groups: RunGroup[];
-  proposals: NoteProposal[];
   onClose: () => void;
   onSelectBlock: (cardId: string) => void;
   onChanged: () => void;
   onOpenGroupInRuns: (groupId: string) => void;
-  onCollaborate: (ideaPath: string, title: string) => void;
   onVisLink: (href: string) => void;
 }
 
@@ -43,12 +40,10 @@ export function ThoughtBlockPeek({
   block,
   allBlocks,
   groups,
-  proposals,
   onClose,
   onSelectBlock,
   onChanged,
   onOpenGroupInRuns,
-  onCollaborate,
   onVisLink,
 }: ThoughtBlockPeekProps) {
   const { t } = useI18n();
@@ -95,15 +90,6 @@ export function ThoughtBlockPeek({
       });
     return () => ctrl.abort();
   }, [api, block]);
-
-  const cardChanges = useMemo(
-    () => (block ? proposals.filter(p => p.path === block.card.path) : []),
-    [proposals, block],
-  );
-  const pendingChanges = useMemo(
-    () => cardChanges.filter(p => p.status === 'proposed'),
-    [cardChanges],
-  );
 
   if (!block) return null;
   const { card } = block;
@@ -171,39 +157,6 @@ export function ThoughtBlockPeek({
     }
   }
 
-  async function handleApplyChange(id: string) {
-    setBusy(true);
-    setError(null);
-    try {
-      await api.applyNoteChange(id);
-      const fresh = await api.readNote(card.path);
-      setNote(fresh);
-      setBodyDraft(splitFrontmatter(fresh.text).body);
-      onChanged();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to apply change');
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  async function handleUndoChange(id: string) {
-    setBusy(true);
-    setError(null);
-    try {
-      const rev = await api.revertNoteChange(id);
-      await api.applyNoteChange(rev.id);
-      const fresh = await api.readNote(card.path);
-      setNote(fresh);
-      setBodyDraft(splitFrontmatter(fresh.text).body);
-      onChanged();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to undo change');
-    } finally {
-      setBusy(false);
-    }
-  }
-
   const groupAddressOf = (gid: string) => `vis://${projectId}/group/${encodeURIComponent(gid)}`;
 
   return (
@@ -228,68 +181,6 @@ export function ThoughtBlockPeek({
                 <Save className="h-3.5 w-3.5" strokeWidth={1.7} />
               </Button>
             )}
-
-            {/* Inline Changes / History Popover */}
-            <Popover>
-              <PopoverTrigger asChild>
-                <Button
-                  size="icon-sm"
-                  variant="ghost"
-                  className="relative"
-                  title={t('block.history')}
-                  aria-label={t('block.history')}
-                >
-                  <History className="h-4 w-4" strokeWidth={1.65} />
-                  {pendingChanges.length > 0 && (
-                    <span className="absolute right-1 top-1 h-1.5 w-1.5 rounded-full bg-[var(--accent)]" />
-                  )}
-                </Button>
-              </PopoverTrigger>
-              <PopoverContent align="end" className="w-96 p-0 text-xs overflow-hidden">
-                <div className="max-h-96 space-y-2.5 overflow-y-auto p-3">
-                  <div className="font-medium text-[var(--ink-secondary)]">{t('block.recentChanges')}</div>
-                  {cardChanges.length === 0 ? (
-                    <p className="py-3 text-center text-[var(--ink-muted)]">{t('block.noChanges')}</p>
-                  ) : (
-                    cardChanges.map(p => (
-                      <div key={p.id} className="overflow-hidden rounded-xl border border-[var(--border-subtle)]">
-                        <div className="flex items-center justify-between gap-2 bg-[var(--bg-subtle)] px-3 py-2">
-                          <Badge variant={p.status === 'applied' ? 'ok' : p.status === 'proposed' ? 'warn' : 'neutral'}>
-                            {p.status === 'applied' ? t('changes.status.applied') : p.status === 'proposed' ? t('changes.status.proposed') : t('changes.status.rejected')}
-                          </Badge>
-                          <div className="flex items-center gap-1">
-                            {p.status === 'proposed' && (
-                              <Button
-                                size="icon-sm"
-                                disabled={busy}
-                                onClick={() => void handleApplyChange(p.id)}
-                                title={t('block.applyChange')}
-                                aria-label={t('block.applyChange')}
-                              >
-                                <Check className="h-3.5 w-3.5" />
-                              </Button>
-                            )}
-                            {p.status === 'applied' && (
-                              <Button
-                                size="icon-sm"
-                                variant="outline"
-                                disabled={busy}
-                                onClick={() => void handleUndoChange(p.id)}
-                                title={t('block.undoChange')}
-                                aria-label={t('block.undoChange')}
-                              >
-                                <RotateCcw className="h-3.5 w-3.5" />
-                              </Button>
-                            )}
-                          </div>
-                        </div>
-                        <DiffView diff={p.diff} />
-                      </div>
-                    ))
-                  )}
-                </div>
-              </PopoverContent>
-            </Popover>
 
             {/* Optional Properties Popover */}
             <Popover>
@@ -387,21 +278,6 @@ export function ThoughtBlockPeek({
                 </div>
               </PopoverContent>
             </Popover>
-
-            {!card.cross_project && (
-              <Button
-                size="icon-sm"
-                variant="ghost"
-                onClick={() => {
-                  onClose();
-                  onCollaborate(card.path, titleDraft.trim() || fm.title);
-                }}
-                title={t('block.collaborate')}
-                aria-label={t('block.collaborate')}
-              >
-                <Bot className="h-4 w-4" strokeWidth={1.65} />
-              </Button>
-            )}
           </div>
         </div>
 
@@ -411,39 +287,6 @@ export function ThoughtBlockPeek({
             {error && (
               <div className="rounded-xl px-3.5 py-2.5 text-xs" style={{ background: 'var(--status-err-soft)', color: 'var(--status-err)' }}>
                 {error}
-              </div>
-            )}
-
-            {/* Pending Agent Edit Banner */}
-            {pendingChanges.length > 0 && (
-              <div className="overflow-hidden rounded-xl border border-[var(--accent-border)] bg-[var(--accent-soft)]">
-                <div className="flex items-center justify-between gap-2 px-4 py-2.5 text-xs">
-                  <span className="font-medium text-[var(--accent)]">{t('block.agentUpdatedBanner')}</span>
-                  <div className="flex items-center gap-1.5">
-                    <Button
-                      size="icon-sm"
-                      variant="ghost"
-                      disabled={busy}
-                      onClick={() => void api.rejectNoteChange(pendingChanges[0].id).then(onChanged)}
-                      title={t('changes.dismiss')}
-                      aria-label={t('changes.dismiss')}
-                    >
-                      <X className="h-3.5 w-3.5" />
-                    </Button>
-                    <Button
-                      size="icon-sm"
-                      disabled={busy}
-                      onClick={() => void handleApplyChange(pendingChanges[0].id)}
-                      title={t('block.applyChange')}
-                      aria-label={t('block.applyChange')}
-                    >
-                      <Check className="h-3.5 w-3.5" />
-                    </Button>
-                  </div>
-                </div>
-                <div className="max-h-48 overflow-y-auto bg-[var(--bg-surface)]">
-                  <DiffView diff={pendingChanges[0].diff} />
-                </div>
               </div>
             )}
 

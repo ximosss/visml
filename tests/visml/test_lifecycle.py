@@ -2,7 +2,7 @@ import sys
 
 import trackio
 from trackio.sqlite_storage import SQLiteStorage
-from visml import research, tracking
+from visml import tracking
 from visml.capture import run_command
 from visml.imports import import_export
 from visml.storage import data_root
@@ -27,31 +27,11 @@ def test_delete_reimport_cannot_reuse_old_revision():
     }
     import_export("lifecycle", source)
     old = tracking.run_detail("lifecycle", "r")["revision"]
-    page = research.open_page("lifecycle", "loss", ["r"])
-    snap = research.compile_context("lifecycle", page["id"], "check")
-    analysis = research.analysis_propose(
-        "lifecycle",
-        {
-            "page_id": page["id"],
-            "snapshot_id": snap["id"],
-            "conclusion": "old observations",
-            "evidence": [{"run_id": "r", "metric_key": "loss", "step": 0, "value": 1}],
-            "uncertainty": ["one run"],
-            "next": ["repeat"],
-        },
-    )
     assert SQLiteStorage.delete_run("lifecycle", "run", run_id="r")
     source["history"][0]["loss"] = 9
     assert not import_export("lifecycle", source)["skipped"]
     new = tracking.run_detail("lifecycle", "r")["revision"]
     assert new > old
-    assert research.analysis_status("lifecycle", analysis["id"])["stale"]
-    assert (
-        research.snapshot("lifecycle", snap["id"])["payload"]["data"]["series"][0][
-            "points"
-        ][0]["y"]
-        == 1
-    )
 
 
 def test_resume_preserves_source_attempts_and_renames(monkeypatch):

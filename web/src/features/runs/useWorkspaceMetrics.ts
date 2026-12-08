@@ -16,7 +16,7 @@ interface MetricScope {
 export const metricScopeKey = (axis: XAxis, smooth: number) => JSON.stringify([axis, smooth]);
 
 export function useWorkspaceMetrics(api: Api, projectId: string, runs: string[], panels: PanelQuery[], axis: XAxis,
-  range: [number, number] | null, revision: number) {
+  range: [number, number] | null, revision: number, desiredMaxPoints = 500) {
   const selected = new Map<string, PanelQuery>();
   for (const panel of panels) {
     const key = metricScopeKey(panel.axis, panel.smooth);
@@ -26,19 +26,19 @@ export function useWorkspaceMetrics(api: Api, projectId: string, runs: string[],
   }
   const scopesRequested = [...selected].sort(([a], [b]) => a.localeCompare(b))
     .map(([scope, panel]) => ({ scope, ...panel, keys: [...new Set(panel.keys)].sort() }));
-  const queryKey = JSON.stringify({ runs, panels: scopesRequested, axis, range });
+  const queryKey = JSON.stringify({ runs, panels: scopesRequested, axis, range, desiredMaxPoints });
   const [response, setResponse] = useState<{ key: string; scopes: Map<string, MetricScope> }>();
   const [failure, setFailure] = useState<{ key: string; message: string }>();
   const reload = useRef<(() => void) | null>(null);
 
   useEffect(() => {
-    const request = JSON.parse(queryKey) as { runs: string[]; panels: (PanelQuery & { scope: string })[]; axis: XAxis; range: [number, number] | null };
+    const request = JSON.parse(queryKey) as { runs: string[]; panels: (PanelQuery & { scope: string })[]; axis: XAxis; range: [number, number] | null; desiredMaxPoints: number };
     if (!request.runs.length || !request.panels.length) return;
     const controller = new AbortController();
     const signal = controller.signal;
     const batches: { scope: string; body: MetricQuery }[] = [];
     for (const spec of request.panels) {
-      for (const batch of planMetricBatches(request.runs.length, spec.keys, 500, 12)) {
+      for (const batch of planMetricBatches(request.runs.length, spec.keys, request.desiredMaxPoints, 12)) {
         batches.push({ scope: spec.scope, body: {
           run_ids: request.runs, metric_keys: batch.metricKeys, max_points: batch.maxPoints,
           x_axis: spec.axis, smooth: spec.smooth, range: spec.axis === request.axis ? request.range : null,

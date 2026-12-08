@@ -1975,6 +1975,7 @@ class SQLiteStorage:
         with SQLiteStorage._get_process_lock(project):
             with SQLiteStorage._get_connection(db_path) as conn:
                 cursor = conn.cursor()
+                cursor.execute("BEGIN IMMEDIATE")
                 supports_run_ids = SQLiteStorage._supports_run_ids(conn)
                 resolved_run_id = run_id or run
                 run_col = "run_id" if supports_run_ids else "run_name"
@@ -2065,6 +2066,7 @@ class SQLiteStorage:
         with SQLiteStorage._get_process_lock(project):
             with SQLiteStorage._get_connection(db_path) as conn:
                 cursor = conn.cursor()
+                cursor.execute("BEGIN IMMEDIATE")
                 supports_run_ids = SQLiteStorage._supports_run_ids(conn)
                 resolved_run_id = run_id or run
                 if producer_ids:

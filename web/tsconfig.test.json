@@ -12,23 +12,18 @@
     "src/lib/address.ts",
     "src/lib/stats.ts",
     "src/lib/api.ts",
-    "src/lib/researchTypes.ts",
     "src/lib/ideaTypes.ts",
     "src/lib/extendedTypes.ts",
-    "src/lib/acpTurns.ts",
     "src/lib/thoughtBlocks.ts",
     "src/lib/liveRoute.ts",
-    "src/lib/researchState.ts",
     "src/lib/panelBank.ts",
     "src/lib/notebookLayout.ts",
     "src/lib/artifacts.ts",
-    "src/lib/codeMap.ts",
     "src/lib/rollouts.ts",
     "src/lib/colors.ts",
     "src/lib/i18nDict.ts",
     "src/lib/boards.ts",
     "src/lib/runExplorer.ts",
-    "src/lib/history.ts",
     "src/lib/tables.ts"
   ]
 }

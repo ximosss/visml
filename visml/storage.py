@@ -79,6 +79,23 @@ def uid(prefix: str) -> str:
 
 
 def migrate(conn: sqlite3.Connection):
+    checksum = hashlib.sha256(SCHEMA.encode()).hexdigest()
+    has_migrations = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='vis_migrations'"
+    ).fetchone()
+    if has_migrations:
+        previous = conn.execute(
+            "SELECT checksum FROM vis_migrations WHERE version=1"
+        ).fetchone()
+        if previous and previous[0] != checksum:
+            raise RuntimeError(
+                "Vis-ML migration checksum mismatch; do not edit applied migrations"
+            )
+        if (
+            previous
+            and conn.execute("SELECT 1 FROM vis_migrations WHERE version=7").fetchone()
+        ):
+            return
     # Executescript commits implicitly: execute statements individually to preserve caller's transaction.
     conn.execute("SAVEPOINT vis_migrate")
     try:
@@ -88,7 +105,6 @@ def migrate(conn: sqlite3.Connection):
             if sqlite3.complete_statement(statement):
                 conn.execute(statement)
                 statement = ""
-        checksum = hashlib.sha256(SCHEMA.encode()).hexdigest()
         previous = conn.execute(
             "SELECT checksum FROM vis_migrations WHERE version=1"
         ).fetchone()
@@ -96,10 +112,11 @@ def migrate(conn: sqlite3.Connection):
             raise RuntimeError(
                 "Vis-ML migration checksum mismatch; do not edit applied migrations"
             )
-        conn.execute(
-            "INSERT OR IGNORE INTO vis_migrations VALUES(1,?,?)",
-            (checksum, time.time()),
-        )
+        if not previous:
+            conn.execute(
+                "INSERT OR IGNORE INTO vis_migrations VALUES(1,?,?)",
+                (checksum, time.time()),
+            )
         if not conn.execute("SELECT 1 FROM vis_migrations WHERE version=2").fetchone():
             conn.execute(
                 "ALTER TABLE vis_run_state ADD COLUMN reducer_state TEXT NOT NULL DEFAULT '{}'"
@@ -166,27 +183,21 @@ def migrate(conn: sqlite3.Connection):
             )
         if not conn.execute("SELECT 1 FROM vis_migrations WHERE version=6").fetchone():
             from visml.episodes import ensure_schema as episode_schema
-            from visml.maintenance import ensure_schema as maintenance_schema
 
             episode_schema(conn)
-            maintenance_schema(conn)
             conn.execute(
                 "INSERT INTO vis_migrations VALUES(6,?,?)",
-                ("episodes-and-maintenance-sessions-v1", time.time()),
+                ("episodes-v1", time.time()),
             )
         if not conn.execute("SELECT 1 FROM vis_migrations WHERE version=7").fetchone():
-            from visml.agents import ensure_schema as agent_schema
-            from visml.annotations import ensure_schema as comment_schema
             from visml.layouts import ensure_schema as layout_schema
             from visml.resources import ensure_schema as resource_schema
 
-            agent_schema(conn)
-            comment_schema(conn)
             layout_schema(conn)
             resource_schema(conn)
             conn.execute(
                 "INSERT INTO vis_migrations VALUES(7,?,?)",
-                ("comments-layouts-agent-sessions-resource-catalog-v1", time.time()),
+                ("layouts-resource-catalog-v1", time.time()),
             )
         conn.execute("RELEASE vis_migrate")
     except BaseException:
@@ -241,7 +252,9 @@ def db(project: str):
                     "SELECT 1 FROM vis_migrations WHERE version=7"
                 ).fetchone()
             ):
+                conn.execute("BEGIN IMMEDIATE")
                 migrate(conn)
+                conn.commit()
             yield conn
             conn.commit()
         except BaseException:
@@ -275,21 +288,6 @@ def delete_run_extensions(cursor, run_id: str):
             cursor.execute(f"DELETE FROM {table} WHERE run_id=?", (run_id,))
     if "vis_query_cache" in existing:
         cursor.execute("DELETE FROM vis_query_cache")
-    # Pages/threads/analyses retain immutable evidence; resolvers report missing runs.
-
-
-def emit(conn, thread_id: str, kind: str, payload: dict, turn_id: str | None = None):
-    # The write lock must be acquired before allocating a sequence number.
-    conn.execute("UPDATE vis_threads SET title=title WHERE id=?", (thread_id,))
-    seq = conn.execute(
-        "SELECT COALESCE(MAX(seq),0)+1 FROM vis_thread_events WHERE thread_id=?",
-        (thread_id,),
-    ).fetchone()[0]
-    conn.execute(
-        "INSERT INTO vis_thread_events VALUES(?,?,?,?,?,?)",
-        (thread_id, seq, turn_id, kind, dumps(payload), time.time()),
-    )
-    return seq
 
 
 def delete_run_files(project, run_id):

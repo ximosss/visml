@@ -8,10 +8,7 @@ from visml.imports import import_export, verify_import
 
 @pytest.fixture
 def api():
-    with TestClient(
-        create_app(token="secret", lock=False, allowed_hosts=["testserver"])
-    ) as client:
-        client.headers["Authorization"] = "Bearer secret"
+    with TestClient(create_app(lock=False, allowed_hosts=["testserver"])) as client:
         yield client
 
 
@@ -42,8 +39,9 @@ def test_api_contract_security_and_query(experiment, api):
         api.get("/api/vis/v1/health", headers={"Host": "attacker.example"}).status_code
         == 403
     )
-    api.headers.pop("Authorization")
-    assert api.post("/api/vis/v1/projects", json={"id": "forbidden"}).status_code == 403
+    assert (
+        api.post("/api/vis/v1/projects", json={"id": "local-open"}).status_code == 200
+    )
 
 
 def test_run_artifacts_endpoint_uses_stable_run_id(experiment, api):
@@ -52,29 +50,21 @@ def test_run_artifacts_endpoint_uses_stable_run_id(experiment, api):
     assert response.json() == {"input": [], "output": []}
 
 
-def test_page_and_context_rest(experiment, api):
-    page = api.post(
-        "/api/vis/v1/projects/test-project/pages/open",
-        json={"metric_key": "train/loss", "run_ids": ["r1"]},
-    ).json()
-    response = api.post(
-        "/api/vis/v1/projects/test-project/contexts/compile",
-        json={"page_id": page["id"], "message": "trend"},
+def test_overview_and_search_rest(experiment, api):
+    ov = api.get("/api/vis/v1/projects/test-project/overview")
+    assert ov.status_code == 200, ov.text
+    assert ov.json()["project"]["id"] == "test-project"
+    assert "train/loss" in ov.json()["metric_keys"]
+    found = api.post(
+        "/api/vis/v1/projects/test-project/contexts/search",
+        json={"query": "train/loss", "kinds": ["metric"]},
     )
-    assert response.status_code == 200, response.text
-    snap = response.json()
-    response = api.post(
-        f"/api/vis/v1/projects/test-project/threads/{page['thread_id']}/turns",
-        json={"snapshot_id": snap["id"], "request_key": "one"},
-    )
-    assert (
-        response.status_code == 400
-    )  # no agent profile: fail explicitly, never simulate an answer.
+    assert found.status_code == 200 and found.json()["items"]
 
 
 def test_ws_initial_metrics(experiment, api):
     with api.websocket_connect("/api/vis/v1/events") as ws:
-        ws.send_json({"token": "secret", "project": "test-project"})
+        ws.send_json({"project": "test-project"})
         event = ws.receive_json()
         assert event["type"] == "metrics.changed" and event["revisions"]["r1"] == 50
 

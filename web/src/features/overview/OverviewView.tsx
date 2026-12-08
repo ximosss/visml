@@ -1,15 +1,14 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
-  ArrowRight, Box, Check, Copy, Database, FileCode2, FolderPlus, Layers, Lightbulb,
+  ArrowRight, Box, Check, Copy, Database, FolderPlus, Layers, Lightbulb,
   MoreHorizontal, Pencil, Plus, Terminal, Trash2, X,
 } from 'lucide-react';
 import type {
-  Api, ArtifactCatalogEntry, IdeaSnapshot, Metric, NoteProposal,
+  Api, ArtifactCatalogEntry, IdeaSnapshot, Metric,
   Project, ProjectPatchRequest, Run, RunGroup,
 } from '../../lib/api';
 import type { ArtifactSubTab } from '../../lib/liveRoute';
 import { formatArtifactBytes, splitArtifactsByCategory } from '../../lib/artifacts';
-import { buildCodeMapTemplate, codeMapNotePath } from '../../lib/codeMap';
 import { buildThoughtBlocks } from '../../lib/thoughtBlocks';
 import { formatCompactNumber, formatRelativeTime, runColor } from '../../lib/colors';
 import { useI18n } from '../../lib/i18n';
@@ -30,14 +29,12 @@ interface OverviewViewProps {
   groups: RunGroup[];
   catalog: Metric[];
   ideaSnapshot: IdeaSnapshot | null;
-  proposals: NoteProposal[];
   revision: number;
   onSaveProject: (patch: ProjectPatchRequest) => Promise<void>;
   onRefresh: () => void;
   onOpenWorkspaceMetrics: (groupId: string | null) => void;
   onOpenWorkspaceArtifacts: (subTab: ArtifactSubTab) => void;
   onOpenIdea: () => void;
-  onOpenIdeaNote: (notePath: string) => void;
   onInspectRun: (runId: string) => void;
   onOpenRunPage: (runId: string) => void;
   onVisLink: (href: string) => void;
@@ -50,14 +47,12 @@ export function OverviewView({
   groups,
   catalog,
   ideaSnapshot,
-  proposals,
   revision,
   onSaveProject,
   onRefresh,
   onOpenWorkspaceMetrics,
   onOpenWorkspaceArtifacts,
   onOpenIdea,
-  onOpenIdeaNote,
   onInspectRun,
   onOpenRunPage,
   onVisLink,
@@ -68,7 +63,6 @@ export function OverviewView({
   const [brief, setBrief] = useState(project.brief ?? '');
   const [repo, setRepo] = useState(project.repo ?? '');
   const [saving, setSaving] = useState(false);
-  const [creatingCodeMap, setCreatingCodeMap] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   // Delete project guidance modal (safe CLI boundary)
@@ -113,8 +107,8 @@ export function OverviewView({
   }, [runs]);
 
   const thoughtBlocks = useMemo(
-    () => buildThoughtBlocks(ideaSnapshot?.cards ?? [], proposals),
-    [ideaSnapshot, proposals],
+    () => buildThoughtBlocks(ideaSnapshot?.cards ?? []),
+    [ideaSnapshot],
   );
 
   const highlightedBlocks = useMemo(() => {
@@ -210,37 +204,6 @@ export function OverviewView({
     }
   }
 
-  const codeMapPath = codeMapNotePath(project.id);
-  const hasCodeMap = useMemo(
-    () => Boolean(ideaSnapshot?.files?.some(f => f.kind === 'file' && f.path === codeMapPath)),
-    [ideaSnapshot, codeMapPath],
-  );
-
-  async function handleOpenOrCreateCodeMap() {
-    if (hasCodeMap) {
-      onOpenIdeaNote(codeMapPath);
-      return;
-    }
-    setCreatingCodeMap(true);
-    setError(null);
-    try {
-      await api.writeNote(codeMapPath, buildCodeMapTemplate(project, locale), null);
-      onRefresh();
-      onOpenIdeaNote(codeMapPath);
-    } catch {
-      // If the note already exists on disk (race / stale snapshot), open it directly.
-      try {
-        await api.readNote(codeMapPath);
-        onRefresh();
-        onOpenIdeaNote(codeMapPath);
-      } catch (err) {
-        setError(err instanceof Error ? err.message : 'Failed to create code map');
-      }
-    } finally {
-      setCreatingCodeMap(false);
-    }
-  }
-
   const deleteCmd = `python -c "import trackio; trackio.delete_project(${JSON.stringify(project.id)}, force=True)"`;
 
   return (
@@ -276,19 +239,8 @@ export function OverviewView({
                     {project.brief || t('overview.noBrief')}
                   </p>
                   <div className="flex flex-wrap items-center gap-x-5 gap-y-1.5 pt-1 font-mono-num text-xs text-[var(--ink-muted)]">
-                    <span className="inline-flex items-center gap-2">
-                      <span>
-                        {t('overview.metaRepo')}: <span className="text-[var(--ink-primary)]">{project.repo || '—'}</span>
-                      </span>
-                      <button
-                        type="button"
-                        disabled={creatingCodeMap}
-                        onClick={() => void handleOpenOrCreateCodeMap()}
-                        className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)]/70 px-2 py-0.5 font-sans text-[11px] font-medium text-[var(--ink-secondary)] transition-colors hover:border-[var(--border-default)] hover:text-[var(--ink-primary)] disabled:opacity-50 cursor-pointer"
-                      >
-                        <FileCode2 className="h-3 w-3 text-[var(--accent)]" strokeWidth={1.65} />
-                        <span>{hasCodeMap ? t('overview.codeMapOpen') : t('overview.codeMapCreate')}</span>
-                      </button>
+                    <span>
+                      {t('overview.metaRepo')}: <span className="text-[var(--ink-primary)]">{project.repo || '—'}</span>
                     </span>
                     {project.last_opened_at && (
                       <span>

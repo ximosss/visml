@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef } from 'react';
 import * as echarts from 'echarts';
 import type { MetricPoint } from '../../lib/api';
+import type { ChartFontSize, ChartStyle, LegendPosition } from '../../lib/extendedTypes';
 import { cn } from '../../lib/cn';
 import { formatCompactNumber } from '../../lib/colors';
 import { computeOutlierYBounds } from '../../lib/panelBank';
@@ -17,7 +18,7 @@ export interface NotebookSeries {
 export interface NotebookBandSeries {
   label: string;
   color: string;
-  points: { x: number; mean: number; std: number | null }[];
+  points: { x: number; mean: number; std: number | null; low?: number; high?: number }[];
 }
 
 export interface ChartRangeMark {
@@ -31,11 +32,17 @@ interface NotebookChartProps {
   bandSeries?: NotebookBandSeries[];
   height?: number;
   theme?: 'light' | 'dark';
+  logX?: boolean;
   logY?: boolean;
   ignoreOutliers?: boolean;
+  xMin?: number | null;
+  xMax?: number | null;
   yMin?: number | null;
   yMax?: number | null;
+  chartStyle?: ChartStyle;
   showLegend?: boolean;
+  legendPosition?: LegendPosition;
+  fontSize?: ChartFontSize;
   enableZoom?: boolean;
   brushRange?: [number, number] | null;
   highlightRange?: [number, number] | null;
@@ -44,6 +51,7 @@ interface NotebookChartProps {
   onPointClick?: (info: { x: number; runId?: string; label?: string }) => void;
   connectGroup?: string;
   xLabel?: string;
+  yLabel?: string;
 }
 
 function cssVar(name: string, fallback: string): string {
@@ -57,11 +65,17 @@ export function NotebookChart({
   bandSeries = [],
   height = 176,
   theme = 'light',
+  logX = false,
   logY = false,
   ignoreOutliers = false,
+  xMin = null,
+  xMax = null,
   yMin = null,
   yMax = null,
+  chartStyle = 'line',
   showLegend = false,
+  legendPosition = 'south',
+  fontSize = 'auto',
   enableZoom = false,
   brushRange = null,
   highlightRange = null,
@@ -70,6 +84,7 @@ export function NotebookChart({
   onPointClick,
   connectGroup,
   xLabel,
+  yLabel,
 }: NotebookChartProps) {
   const hostRef = useRef<HTMLDivElement>(null);
   const chartRef = useRef<echarts.ECharts | null>(null);
@@ -93,7 +108,11 @@ export function NotebookChart({
       if (!chart.isDisposed()) chart.resize();
     });
     observer.observe(el);
+    const raf = requestAnimationFrame(() => {
+      if (!chart.isDisposed()) chart.resize();
+    });
     return () => {
+      cancelAnimationFrame(raf);
       observer.disconnect();
       chart.dispose();
       chartRef.current = null;
@@ -221,14 +240,20 @@ export function NotebookChart({
 
     const echartsSeries: echarts.SeriesOption[] = [];
     const allYValues: number[] = [];
+    const axisFontPx = fontSize === 'small' ? 10 : fontSize === 'medium' ? 11.5 : fontSize === 'large' ? 13 : 11;
 
     series.forEach((item, idx) => {
       const validPoints = item.points.filter(
-        p => p.y !== null && Number.isFinite(p.y) && (!logY || p.y > 0),
+        p =>
+          p.y !== null
+          && Number.isFinite(p.y)
+          && Number.isFinite(p.x)
+          && (!logX || p.x > 0)
+          && (!logY || p.y > 0),
       );
       for (const p of validPoints) allYValues.push(p.y as number);
 
-      const hasRaw = validPoints.some(p => p.raw_y !== undefined && Number.isFinite(p.raw_y));
+      const hasRaw = chartStyle === 'line' && validPoints.some(p => p.raw_y !== undefined && Number.isFinite(p.raw_y));
       if (hasRaw) {
         echartsSeries.push({
           name: `${item.label} (raw)`,
@@ -249,6 +274,10 @@ export function NotebookChart({
       echartsSeries.push({
         name: item.label,
         type: 'line',
+        ...(chartStyle === 'stacked_area' ? { stack: 'stacked-area' } : {}),
+        ...(chartStyle === 'area' || chartStyle === 'stacked_area'
+          ? { areaStyle: { color: item.color, opacity: item.dimmed ? 0.05 : 0.18 } }
+          : {}),
         showSymbol: validPoints.length <= 2,
         symbolSize: 5,
         smooth: false,
@@ -273,14 +302,24 @@ export function NotebookChart({
       });
     });
 
-    // Optional group replicate mean ± std shaded band series
+    // Optional group replicate mean ± std or [low, high] shaded band series
     bandSeries.forEach((band, bIdx) => {
-      const valid = band.points.filter(p => Number.isFinite(p.mean) && (!logY || p.mean > 0));
+      const valid = band.points.filter(
+        p => Number.isFinite(p.mean) && Number.isFinite(p.x) && (!logX || p.x > 0) && (!logY || p.mean > 0),
+      );
       if (valid.length === 0) return;
       for (const p of valid) allYValues.push(p.mean);
-      const hasStd = valid.some(p => p.std !== null && Number.isFinite(p.std));
-      if (hasStd && !logY) {
+      const hasEnvelope = valid.some(
+        p =>
+          (p.low !== undefined && p.high !== undefined && Number.isFinite(p.low) && Number.isFinite(p.high) && p.high > p.low)
+          || (p.std !== null && Number.isFinite(p.std) && p.std > 0),
+      );
+      if (hasEnvelope && !logY) {
         const stackKey = `band-${bIdx}`;
+        const loOf = (p: NotebookBandSeries['points'][number]) =>
+          p.low !== undefined && Number.isFinite(p.low) ? p.low : p.mean - (p.std ?? 0);
+        const hiOf = (p: NotebookBandSeries['points'][number]) =>
+          p.high !== undefined && Number.isFinite(p.high) ? p.high : p.mean + (p.std ?? 0);
         echartsSeries.push({
           name: `${band.label} (band-base)`,
           type: 'line',
@@ -289,7 +328,7 @@ export function NotebookChart({
           silent: true,
           animation: false,
           lineStyle: { opacity: 0 },
-          data: valid.map(p => [p.x, p.mean - (p.std ?? 0)]),
+          data: valid.map(p => [p.x, loOf(p)]),
         });
         echartsSeries.push({
           name: `${band.label} (±1 std)`,
@@ -300,7 +339,7 @@ export function NotebookChart({
           animation: false,
           lineStyle: { opacity: 0 },
           areaStyle: { color: band.color, opacity: 0.16 },
-          data: valid.map(p => [p.x, (p.std ?? 0) * 2]),
+          data: valid.map(p => [p.x, Math.max(0, hiOf(p) - loOf(p))]),
         });
         echartsSeries.push({
           name: `${band.label} (+std)`,
@@ -309,12 +348,15 @@ export function NotebookChart({
           silent: true,
           animation: false,
           lineStyle: { width: 1, type: 'dashed', color: band.color, opacity: 0.4 },
-          data: valid.map(p => [p.x, p.mean + (p.std ?? 0)]),
+          data: valid.map(p => [p.x, hiOf(p)]),
         });
       }
       echartsSeries.push({
         name: band.label,
         type: 'line',
+        ...(chartStyle === 'area' || chartStyle === 'stacked_area'
+          ? { areaStyle: { color: band.color, opacity: 0.15 } }
+          : {}),
         showSymbol: valid.length <= 2,
         symbolSize: 5,
         itemStyle: { color: band.color },
@@ -330,6 +372,8 @@ export function NotebookChart({
       ? computeOutlierYBounds(allYValues, logY)
       : null;
 
+    const resolvedXMin = xMin !== null && Number.isFinite(xMin) && (!logX || xMin > 0) ? xMin : undefined;
+    const resolvedXMax = xMax !== null && Number.isFinite(xMax) && (!logX || xMax > 0) ? xMax : undefined;
     const resolvedYMin =
       yMin !== null && Number.isFinite(yMin) && (!logY || yMin > 0)
         ? yMin
@@ -340,12 +384,13 @@ export function NotebookChart({
         : outlierBounds?.max;
 
     const bottomPad = xLabel ? 36 : 22;
+    const leftPad = yLabel ? 64 : 52;
 
     chart.setOption(
       {
         animation: true,
         grid: {
-          left: 52,
+          left: leftPad,
           right: 14,
           top: 12,
           bottom: bottomPad,
@@ -410,8 +455,10 @@ export function NotebookChart({
           },
         },
         xAxis: {
-          type: 'value',
+          type: logX ? 'log' : 'value',
           scale: true,
+          ...(resolvedXMin !== undefined ? { min: resolvedXMin } : {}),
+          ...(resolvedXMax !== undefined ? { max: resolvedXMax } : {}),
           ...(xLabel
             ? {
                 name: xLabel,
@@ -419,7 +466,7 @@ export function NotebookChart({
                 nameGap: 20,
                 nameTextStyle: {
                   color: inkMuted,
-                  fontSize: 11,
+                  fontSize: axisFontPx,
                   fontWeight: 500,
                 },
               }
@@ -429,7 +476,7 @@ export function NotebookChart({
           splitLine: { show: false },
           axisLabel: {
             color: inkMuted,
-            fontSize: 11,
+            fontSize: axisFontPx,
             fontFamily: '"SF Mono", "JetBrains Mono", ui-monospace, monospace',
             formatter: (v: number) => formatCompactNumber(v, 1),
           },
@@ -440,12 +487,24 @@ export function NotebookChart({
           splitNumber: 3,
           ...(resolvedYMin !== undefined ? { min: resolvedYMin } : {}),
           ...(resolvedYMax !== undefined ? { max: resolvedYMax } : {}),
+          ...(yLabel
+            ? {
+                name: yLabel,
+                nameLocation: 'middle',
+                nameGap: 44,
+                nameTextStyle: {
+                  color: inkMuted,
+                  fontSize: axisFontPx,
+                  fontWeight: 500,
+                },
+              }
+            : {}),
           axisLine: { show: false },
           axisTick: { show: false },
           splitLine: { lineStyle: { color: gridColor, width: 1 } },
           axisLabel: {
             color: inkMuted,
-            fontSize: 11,
+            fontSize: axisFontPx,
             fontFamily: '"SF Mono", "JetBrains Mono", ui-monospace, monospace',
             formatter: (v: number) => formatCompactNumber(v, 3),
           },
@@ -454,20 +513,29 @@ export function NotebookChart({
       },
       true,
     );
+    chart.resize();
   }, [
     series,
     bandSeries,
+    height,
     theme,
+    logX,
     logY,
     ignoreOutliers,
+    xMin,
+    xMax,
     yMin,
     yMax,
+    chartStyle,
     showLegend,
+    legendPosition,
+    fontSize,
     enableZoom,
     brushRange,
     highlightRange,
     evidenceRanges,
     xLabel,
+    yLabel,
     onBrush,
   ]);
 
@@ -492,32 +560,56 @@ export function NotebookChart({
     return items;
   }, [series, bandSeries]);
 
+  const legendTextClass =
+    fontSize === 'small'
+      ? 'text-[10px]'
+      : fontSize === 'large'
+      ? 'text-xs'
+      : 'text-[11px]';
+
+  const legendNode =
+    showLegend && legendItems.length > 0 ? (
+      <div
+        className={cn(
+          'flex leading-snug text-[var(--ink-secondary)]',
+          legendTextClass,
+          legendPosition === 'east' || legendPosition === 'west'
+            ? 'max-w-[34%] shrink-0 flex-col justify-center gap-1 overflow-y-auto px-1.5'
+            : 'flex-wrap items-center justify-center gap-x-3 gap-y-1 px-1',
+          legendPosition === 'north' && 'mb-1',
+          legendPosition === 'south' && 'mt-1.5',
+        )}
+        style={legendPosition === 'east' || legendPosition === 'west' ? { maxHeight: height } : undefined}
+      >
+        {legendItems.map(item => (
+          <span
+            key={item.key}
+            className={cn(
+              'inline-flex items-center gap-1.5 break-all transition-opacity',
+              item.dimmed && 'opacity-35',
+            )}
+          >
+            <span
+              className="h-2 w-2 shrink-0 rounded-full"
+              style={{ background: item.color }}
+            />
+            <span className="truncate">{item.label}</span>
+          </span>
+        ))}
+      </div>
+    ) : null;
+
+  const isSideLegend = (legendPosition === 'east' || legendPosition === 'west') && legendNode !== null;
+
   return (
-    <div className="w-full select-none">
+    <div className={cn('w-full min-w-0 select-none', isSideLegend ? 'flex items-center gap-1' : 'flex flex-col')}>
+      {(legendPosition === 'north' || legendPosition === 'west') && legendNode}
       <div
         ref={hostRef}
-        className={onBrush ? 'w-full cursor-crosshair' : 'w-full'}
+        className={cn('min-w-0 flex-1', onBrush ? 'cursor-crosshair' : '')}
         style={{ height }}
       />
-      {showLegend && legendItems.length > 0 && (
-        <div className="mt-1.5 flex flex-wrap items-center justify-center gap-x-3 gap-y-1 px-1 text-[11px] leading-snug text-[var(--ink-secondary)]">
-          {legendItems.map(item => (
-            <span
-              key={item.key}
-              className={cn(
-                'inline-flex items-center gap-1.5 break-all transition-opacity',
-                item.dimmed && 'opacity-35',
-              )}
-            >
-              <span
-                className="h-2 w-2 shrink-0 rounded-full"
-                style={{ background: item.color }}
-              />
-              <span>{item.label}</span>
-            </span>
-          ))}
-        </div>
-      )}
+      {(legendPosition === 'south' || legendPosition === 'east') && legendNode}
     </div>
   );
 }

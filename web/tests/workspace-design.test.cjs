@@ -11,10 +11,6 @@ const {
   formatArtifactBytes,
 } = require('../.test-build/lib/artifacts.js');
 const {
-  codeMapNotePath,
-  buildCodeMapTemplate,
-} = require('../.test-build/lib/codeMap.js');
-const {
   structureRolloutConversation,
   computeTokenStreamStats,
   tokenStreamBgColor,
@@ -125,21 +121,6 @@ test('artifact classifier and lineage builder map models, datasets and run edges
 
   assert.equal(formatArtifactBytes(1500), '1.5 KB');
   assert.equal(formatArtifactBytes(null), '—');
-});
-
-test('code map note path and templates include agent region and repo context', () => {
-  assert.equal(codeMapNotePath('bird-rl'), 'projects/bird-rl/notes/code-map.md');
-  const zhDoc = buildCodeMapTemplate({ id: 'bird-rl', name: 'BIRD RL', repo: '~/code/bird-rl' }, 'zh-CN');
-  assert.match(zhDoc, /<!-- visml:agent:start -->/);
-  assert.match(zhDoc, /<!-- visml:agent:end -->/);
-  assert.match(zhDoc, /~\/code\/bird-rl/);
-  assert.match(zhDoc, /Rollout/);
-  assert.match(zhDoc, /Reward/);
-
-  const enDoc = buildCodeMapTemplate({ id: 'bird-rl', name: null, repo: null }, 'en');
-  assert.match(enDoc, /Code Map · bird-rl/);
-  assert.match(enDoc, /<!-- visml:agent:start -->/);
-  assert.match(enDoc, /Metrics Logging/);
 });
 
 test('rollout conversation structuring separates system prompt and pairs tool calls with responses', () => {

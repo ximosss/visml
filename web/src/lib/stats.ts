@@ -1,4 +1,4 @@
-import type { Pt } from '../data/sample';
+export type Pt = [number, number];
 
 export function ema(vals: number[], w: number): number[] {
   if (w <= 0) return vals.slice();
