@@ -34,15 +34,26 @@ def _validate(value):
         "hidden_metrics",
         "global_smooth",
         "global_smooth_method",
+        "global_log_y",
         "ignore_outliers",
         "point_aggregation",
         "max_runs",
         "use_grouping",
+        "group_by",
         "group_agg",
+        "group_shading",
         "show_legend",
+        "sync_crosshair",
+        "tooltip_mode",
+        "relative_time",
         "grid_cols",
         "x_axis",
         "filter_regex",
+        "run_colors",
+        "pinned_runs",
+        "table_section_overrides",
+        "summary_table_order",
+        "section_renames",
     }
     if not isinstance(value, dict) or "panels" not in value or set(value) - fields:
         raise ValueError("Invalid layout fields")
@@ -75,6 +86,7 @@ def _validate(value):
         "ignore_outliers",
         "max_runs",
         "group_agg",
+        "group_shading",
         "show_legend",
         "legend_position",
         "font_size",
@@ -165,6 +177,13 @@ def _validate(value):
             "max",
         ):
             raise ValueError("Invalid panel group_agg")
+        if "group_shading" in panel and panel["group_shading"] not in (
+            "minmax",
+            "std",
+            "stderr",
+            "none",
+        ):
+            raise ValueError("Invalid panel group_shading")
         if "legend_position" in panel and panel["legend_position"] not in (
             "north",
             "south",
@@ -251,6 +270,8 @@ def _validate(value):
         "section_order",
         "pinned_sections",
         "hidden_metrics",
+        "pinned_runs",
+        "summary_table_order",
     ):
         items = value.get(list_key, [])
         if (
@@ -269,9 +290,76 @@ def _validate(value):
         "gaussian",
     ):
         raise ValueError("Invalid global_smooth_method")
-    for bool_key in ("ignore_outliers", "use_grouping", "show_legend"):
+    for bool_key in (
+        "global_log_y",
+        "ignore_outliers",
+        "use_grouping",
+        "show_legend",
+        "sync_crosshair",
+        "relative_time",
+    ):
         if bool_key in value and type(value[bool_key]) is not bool:
             raise ValueError(f"Invalid {bool_key}")
+    if "group_by" in value and (
+        not isinstance(value["group_by"], str) or len(value["group_by"]) > 500
+    ):
+        raise ValueError("Invalid group_by")
+    if "group_shading" in value and value["group_shading"] not in (
+        "minmax",
+        "std",
+        "stderr",
+        "none",
+    ):
+        raise ValueError("Invalid group_shading")
+    if "tooltip_mode" in value and value["tooltip_mode"] not in ("all", "closest"):
+        raise ValueError("Invalid tooltip_mode")
+    if "run_colors" in value:
+        rc = value["run_colors"]
+        if (
+            not isinstance(rc, dict)
+            or len(rc) > 500
+            or any(
+                not isinstance(k, str)
+                or not k
+                or len(k) > 200
+                or not isinstance(v, str)
+                or not re.fullmatch(r"#[0-9a-fA-F]{6}", v)
+                for k, v in rc.items()
+            )
+        ):
+            raise ValueError("Invalid run_colors")
+    if "table_section_overrides" in value:
+        tso = value["table_section_overrides"]
+        if (
+            not isinstance(tso, dict)
+            or len(tso) > 500
+            or any(
+                not isinstance(k, str)
+                or not k
+                or len(k) > 2000
+                or not isinstance(v, str)
+                or not v
+                or len(v) > 2000
+                for k, v in tso.items()
+            )
+        ):
+            raise ValueError("Invalid table_section_overrides")
+    if "section_renames" in value:
+        sr = value["section_renames"]
+        if (
+            not isinstance(sr, dict)
+            or len(sr) > 500
+            or any(
+                not isinstance(k, str)
+                or not k
+                or len(k) > 2000
+                or not isinstance(v, str)
+                or not v
+                or len(v) > 2000
+                for k, v in sr.items()
+            )
+        ):
+            raise ValueError("Invalid section_renames")
     if "point_aggregation" in value and value["point_aggregation"] not in (
         "full",
         "random",

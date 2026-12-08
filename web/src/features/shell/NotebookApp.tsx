@@ -8,7 +8,7 @@ import {
   liveHref, parseLiveRoute, resolveWorkspaceTab,
   type ArtifactSubTab, type LiveHrefOptions, type LiveRoute, type LiveSection, type WorkspaceTab,
 } from '../../lib/liveRoute';
-import { runColor } from '../../lib/colors';
+import { buildRunColorMap, runColor } from '../../lib/colors';
 import {
   fontScalePx, I18nProvider, translate, type FontScaleId, type Locale,
 } from '../../lib/i18n';
@@ -62,6 +62,7 @@ export function NotebookApp() {
   const [groups, setGroups] = useState<RunGroup[]>([]);
   const [catalog, setCatalog] = useState<Metric[]>([]);
   const [ideaSnapshot, setIdeaSnapshot] = useState<IdeaSnapshot | null>(null);
+  const [customRunColors, setCustomRunColors] = useState<Record<string, string>>({});
   const [revision, setRevision] = useState(0);
 
   // Cross-view UI state
@@ -152,6 +153,7 @@ export function NotebookApp() {
     setGroups([]);
     setCatalog([]);
     setIdeaSnapshot(null);
+    setCustomRunColors({});
     setPendingUpdates(false);
     setInspectRunId(null);
     setOpenRunTabIds([]);
@@ -165,15 +167,19 @@ export function NotebookApp() {
     const { signal } = ctrl;
     const current = () => !signal.aborted && projectScope.current.projectId === projectId;
     try {
-      const [runList, groupList, metricCatalog] = await Promise.all([
+      const [runList, groupList, metricCatalog, runsLayout] = await Promise.all([
         api.runs(projectId, signal),
         api.groups(projectId, signal).catch(() => [] as RunGroup[]),
         api.catalog(projectId, signal),
+        api.getLayout(projectId, 'runs', signal).catch(() => null),
       ]);
       if (!current()) return;
       setRuns(runList);
       setGroups(groupList);
       setCatalog(metricCatalog);
+      if (runsLayout?.payload.run_colors) {
+        setCustomRunColors(runsLayout.payload.run_colors);
+      }
       setRevision(value => value + 1);
       setPendingUpdates(false);
       setConnectionError(null);
@@ -351,12 +357,16 @@ export function NotebookApp() {
     }
   }
 
+  const runColorMap = useMemo(
+    () => buildRunColorMap(runs, customRunColors),
+    [runs, customRunColors],
+  );
+
   const inspectRunColor = useMemo(() => {
     const targetId = inspectRunId ?? route.runId;
     if (!targetId) return '#2563eb';
-    const idx = runs.findIndex(r => r.id === targetId);
-    return runColor(targetId, idx >= 0 ? idx : 0);
-  }, [inspectRunId, route.runId, runs]);
+    return runColorMap.get(targetId) ?? runColor(targetId);
+  }, [inspectRunId, route.runId, runColorMap]);
 
   const isWorkspaceRoute = route.page === 'workspace' || route.page === 'runs' || route.page === 'episodes';
 
@@ -431,6 +441,7 @@ export function NotebookApp() {
                     api={api}
                     project={activeProject}
                     runs={runs}
+                    runColorMap={runColorMap}
                     groups={groups}
                     catalog={catalog}
                     ideaSnapshot={ideaSnapshot}
@@ -454,6 +465,9 @@ export function NotebookApp() {
                     api={api}
                     project={activeProject}
                     runs={runs}
+                    runColorMap={runColorMap}
+                    customRunColors={customRunColors}
+                    onSyncCustomRunColors={setCustomRunColors}
                     groups={groups}
                     catalog={catalog}
                     revision={revision}
@@ -511,6 +525,7 @@ export function NotebookApp() {
                     onConsumedInitialNote={() => setPendingIdeaNotePath(null)}
                     snapshot={ideaSnapshot}
                     groups={groups}
+                    runColorMap={runColorMap}
                     onRefresh={() => void loadProjectData(activeProject.id)}
                     onOpenGroupInRuns={gid => {
                       setActiveGroupId(gid);

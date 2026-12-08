@@ -8,15 +8,36 @@ export interface PanelQuery {
   smooth: number;
 }
 
-interface MetricScope {
+export interface MetricScope {
   series: Map<string, MetricQueryResult['series']>;
   axes: NonNullable<MetricQueryResult['axis_definitions']>;
 }
 
 export const metricScopeKey = (axis: XAxis, smooth: number) => JSON.stringify([axis, smooth]);
 
-export function useWorkspaceMetrics(api: Api, projectId: string, runs: string[], panels: PanelQuery[], axis: XAxis,
-  range: [number, number] | null, revision: number, desiredMaxPoints = 500) {
+function cloneScopes(source: Map<string, MetricScope>): Map<string, MetricScope> {
+  const next = new Map<string, MetricScope>();
+  for (const [scopeKey, entry] of source.entries()) {
+    const series = new Map(entry.series);
+    const axes: NonNullable<MetricQueryResult['axis_definitions']> = Object.create(null);
+    for (const [rid, defs] of Object.entries(entry.axes)) {
+      axes[rid] = { ...defs };
+    }
+    next.set(scopeKey, { series, axes });
+  }
+  return next;
+}
+
+export function useWorkspaceMetrics(
+  api: Api,
+  projectId: string,
+  runs: string[],
+  panels: PanelQuery[],
+  axis: XAxis,
+  range: [number, number] | null,
+  revision: number,
+  desiredMaxPoints = 500,
+) {
   const selected = new Map<string, PanelQuery>();
   for (const panel of panels) {
     const key = metricScopeKey(panel.axis, panel.smooth);
@@ -24,42 +45,120 @@ export function useWorkspaceMetrics(api: Api, projectId: string, runs: string[],
     if (current) current.keys.push(...panel.keys);
     else selected.set(key, { ...panel, keys: [...panel.keys] });
   }
-  const scopesRequested = [...selected].sort(([a], [b]) => a.localeCompare(b))
+  const scopesRequested = [...selected]
+    .sort(([a], [b]) => a.localeCompare(b))
     .map(([scope, panel]) => ({ scope, ...panel, keys: [...new Set(panel.keys)].sort() }));
-  const queryKey = JSON.stringify({ runs, panels: scopesRequested, axis, range, desiredMaxPoints });
-  const [response, setResponse] = useState<{ key: string; scopes: Map<string, MetricScope> }>();
-  const [failure, setFailure] = useState<{ key: string; message: string }>();
-  const reload = useRef<(() => void) | null>(null);
+
+  const baseKey = JSON.stringify({ projectId, runs, axis, range, revision, desiredMaxPoints });
+  const queryKey = JSON.stringify({ baseKey, panels: scopesRequested });
+
+  const [state, setState] = useState<{
+    projectId: string;
+    key: string;
+    scopes: Map<string, MetricScope>;
+  } | null>(null);
+  const [inFlight, setInFlight] = useState(false);
+  const [failure, setFailure] = useState<{ key: string; message: string } | null>(null);
+
+  const cacheRef = useRef<{
+    projectId: string;
+    baseKey: string;
+    scopes: Map<string, MetricScope>;
+    loadedKeys: Map<string, Set<string>>;
+  }>({ projectId: '', baseKey: '', scopes: new Map(), loadedKeys: new Map() });
+  const reloadRef = useRef<((force?: boolean) => void) | null>(null);
 
   useEffect(() => {
-    const request = JSON.parse(queryKey) as { runs: string[]; panels: (PanelQuery & { scope: string })[]; axis: XAxis; range: [number, number] | null; desiredMaxPoints: number };
-    if (!request.runs.length || !request.panels.length) return;
+    const parsed = JSON.parse(queryKey) as {
+      baseKey: string;
+      panels: (PanelQuery & { scope: string })[];
+    };
+    const base = JSON.parse(parsed.baseKey) as {
+      projectId: string;
+      runs: string[];
+      axis: XAxis;
+      range: [number, number] | null;
+      revision: number;
+      desiredMaxPoints: number;
+    };
+
+    if (!base.runs.length || !parsed.panels.length) {
+      setInFlight(false);
+      return;
+    }
+
     const controller = new AbortController();
     const signal = controller.signal;
-    const batches: { scope: string; body: MetricQuery }[] = [];
-    for (const spec of request.panels) {
-      for (const batch of planMetricBatches(request.runs.length, spec.keys, request.desiredMaxPoints, 12)) {
-        batches.push({ scope: spec.scope, body: {
-          run_ids: request.runs, metric_keys: batch.metricKeys, max_points: batch.maxPoints,
-          x_axis: spec.axis, smooth: spec.smooth, range: spec.axis === request.axis ? request.range : null,
-        } });
-      }
-    }
-    let inFlight = false;
+    let active = false;
     let dirty = false;
 
-    async function load() {
+    async function load(force = false) {
       if (signal.aborted) return;
-      if (inFlight) { dirty = true; return; }
-      inFlight = true;
+      if (active) {
+        dirty = true;
+        return;
+      }
+      active = true;
+
+      const sameProject = cacheRef.current.projectId === base.projectId;
+      const sameBase = !force && sameProject && cacheRef.current.baseKey === parsed.baseKey;
+      // Preserve previously fetched scopes for the same project so multi-wave updates
+      // (or layout-save revision bumps) never wipe visible charts mid-fetch.
+      const workingScopes = sameProject ? cloneScopes(cacheRef.current.scopes) : new Map<string, MetricScope>();
+      const workingLoaded = sameBase
+        ? new Map([...cacheRef.current.loadedKeys.entries()].map(([k, v]) => [k, new Set(v)]))
+        : new Map<string, Set<string>>();
+
+      const batches: { scope: string; body: MetricQuery }[] = [];
+      for (const spec of parsed.panels) {
+        const already = workingLoaded.get(spec.scope);
+        const missingKeys = sameBase && already
+          ? spec.keys.filter(k => !already.has(k))
+          : spec.keys;
+        if (missingKeys.length === 0) continue;
+        for (const batch of planMetricBatches(base.runs.length, missingKeys, base.desiredMaxPoints, 12)) {
+          batches.push({
+            scope: spec.scope,
+            body: {
+              run_ids: base.runs,
+              metric_keys: batch.metricKeys,
+              max_points: batch.maxPoints,
+              x_axis: spec.axis,
+              smooth: spec.smooth,
+              range: spec.axis === base.axis ? base.range : null,
+            },
+          });
+        }
+      }
+
+      if (batches.length === 0) {
+        setState({ projectId: base.projectId, key: queryKey, scopes: workingScopes });
+        setFailure(null);
+        setInFlight(false);
+        active = false;
+        return;
+      }
+
+      setInFlight(true);
       try {
-        const scopes = new Map<string, MetricScope>();
         for (let index = 0; index < batches.length; index += 4) {
-          const responses = await Promise.all(batches.slice(index, index + 4).map(async ({ scope, body }) =>
-            ({ scope, data: await api.query(projectId, body, signal) })));
+          const slice = batches.slice(index, index + 4);
+          const responses = await Promise.all(
+            slice.map(async ({ scope, body }) => ({
+              scope,
+              requestedKeys: body.metric_keys,
+              data: await api.query(base.projectId, body, signal),
+            })),
+          );
           if (signal.aborted) return;
-          for (const { scope, data } of responses) {
-            const entry = scopes.get(scope) ?? { series: new Map(), axes: Object.create(null) };
+
+          for (const { scope, requestedKeys, data } of responses) {
+            const entry = workingScopes.get(scope) ?? { series: new Map(), axes: Object.create(null) };
+            const loadedSet = workingLoaded.get(scope) ?? new Set<string>();
+            for (const mk of requestedKeys) {
+              entry.series.set(mk, []);
+              loadedSet.add(mk);
+            }
             for (const item of data.series) {
               const rows = entry.series.get(item.metric_key) ?? [];
               rows.push(item);
@@ -68,28 +167,57 @@ export function useWorkspaceMetrics(api: Api, projectId: string, runs: string[],
             for (const [id, axes] of Object.entries(data.axis_definitions ?? {})) {
               entry.axes[id] = { ...entry.axes[id], ...axes };
             }
-            scopes.set(scope, entry);
+            workingScopes.set(scope, entry);
+            workingLoaded.set(scope, loadedSet);
+          }
+
+          // Stream progressive results after each wave so newly expanded sections appear immediately
+          const snapshot = cloneScopes(workingScopes);
+          cacheRef.current = {
+            projectId: base.projectId,
+            baseKey: parsed.baseKey,
+            scopes: snapshot,
+            loadedKeys: new Map([...workingLoaded.entries()].map(([k, v]) => [k, new Set(v)])),
+          };
+          setState({ projectId: base.projectId, key: queryKey, scopes: snapshot });
+        }
+        setFailure(null);
+      } catch (err) {
+        if (!signal.aborted) {
+          setFailure({
+            key: queryKey,
+            message: err instanceof Error ? err.message : 'Failed to query metrics',
+          });
+        }
+      } finally {
+        active = false;
+        if (!signal.aborted) {
+          setInFlight(false);
+          if (dirty) {
+            dirty = false;
+            void load(force);
           }
         }
-        setResponse({ key: queryKey, scopes });
-        setFailure(undefined);
-      } catch (err) {
-        if (!signal.aborted) setFailure({ key: queryKey, message: err instanceof Error ? err.message : '读取指标失败' });
-      } finally {
-        inFlight = false;
-        if (dirty) { dirty = false; void load(); }
       }
     }
 
-    reload.current = () => { void load(); };
-    return () => { controller.abort(); reload.current = null; };
-  }, [api, projectId, queryKey]);
+    reloadRef.current = (force = false) => {
+      void load(force);
+    };
+    void load(false);
+    return () => {
+      controller.abort();
+      reloadRef.current = null;
+    };
+  }, [api, queryKey]);
 
-  useEffect(() => { reload.current?.(); }, [api, projectId, queryKey, revision]);
-  const scopes = response?.key === queryKey ? response.scopes : undefined;
+  const scopes = state && state.projectId === projectId ? state.scopes : undefined;
   const error = failure?.key === queryKey ? failure.message : null;
+  const hasWork = runs.length > 0 && panels.length > 0;
   return {
-    scopes, error, refresh: () => reload.current?.(),
-    loading: runs.length > 0 && panels.length > 0 && !scopes && !error,
+    scopes,
+    error,
+    refresh: () => reloadRef.current?.(true),
+    loading: hasWork && (inFlight || (!scopes && !error)),
   };
 }

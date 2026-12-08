@@ -22,6 +22,7 @@ export interface CollapsibleTableSectionProps {
   projectId: string;
   runs: Run[];
   selectedRunIds: string[];
+  runColorMap?: Map<string, string>;
   hoverRunId?: string | null;
   entry: TableCatalogEntry;
   /** Optional display title overriding entry.key (e.g. stripping redundant section prefix). */
@@ -134,6 +135,7 @@ export function CollapsibleTableSection({
   projectId,
   runs,
   selectedRunIds,
+  runColorMap,
   hoverRunId = null,
   entry,
   displayTitle,
@@ -262,10 +264,13 @@ export function CollapsibleTableSection({
   const runMetaMap = useMemo(() => {
     const map = new Map<string, { label: string; color: string }>();
     runs.forEach((r, idx) => {
-      map.set(r.id, { label: shortRunLabel(r.name, r.id), color: runColor(r.id, idx) });
+      map.set(r.id, {
+        label: shortRunLabel(r.name, r.id),
+        color: runColorMap?.get(r.id) ?? runColor(r.id, idx),
+      });
     });
     return map;
-  }, [runs]);
+  }, [runs, runColorMap]);
 
   const visibleColumns = useMemo(
     () => columns.filter(c => !hiddenCols.has(c)),

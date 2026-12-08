@@ -21,15 +21,39 @@ function cssVar(name: string, fallback: string): string {
   return val || fallback;
 }
 
+export interface PanelChartHandle {
+  exportPng: (filename?: string) => void;
+}
+
 function useNotebookEChart(
   option: echarts.EChartsOption,
   height: number,
   onClick?: (params: unknown) => void,
+  handleRef?: React.MutableRefObject<PanelChartHandle | null>,
 ) {
   const hostRef = useRef<HTMLDivElement>(null);
   const chartRef = useRef<echarts.ECharts | null>(null);
   const clickRef = useRef(onClick);
   clickRef.current = onClick;
+
+  useEffect(() => {
+    if (!handleRef) return;
+    handleRef.current = {
+      exportPng: (filename = 'chart.png') => {
+        const chart = chartRef.current;
+        if (!chart || chart.isDisposed()) return;
+        const bg = cssVar('--bg-surface', '#ffffff');
+        const url = chart.getDataURL({ type: 'png', pixelRatio: 2, backgroundColor: bg });
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = filename.endsWith('.png') ? filename : `${filename}.png`;
+        link.click();
+      },
+    };
+    return () => {
+      if (handleRef) handleRef.current = null;
+    };
+  }, [handleRef]);
 
   useEffect(() => {
     const el = hostRef.current;
@@ -59,7 +83,61 @@ function useNotebookEChart(
     }
   }, [option, height]);
 
-  return <div ref={hostRef} className="w-full min-w-0 select-none" style={{ height }} />;
+  return <div ref={hostRef} className="w-full min-w-0 shrink-0 select-none" style={{ height }} />;
+}
+
+function PanelLegendStrip({
+  items,
+  maxItems = 4,
+  onClickItem,
+  onOverflowClick,
+}: {
+  items: { key: string; label: string; color: string; runId?: string }[];
+  maxItems?: number;
+  onClickItem?: (runId: string) => void;
+  onOverflowClick?: () => void;
+}) {
+  const { t } = useI18n();
+  if (items.length === 0) return null;
+  const visible = maxItems > 0 && items.length > maxItems ? items.slice(0, maxItems) : items;
+  const overflow = items.length - visible.length;
+  return (
+    <div className="mt-1.5 flex flex-wrap items-center justify-center gap-x-2.5 gap-y-0.5 px-1 text-[11px] leading-snug text-[var(--ink-secondary)]">
+      {visible.map(item => (
+        <button
+          key={item.key}
+          type="button"
+          disabled={!item.runId || !onClickItem}
+          onClick={() => { if (item.runId && onClickItem) onClickItem(item.runId); }}
+          title={item.label}
+          className={
+            item.runId && onClickItem
+              ? 'inline-flex max-w-[160px] items-center gap-1.5 rounded px-0.5 cursor-pointer hover:text-[var(--ink-primary)]'
+              : 'inline-flex max-w-[160px] items-center gap-1.5 rounded px-0.5 cursor-default'
+          }
+        >
+          <span className="h-2 w-2 shrink-0 rounded-full" style={{ background: item.color }} />
+          <span className="truncate">{item.label}</span>
+        </button>
+      ))}
+      {overflow > 0 && (
+        onOverflowClick ? (
+          <button
+            type="button"
+            onClick={onOverflowClick}
+            title={t('metrics.expandLegendHint', { n: items.length })}
+            className="rounded px-1 text-[10px] font-medium text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
+          >
+            {t('metrics.moreLegend', { n: overflow })}
+          </button>
+        ) : (
+          <span className="rounded px-1 text-[10px] font-medium text-[var(--ink-muted)]">
+            {t('metrics.moreLegend', { n: overflow })}
+          </span>
+        )
+      )}
+    </div>
+  );
 }
 
 function EmptyChartMessage({ text, height }: { text: string; height: number }) {
@@ -91,11 +169,13 @@ export const ScalarBarChart = memo(function ScalarBarChart({
   items,
   height = 184,
   theme = 'light',
+  handleRef,
   onInspectRun,
 }: {
   items: ScalarBarItem[];
   height?: number;
   theme?: 'light' | 'dark';
+  handleRef?: React.MutableRefObject<PanelChartHandle | null>;
   onInspectRun?: (runId: string) => void;
 }) {
   const { locale } = useI18n();
@@ -224,14 +304,21 @@ export const ScalarBarChart = memo(function ScalarBarChart({
     };
   }, [finiteItems, theme]);
 
+  const chartEl = useNotebookEChart(
+    option,
+    height,
+    params => {
+      const rid = (params as { data?: { runId?: string } })?.data?.runId;
+      if (rid && onInspectRun) onInspectRun(rid);
+    },
+    handleRef,
+  );
+
   if (finiteItems.length === 0) {
     return <EmptyChartMessage text={zh ? '暂无可绘制的数值点' : 'No numeric values'} height={height} />;
   }
 
-  return useNotebookEChart(option, height, params => {
-    const rid = (params as { data?: { runId?: string } })?.data?.runId;
-    if (rid && onInspectRun) onInspectRun(rid);
-  });
+  return chartEl;
 });
 
 /** W&B Scatter / Bubble Plot: Cross-run Config/Summary X vs Y (+ optional Color, Size, Trendline) */
@@ -247,6 +334,10 @@ export const ScatterPanelChart = memo(function ScatterPanelChart({
   showTrendline = false,
   height = 210,
   theme = 'light',
+  showLegend = true,
+  maxLegendItems = 4,
+  onOverflowLegendClick,
+  handleRef,
   onInspectRun,
 }: {
   runs: Run[];
@@ -260,6 +351,10 @@ export const ScatterPanelChart = memo(function ScatterPanelChart({
   showTrendline?: boolean;
   height?: number;
   theme?: 'light' | 'dark';
+  showLegend?: boolean;
+  maxLegendItems?: number;
+  onOverflowLegendClick?: () => void;
+  handleRef?: React.MutableRefObject<PanelChartHandle | null>;
   onInspectRun?: (runId: string) => void;
 }) {
   const { locale } = useI18n();
@@ -477,14 +572,57 @@ export const ScatterPanelChart = memo(function ScatterPanelChart({
     };
   }, [points, correlation, hasNumericColor, minColor, maxColor, xPath, yPath, colorPath, sizePath, logX, logY, theme]);
 
+  const legendItems = useMemo(() => {
+    if (!showLegend || hasNumericColor || points.length === 0) return [];
+    if (colorPath) {
+      const catColors = new Map<string, string>();
+      let catIdx = 0;
+      for (const p of points) {
+        if (p.colorCat !== undefined && !catColors.has(p.colorCat)) {
+          catColors.set(p.colorCat, runColor(p.colorCat, catIdx++));
+        }
+      }
+      return [...catColors.entries()].map(([cat, color]) => ({
+        key: `cat:${cat}`,
+        label: cat,
+        color,
+      }));
+    }
+    return points.map(p => ({
+      key: `run:${p.runId}`,
+      label: p.runName,
+      color: p.defaultColor,
+      runId: p.runId,
+    }));
+  }, [showLegend, hasNumericColor, points, colorPath]);
+
+  const chartEl = useNotebookEChart(
+    option,
+    height,
+    params => {
+      const rid = (params as { data?: { runId?: string } })?.data?.runId;
+      if (rid && onInspectRun) onInspectRun(rid);
+    },
+    handleRef,
+  );
+
   if (points.length === 0) {
     return <EmptyChartMessage text={zh ? '所选字段在当前 Run 中没有可用数值' : 'No matching numeric points in selected runs'} height={height} />;
   }
 
-  return useNotebookEChart(option, height, params => {
-    const rid = (params as { data?: { runId?: string } })?.data?.runId;
-    if (rid && onInspectRun) onInspectRun(rid);
-  });
+  return (
+    <div className="flex w-full min-w-0 flex-col">
+      {chartEl}
+      {legendItems.length > 0 && (
+        <PanelLegendStrip
+          items={legendItems}
+          maxItems={maxLegendItems}
+          onClickItem={onInspectRun}
+          onOverflowClick={onOverflowLegendClick}
+        />
+      )}
+    </div>
+  );
 });
 
 /** W&B Bar Chart: Horizontal or Vertical, Per-Run or Grouped Mean ± Std with Error Whiskers */
@@ -497,6 +635,7 @@ export const BarPanelChart = memo(function BarPanelChart({
   sort = 'desc',
   height = 210,
   theme = 'light',
+  handleRef,
   onInspectRun,
 }: {
   runs: Run[];
@@ -507,6 +646,7 @@ export const BarPanelChart = memo(function BarPanelChart({
   sort?: 'desc' | 'asc' | 'none';
   height?: number;
   theme?: 'light' | 'dark';
+  handleRef?: React.MutableRefObject<PanelChartHandle | null>;
   onInspectRun?: (runId: string) => void;
 }) {
   const { locale } = useI18n();
@@ -644,14 +784,21 @@ export const BarPanelChart = memo(function BarPanelChart({
     };
   }, [items, colorMap, yPath, orientation, groupBy, theme]);
 
+  const chartEl = useNotebookEChart(
+    option,
+    height,
+    params => {
+      const rid = (params as { data?: { runId?: string } })?.data?.runId;
+      if (rid && onInspectRun) onInspectRun(rid);
+    },
+    handleRef,
+  );
+
   if (items.length === 0) {
     return <EmptyChartMessage text={zh ? '所选字段在当前 Run 中没有可用数值' : 'No numeric values found for this field'} height={height} />;
   }
 
-  return useNotebookEChart(option, height, params => {
-    const rid = (params as { data?: { runId?: string } })?.data?.runId;
-    if (rid && onInspectRun) onInspectRun(rid);
-  });
+  return chartEl;
 });
 
 /** W&B Parallel Coordinates Plot: Multi-Hyperparameter → Target Metric */
@@ -661,12 +808,14 @@ export const ParallelCoordsChart = memo(function ParallelCoordsChart({
   colorPath,
   height = 240,
   theme = 'light',
+  handleRef,
 }: {
   runs: Run[];
   dimensions: string[];
   colorPath: string;
   height?: number;
   theme?: 'light' | 'dark';
+  handleRef?: React.MutableRefObject<PanelChartHandle | null>;
 }) {
   const option = useMemo<echarts.EChartsOption>(() => {
     void theme;
@@ -750,7 +899,7 @@ export const ParallelCoordsChart = memo(function ParallelCoordsChart({
     };
   }, [runs, dimensions, colorPath, theme]);
 
-  return useNotebookEChart(option, height);
+  return useNotebookEChart(option, height, undefined, handleRef);
 });
 
 /** Pie / Donut Chart: Breakdown by Run Category/Status/Config OR Metric Share across Runs */
@@ -763,6 +912,7 @@ export const PiePanelChart = memo(function PiePanelChart({
   donut = true,
   height = 210,
   theme = 'light',
+  handleRef,
   onInspectRun,
 }: {
   runs: Run[];
@@ -773,6 +923,7 @@ export const PiePanelChart = memo(function PiePanelChart({
   donut?: boolean;
   height?: number;
   theme?: 'light' | 'dark';
+  handleRef?: React.MutableRefObject<PanelChartHandle | null>;
   onInspectRun?: (runId: string) => void;
 }) {
   const { locale } = useI18n();
@@ -843,14 +994,21 @@ export const PiePanelChart = memo(function PiePanelChart({
     };
   }, [slices, colorMap, donut, theme]);
 
+  const chartEl = useNotebookEChart(
+    option,
+    height,
+    params => {
+      const rid = (params as { data?: { runId?: string } })?.data?.runId;
+      if (rid && onInspectRun) onInspectRun(rid);
+    },
+    handleRef,
+  );
+
   if (slices.length === 0) {
     return <EmptyChartMessage text={zh ? '暂无可绘制的占比数据（指标模式需正数）' : 'No positive values available for pie chart'} height={height} />;
   }
 
-  return useNotebookEChart(option, height, params => {
-    const rid = (params as { data?: { runId?: string } })?.data?.runId;
-    if (rid && onInspectRun) onInspectRun(rid);
-  });
+  return chartEl;
 });
 
 /** Histogram Distribution Chart across Runs with Mean / Median Reference Markers */
@@ -860,12 +1018,14 @@ export const HistogramPanelChart = memo(function HistogramPanelChart({
   bins,
   height = 210,
   theme = 'light',
+  handleRef,
 }: {
   runs: Run[];
   valuePath: string;
   bins?: number;
   height?: number;
   theme?: 'light' | 'dark';
+  handleRef?: React.MutableRefObject<PanelChartHandle | null>;
 }) {
   const { locale } = useI18n();
   const zh = locale === 'zh-CN';
@@ -941,11 +1101,13 @@ export const HistogramPanelChart = memo(function HistogramPanelChart({
     };
   }, [hist, theme, zh]);
 
+  const chartEl = useNotebookEChart(option, height, undefined, handleRef);
+
   if (!hist) {
     return <EmptyChartMessage text={zh ? '暂无可用数值分布' : 'No numeric values for histogram'} height={height} />;
   }
 
-  return useNotebookEChart(option, height);
+  return chartEl;
 });
 
 /** Box Plot: Min / Q1 / Median / Q3 / Max + Outliers (Overall or Grouped by Config/Status/Group) */
@@ -955,12 +1117,14 @@ export const BoxPlotPanelChart = memo(function BoxPlotPanelChart({
   groupBy = '',
   height = 210,
   theme = 'light',
+  handleRef,
 }: {
   runs: Run[];
   valuePath: string;
   groupBy?: string;
   height?: number;
   theme?: 'light' | 'dark';
+  handleRef?: React.MutableRefObject<PanelChartHandle | null>;
 }) {
   const { locale } = useI18n();
   const zh = locale === 'zh-CN';
@@ -1061,11 +1225,13 @@ export const BoxPlotPanelChart = memo(function BoxPlotPanelChart({
     };
   }, [groups, theme, zh]);
 
+  const chartEl = useNotebookEChart(option, height, undefined, handleRef);
+
   if (groups.length === 0) {
     return <EmptyChartMessage text={zh ? '暂无可用于箱线图的数值数据' : 'No numeric values for box plot'} height={height} />;
   }
 
-  return useNotebookEChart(option, height);
+  return chartEl;
 });
 
 /** 2D Heatmap Matrix: X Field × Y Field → Mean(Value Metric) */
@@ -1076,6 +1242,7 @@ export const HeatmapPanelChart = memo(function HeatmapPanelChart({
   valuePath,
   height = 230,
   theme = 'light',
+  handleRef,
 }: {
   runs: Run[];
   xPath: string;
@@ -1083,6 +1250,7 @@ export const HeatmapPanelChart = memo(function HeatmapPanelChart({
   valuePath: string;
   height?: number;
   theme?: 'light' | 'dark';
+  handleRef?: React.MutableRefObject<PanelChartHandle | null>;
 }) {
   const { locale } = useI18n();
   const zh = locale === 'zh-CN';
@@ -1172,11 +1340,13 @@ export const HeatmapPanelChart = memo(function HeatmapPanelChart({
     };
   }, [grid, xPath, yPath, valuePath, height, theme]);
 
+  const chartEl = useNotebookEChart(option, height, undefined, handleRef);
+
   if (!grid) {
     return <EmptyChartMessage text={zh ? '暂无可构建二维热力图的交叉数据' : 'No overlapping X/Y/Value data for heatmap'} height={height} />;
   }
 
-  return useNotebookEChart(option, height);
+  return chartEl;
 });
 
 /** Radar / Spider Chart: Multi-Metric Profile Comparison across Runs */
@@ -1187,6 +1357,7 @@ export const RadarPanelChart = memo(function RadarPanelChart({
   normalize = true,
   height = 230,
   theme = 'light',
+  handleRef,
 }: {
   runs: Run[];
   colorMap: Map<string, string>;
@@ -1194,6 +1365,7 @@ export const RadarPanelChart = memo(function RadarPanelChart({
   normalize?: boolean;
   height?: number;
   theme?: 'light' | 'dark';
+  handleRef?: React.MutableRefObject<PanelChartHandle | null>;
 }) {
   const { locale } = useI18n();
   const zh = locale === 'zh-CN';
@@ -1307,11 +1479,13 @@ export const RadarPanelChart = memo(function RadarPanelChart({
     };
   }, [radarData, normalize, theme]);
 
+  const chartEl = useNotebookEChart(option, height, undefined, handleRef);
+
   if (!radarData) {
     return <EmptyChartMessage text={zh ? '雷达图需要至少 3 个有效数值指标' : 'Radar chart requires at least 3 numeric metrics'} height={height} />;
   }
 
-  return useNotebookEChart(option, height);
+  return chartEl;
 });
 
 /** W&B Parameter Importance Chart: Hyperparameter Correlation & Normalized Impact on Target Metric */
@@ -1321,12 +1495,14 @@ export const ImportancePanelChart = memo(function ImportancePanelChart({
   method = 'pearson',
   height = 220,
   theme = 'light',
+  handleRef,
 }: {
   runs: Run[];
   targetPath: string;
   method?: 'pearson' | 'spearman';
   height?: number;
   theme?: 'light' | 'dark';
+  handleRef?: React.MutableRefObject<PanelChartHandle | null>;
 }) {
   const { locale } = useI18n();
   const zh = locale === 'zh-CN';
@@ -1418,6 +1594,8 @@ export const ImportancePanelChart = memo(function ImportancePanelChart({
     };
   }, [items, method, theme, zh]);
 
+  const chartEl = useNotebookEChart(option, height, undefined, handleRef);
+
   if (items.length === 0) {
     return (
       <EmptyChartMessage
@@ -1427,7 +1605,7 @@ export const ImportancePanelChart = memo(function ImportancePanelChart({
     );
   }
 
-  return useNotebookEChart(option, height);
+  return chartEl;
 });
 
 /** Right − Left Metric Delta Line Chart for Run Comparer */

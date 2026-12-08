@@ -1,5 +1,5 @@
 import type { JsonObject, MetricPoint, Run } from './api';
-import type { GroupAggMode, PointAggregationMethod, SmoothMethod } from './extendedTypes';
+import type { GroupAggMode, GroupShadingMode, PointAggregationMethod, SmoothMethod } from './extendedTypes';
 
 export interface MetricBatchPlan {
   metricKeys: string[];
@@ -860,15 +860,27 @@ export interface AggregatedBandPoint {
   std: number | null;
   low?: number;
   high?: number;
+  n?: number;
+}
+
+/**
+ * Shifts a series' timestamp X coordinates to elapsed seconds from the first finite X.
+ */
+export function toRelativeTimePoints(points: MetricPoint[]): MetricPoint[] {
+  const firstFinite = points.find(p => Number.isFinite(p.x));
+  if (!firstFinite) return points;
+  const origin = firstFinite.x;
+  return points.map(p => ({ ...p, x: Number.isFinite(p.x) ? Math.max(0, p.x - origin) : p.x }));
 }
 
 /**
  * Aggregates multiple aligned series across runs/metrics into a single Mean / Min / Max curve
- * with a shaded [min, max] envelope band.
+ * with a configurable shaded envelope band (`minmax`, `std`, `stderr`, or `none`).
  */
 export function computeAggregatedBandPoints(
   seriesPointsList: MetricPoint[][],
   mode: GroupAggMode = 'mean',
+  shading: GroupShadingMode = 'minmax',
 ): AggregatedBandPoint[] {
   const buckets = new Map<number, number[]>();
   for (const pts of seriesPointsList) {
@@ -888,13 +900,139 @@ export function computeAggregatedBandPoints(
     const variance = vals.length > 1
       ? vals.reduce((acc, v) => acc + (v - mean) * (v - mean), 0) / vals.length
       : 0;
+    const std = vals.length > 1 ? Math.sqrt(variance) : null;
     const center = mode === 'min' ? min : mode === 'max' ? max : mean;
+    let low: number | undefined;
+    let high: number | undefined;
+    if (shading === 'minmax') {
+      low = min;
+      high = max;
+    } else if (shading === 'std' && std !== null) {
+      low = center - std;
+      high = center + std;
+    } else if (shading === 'stderr' && std !== null) {
+      const se = std / Math.sqrt(vals.length);
+      low = center - se;
+      high = center + se;
+    }
     return {
       x,
       mean: center,
-      std: vals.length > 1 ? Math.sqrt(variance) : null,
-      low: min,
-      high: max,
+      std,
+      ...(low !== undefined ? { low } : {}),
+      ...(high !== undefined ? { high } : {}),
+      n: vals.length,
     };
   });
+}
+
+/**
+ * Exports chart series (or aggregated band series) as RFC 4180 CSV.
+ */
+export function seriesToCsv(
+  series: ReadonlyArray<{ label: string; points: ReadonlyArray<{ x: number; y: number | null; raw_y?: number }> }>,
+  bandSeries: ReadonlyArray<{ label: string; points: ReadonlyArray<AggregatedBandPoint> }> = [],
+  xHeader = 'step',
+): string {
+  if (bandSeries.length > 0 && series.length === 0) {
+    const headers = [xHeader];
+    const xSet = new Set<number>();
+    const maps: Map<number, AggregatedBandPoint>[] = [];
+    for (const band of bandSeries) {
+      headers.push(band.label, `${band.label} (low)`, `${band.label} (high)`);
+      const m = new Map<number, AggregatedBandPoint>();
+      for (const p of band.points) {
+        xSet.add(p.x);
+        m.set(p.x, p);
+      }
+      maps.push(m);
+    }
+    const xs = [...xSet].sort((a, b) => a - b);
+    const lines = [headers.map(escapeCsvCell).join(',')];
+    for (const x of xs) {
+      const row: unknown[] = [x];
+      for (const m of maps) {
+        const pt = m.get(x);
+        row.push(pt?.mean ?? '', pt?.low ?? '', pt?.high ?? '');
+      }
+      lines.push(row.map(escapeCsvCell).join(','));
+    }
+    return lines.join('\n');
+  }
+
+  const headers = [xHeader, ...series.map(s => s.label)];
+  const xSet = new Set<number>();
+  const maps = series.map(s => {
+    const m = new Map<number, number | null>();
+    for (const p of s.points) {
+      xSet.add(p.x);
+      m.set(p.x, p.y);
+    }
+    return m;
+  });
+  const xs = [...xSet].sort((a, b) => a - b);
+  const lines = [headers.map(escapeCsvCell).join(',')];
+  for (const x of xs) {
+    const row: unknown[] = [x, ...maps.map(m => m.get(x) ?? '')];
+    lines.push(row.map(escapeCsvCell).join(','));
+  }
+  return lines.join('\n');
+}
+
+/**
+ * Exports any CustomVizPanel's underlying run data as RFC 4180 CSV.
+ */
+export function vizPanelToCsv(panel: CustomVizPanel, runs: ReadonlyArray<Run>): string {
+  const fields: string[] = [];
+  const pushField = (f?: string) => {
+    if (f && !fields.includes(f)) fields.push(f);
+  };
+  switch (panel.kind) {
+    case 'scatter':
+      pushField(panel.xPath);
+      pushField(panel.yPath);
+      pushField(panel.colorPath);
+      pushField(panel.sizePath);
+      break;
+    case 'bar':
+      pushField(panel.groupBy);
+      pushField(panel.yPath);
+      break;
+    case 'parallel':
+      panel.dimensions.forEach(pushField);
+      pushField(panel.colorPath);
+      break;
+    case 'pie':
+      pushField(panel.groupBy);
+      pushField(panel.valuePath);
+      break;
+    case 'histogram':
+      pushField(panel.valuePath);
+      break;
+    case 'boxplot':
+      pushField(panel.groupBy);
+      pushField(panel.valuePath);
+      break;
+    case 'heatmap':
+      pushField(panel.xPath);
+      pushField(panel.yPath);
+      pushField(panel.valuePath);
+      break;
+    case 'radar':
+      panel.metricPaths.forEach(pushField);
+      break;
+    case 'importance':
+      pushField(panel.targetPath);
+      break;
+  }
+  const headers = ['run_id', 'run_name', ...fields];
+  const lines = [headers.map(escapeCsvCell).join(',')];
+  for (const run of runs) {
+    const vals = fields.map(f => {
+      if (f === 'status' || f === 'groups') return resolveRunCategory(run, f);
+      return resolveRunField(run, f) ?? '';
+    });
+    lines.push([run.id, run.name || run.id, ...vals].map(escapeCsvCell).join(','));
+  }
+  return lines.join('\n');
 }

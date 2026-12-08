@@ -1,7 +1,7 @@
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDown, ArrowUp, ArrowUpDown, ChevronDown, ChevronLeft, ChevronRight,
-  Eye, EyeOff, Filter, Focus, GitCompare, Info, Layers, List, Pin, Search, Table2, X,
+  Eye, EyeOff, Filter, Focus, GitCompare, Info, Layers, List, Pin, RotateCcw, Search, Table2, X,
 } from 'lucide-react';
 import type { Api, Run, RunGroup } from '../../lib/api';
 import {
@@ -9,6 +9,7 @@ import {
   type ExplorerFilterOp, type ExplorerFilterRule,
 } from '../../lib/runExplorer';
 import { extractRunColumns } from '../../lib/panelBank';
+import { SERIES_PALETTE, runColor } from '../../lib/colors';
 import { cn } from '../../lib/cn';
 import { useI18n } from '../../lib/i18n';
 import { Button } from '../../components/ui/button';
@@ -18,6 +19,9 @@ import { Select } from '../../components/ui/select';
 import { RunTable } from './RunTable';
 
 const RUNS_PAGE_SIZE = 20;
+const DEFAULT_SIDEBAR_WIDTH = 276;
+const MIN_SIDEBAR_WIDTH = 220;
+const MAX_SIDEBAR_WIDTH = 480;
 
 export interface RunExplorerSidebarProps {
   api: Api;
@@ -37,6 +41,20 @@ export interface RunExplorerSidebarProps {
   onHoverRun?: (runId: string | null) => void;
   onOpenCompare: (initialPair: [string, string]) => void;
   onGroupsChanged?: () => void;
+  /** Optional controlled Group By field (syncs with workspace chart grouping) */
+  runGroupBy?: string;
+  onChangeRunGroupBy?: (field: string) => void;
+  /** Optional controlled pinned runs (persisted in workspace layout) */
+  pinnedRunIds?: Set<string>;
+  onTogglePinRun?: (runId: string) => void;
+  /** Optional custom per-run hex colors (persisted in workspace layout) */
+  customRunColors?: Record<string, string>;
+  onChangeRunColor?: (runId: string, color: string | null) => void;
+  /** Optional colors assigned to active Group By categories */
+  groupColorMap?: Map<string, string>;
+  /** Optional controlled sidebar width shared across Workspace tabs */
+  sidebarWidth?: number;
+  onChangeSidebarWidth?: (width: number) => void;
 }
 
 export function RunExplorerSidebar({
@@ -57,8 +75,27 @@ export function RunExplorerSidebar({
   onHoverRun,
   onOpenCompare,
   onGroupsChanged,
+  runGroupBy: controlledGroupBy,
+  onChangeRunGroupBy,
+  pinnedRunIds: controlledPinnedRunIds,
+  onTogglePinRun,
+  customRunColors,
+  onChangeRunColor,
+  groupColorMap,
+  sidebarWidth: controlledSidebarWidth,
+  onChangeSidebarWidth,
 }: RunExplorerSidebarProps) {
   const { t } = useI18n();
+  const [internalSidebarWidth, setInternalSidebarWidth] = useState(DEFAULT_SIDEBAR_WIDTH);
+  const sidebarWidth = controlledSidebarWidth ?? internalSidebarWidth;
+  const setSidebarWidth = (next: number) => {
+    if (onChangeSidebarWidth) onChangeSidebarWidth(next);
+    else setInternalSidebarWidth(next);
+  };
+  const setSidebarWidthRef = useRef(setSidebarWidth);
+  setSidebarWidthRef.current = setSidebarWidth;
+  const resizingRef = useRef<{ startX: number; startW: number } | null>(null);
+
   const [runsSectionOpen, setRunsSectionOpen] = useState(true);
   const [groupsSectionOpen, setGroupsSectionOpen] = useState(false);
   const [runSearch, setRunSearch] = useState('');
@@ -67,12 +104,41 @@ export function RunExplorerSidebar({
   const [filterFieldDraft, setFilterFieldDraft] = useState('status');
   const [filterOpDraft, setFilterOpDraft] = useState<ExplorerFilterOp>('eq');
   const [filterValDraft, setFilterValDraft] = useState('');
-  const [runGroupBy, setRunGroupBy] = useState('');
+  const [internalGroupBy, setInternalGroupBy] = useState('');
   const [runSortBy, setRunSortBy] = useState('last_timestamp');
   const [runSortDir, setRunSortDir] = useState<'asc' | 'desc'>('desc');
-  const [pinnedRunIds, setPinnedRunIds] = useState<Set<string>>(() => new Set());
+  const [internalPinnedRunIds, setInternalPinnedRunIds] = useState<Set<string>>(() => new Set());
   const [runPage, setRunPage] = useState(0);
   const preSoloSelectionRef = useRef<Set<string> | null>(null);
+
+  const runGroupBy = controlledGroupBy !== undefined ? controlledGroupBy : internalGroupBy;
+  const setRunGroupBy = (next: string) => {
+    if (onChangeRunGroupBy) onChangeRunGroupBy(next);
+    else setInternalGroupBy(next);
+  };
+
+  const pinnedRunIds = controlledPinnedRunIds ?? internalPinnedRunIds;
+
+  useEffect(() => {
+    const onMove = (e: MouseEvent) => {
+      const drag = resizingRef.current;
+      if (!drag) return;
+      const next = Math.max(MIN_SIDEBAR_WIDTH, Math.min(MAX_SIDEBAR_WIDTH, drag.startW + (e.clientX - drag.startX)));
+      setSidebarWidthRef.current(next);
+    };
+    const onUp = () => {
+      if (!resizingRef.current) return;
+      resizingRef.current = null;
+      document.body.style.cursor = '';
+      document.body.style.userSelect = '';
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+    return () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+  }, []);
 
   const activeGroup = useMemo(
     () => (activeGroupId ? groups.find(g => g.id === activeGroupId) ?? null : null),
@@ -94,6 +160,15 @@ export function RunExplorerSidebar({
       }),
     [runs, runSearch, runRegex, runFilters, runSortBy, runSortDir, runGroupBy, pinnedRunIds],
   );
+
+  const allGroupedRunsMap = useMemo(() => {
+    const map = new Map<string, Run[]>();
+    if (!runGroupBy) return map;
+    for (const [label, list] of groupExplorerRuns(filteredRuns, runGroupBy)) {
+      if (label !== null) map.set(label, list);
+    }
+    return map;
+  }, [filteredRuns, runGroupBy]);
 
   const totalRunPages = Math.max(1, Math.ceil(filteredRuns.length / RUNS_PAGE_SIZE));
   const safeRunPage = Math.min(runPage, totalRunPages - 1);
@@ -137,7 +212,11 @@ export function RunExplorerSidebar({
   );
 
   function togglePinRun(id: string) {
-    setPinnedRunIds(prev => {
+    if (onTogglePinRun) {
+      onTogglePinRun(id);
+      return;
+    }
+    setInternalPinnedRunIds(prev => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
       else next.add(id);
@@ -181,6 +260,23 @@ export function RunExplorerSidebar({
     onSetSelectedRunIds(next);
   }
 
+  function toggleGroupRuns(grpLabel: string) {
+    const members = allGroupedRunsMap.get(grpLabel) ?? [];
+    if (members.length === 0) return;
+    onSelectGroup(null);
+    const allVis = members.every(r => selectedRunIds.has(r.id));
+    const next = new Set(selectedRunIds);
+    if (allVis) {
+      for (const r of members) next.delete(r.id);
+    } else {
+      for (const r of members) {
+        if (next.size >= 200) break;
+        next.add(r.id);
+      }
+    }
+    onSetSelectedRunIds(next);
+  }
+
   function handleAddFilterRule() {
     if (!filterFieldDraft || !filterValDraft.trim()) return;
     setRunFilters(prev => [
@@ -199,16 +295,20 @@ export function RunExplorerSidebar({
   return (
     <aside
       className={cn(
-        'flex flex-col border-r border-[var(--border-subtle)] bg-[var(--bg-surface)]',
-        viewMode === 'full-table' ? 'min-w-0 flex-1 overflow-hidden border-r-0' : 'w-[276px] shrink-0',
+        'relative flex flex-col border-r border-[var(--border-subtle)] bg-[var(--bg-surface)]',
+        viewMode === 'full-table' ? 'min-w-0 flex-1 overflow-hidden border-r-0' : 'shrink-0',
       )}
+      style={viewMode === 'full-table' ? undefined : { width: sidebarWidth }}
     >
       {/* Top Explorer Header */}
       <div className="flex h-10 shrink-0 items-center justify-between border-b border-[var(--border-subtle)] px-3">
         <div className="flex items-center gap-2">
           <span className="text-sm font-semibold text-[var(--ink-primary)]">{t('runs.title')}</span>
-          <span className="rounded-md bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono-num text-xs text-[var(--ink-secondary)]">
-            {runs.length}
+          <span
+            className="rounded-md bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono-num text-xs text-[var(--ink-secondary)]"
+            title={t('runs.visualized', { n: selectedRunList.length })}
+          >
+            {selectedRunList.length}/{runs.length}
           </span>
         </div>
         <div className="flex items-center gap-0.5">
@@ -404,6 +504,11 @@ export function RunExplorerSidebar({
                       )}
                     >
                       <Layers className="h-3.5 w-3.5" strokeWidth={1.65} />
+                      {runGroupBy && (
+                        <span className="max-w-[74px] truncate font-mono-num text-[11px]">
+                          {runGroupBy.replace(/^config\./, '')}
+                        </span>
+                      )}
                     </button>
                   </PopoverTrigger>
                   <PopoverContent align="start" className="w-56 overflow-hidden p-1 text-xs">
@@ -423,7 +528,14 @@ export function RunExplorerSidebar({
                       >
                         status
                       </button>
-                      {configCols.slice(0, 15).map(c => (
+                      <button
+                        type="button"
+                        onClick={() => { setRunGroupBy('groups'); setRunPage(0); }}
+                        className={cn('w-full rounded-lg px-2.5 py-1.5 text-left cursor-pointer', runGroupBy === 'groups' ? 'bg-[var(--bg-subtle)] font-medium' : 'hover:bg-[var(--bg-hover)]')}
+                      >
+                        groups
+                      </button>
+                      {configCols.slice(0, 20).map(c => (
                         <button
                           key={c.path}
                           type="button"
@@ -534,107 +646,195 @@ export function RunExplorerSidebar({
                     <div className="px-4 py-8 text-center text-xs text-[var(--ink-muted)]">{t('runs.noMatchingRuns')}</div>
                   ) : (
                     <div className="space-y-0.5 px-1.5">
-                      {groupedPagedRuns.map(([grpLabel, grpRuns]) => (
-                        <div key={grpLabel ?? '__all'}>
-                          {grpLabel !== null && (
-                            <div className="px-2 pb-1 pt-2 font-mono-num text-xs font-medium text-[var(--ink-muted)]">
-                              {grpLabel} ({grpRuns.length})
-                            </div>
-                          )}
-                          {grpRuns.map(run => {
-                            const visible = selectedRunIds.has(run.id);
-                            const pinned = pinnedRunIds.has(run.id);
-                            const soloed = runs.length > 1 && selectedRunIds.size === 1 && visible;
-                            const color = runColorMap.get(run.id) ?? '#2563eb';
-                            const fullName = run.name || run.id;
-                            return (
-                              <div
-                                key={run.id}
-                                onMouseEnter={() => onHoverRun?.(run.id)}
-                                onMouseLeave={() => onHoverRun?.(null)}
-                                className="group relative flex items-center gap-1.5 rounded-lg px-1.5 py-1.5 transition-colors hover:bg-[var(--bg-hover)]"
-                              >
+                      {groupedPagedRuns.map(([grpLabel, grpRuns]) => {
+                        const allGroupMembers = grpLabel !== null ? (allGroupedRunsMap.get(grpLabel) ?? grpRuns) : grpRuns;
+                        const allGroupVisible = allGroupMembers.length > 0 && allGroupMembers.every(r => selectedRunIds.has(r.id));
+                        const someGroupVisible = allGroupMembers.some(r => selectedRunIds.has(r.id));
+                        const grpColor = grpLabel !== null ? (groupColorMap?.get(grpLabel) ?? runColor(`group:${grpLabel}`)) : undefined;
+                        return (
+                          <div key={grpLabel ?? '__all'}>
+                            {grpLabel !== null && (
+                              <div className="mt-1.5 flex items-center gap-1.5 rounded-md bg-[var(--bg-subtle)]/55 px-1.5 py-1 font-mono-num text-[11px] font-medium text-[var(--ink-secondary)]">
                                 <button
                                   type="button"
-                                  onClick={() => onToggleRun(run.id)}
-                                  aria-label={fullName}
-                                  className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-[var(--ink-muted)] hover:text-[var(--ink-primary)] cursor-pointer"
+                                  onClick={() => toggleGroupRuns(grpLabel)}
+                                  title={t('runs.toggleGroupVisible')}
+                                  className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded text-[var(--ink-muted)] hover:text-[var(--ink-primary)] cursor-pointer"
                                 >
-                                  {visible
-                                    ? <Eye className="h-3.5 w-3.5 text-[var(--ink-secondary)]" strokeWidth={1.65} />
-                                    : <EyeOff className="h-3.5 w-3.5 opacity-45" strokeWidth={1.65} />}
+                                  {allGroupVisible ? (
+                                    <Eye className="h-3 w-3 text-[var(--ink-primary)]" strokeWidth={1.75} />
+                                  ) : someGroupVisible ? (
+                                    <Eye className="h-3 w-3 opacity-60" strokeWidth={1.75} />
+                                  ) : (
+                                    <EyeOff className="h-3 w-3 opacity-45" strokeWidth={1.75} />
+                                  )}
                                 </button>
-
                                 <span
-                                  className="h-2.5 w-2.5 shrink-0 rounded-full transition-opacity"
-                                  style={{ background: color, opacity: visible ? 1 : 0.3 }}
+                                  className="h-2.5 w-2.5 shrink-0 rounded-xs"
+                                  style={{ background: grpColor }}
                                 />
-
-                                <button
-                                  type="button"
-                                  onClick={() => onInspectRun(run.id)}
-                                  title={fullName}
-                                  className={cn(
-                                    'min-w-0 flex-1 truncate text-left text-xs transition-colors cursor-pointer',
-                                    visible ? 'text-[var(--ink-primary)] font-medium' : 'text-[var(--ink-muted)]',
-                                  )}
+                                <span className="min-w-0 flex-1 truncate" title={grpLabel}>{grpLabel}</span>
+                                <span className="shrink-0 text-[10px] text-[var(--ink-muted)]">({allGroupMembers.length})</span>
+                              </div>
+                            )}
+                            {grpRuns.map(run => {
+                              const visible = selectedRunIds.has(run.id);
+                              const pinned = pinnedRunIds.has(run.id);
+                              const soloed = runs.length > 1 && selectedRunIds.size === 1 && visible;
+                              const color = runColorMap.get(run.id) ?? runColor(run.id);
+                              const hasCustomColor = Boolean(customRunColors?.[run.id]);
+                              const fullName = run.name || run.id;
+                              return (
+                                <div
+                                  key={run.id}
+                                  onMouseEnter={() => onHoverRun?.(run.id)}
+                                  onMouseLeave={() => onHoverRun?.(null)}
+                                  className="group relative flex items-center gap-1.5 rounded-lg px-1.5 py-1.5 transition-colors hover:bg-[var(--bg-hover)]"
                                 >
-                                  {fullName}
-                                </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => onToggleRun(run.id)}
+                                    aria-label={fullName}
+                                    className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-[var(--ink-muted)] hover:text-[var(--ink-primary)] cursor-pointer"
+                                  >
+                                    {visible
+                                      ? <Eye className="h-3.5 w-3.5 text-[var(--ink-secondary)]" strokeWidth={1.65} />
+                                      : <EyeOff className="h-3.5 w-3.5 opacity-45" strokeWidth={1.65} />}
+                                  </button>
 
-                                {soloed && (
-                                  <Focus className="h-3 w-3 shrink-0 text-[var(--accent)] transition-opacity group-hover:opacity-0" strokeWidth={1.75} />
-                                )}
-                                {pinned && (
-                                  <Pin className="h-3 w-3 shrink-0 text-[var(--accent)] transition-opacity group-hover:opacity-0" strokeWidth={1.7} />
-                                )}
-
-                                <div className="pointer-events-none absolute right-1 top-1/2 flex -translate-y-1/2 items-center gap-0.5 rounded-md bg-[var(--bg-hover)] py-0.5 pl-2 opacity-0 shadow-[-10px_0_12px_var(--bg-hover)] transition-opacity group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100">
-                                  {runs.length > 1 && (
-                                    <button
-                                      type="button"
-                                      onClick={() => handleToggleSoloRun(run.id)}
-                                      className={cn(
-                                        'inline-flex h-5 w-5 items-center justify-center rounded hover:bg-[var(--bg-active)] cursor-pointer',
-                                        soloed
-                                          ? 'text-[var(--accent)]'
-                                          : 'text-[var(--ink-muted)] hover:text-[var(--ink-primary)]',
-                                      )}
-                                      title={soloed ? t('runs.showAll') : t('runs.soloRun')}
-                                      aria-label={soloed ? t('runs.showAll') : t('runs.soloRun')}
-                                    >
-                                      <Focus className="h-3 w-3" strokeWidth={1.7} />
-                                    </button>
+                                  {onChangeRunColor ? (
+                                    <Popover>
+                                      <PopoverTrigger asChild>
+                                        <button
+                                          type="button"
+                                          title={t('runs.pickColor')}
+                                          aria-label={t('runs.pickColor')}
+                                          className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full hover:ring-2 hover:ring-[var(--border-strong)] cursor-pointer"
+                                        >
+                                          <span
+                                            className="h-2.5 w-2.5 rounded-full transition-opacity"
+                                            style={{ background: color, opacity: visible ? 1 : 0.35 }}
+                                          />
+                                        </button>
+                                      </PopoverTrigger>
+                                      <PopoverContent align="start" className="w-48 space-y-2 p-2.5 text-xs">
+                                        <div className="flex items-center justify-between">
+                                          <span className="font-medium text-[var(--ink-secondary)]">{t('runs.pickColor')}</span>
+                                          {hasCustomColor && (
+                                            <button
+                                              type="button"
+                                              onClick={() => onChangeRunColor(run.id, null)}
+                                              title={t('runs.resetColor')}
+                                              className="inline-flex items-center gap-1 text-[11px] text-[var(--accent)] hover:underline cursor-pointer"
+                                            >
+                                              <RotateCcw className="h-2.5 w-2.5" />
+                                              <span>{t('runs.resetColor')}</span>
+                                            </button>
+                                          )}
+                                        </div>
+                                        <div className="grid grid-cols-8 gap-1.5">
+                                          {SERIES_PALETTE.map(hex => (
+                                            <button
+                                              key={hex}
+                                              type="button"
+                                              onClick={() => onChangeRunColor(run.id, hex)}
+                                              aria-label={hex}
+                                              className={cn(
+                                                'h-4 w-4 rounded-full transition-transform hover:scale-115 cursor-pointer',
+                                                color.toLowerCase() === hex.toLowerCase() && 'ring-2 ring-[var(--ink-primary)] ring-offset-1 ring-offset-[var(--bg-surface)]',
+                                              )}
+                                              style={{ background: hex }}
+                                            />
+                                          ))}
+                                        </div>
+                                      </PopoverContent>
+                                    </Popover>
+                                  ) : (
+                                    <span
+                                      className="h-2.5 w-2.5 shrink-0 rounded-full transition-opacity"
+                                      style={{ background: color, opacity: visible ? 1 : 0.3 }}
+                                    />
                                   )}
+
                                   <button
                                     type="button"
                                     onClick={() => onInspectRun(run.id)}
-                                    className="inline-flex h-5 w-5 items-center justify-center rounded text-[var(--ink-muted)] hover:bg-[var(--bg-active)] hover:text-[var(--ink-primary)] cursor-pointer"
-                                    title={t('runs.inspectRun')}
-                                    aria-label={t('runs.inspectRun')}
-                                  >
-                                    <Info className="h-3 w-3" strokeWidth={1.6} />
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => togglePinRun(run.id)}
-                                    title={pinned ? t('runs.unpinRun') : t('runs.pinRun')}
-                                    aria-label={pinned ? t('runs.unpinRun') : t('runs.pinRun')}
+                                    title={fullName}
                                     className={cn(
-                                      'inline-flex h-5 w-5 items-center justify-center rounded hover:bg-[var(--bg-active)] cursor-pointer',
-                                      pinned
-                                        ? 'text-[var(--accent)]'
-                                        : 'text-[var(--ink-muted)] hover:text-[var(--ink-primary)]',
+                                      'min-w-0 flex-1 truncate text-left text-xs transition-colors cursor-pointer',
+                                      visible ? 'text-[var(--ink-primary)] font-medium' : 'text-[var(--ink-muted)]',
                                     )}
                                   >
-                                    <Pin className="h-3 w-3" strokeWidth={1.7} />
+                                    {fullName}
                                   </button>
+
+                                  {run.status === 'running' && (
+                                    <span
+                                      title="running"
+                                      className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-emerald-500 transition-opacity group-hover:opacity-0"
+                                    />
+                                  )}
+                                  {run.status === 'failed' && (
+                                    <span
+                                      title="failed"
+                                      className="h-1.5 w-1.5 shrink-0 rounded-full bg-red-500 transition-opacity group-hover:opacity-0"
+                                    />
+                                  )}
+
+                                  {soloed && (
+                                    <Focus className="h-3 w-3 shrink-0 text-[var(--accent)] transition-opacity group-hover:opacity-0" strokeWidth={1.75} />
+                                  )}
+                                  {pinned && (
+                                    <Pin className="h-3 w-3 shrink-0 text-[var(--accent)] transition-opacity group-hover:opacity-0" strokeWidth={1.7} />
+                                  )}
+
+                                  <div className="pointer-events-none absolute right-1 top-1/2 flex -translate-y-1/2 items-center gap-0.5 rounded-md bg-[var(--bg-hover)] py-0.5 pl-2 opacity-0 shadow-[-10px_0_12px_var(--bg-hover)] transition-opacity group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100">
+                                    {runs.length > 1 && (
+                                      <button
+                                        type="button"
+                                        onClick={() => handleToggleSoloRun(run.id)}
+                                        className={cn(
+                                          'inline-flex h-5 w-5 items-center justify-center rounded hover:bg-[var(--bg-active)] cursor-pointer',
+                                          soloed
+                                            ? 'text-[var(--accent)]'
+                                            : 'text-[var(--ink-muted)] hover:text-[var(--ink-primary)]',
+                                        )}
+                                        title={soloed ? t('runs.showAll') : t('runs.soloRun')}
+                                        aria-label={soloed ? t('runs.showAll') : t('runs.soloRun')}
+                                      >
+                                        <Focus className="h-3 w-3" strokeWidth={1.7} />
+                                      </button>
+                                    )}
+                                    <button
+                                      type="button"
+                                      onClick={() => onInspectRun(run.id)}
+                                      className="inline-flex h-5 w-5 items-center justify-center rounded text-[var(--ink-muted)] hover:bg-[var(--bg-active)] hover:text-[var(--ink-primary)] cursor-pointer"
+                                      title={t('runs.inspectRun')}
+                                      aria-label={t('runs.inspectRun')}
+                                    >
+                                      <Info className="h-3 w-3" strokeWidth={1.6} />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => togglePinRun(run.id)}
+                                      title={pinned ? t('runs.unpinRun') : t('runs.pinRun')}
+                                      aria-label={pinned ? t('runs.unpinRun') : t('runs.pinRun')}
+                                      className={cn(
+                                        'inline-flex h-5 w-5 items-center justify-center rounded hover:bg-[var(--bg-active)] cursor-pointer',
+                                        pinned
+                                          ? 'text-[var(--accent)]'
+                                          : 'text-[var(--ink-muted)] hover:text-[var(--ink-primary)]',
+                                      )}
+                                    >
+                                      <Pin className="h-3 w-3" strokeWidth={1.7} />
+                                    </button>
+                                  </div>
                                 </div>
-                              </div>
-                            );
-                          })}
-                        </div>
-                      ))}
+                              );
+                            })}
+                          </div>
+                        );
+                      })}
                     </div>
                   )}
                 </div>
@@ -714,6 +914,21 @@ export function RunExplorerSidebar({
               </div>
             )}
           </div>
+
+          {/* Right-edge resize handle */}
+          <div
+            role="separator"
+            aria-orientation="vertical"
+            title={t('runs.resizeSidebar')}
+            onDoubleClick={() => setSidebarWidth(DEFAULT_SIDEBAR_WIDTH)}
+            onMouseDown={e => {
+              e.preventDefault();
+              resizingRef.current = { startX: e.clientX, startW: sidebarWidth };
+              document.body.style.cursor = 'col-resize';
+              document.body.style.userSelect = 'none';
+            }}
+            className="absolute right-0 top-0 bottom-0 z-20 w-1 cursor-col-resize bg-transparent transition-colors hover:bg-[var(--accent)]/40"
+          />
         </div>
       )}
     </aside>

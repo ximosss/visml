@@ -21,6 +21,7 @@ export function hasExplicitPanelEdits(panel: LayoutPanel): boolean {
       || panel.ignore_outliers !== undefined
       || panel.max_runs !== undefined
       || panel.group_agg !== undefined
+      || panel.group_shading !== undefined
       || panel.show_legend !== undefined
       || panel.legend_position !== undefined
       || panel.font_size !== undefined

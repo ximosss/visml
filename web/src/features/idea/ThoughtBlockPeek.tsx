@@ -22,6 +22,7 @@ interface ThoughtBlockPeekProps {
   block: ThoughtBlock | null;
   allBlocks: ThoughtBlock[];
   groups: RunGroup[];
+  runColorMap?: Map<string, string>;
   onClose: () => void;
   onSelectBlock: (cardId: string) => void;
   onChanged: () => void;
@@ -40,6 +41,7 @@ export function ThoughtBlockPeek({
   block,
   allBlocks,
   groups,
+  runColorMap,
   onClose,
   onSelectBlock,
   onChanged,
@@ -335,7 +337,7 @@ export function ThoughtBlockPeek({
                           onClick={() => onVisLink(run.address)}
                           className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1 text-xs hover:border-[var(--border-default)] cursor-pointer"
                         >
-                          <span className="h-2 w-2 rounded-full" style={{ background: runColor(run.id, idx) }} />
+                          <span className="h-2 w-2 rounded-full" style={{ background: runColorMap?.get(run.id) ?? runColor(run.id, idx) }} />
                           <span className="font-medium">{shortRunLabel(run.name, run.id)}</span>
                           <RunStatusDot status={run.status} />
                           <span className="font-mono-num text-[var(--ink-muted)]">step {run.last_step ?? 0}</span>

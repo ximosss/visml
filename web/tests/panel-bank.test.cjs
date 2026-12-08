@@ -22,7 +22,16 @@ const {
   applySeriesSmoothing,
   applyPointSampling,
   computeAggregatedBandPoints,
+  toRelativeTimePoints,
+  seriesToCsv,
+  vizPanelToCsv,
 } = require('../.test-build/lib/panelBank.js');
+const {
+  buildRunColorMap,
+  formatAxisValue,
+  formatDuration,
+  formatWallTime,
+} = require('../.test-build/lib/colors.js');
 
 test('single-run full-page route round-trips encoded run IDs cleanly', () => {
   assert.deepEqual(
@@ -265,4 +274,58 @@ test('XY alignment, multi-method smoothing, point sampling, and cross-run aggreg
   assert.equal(meanAgg[0].high, 6);
   assert.equal(computeAggregatedBandPoints([rA, rB], 'min')[1].mean, 4);
   assert.equal(computeAggregatedBandPoints([rA, rB], 'max')[1].mean, 8);
+
+  // Shading modes: std, stderr, none
+  const stdAgg = computeAggregatedBandPoints([rA, rB], 'mean', 'std');
+  assert.equal(stdAgg[0].mean, 4);
+  assert.equal(stdAgg[0].low, 2);
+  assert.equal(stdAgg[0].high, 6);
+  assert.equal(stdAgg[0].n, 2);
+
+  const stderrAgg = computeAggregatedBandPoints([rA, rB], 'mean', 'stderr');
+  assert.ok(Math.abs((stderrAgg[0].high - stderrAgg[0].mean) - (2 / Math.sqrt(2))) < 1e-9);
+
+  const noneAgg = computeAggregatedBandPoints([rA, rB], 'mean', 'none');
+  assert.equal(noneAgg[0].low, undefined);
+  assert.equal(noneAgg[0].high, undefined);
+
+  // Relative time shift & duration / wall-time formatting
+  const rel = toRelativeTimePoints([
+    { x: 1700000100, y: 1, step: 0, record_id: 1, timestamp: null },
+    { x: 1700000190, y: 2, step: 1, record_id: 2, timestamp: null },
+  ]);
+  assert.deepEqual(rel.map(p => p.x), [0, 90]);
+  assert.equal(formatDuration(0), '0s');
+  assert.equal(formatDuration(90), '1m30s');
+  assert.equal(formatDuration(5400), '1.5h');
+  assert.equal(formatAxisValue(90, 'relative_time'), '1m30s');
+  assert.match(formatWallTime(1700000100, 300), /^\d{2}:\d{2}:\d{2}$/);
+  assert.match(formatWallTime(1700000100, 100000), /^\d{2}-\d{2} \d{2}:\d{2}$/);
+
+  // Stable run color map preserves existing colors when a new run is prepended and respects overrides
+  const initialColors = buildRunColorMap([{ id: 'run-alpha' }, { id: 'run-beta' }]);
+  const afterNewRun = buildRunColorMap([{ id: 'run-zzz-new' }, { id: 'run-alpha' }, { id: 'run-beta' }]);
+  assert.equal(afterNewRun.get('run-alpha'), initialColors.get('run-alpha'));
+  assert.equal(afterNewRun.get('run-beta'), initialColors.get('run-beta'));
+  const overridden = buildRunColorMap([{ id: 'run-alpha' }], { 'run-alpha': '#123456' });
+  assert.equal(overridden.get('run-alpha'), '#123456');
+
+  // Series CSV export (regular and band series)
+  const csv = seriesToCsv([
+    { label: 'run-a', points: [{ x: 1, y: 0.5 }, { x: 2, y: 0.7 }] },
+    { label: 'run-b', points: [{ x: 1, y: 0.4 }, { x: 3, y: 0.9 }] },
+  ], [], 'step');
+  assert.equal(csv, 'step,run-a,run-b\n1,0.5,0.4\n2,0.7,\n3,,0.9');
+
+  const bandCsv = seriesToCsv([], [{ label: 'grp-1', points: [{ x: 1, mean: 4, std: 2, low: 2, high: 6 }] }], 'step');
+  assert.equal(bandCsv, 'step,grp-1,grp-1 (low),grp-1 (high)\n1,4,2,6');
+
+  const vizCsv = vizPanelToCsv(
+    { id: 'v1', kind: 'scatter', title: 'loss vs bs', xPath: 'config.bs', yPath: 'summary.loss' },
+    [
+      { id: 'r1', name: 'run-1', status: 'finished', config: { bs: 128 }, summary: { loss: 0.25 }, groups: [] },
+      { id: 'r2', name: 'run-2', status: 'finished', config: { bs: 64 }, summary: { loss: 0.31 }, groups: [] },
+    ],
+  );
+  assert.equal(vizCsv, 'run_id,run_name,config.bs,summary.loss\nr1,run-1,128,0.25\nr2,run-2,64,0.31');
 });

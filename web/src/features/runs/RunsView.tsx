@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle, ArrowDown, ArrowUp, ArrowUpRight,
-  ChevronDown, ChevronRight, Copy, FolderPlus, GalleryThumbnails,
+  ChevronDown, ChevronRight, Download, FolderPlus, GalleryThumbnails,
   GripVertical, Layers, LayoutGrid, Maximize2,
   MoreHorizontal, Pencil, Pin, Plus, RotateCcw,
   Search, Settings2, Trash2, X,
@@ -12,20 +12,22 @@ import type {
 } from '../../lib/api';
 import { ApiError } from '../../lib/api';
 import type {
-  GroupAggMode, PanelGroupAggMode, PointAggregationMethod, SmoothMethod,
+  GroupAggMode, GroupShadingMode, PanelGroupAggMode, PointAggregationMethod, SmoothMethod, TooltipMode,
 } from '../../lib/extendedTypes';
 import {
   hasExplicitPanelEdits, notebookMetricSearch, notebookPanelsForSave, splitNotebookPanels,
 } from '../../lib/notebookLayout';
-import { orderMetricSections, reorderItems } from '../../lib/runExplorer';
+import { groupExplorerRuns, orderMetricSections, reorderItems } from '../../lib/runExplorer';
 import { isSummaryTableEntry } from '../../lib/tables';
-import { formatCompactNumber, runColor, shortRunLabel } from '../../lib/colors';
+import {
+  buildRunColorMap, formatCompactNumber, runColor, shortRunLabel, type XAxisFormatMode,
+} from '../../lib/colors';
 import { cn } from '../../lib/cn';
 import { useI18n } from '../../lib/i18n';
 import {
   alignMetricXYSeries, applyPointSampling, applySeriesSmoothing, computeAggregatedBandPoints,
-  hasNonFinitePoints, parseSavedVizPanels,
-  type CustomVizPanel,
+  hasNonFinitePoints, parseSavedVizPanels, seriesToCsv, shouldAutoBarChart, toRelativeTimePoints,
+  vizPanelToCsv, type CustomVizPanel,
 } from '../../lib/panelBank';
 import { Badge } from '../../components/ui/badge';
 import { Button } from '../../components/ui/button';
@@ -35,11 +37,15 @@ import { Popover, PopoverContent, PopoverTrigger } from '../../components/ui/pop
 import { Select } from '../../components/ui/select';
 import { Slider } from '../../components/ui/slider';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '../../components/ui/table';
-import { NotebookChart, type NotebookBandSeries, type NotebookSeries } from '../../components/notebook/NotebookChart';
+import {
+  NotebookChart,
+  type LineDashKind, type NotebookBandSeries, type NotebookChartHandle, type NotebookSeries,
+} from '../../components/notebook/NotebookChart';
+import { createCrosshairSyncBus, createHoverSyncBus } from '../../lib/chartSync';
 import {
   BarPanelChart, BoxPlotPanelChart, HeatmapPanelChart, HistogramPanelChart,
   ImportancePanelChart, ParallelCoordsChart, PiePanelChart, RadarPanelChart,
-  ScatterPanelChart,
+  ScalarBarChart, ScatterPanelChart, type PanelChartHandle, type ScalarBarItem,
 } from '../../components/notebook/PanelCharts';
 import { PanelEditorDialog, type PanelEditorMode } from '../../components/notebook/PanelEditorDialog';
 import { CollapsibleTableSection } from '../../components/notebook/DataTablePanel';
@@ -57,6 +63,19 @@ interface RunsViewProps {
   revision: number;
   theme: 'light' | 'dark';
   activeGroupId: string | null;
+  selectedRunIds?: Set<string>;
+  onSetSelectedRunIds?: (ids: Set<string>) => void;
+  onToggleRun?: (runId: string) => void;
+  runColorMap?: Map<string, string>;
+  groupColorMap?: Map<string, string>;
+  customRunColors?: Record<string, string>;
+  onSyncCustomRunColors?: (next: Record<string, string>) => void;
+  pinnedRunIds?: Set<string>;
+  onSyncPinnedRunIds?: (next: Set<string>) => void;
+  runGroupBy?: string;
+  onSyncRunGroupBy?: (field: string) => void;
+  sidebarWidth?: number;
+  onChangeSidebarWidth?: (width: number) => void;
   onSelectGroup: (groupId: string | null) => void;
   onInspectRun: (runId: string) => void;
   onOpenRunPage?: (runId: string) => void;
@@ -67,11 +86,22 @@ interface RunsViewProps {
   openCompareSignal?: number;
 }
 
-const DEFAULT_SECTION_LIMIT = 6;
+const DEFAULT_SECTION_LIMIT = 9;
 const DEFAULT_CUSTOM_SECTION = 'Custom';
 const METRIC_SERIES_PALETTE = [
   '#2563eb', '#d97706', '#0d9488', '#7c3aed', '#dc2626', '#0284c7', '#16a34a', '#db2777',
 ];
+const MULTI_METRIC_DASHES: LineDashKind[] = ['solid', 'dashed', 'dotted', 'dashdot'];
+
+function downloadCsvFile(filename: string, csvText: string) {
+  const blob = new Blob([csvText], { type: 'text/csv;charset=utf-8;' });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = filename.endsWith('.csv') ? filename : `${filename}.csv`;
+  link.click();
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
 
 function prettyMetricTitle(key: string): string {
   const parts = key.split('/');
@@ -95,6 +125,19 @@ export function RunsView({
   revision,
   theme,
   activeGroupId,
+  selectedRunIds: controlledSelectedRunIds,
+  onSetSelectedRunIds: controlledSetSelectedRunIds,
+  onToggleRun: controlledToggleRun,
+  runColorMap: controlledRunColorMap,
+  groupColorMap: controlledGroupColorMap,
+  customRunColors: controlledCustomRunColors,
+  onSyncCustomRunColors,
+  pinnedRunIds: controlledPinnedRunIds,
+  onSyncPinnedRunIds,
+  runGroupBy: controlledRunGroupBy,
+  onSyncRunGroupBy,
+  sidebarWidth,
+  onChangeSidebarWidth,
   onSelectGroup,
   onInspectRun,
   onOpenRunPage,
@@ -106,10 +149,19 @@ export function RunsView({
   const { t } = useI18n();
   // Only Explorer + Charts (default) or Full-Width Table (no split-table mode!)
   const [viewMode, setViewMode] = useState<'explorer' | 'full-table'>('explorer');
-  const [selectedRunIds, setSelectedRunIds] = useState<Set<string>>(() => new Set(runs.slice(0, 200).map(r => r.id)));
+  const [internalSelectedRunIds, setInternalSelectedRunIds] = useState<Set<string>>(() => new Set(runs.slice(0, 200).map(r => r.id)));
+  const selectedRunIds = controlledSelectedRunIds ?? internalSelectedRunIds;
+  const setSelectedRunIds = (next: Set<string> | ((prev: Set<string>) => Set<string>)) => {
+    if (controlledSetSelectedRunIds) {
+      const resolved = typeof next === 'function' ? next(selectedRunIds) : next;
+      controlledSetSelectedRunIds(resolved);
+    } else {
+      setInternalSelectedRunIds(next);
+    }
+  };
   const selectionInitialized = useRef(runs.length > 0);
   const previousGroup = useRef<string | null>(null);
-  const [hoverRunId, setHoverRunId] = useState<string | null>(null);
+  const hoverBus = useMemo(() => createHoverSyncBus(), []);
 
   // Global chart controls (persisted in workspace layout)
   const [search, setSearch] = useState('');
@@ -121,21 +173,45 @@ export function RunsView({
   const [pointAggregation, setPointAggregation] = useState<PointAggregationMethod>('full');
   const [maxRuns, setMaxRuns] = useState(20);
   const [useGrouping, setUseGrouping] = useState(false);
+  const [internalRunGroupBy, setInternalRunGroupBy] = useState('');
+  const runGroupBy = controlledRunGroupBy !== undefined ? controlledRunGroupBy : internalRunGroupBy;
+  const setRunGroupBy = (field: string) => {
+    setInternalRunGroupBy(field);
+    onSyncRunGroupBy?.(field);
+  };
   const [groupAgg, setGroupAgg] = useState<GroupAggMode>('mean');
+  const [groupShading, setGroupShading] = useState<GroupShadingMode>('minmax');
   const [showLegend, setShowLegend] = useState(true);
+  const [syncCrosshair, setSyncCrosshair] = useState(true);
+  const [tooltipMode, setTooltipMode] = useState<TooltipMode>('all');
+  const [relativeTime, setRelativeTime] = useState(true);
   const [gridCols, setGridCols] = useState<1 | 2 | 3 | 4>(3);
+  const [internalCustomRunColors, setInternalCustomRunColors] = useState<Record<string, string>>({});
+  const customRunColors = controlledCustomRunColors ?? internalCustomRunColors;
+  const [internalPinnedRunIds, setInternalPinnedRunIds] = useState<Set<string>>(() => new Set());
+  const pinnedRunIds = controlledPinnedRunIds ?? internalPinnedRunIds;
   const [rangeDraft, setRangeDraft] = useState<[string, string]>(['', '']);
   const [appliedRange, setAppliedRange] = useState<[number, number] | null>(null);
+  const crosshairBus = useMemo(() => createCrosshairSyncBus(), []);
+  const expandedChartHandleRef = useRef<NotebookChartHandle | null>(null);
+  const expandedBarHandleRef = useRef<PanelChartHandle | null>(null);
+  const expandedVizHandleRef = useRef<PanelChartHandle | null>(null);
 
-  // Free section & panel organization state (drag-and-drop + custom sections + hidden logged metrics)
+  // Free section & panel organization state (drag-and-drop + custom sections + section renames + hidden logged metrics)
   const [collapsedSections, setCollapsedSections] = useState<Set<string>>(new Set());
   const [sectionOrder, setSectionOrder] = useState<string[]>([]);
   const [pinnedSections, setPinnedSections] = useState<string[]>([]);
   const [customSectionNames, setCustomSectionNames] = useState<string[]>([]);
+  const [sectionRenames, setSectionRenames] = useState<Record<string, string>>({});
   const [hiddenMetrics, setHiddenMetrics] = useState<string[]>([]);
   const [newSectionOpen, setNewSectionOpen] = useState(false);
   const [newSectionDraft, setNewSectionDraft] = useState('');
   const [renameSectionState, setRenameSectionState] = useState<{ from: string; draft: string } | null>(null);
+  const [pendingDelete, setPendingDelete] = useState<
+    | { kind: 'logged' | 'custom-line' | 'viz'; id: string; title: string }
+    | { kind: 'section'; name: string }
+    | null
+  >(null);
   const [metricOrder, setMetricOrder] = useState<string[]>([]);
   const [dragOverSection, setDragOverSection] = useState<string | null>(null);
   const [dragItem, setDragItem] = useState<
@@ -151,12 +227,11 @@ export function RunsView({
   const [queryError, setQueryError] = useState<string | null>(null);
 
   // Fullscreen expand & unified W&B-style Panel Editor Modal
-  const [expandedMetric, setExpandedMetric] = useState<{
-    panel: LayoutPanel | undefined;
-    keys: string[];
-    spec: PanelQuery;
-    title: string;
-  } | null>(null);
+  const [expandedTarget, setExpandedTarget] = useState<
+    | { kind: 'logged'; metricKey: string; section: string }
+    | { kind: 'custom'; panelId: string; section: string }
+    | null
+  >(null);
   const [expandedVizPanel, setExpandedVizPanel] = useState<CustomVizPanel | null>(null);
   const [panelEditorMode, setPanelEditorMode] = useState<PanelEditorMode | null>(null);
 
@@ -232,16 +307,33 @@ export function RunsView({
       );
       setVizPanels(parseSavedVizPanels(record.payload.viz_panels));
       setCustomSectionNames(record.payload.custom_sections ?? []);
+      setSectionRenames(record.payload.section_renames ?? {});
       setHiddenMetrics(record.payload.hidden_metrics ?? []);
       setSmoothing(record.payload.global_smooth ?? 0);
       setSmoothMethod(record.payload.global_smooth_method ?? 'ema');
+      setLogY(record.payload.global_log_y ?? false);
       setIgnoreOutliers(record.payload.ignore_outliers ?? false);
-      setPointAggregation(record.payload.point_aggregation ?? 'full');
+      setPointAggregation('full');
       setMaxRuns(record.payload.max_runs ?? 20);
-      setUseGrouping(record.payload.use_grouping ?? false);
+      setUseGrouping(false);
+      const loadedGroupBy = record.payload.group_by ?? '';
+      setInternalRunGroupBy(loadedGroupBy);
+      onSyncRunGroupBy?.(loadedGroupBy);
       setGroupAgg(record.payload.group_agg ?? 'mean');
+      setGroupShading(record.payload.group_shading ?? 'minmax');
       setShowLegend(record.payload.show_legend ?? true);
+      setSyncCrosshair(record.payload.sync_crosshair ?? true);
+      setTooltipMode(record.payload.tooltip_mode ?? 'all');
+      setRelativeTime(record.payload.relative_time ?? true);
       setGridCols(record.payload.grid_cols ?? 3);
+      const loadedColors = record.payload.run_colors ?? {};
+      setInternalCustomRunColors(loadedColors);
+      onSyncCustomRunColors?.(loadedColors);
+      const loadedPinned = new Set(record.payload.pinned_runs ?? []);
+      setInternalPinnedRunIds(loadedPinned);
+      onSyncPinnedRunIds?.(loadedPinned);
+      setTableSectionOverrides(record.payload.table_section_overrides ?? {});
+      setSummaryTableOrder(record.payload.summary_table_order ?? []);
       if (record.payload.x_axis) setXAxis(record.payload.x_axis);
       setSearch(record.payload.filter_regex ?? '');
       setCollapsedSections(new Set(record.payload.collapsed_sections ?? []));
@@ -255,23 +347,28 @@ export function RunsView({
   }, [api, projectId, reloadLayout]);
 
   useEffect(() => {
+    if (controlledSelectedRunIds) return;
     const changed = (activeGroup?.id ?? null) !== previousGroup.current;
     previousGroup.current = activeGroup?.id ?? null;
     if (activeGroup && changed) {
       selectionInitialized.current = true;
-      setSelectedRunIds(new Set(activeGroup.runs.slice(0, 200)));
+      setInternalSelectedRunIds(new Set(activeGroup.runs.slice(0, 200)));
       return;
     }
     if (!runs.length) return;
     const valid = new Set(runs.map(run => run.id));
     const chooseDefaults = !selectionInitialized.current;
     selectionInitialized.current = true;
-    setSelectedRunIds(ids => {
+    setInternalSelectedRunIds(ids => {
       if (chooseDefaults) return new Set(runs.slice(0, 200).map(run => run.id));
       const kept = [...ids].filter(id => valid.has(id));
       return kept.length === ids.size ? ids : new Set(kept);
     });
-  }, [activeGroup, runs]);
+  }, [controlledSelectedRunIds, activeGroup, runs]);
+
+  useEffect(() => {
+    hoverBus.emit(null);
+  }, [selectedRunIds, hoverBus]);
 
   useEffect(() => {
     if (!activeGroupId) setAggregateEnabled(false);
@@ -296,11 +393,26 @@ export function RunsView({
     setSaveSeq(v => v + 1);
   }
 
-  const runColorMap = useMemo(() => {
-    const map = new Map<string, string>();
-    runs.forEach((r, idx) => map.set(r.id, runColor(r.id, idx)));
+  const runColorMap = useMemo(
+    () => controlledRunColorMap ?? buildRunColorMap(runs, customRunColors),
+    [controlledRunColorMap, runs, customRunColors],
+  );
+
+  const runByIdMap = useMemo(() => {
+    const map = new Map<string, Run>();
+    runs.forEach(r => map.set(r.id, r));
     return map;
   }, [runs]);
+
+  const groupColorMap = useMemo(() => {
+    if (controlledGroupColorMap) return controlledGroupColorMap;
+    const map = new Map<string, string>();
+    if (!runGroupBy) return map;
+    for (const [label] of groupExplorerRuns(runs, runGroupBy)) {
+      if (label !== null) map.set(label, runColor(`group:${label}`));
+    }
+    return map;
+  }, [controlledGroupColorMap, runs, runGroupBy]);
 
   const runLabelMap = useMemo(() => {
     const map = new Map<string, string>();
@@ -308,7 +420,33 @@ export function RunsView({
     return map;
   }, [runs]);
 
-  function renderVizPanel(vp: CustomVizPanel, height: number) {
+  function handleChangeRunColor(runId: string, color: string | null) {
+    const next = { ...customRunColors };
+    if (!color) delete next[runId];
+    else next[runId] = color;
+    setInternalCustomRunColors(next);
+    onSyncCustomRunColors?.(next);
+    markLayoutDirty(800);
+  }
+
+  function handleTogglePinRun(runId: string) {
+    const next = new Set(pinnedRunIds);
+    if (next.has(runId)) next.delete(runId);
+    else next.add(runId);
+    setInternalPinnedRunIds(next);
+    onSyncPinnedRunIds?.(next);
+    markLayoutDirty(800);
+  }
+
+  function renderVizPanel(
+    vp: CustomVizPanel,
+    height: number,
+    opts?: {
+      maxLegendItems?: number;
+      onOverflowLegendClick?: () => void;
+      handleRef?: React.MutableRefObject<PanelChartHandle | null>;
+    },
+  ) {
     switch (vp.kind) {
       case 'scatter':
         return (
@@ -324,6 +462,10 @@ export function RunsView({
             showTrendline={vp.showTrendline}
             height={height}
             theme={theme}
+            showLegend={showLegend}
+            maxLegendItems={opts?.maxLegendItems ?? 4}
+            onOverflowLegendClick={opts?.onOverflowLegendClick}
+            handleRef={opts?.handleRef}
             onInspectRun={onInspectRun}
           />
         );
@@ -338,6 +480,7 @@ export function RunsView({
             sort={vp.sort ?? 'desc'}
             height={height}
             theme={theme}
+            handleRef={opts?.handleRef}
             onInspectRun={onInspectRun}
           />
         );
@@ -349,6 +492,7 @@ export function RunsView({
             colorPath={vp.colorPath}
             height={height}
             theme={theme}
+            handleRef={opts?.handleRef}
           />
         );
       case 'pie':
@@ -362,6 +506,7 @@ export function RunsView({
             donut={vp.donut ?? true}
             height={height}
             theme={theme}
+            handleRef={opts?.handleRef}
             onInspectRun={onInspectRun}
           />
         );
@@ -373,6 +518,7 @@ export function RunsView({
             bins={vp.bins}
             height={height}
             theme={theme}
+            handleRef={opts?.handleRef}
           />
         );
       case 'boxplot':
@@ -383,6 +529,7 @@ export function RunsView({
             groupBy={vp.groupBy}
             height={height}
             theme={theme}
+            handleRef={opts?.handleRef}
           />
         );
       case 'heatmap':
@@ -394,6 +541,7 @@ export function RunsView({
             valuePath={vp.valuePath}
             height={height}
             theme={theme}
+            handleRef={opts?.handleRef}
           />
         );
       case 'radar':
@@ -405,6 +553,7 @@ export function RunsView({
             normalize={vp.normalize ?? true}
             height={height}
             theme={theme}
+            handleRef={opts?.handleRef}
           />
         );
       case 'importance':
@@ -415,6 +564,7 @@ export function RunsView({
             method={vp.method ?? 'pearson'}
             height={height}
             theme={theme}
+            handleRef={opts?.handleRef}
           />
         );
     }
@@ -430,6 +580,10 @@ export function RunsView({
   );
 
   const hiddenMetricSet = useMemo(() => new Set(hiddenMetrics), [hiddenMetrics]);
+  const resolveNaturalSection = (raw: string | undefined) => {
+    const base = raw || 'Metrics';
+    return sectionRenames[base] || base;
+  };
 
   // Metrics filtered by hidden list, selected runs & search, sorted by drag-and-drop metricOrder
   const numericMetrics = useMemo(() => {
@@ -443,12 +597,12 @@ export function RunsView({
           return false;
         }
         if (!filter) return true;
-        const effectiveSec = autoPanels.get(metric.key)?.section || metric.section || 'Metrics';
+        const effectiveSec = autoPanels.get(metric.key)?.section || resolveNaturalSection(metric.section);
         const effectiveTitle = autoPanels.get(metric.key)?.title || '';
         return filter.test(metric.key) || filter.test(effectiveSec) || (effectiveTitle ? filter.test(effectiveTitle) : false);
       })
       .sort((a, b) => (orderRank.get(a.key) ?? Infinity) - (orderRank.get(b.key) ?? Infinity));
-  }, [catalog, hiddenMetricSet, selectedRunIds, search, metricOrder, autoPanels]);
+  }, [catalog, hiddenMetricSet, selectedRunIds, search, metricOrder, autoPanels, sectionRenames]);
 
   const matchingTableEntries = useMemo(() => {
     const filter = notebookMetricSearch(search);
@@ -476,13 +630,13 @@ export function RunsView({
   const summaryTablesBySection = useMemo(() => {
     const map = new Map<string, TableCatalogEntry[]>();
     for (const entry of summaryTableEntries) {
-      const sec = tableSectionOverrides[entry.key] || entry.section || 'Metrics';
+      const sec = tableSectionOverrides[entry.key] || resolveNaturalSection(entry.section);
       const arr = map.get(sec) ?? [];
       arr.push(entry);
       map.set(sec, arr);
     }
     return map;
-  }, [summaryTableEntries, tableSectionOverrides]);
+  }, [summaryTableEntries, tableSectionOverrides, sectionRenames]);
 
   const sampleTableEntries = useMemo(
     () => matchingTableEntries.filter(entry => !isSummaryTableEntry(entry)),
@@ -491,11 +645,11 @@ export function RunsView({
   const pickedSummaryRowIds = useMemo(() => new Set(Object.keys(pickedSummaryRows)), [pickedSummaryRows]);
   const runMetaMap = useMemo(() => {
     const map = new Map<string, { label: string; color: string }>();
-    runs.forEach((r, idx) => {
-      map.set(r.id, { label: shortRunLabel(r.name, r.id), color: runColor(r.id, idx) });
+    runs.forEach(r => {
+      map.set(r.id, { label: shortRunLabel(r.name, r.id), color: runColorMap.get(r.id) ?? runColor(r.id) });
     });
     return map;
-  }, [runs]);
+  }, [runs, runColorMap]);
 
   useEffect(() => {
     setExpandedSummaryTables(prev => {
@@ -519,6 +673,7 @@ export function RunsView({
     if (idx < 0 || target < 0 || target >= keys.length) return;
     const allKeys = summaryTableEntries.map(e => e.key);
     setSummaryTableOrder(reorderItems(allKeys, keys[idx], keys[target]));
+    markLayoutDirty();
   }
 
   const sectionLinePanelsBySection = useMemo(() => {
@@ -546,13 +701,13 @@ export function RunsView({
   const naturalSectionNames = useMemo(() => {
     const set = new Set<string>();
     for (const m of catalog) {
-      if (m.numeric) set.add(m.section || 'Metrics');
+      if (m.numeric) set.add(resolveNaturalSection(m.section));
     }
     for (const entry of summaryTableEntries) {
-      set.add(entry.section || 'Metrics');
+      set.add(resolveNaturalSection(entry.section));
     }
     return set;
-  }, [catalog, summaryTableEntries]);
+  }, [catalog, summaryTableEntries, sectionRenames]);
 
   // Sections ordered freely by pinnedSections + sectionOrder (curves + custom panels + summary tables share sections)
   const sections = useMemo(() => {
@@ -562,7 +717,7 @@ export function RunsView({
     }
     for (const metric of numericMetrics) {
       const overrideSec = autoPanels.get(metric.key)?.section;
-      const sec = overrideSec || metric.section || 'Metrics';
+      const sec = overrideSec || resolveNaturalSection(metric.section);
       const arr = map.get(sec) ?? [];
       arr.push(metric);
       map.set(sec, arr);
@@ -584,6 +739,7 @@ export function RunsView({
     pinnedSections,
     sectionOrder,
     customSectionNames,
+    sectionRenames,
     sectionLinePanelsBySection,
     vizPanelsBySection,
     summaryTablesBySection,
@@ -603,6 +759,38 @@ export function RunsView({
     return axis === xAxis ? appliedRange : null;
   }
 
+  const expandedMetric = useMemo(() => {
+    if (!expandedTarget) return null;
+    if (expandedTarget.kind === 'logged') {
+      const panel = autoPanels.get(expandedTarget.metricKey);
+      const keys = panel?.metric_keys?.length ? panel.metric_keys : [expandedTarget.metricKey];
+      const spec = panelQuery(panel, keys);
+      const title = panel?.title || prettyMetricTitle(expandedTarget.metricKey);
+      return {
+        kind: 'logged' as const,
+        metricKey: expandedTarget.metricKey,
+        section: panel?.section || expandedTarget.section,
+        panel,
+        keys,
+        spec,
+        title,
+      };
+    }
+    const panel = customPanels.find(p => p.id === expandedTarget.panelId);
+    if (!panel) return null;
+    const spec = panelQuery(panel, panel.metric_keys);
+    const title = panel.title || panel.metric_keys.map(prettyMetricTitle).join(', ');
+    return {
+      kind: 'custom' as const,
+      panelId: panel.id,
+      section: panel.section || expandedTarget.section,
+      panel,
+      keys: panel.metric_keys,
+      spec,
+      title,
+    };
+  }, [expandedTarget, autoPanels, customPanels, smoothMethod, smoothing, xAxis]);
+
   const chartPanels = customPanels.map(panel => panelQuery(panel, panel.metric_keys));
   for (const [section, metrics] of sections) {
     if (collapsedSections.has(section)) continue;
@@ -620,7 +808,14 @@ export function RunsView({
     api, projectId, selectedRunList, viewMode === 'full-table' ? [] : chartPanels, xAxis, appliedRange, revision, desiredMaxPoints,
   );
   function metricScope(panel: PanelQuery) {
-    return scopes?.get(metricScopeKey(panel.axis, panel.smooth));
+    const exact = scopes?.get(metricScopeKey(panel.axis, panel.smooth));
+    if (exact) return { scope: exact, usedRawFallback: false };
+    // While smoothed scope is still loading, fall back to raw scope + client EMA so charts never flash blank
+    if (panel.smooth > 0) {
+      const raw = scopes?.get(metricScopeKey(panel.axis, 0));
+      if (raw) return { scope: raw, usedRawFallback: true };
+    }
+    return { scope: undefined, usedRawFallback: false };
   }
 
   function buildLineChartView(
@@ -629,14 +824,21 @@ export function RunsView({
     spec: PanelQuery,
     allowReplicateSeedBand = false,
   ) {
-    const scope = metricScope(spec);
+    const { scope, usedRawFallback } = metricScope(spec);
     const effSmooth = panel?.smooth ?? smoothing;
     const effSmoothMethod = panel?.smooth_method ?? smoothMethod;
-    const clientSmooth = Boolean(panel?.x_metric) || effSmoothMethod !== 'ema';
+    const clientSmooth = Boolean(panel?.x_metric) || effSmoothMethod !== 'ema' || usedRawFallback;
     const effMaxRuns = panel?.max_runs ?? maxRuns;
     const allowedRunIds = new Set(selectedRunList.slice(0, effMaxRuns));
-    const effGroupAgg: PanelGroupAggMode = panel?.group_agg ?? (useGrouping ? groupAgg : 'none');
+    const effGroupAgg: PanelGroupAggMode = panel?.group_agg ?? 'none';
+    const effGroupShading: GroupShadingMode = panel?.group_shading ?? groupShading;
     const effColorByMetric = panel?.color_by_metric ?? false;
+    const effChartType = panel?.chart_type ?? 'auto';
+    const isRelTime = !panel?.x_metric && spec.axis === 'timestamp' && relativeTime;
+    const xAxisFormat: XAxisFormatMode =
+      !panel?.x_metric && spec.axis === 'timestamp'
+        ? (relativeTime ? 'relative_time' : 'wall_time')
+        : 'number';
 
     const xByRun = new Map<string, MetricPoint[]>();
     if (panel?.x_metric) {
@@ -660,6 +862,7 @@ export function RunsView({
     let hasNaN = false;
     const chartSeries: NotebookSeries[] = [];
     const bandSeries: NotebookBandSeries[] = [];
+    const origCounts: { points: { y: number | null }[]; original_count?: number }[] = [];
 
     if (useBackendSeedBand) {
       const aggMetric = aggByMetric.get(keys[0]);
@@ -669,7 +872,7 @@ export function RunsView({
           color: '#2563eb',
           points: aggMetric.points
             .filter(p => p.mean !== null)
-            .map(p => ({ x: p.x, mean: p.mean as number, std: p.std })),
+            .map(p => ({ x: p.x, mean: p.mean as number, std: p.std, n: p.n })),
         });
       }
     } else {
@@ -679,50 +882,124 @@ export function RunsView({
         );
         if (hasNonFinitePoints(rawList.map(s => s.points))) hasNaN = true;
 
-        const processed: { runId: string; points: MetricPoint[] }[] = [];
+        const processed: { runId: string; points: MetricPoint[]; originalCount: number }[] = [];
         for (const s of rawList) {
           let pts = panel?.x_metric
             ? alignMetricXYSeries(xByRun.get(s.run_id) ?? [], s.points)
             : s.points;
+          if (isRelTime) {
+            pts = toRelativeTimePoints(pts);
+          }
           pts = applyPointSampling(pts, pointAggregation);
           if (clientSmooth && effSmooth > 0) {
             pts = applySeriesSmoothing(pts, effSmooth, effSmoothMethod);
           }
-          if (pts.length > 0) processed.push({ runId: s.run_id, points: pts });
+          if (pts.length > 0) processed.push({ runId: s.run_id, points: pts, originalCount: s.original_count });
         }
 
         if (effGroupAgg !== 'none' && processed.length >= 2) {
-          const aggPts = computeAggregatedBandPoints(
-            processed.map(p => p.points),
-            effGroupAgg,
-          );
-          if (aggPts.length > 0) {
-            bandSeries.push({
-              label: `${prettyMetricTitle(mk)} (${effGroupAgg}, n=${processed.length})`,
-              color: METRIC_SERIES_PALETTE[mIdx % METRIC_SERIES_PALETTE.length],
-              points: aggPts,
+          if (runGroupBy) {
+            const matchedRuns = processed
+              .map(p => runByIdMap.get(p.runId))
+              .filter((r): r is Run => Boolean(r));
+            const grouped = groupExplorerRuns(matchedRuns, runGroupBy);
+            const ptsByRun = new Map(processed.map(p => [p.runId, p.points]));
+            grouped.forEach(([grpLabel, grpRuns]) => {
+              const label = grpLabel ?? 'All';
+              const grpPts = grpRuns
+                .map(r => ptsByRun.get(r.id))
+                .filter((p): p is MetricPoint[] => Boolean(p));
+              if (grpPts.length === 0) return;
+              const aggPts = computeAggregatedBandPoints(grpPts, effGroupAgg, effGroupShading);
+              if (aggPts.length > 0) {
+                bandSeries.push({
+                  label:
+                    keys.length > 1
+                      ? `${label} · ${prettyMetricTitle(mk)} (n=${grpPts.length})`
+                      : `${label} (n=${grpPts.length})`,
+                  color:
+                    effColorByMetric && keys.length > 1
+                      ? METRIC_SERIES_PALETTE[mIdx % METRIC_SERIES_PALETTE.length]
+                      : (groupColorMap.get(label) ?? runColor(`group:${label}`)),
+                  points: aggPts,
+                });
+              }
             });
+          } else {
+            const aggPts = computeAggregatedBandPoints(
+              processed.map(p => p.points),
+              effGroupAgg,
+              effGroupShading,
+            );
+            if (aggPts.length > 0) {
+              bandSeries.push({
+                label: `${prettyMetricTitle(mk)} (${effGroupAgg}, n=${processed.length})`,
+                color: METRIC_SERIES_PALETTE[mIdx % METRIC_SERIES_PALETTE.length],
+                points: aggPts,
+              });
+            }
           }
         } else {
           for (const item of processed) {
             const color =
               effColorByMetric && keys.length > 1
                 ? METRIC_SERIES_PALETTE[mIdx % METRIC_SERIES_PALETTE.length]
-                : (runColorMap.get(item.runId) ?? runColor(`${item.runId}-${mIdx}`, mIdx));
+                : (runColorMap.get(item.runId) ?? runColor(item.runId));
             chartSeries.push({
               runId: `${item.runId}:${mk}`,
+              baseRunId: item.runId,
               label:
                 keys.length > 1
                   ? `${runLabelMap.get(item.runId) ?? item.runId} · ${prettyMetricTitle(mk)}`
                   : (runLabelMap.get(item.runId) ?? item.runId),
               color,
               points: item.points,
-              dimmed: hoverRunId !== null && hoverRunId !== item.runId,
               dashed: !effColorByMetric && keys.length > 1 && mIdx > 0,
+              lineDash: !effColorByMetric && keys.length > 1
+                ? MULTI_METRIC_DASHES[mIdx % MULTI_METRIC_DASHES.length]
+                : 'solid',
             });
+            origCounts.push({ points: item.points, original_count: item.originalCount });
           }
         }
       });
+    }
+
+    const isBar =
+      effChartType === 'bar'
+      || (effChartType === 'auto' && shouldAutoBarChart(origCounts, bandSeries));
+
+    const barItems: ScalarBarItem[] = [];
+    if (isBar) {
+      if (bandSeries.length > 0) {
+        for (const b of bandSeries) {
+          const last = b.points[b.points.length - 1];
+          if (last && Number.isFinite(last.mean)) {
+            barItems.push({ id: b.label, label: b.label, value: last.mean, std: last.std, color: b.color });
+          }
+        }
+      } else {
+        for (const s of chartSeries) {
+          let lastVal: number | null = null;
+          for (let i = s.points.length - 1; i >= 0; i--) {
+            const y = s.points[i].y;
+            if (y !== null && Number.isFinite(y)) {
+              lastVal = y;
+              break;
+            }
+          }
+          if (lastVal !== null) {
+            barItems.push({
+              id: s.runId,
+              label: s.label,
+              value: lastVal,
+              color: s.color,
+              runId: s.baseRunId,
+            });
+          }
+        }
+      }
+      barItems.sort((a, b) => b.value - a.value);
     }
 
     const effXLabel =
@@ -732,7 +1009,10 @@ export function RunsView({
     return {
       chartSeries,
       bandSeries,
+      isBar,
+      barItems,
       hasNaN,
+      xAxisFormat,
       logX: panel?.log_x ?? false,
       logY: panel?.log_y ?? logY,
       xMin: panel?.x_min ?? null,
@@ -751,7 +1031,7 @@ export function RunsView({
 
   function resolveXAxisLabel(spec: PanelQuery, metricKey?: string): string {
     if (spec.axis === 'defined' && metricKey) {
-      const scope = metricScope(spec);
+      const { scope } = metricScope(spec);
       if (scope?.axes) {
         for (const rid of selectedRunList) {
           const defAxis = scope.axes[rid]?.[metricKey];
@@ -760,7 +1040,7 @@ export function RunsView({
       }
       return 'step';
     }
-    if (spec.axis === 'timestamp') return t('metrics.axis.timestamp');
+    if (spec.axis === 'timestamp') return relativeTime ? t('metrics.relativeTime') : t('metrics.wallTime');
     if (spec.axis === 'record') return t('metrics.axis.record');
     return 'step';
   }
@@ -796,6 +1076,11 @@ export function RunsView({
   }, [api, projectId, aggregateEnabled, activeGroup, xAxis, revision, aggregateKeys]);
 
   function toggleRun(id: string) {
+    hoverBus.emit(null);
+    if (controlledToggleRun) {
+      controlledToggleRun(id);
+      return;
+    }
     onSelectGroup(null);
     setSelectedRunIds(prev => {
       const next = new Set(prev);
@@ -803,6 +1088,20 @@ export function RunsView({
       else if (next.size < 200) next.add(id);
       return next;
     });
+  }
+
+  function handleLegendClick(runId: string, event: React.MouseEvent) {
+    hoverBus.emit(null);
+    if (event.altKey || event.shiftKey) {
+      onSelectGroup(null);
+      if (selectedRunIds.size === 1 && selectedRunIds.has(runId)) {
+        setSelectedRunIds(new Set(runs.slice(0, 200).map(r => r.id)));
+      } else {
+        setSelectedRunIds(new Set([runId]));
+      }
+      return;
+    }
+    toggleRun(runId);
   }
 
   function applyRange() {
@@ -860,11 +1159,42 @@ export function RunsView({
   function handleRenameSection(oldName: string, rawNewName: string) {
     const newName = rawNewName.trim();
     if (!newName || newName === oldName || allSectionNames.includes(newName)) return;
+
+    // Collect all raw natural section keys that currently resolve to oldName
+    const rawNaturalKeys = new Set<string>();
+    for (const m of catalog) {
+      if (m.numeric) {
+        const raw = m.section || 'Metrics';
+        if ((sectionRenames[raw] || raw) === oldName) rawNaturalKeys.add(raw);
+      }
+    }
+    for (const entry of tableCatalog) {
+      const raw = entry.section || 'Metrics';
+      if ((sectionRenames[raw] || raw) === oldName) rawNaturalKeys.add(raw);
+    }
+    for (const [raw, mapped] of Object.entries(sectionRenames)) {
+      if (mapped === oldName) rawNaturalKeys.add(raw);
+    }
+
+    if (rawNaturalKeys.size > 0) {
+      setSectionRenames(prev => {
+        const next = { ...prev };
+        for (const raw of rawNaturalKeys) {
+          if (newName === raw) delete next[raw];
+          else next[raw] = newName;
+        }
+        return next;
+      });
+    }
+
     setCustomSectionNames(prev => {
-      const filtered = prev.filter(s => s !== oldName && s !== newName);
-      return [...filtered, newName];
+      if (!prev.includes(oldName)) return prev;
+      return prev.map(s => (s === oldName ? newName : s));
     });
-    setSectionOrder(prev => prev.map(s => (s === oldName ? newName : s)));
+    setSectionOrder(prev => {
+      const base = prev.length > 0 ? prev : allSectionNames;
+      return base.map(s => (s === oldName ? newName : s));
+    });
     setPinnedSections(prev => prev.map(s => (s === oldName ? newName : s)));
     setCollapsedSections(prev => {
       if (!prev.has(oldName)) return prev;
@@ -901,6 +1231,7 @@ export function RunsView({
       }
       return changed ? next : prev;
     });
+    setExpandedTarget(prev => (prev && prev.section === oldName ? { ...prev, section: newName } : prev));
     markLayoutDirty();
   }
 
@@ -1011,6 +1342,7 @@ export function RunsView({
       }
       return base;
     });
+    markLayoutDirty();
   }
 
   function handleDropOnSection(targetSection: string) {
@@ -1161,8 +1493,15 @@ export function RunsView({
       setAutoPanels(prev => new Map(prev).set(origKey, nextPanel));
     } else {
       // User added multiple Y metrics or changed the Y metric on a logged panel:
-      // promote this view to a custom line panel in the target section and hide the original metric if replaced
-      setCustomPanels(prev => [...prev, { ...result.panel, id: crypto.randomUUID(), custom: true, pinned: false, section: result.section }]);
+      // promote this view to a custom line panel in the target section and hide the original metric to avoid duplicates
+      const promotedId = crypto.randomUUID();
+      setCustomPanels(prev => [...prev, { ...result.panel, id: promotedId, custom: true, pinned: false, section: result.section }]);
+      setHiddenMetrics(prev => (prev.includes(origKey) ? prev : [...prev, origKey]));
+      setExpandedTarget(prev =>
+        prev?.kind === 'logged' && prev.metricKey === origKey
+          ? { kind: 'custom', panelId: promotedId, section: result.section }
+          : prev,
+      );
     }
     markLayoutDirty();
   }
@@ -1189,62 +1528,33 @@ export function RunsView({
         ? prev.map(p => (p.id === nextPanel.id ? nextPanel : p))
         : [...prev, nextPanel],
     );
-    markLayoutDirty();
-  }
-
-  function handleDuplicateLoggedMetric(metricKey: string, sectionName: string) {
-    if (customPanels.length + editedMetricPanels >= 500) return;
-    const ap = autoPanels.get(metricKey);
-    const baseTitle = ap?.title || prettyMetricTitle(metricKey);
-    setCustomPanels(prev => [
-      ...prev,
-      {
-        ...(ap ?? {}),
-        id: crypto.randomUUID(),
-        metric_keys: ap?.metric_keys?.length ? [...ap.metric_keys] : [metricKey],
-        title: `${baseTitle} (copy)`,
-        section: sectionName,
-        custom: true,
-        pinned: false,
-      },
-    ]);
-    markLayoutDirty();
-  }
-
-  function handleDuplicateCustomLine(panel: LayoutPanel, sectionName: string) {
-    if (customPanels.length + editedMetricPanels >= 500) return;
-    const baseTitle = panel.title || panel.metric_keys.map(prettyMetricTitle).join(', ');
-    setCustomPanels(prev => [
-      ...prev,
-      {
-        ...panel,
-        id: crypto.randomUUID(),
-        title: `${baseTitle} (copy)`,
-        section: sectionName,
-        custom: true,
-        pinned: false,
-      },
-    ]);
-    markLayoutDirty();
-  }
-
-  function handleDuplicateVizPanel(vp: CustomVizPanel, sectionName: string) {
-    if (vizPanels.length >= 100) return;
-    setVizPanels(prev => [
-      ...prev,
-      {
-        ...vp,
-        id: `viz-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
-        title: `${vp.title} (copy)`,
-        section: sectionName,
-      },
-    ]);
+    if (result.mode === 'edit-viz') {
+      setExpandedVizPanel(prev => (prev && prev.id === nextPanel.id ? nextPanel : prev));
+    }
     markLayoutDirty();
   }
 
   function handleHideLoggedMetric(metricKey: string) {
     setHiddenMetrics(prev => (prev.includes(metricKey) ? prev : [...prev, metricKey]));
     markLayoutDirty();
+  }
+
+  function handleConfirmDelete() {
+    if (!pendingDelete) return;
+    if (pendingDelete.kind === 'logged') {
+      handleHideLoggedMetric(pendingDelete.id);
+    } else if (pendingDelete.kind === 'custom-line') {
+      setCustomPanels(prev => prev.filter(p => p.id !== pendingDelete.id));
+      setExpandedTarget(prev => (prev?.kind === 'custom' && prev.panelId === pendingDelete.id ? null : prev));
+      markLayoutDirty();
+    } else if (pendingDelete.kind === 'viz') {
+      setVizPanels(prev => prev.filter(p => p.id !== pendingDelete.id));
+      setExpandedVizPanel(prev => (prev?.id === pendingDelete.id ? null : prev));
+      markLayoutDirty();
+    } else if (pendingDelete.kind === 'section') {
+      handleDeleteSection(pendingDelete.name);
+    }
+    setPendingDelete(null);
   }
 
   function handleRestoreHiddenMetric(metricKey: string) {
@@ -1298,10 +1608,12 @@ export function RunsView({
           || p.log_y !== undefined
           || p.smooth !== undefined
           || p.smooth_method !== undefined
+          || (p.chart_type !== undefined && p.chart_type !== 'auto')
           || p.chart_style !== undefined
           || p.ignore_outliers !== undefined
           || p.max_runs !== undefined
           || p.group_agg !== undefined
+          || p.group_shading !== undefined
           || p.show_legend !== undefined
           || p.legend_position !== undefined
           || p.font_size !== undefined
@@ -1320,21 +1632,32 @@ export function RunsView({
     customPanels,
     vizPanels,
     customSectionNames,
+    sectionRenames,
     hiddenMetrics,
     collapsedSections,
     allSectionNames,
     pinnedSections,
     smoothing,
     smoothMethod,
+    logY,
     ignoreOutliers,
     pointAggregation,
     maxRuns,
     useGrouping,
+    runGroupBy,
     groupAgg,
+    groupShading,
     showLegend,
+    syncCrosshair,
+    tooltipMode,
+    relativeTime,
     gridCols,
     xAxis,
     search,
+    customRunColors,
+    pinnedRunIds,
+    tableSectionOverrides,
+    summaryTableOrder,
   });
   latestLayoutStateRef.current = {
     layoutRecord,
@@ -1344,21 +1667,32 @@ export function RunsView({
     customPanels,
     vizPanels,
     customSectionNames,
+    sectionRenames,
     hiddenMetrics,
     collapsedSections,
     allSectionNames,
     pinnedSections,
     smoothing,
     smoothMethod,
+    logY,
     ignoreOutliers,
     pointAggregation,
     maxRuns,
     useGrouping,
+    runGroupBy,
     groupAgg,
+    groupShading,
     showLegend,
+    syncCrosshair,
+    tooltipMode,
+    relativeTime,
     gridCols,
     xAxis,
     search,
+    customRunColors,
+    pinnedRunIds,
+    tableSectionOverrides,
+    summaryTableOrder,
   };
 
   async function persistLayoutNow() {
@@ -1397,21 +1731,32 @@ export function RunsView({
         panels,
         viz_panels: s.vizPanels as unknown as JsonObject[],
         custom_sections: s.customSectionNames,
+        section_renames: s.sectionRenames,
         hidden_metrics: s.hiddenMetrics,
         collapsed_sections: [...s.collapsedSections],
         section_order: s.allSectionNames,
         pinned_sections: s.pinnedSections,
         global_smooth: s.smoothing,
         global_smooth_method: s.smoothMethod,
+        global_log_y: s.logY,
         ignore_outliers: s.ignoreOutliers,
         point_aggregation: s.pointAggregation,
         max_runs: s.maxRuns,
         use_grouping: s.useGrouping,
+        group_by: s.runGroupBy,
         group_agg: s.groupAgg,
+        group_shading: s.groupShading,
         show_legend: s.showLegend,
+        sync_crosshair: s.syncCrosshair,
+        tooltip_mode: s.tooltipMode,
+        relative_time: s.relativeTime,
         grid_cols: s.gridCols,
         x_axis: s.xAxis,
         filter_regex: notebookMetricSearch(s.search)?.source ?? '',
+        run_colors: s.customRunColors,
+        pinned_runs: [...s.pinnedRunIds],
+        table_section_overrides: s.tableSectionOverrides,
+        summary_table_order: s.summaryTableOrder,
       };
     };
 
@@ -1480,7 +1825,7 @@ export function RunsView({
     return () => document.removeEventListener('visibilitychange', onVisibility);
   }, []);
 
-  const expandedScope = expandedMetric ? metricScope(expandedMetric.spec) : undefined;
+  const expandedScope = expandedMetric ? metricScope(expandedMetric.spec).scope : undefined;
   const aggByMetric = useMemo(() => {
     const map = new Map<string, GroupAggregateResult['metrics'][number]>();
     if (aggregateResult) {
@@ -1516,12 +1861,24 @@ export function RunsView({
         onToggleRun={toggleRun}
         onSetSelectedRunIds={setSelectedRunIds}
         onInspectRun={onInspectRun}
-        onHoverRun={setHoverRunId}
+        onHoverRun={rid => hoverBus.emit(rid)}
         onOpenCompare={pair => {
           setCompareInitial(pair);
           setCompareOpen(true);
         }}
         onGroupsChanged={onGroupsChanged}
+        runGroupBy={runGroupBy}
+        onChangeRunGroupBy={field => {
+          setRunGroupBy(field);
+          markLayoutDirty(800);
+        }}
+        pinnedRunIds={pinnedRunIds}
+        onTogglePinRun={handleTogglePinRun}
+        customRunColors={customRunColors}
+        onChangeRunColor={handleChangeRunColor}
+        groupColorMap={groupColorMap}
+        sidebarWidth={sidebarWidth}
+        onChangeSidebarWidth={onChangeSidebarWidth}
       />
 
       {/* Main Chart Panel Bank Canvas */}
@@ -1623,9 +1980,51 @@ export function RunsView({
                   </Button>
                 </PopoverTrigger>
                 <PopoverContent align="end" className="max-h-[82vh] w-[340px] space-y-4 overflow-y-auto p-4 text-xs">
-                  {/* Smoothing (Method + Slider + Numeric Box) */}
-                  <div className="space-y-2">
-                    <div className="font-medium text-[var(--ink-primary)]">{t('metrics.emaSmooth')}</div>
+                  {/* X Axis */}
+                  <div className="space-y-1.5">
+                    <div className="font-medium text-[var(--ink-primary)]">{t('metrics.xAxis')}</div>
+                    <Select
+                      mono
+                      value={xAxis === 'timestamp' ? (relativeTime ? 'timestamp:rel' : 'timestamp:wall') : xAxis}
+                      onValueChange={val => {
+                        if (val === 'timestamp:rel') {
+                          setXAxis('timestamp');
+                          setRelativeTime(true);
+                        } else if (val === 'timestamp:wall') {
+                          setXAxis('timestamp');
+                          setRelativeTime(false);
+                        } else {
+                          setXAxis(val as XAxis);
+                        }
+                        setAppliedRange(null);
+                        setRangeDraft(['', '']);
+                        markLayoutDirty(800);
+                      }}
+                      options={[
+                        { value: 'defined', label: t('metrics.axis.defined') },
+                        { value: 'step', label: t('metrics.axis.step') },
+                        { value: 'timestamp:rel', label: t('metrics.relativeTime') },
+                        { value: 'timestamp:wall', label: t('metrics.wallTime') },
+                        { value: 'record', label: t('metrics.axis.record') },
+                      ]}
+                      className="w-full"
+                    />
+                  </div>
+
+                  {/* Smoothing */}
+                  <div className="space-y-2 border-t border-[var(--border-subtle)] pt-3">
+                    <div className="flex items-center justify-between">
+                      <span className="font-medium text-[var(--ink-primary)]">{t('metrics.emaSmooth')}</span>
+                      {smoothing > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => { setSmoothing(0); markLayoutDirty(800); }}
+                          className="text-[11px] text-[var(--accent)] hover:underline cursor-pointer"
+                        >
+                          {t('metrics.resetDefaults')}
+                        </button>
+                      )}
+                    </div>
                     <div className="flex items-center gap-2">
                       <Select
                         value={smoothMethod}
@@ -1638,7 +2037,7 @@ export function RunsView({
                           { value: 'running_avg', label: t('metrics.smoothMethod.running_avg') },
                           { value: 'gaussian', label: t('metrics.smoothMethod.gaussian') },
                         ]}
-                        className="w-38 shrink-0"
+                        className="w-36 shrink-0"
                       />
                       <div className="flex-1 px-1">
                         <Slider
@@ -1692,26 +2091,6 @@ export function RunsView({
                     </button>
                   </div>
 
-                  {/* Point aggregation method */}
-                  <div className="space-y-1.5 border-t border-[var(--border-subtle)] pt-3">
-                    <div className="font-medium text-[var(--ink-primary)]">{t('metrics.pointAggregation')}</div>
-                    <div className="text-[11px] text-[var(--ink-muted)]">{t('metrics.pointAggregationDesc')}</div>
-                    <div className="space-y-1 pt-0.5">
-                      {(['random', 'full'] as const).map(mode => (
-                        <label key={mode} className="flex items-center gap-2 cursor-pointer text-[var(--ink-secondary)]">
-                          <input
-                            type="radio"
-                            name="workspace-point-aggregation"
-                            checked={pointAggregation === mode}
-                            onChange={() => { setPointAggregation(mode); markLayoutDirty(1000); }}
-                            className="accent-[var(--accent)]"
-                          />
-                          <span>{t(`metrics.pointAggregation.${mode}`)}</span>
-                        </label>
-                      ))}
-                    </div>
-                  </div>
-
                   {/* Max number of runs or groups */}
                   <div className="space-y-1.5 border-t border-[var(--border-subtle)] pt-3">
                     <div className="flex items-center justify-between gap-2">
@@ -1738,119 +2117,52 @@ export function RunsView({
                     />
                   </div>
 
-                  {/* Grouping / Aggregation in charts + Overrides reset */}
-                  <div className="space-y-2.5 border-t border-[var(--border-subtle)] pt-3">
-                    <div className="flex items-center justify-between gap-3">
-                      <span className="font-medium text-[var(--ink-primary)]">{t('metrics.useGrouping')}</span>
-                      <button
-                        type="button"
-                        role="switch"
-                        aria-checked={useGrouping}
-                        onClick={() => { setUseGrouping(v => !v); markLayoutDirty(1000); }}
-                        className={cn(
-                          'relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors cursor-pointer',
-                          useGrouping ? 'bg-[var(--accent)]' : 'bg-[var(--border-default)]',
-                        )}
-                      >
-                        <span
-                          className={cn(
-                            'inline-block h-4 w-4 rounded-full bg-white shadow-xs transition-transform',
-                            useGrouping ? 'translate-x-4.5' : 'translate-x-0.5',
-                          )}
-                        />
-                      </button>
-                    </div>
-                    {useGrouping && (
-                      <div className="ml-1 flex items-center justify-between border-l-2 border-[var(--border-subtle)] pl-3">
-                        <span className="text-[var(--ink-secondary)]">{t('metrics.aggregation')}</span>
-                        <div className="inline-flex rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-0.5">
-                          {(['mean', 'min', 'max'] as const).map(agg => (
-                            <button
-                              key={agg}
-                              type="button"
-                              onClick={() => { setGroupAgg(agg); markLayoutDirty(1000); }}
-                              className={cn(
-                                'rounded-md px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer',
-                                groupAgg === agg
-                                  ? 'bg-[var(--accent)] text-white shadow-xs'
-                                  : 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]',
-                              )}
-                            >
-                              {t(`metrics.agg.${agg}`)}
-                            </button>
-                          ))}
-                        </div>
-                      </div>
-                    )}
-                    {overriddenPanelsCount > 0 && (
-                      <div className="flex items-center gap-1.5 text-[11px] text-[var(--ink-muted)]">
-                        <span>{t('metrics.overridesCount', { n: overriddenPanelsCount })}</span>
-                        <button
-                          type="button"
-                          onClick={handleClearAllPanelOverrides}
-                          className="font-medium text-[var(--accent)] hover:underline cursor-pointer"
-                        >
-                          {t('metrics.clearAll')}
-                        </button>
-                      </div>
-                    )}
-                    {hiddenMetrics.length > 0 && (
-                      <div className="space-y-1.5">
+                  {(overriddenPanelsCount > 0 || hiddenMetrics.length > 0) && (
+                    <div className="space-y-2 border-t border-[var(--border-subtle)] pt-3">
+                      {overriddenPanelsCount > 0 && (
                         <div className="flex items-center gap-1.5 text-[11px] text-[var(--ink-muted)]">
-                          <span>{t('metrics.hiddenPanelsCount', { n: hiddenMetrics.length })}</span>
+                          <span>{t('metrics.overridesCount', { n: overriddenPanelsCount })}</span>
                           <button
                             type="button"
-                            onClick={handleRestoreAllHiddenMetrics}
+                            onClick={handleClearAllPanelOverrides}
                             className="font-medium text-[var(--accent)] hover:underline cursor-pointer"
                           >
-                            {t('metrics.restoreAll')}
+                            {t('metrics.clearAll')}
                           </button>
                         </div>
-                        <div className="flex flex-wrap gap-1">
-                          {hiddenMetrics.slice(0, 12).map(mk => (
+                      )}
+                      {hiddenMetrics.length > 0 && (
+                        <div className="space-y-1.5">
+                          <div className="flex items-center gap-1.5 text-[11px] text-[var(--ink-muted)]">
+                            <span>{t('metrics.hiddenPanelsCount', { n: hiddenMetrics.length })}</span>
                             <button
-                              key={mk}
                               type="button"
-                              onClick={() => handleRestoreHiddenMetric(mk)}
-                              className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono-num text-[10px] text-[var(--ink-secondary)] hover:border-[var(--accent)] hover:text-[var(--accent)] cursor-pointer"
+                              onClick={handleRestoreAllHiddenMetrics}
+                              className="font-medium text-[var(--accent)] hover:underline cursor-pointer"
                             >
-                              <RotateCcw className="h-2.5 w-2.5" />
-                              <span className="max-w-[140px] truncate">{mk}</span>
+                              {t('metrics.restoreAll')}
                             </button>
-                          ))}
+                          </div>
+                          <div className="flex flex-wrap gap-1">
+                            {hiddenMetrics.slice(0, 12).map(mk => (
+                              <button
+                                key={mk}
+                                type="button"
+                                onClick={() => handleRestoreHiddenMetric(mk)}
+                                className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono-num text-[10px] text-[var(--ink-secondary)] hover:border-[var(--accent)] hover:text-[var(--accent)] cursor-pointer"
+                              >
+                                <RotateCcw className="h-2.5 w-2.5" />
+                                <span className="max-w-[140px] truncate">{mk}</span>
+                              </button>
+                            ))}
+                          </div>
                         </div>
-                      </div>
-                    )}
-                  </div>
-
-                  {/* X Axis & Columns & Display toggles */}
-                  <div className="space-y-2.5 border-t border-[var(--border-subtle)] pt-3">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-[var(--ink-secondary)]">{t('metrics.xAxis')}</span>
-                      <div className="flex gap-1">
-                        {(['defined', 'step', 'record', 'timestamp'] as XAxis[]).map(axis => (
-                          <button
-                            key={axis}
-                            type="button"
-                            onClick={() => {
-                              setXAxis(axis);
-                              setAppliedRange(null);
-                              setRangeDraft(['', '']);
-                              markLayoutDirty(1000);
-                            }}
-                            className={cn(
-                              'rounded-md px-2 py-0.5 font-mono-num text-[11px] transition-colors cursor-pointer',
-                              xAxis === axis
-                                ? 'bg-[var(--accent-soft)] font-medium text-[var(--accent)]'
-                                : 'text-[var(--ink-muted)] hover:bg-[var(--bg-hover)]',
-                            )}
-                          >
-                            {t(`metrics.axis.${axis}`)}
-                          </button>
-                        ))}
-                      </div>
+                      )}
                     </div>
+                  )}
 
+                  {/* Columns & Display toggles */}
+                  <div className="space-y-2.5 border-t border-[var(--border-subtle)] pt-3">
                     <div className="flex items-center justify-between text-[var(--ink-secondary)]">
                       <span className="inline-flex items-center gap-1"><LayoutGrid className="h-3 w-3" />{t('metrics.columns')}</span>
                       <div className="flex gap-1">
@@ -1872,12 +2184,36 @@ export function RunsView({
 
                     <label className="flex items-center justify-between cursor-pointer">
                       <span className="text-[var(--ink-secondary)]">{t('metrics.logY')}</span>
-                      <input type="checkbox" checked={logY} onChange={e => setLogY(e.target.checked)} className="h-3.5 w-3.5 accent-[var(--accent)]" />
+                      <input type="checkbox" checked={logY} onChange={e => { setLogY(e.target.checked); markLayoutDirty(1000); }} className="h-3.5 w-3.5 accent-[var(--accent)]" />
                     </label>
                     <label className="flex items-center justify-between cursor-pointer">
                       <span className="text-[var(--ink-secondary)]">{t('metrics.showLegend')}</span>
                       <input type="checkbox" checked={showLegend} onChange={e => { setShowLegend(e.target.checked); markLayoutDirty(1000); }} className="h-3.5 w-3.5 accent-[var(--accent)]" />
                     </label>
+                    <label className="flex items-center justify-between cursor-pointer">
+                      <span className="text-[var(--ink-secondary)]">{t('metrics.syncCrosshair')}</span>
+                      <input type="checkbox" checked={syncCrosshair} onChange={e => { setSyncCrosshair(e.target.checked); markLayoutDirty(1000); }} className="h-3.5 w-3.5 accent-[var(--accent)]" />
+                    </label>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[var(--ink-secondary)]">{t('metrics.tooltipMode')}</span>
+                      <div className="inline-flex rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-0.5">
+                        {(['all', 'closest'] as const).map(tm => (
+                          <button
+                            key={tm}
+                            type="button"
+                            onClick={() => { setTooltipMode(tm); markLayoutDirty(1000); }}
+                            className={cn(
+                              'rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors cursor-pointer',
+                              tooltipMode === tm
+                                ? 'bg-[var(--accent)] text-white shadow-xs'
+                                : 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]',
+                            )}
+                          >
+                            {t(`metrics.tooltipMode.${tm}`)}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
                   </div>
 
                   {/* X range filter */}
@@ -2016,6 +2352,12 @@ export function RunsView({
                     && sectionViz.length === 0
                     && sectionTables.length === 1
                     && !customSectionNames.includes(sectionName);
+                  const showSectionDropHighlight =
+                    dragOverSection === sectionName
+                    && dragItem !== null
+                    && (dragItem.kind === 'section'
+                      ? dragItem.name !== sectionName
+                      : dragItem.fromSection !== sectionName);
 
                   if (isStandaloneTableSection) {
                     const onlyTable = sectionTables[0];
@@ -2034,7 +2376,7 @@ export function RunsView({
                         onDrop={() => handleDropOnSection(sectionName)}
                         className={cn(
                           'rounded-xl transition-colors',
-                          dragOverSection === sectionName && 'ring-1 ring-[var(--accent)]/60 bg-[var(--accent-soft)]/30',
+                          showSectionDropHighlight && 'ring-1 ring-[var(--accent)]/60 bg-[var(--accent-soft)]/30',
                         )}
                       >
                         <CollapsibleTableSection
@@ -2042,7 +2384,8 @@ export function RunsView({
                           projectId={projectId}
                           runs={runs}
                           selectedRunIds={selectedRunList}
-                          hoverRunId={hoverRunId}
+                          runColorMap={runColorMap}
+                          hoverRunId={null}
                           entry={onlyTable}
                           displayTitle={prettyTableTitle(onlyTable.key, sectionName)}
                           revision={revision}
@@ -2088,6 +2431,14 @@ export function RunsView({
                                 className="inline-flex h-6 w-6 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
                               >
                                 <Plus className="h-3.5 w-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setRenameSectionState({ from: sectionName, draft: sectionName })}
+                                title={t('metrics.renameSection')}
+                                className="inline-flex h-6 w-6 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
+                              >
+                                <Pencil className="h-3 w-3" />
                               </button>
                               <button
                                 type="button"
@@ -2140,7 +2491,7 @@ export function RunsView({
                       onDrop={() => handleDropOnSection(sectionName)}
                       className={cn(
                         'rounded-xl transition-colors',
-                        dragOverSection === sectionName && 'ring-1 ring-[var(--accent)]/60 bg-[var(--accent-soft)]/30',
+                        showSectionDropHighlight && 'ring-1 ring-[var(--accent)]/60 bg-[var(--accent-soft)]/30',
                       )}
                     >
                       <div
@@ -2148,7 +2499,7 @@ export function RunsView({
                         onDragStart={() => setDragItem({ kind: 'section', name: sectionName })}
                         onDragEnd={() => { setDragItem(null); setDragOverSection(null); }}
                         className={cn(
-                          'group flex items-center justify-between gap-2',
+                          'group flex select-none items-center justify-between gap-2',
                           !collapsed && 'mb-2',
                         )}
                       >
@@ -2160,7 +2511,9 @@ export function RunsView({
                           >
                             {collapsed ? <ChevronRight className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
                             <span>{sectionName}</span>
-                            <span className="font-mono-num text-xs opacity-70">{totalSectionItems}</span>
+                            <span className="font-mono-num text-xs opacity-70">
+                              {!collapsed && remaining > 0 ? `${shown.length}/${totalSectionItems}` : totalSectionItems}
+                            </span>
                           </button>
                           <GripVertical className="h-3.5 w-3.5 cursor-grab text-[var(--ink-muted)] opacity-0 transition-opacity group-hover:opacity-75" />
                           {isSectionPinned && (
@@ -2177,16 +2530,14 @@ export function RunsView({
                           >
                             <Plus className="h-3.5 w-3.5" />
                           </button>
-                          {isCustomSec && (
-                            <button
-                              type="button"
-                              onClick={() => setRenameSectionState({ from: sectionName, draft: sectionName })}
-                              title={t('metrics.renameSection')}
-                              className="inline-flex h-6 w-6 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
-                            >
-                              <Pencil className="h-3 w-3" />
-                            </button>
-                          )}
+                          <button
+                            type="button"
+                            onClick={() => setRenameSectionState({ from: sectionName, draft: sectionName })}
+                            title={t('metrics.renameSection')}
+                            className="inline-flex h-6 w-6 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
+                          >
+                            <Pencil className="h-3 w-3" />
+                          </button>
                           <button
                             type="button"
                             onClick={() => togglePinSection(sectionName)}
@@ -2219,7 +2570,7 @@ export function RunsView({
                           {isCustomSec && (
                             <button
                               type="button"
-                              onClick={() => handleDeleteSection(sectionName)}
+                              onClick={() => setPendingDelete({ kind: 'section', name: sectionName })}
                               title={t('metrics.deleteSection')}
                               className="inline-flex h-6 w-6 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--status-error)] cursor-pointer"
                             >
@@ -2240,30 +2591,32 @@ export function RunsView({
                               {sectionViz.map(vp => (
                                 <div
                                   key={vp.id}
-                                  draggable
-                                  onDragStart={e => {
-                                    e.stopPropagation();
-                                    setDragItem({ kind: 'viz', id: vp.id, fromSection: sectionName });
-                                  }}
                                   onDragOver={e => e.preventDefault()}
                                   onDrop={e => {
                                     e.stopPropagation();
                                     handleDropOnViz(vp.id, sectionName);
                                   }}
-                                  onDragEnd={() => { setDragItem(null); setDragOverSection(null); }}
                                   className="group relative flex min-w-0 flex-col overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3 transition-colors hover:border-[var(--border-default)]"
                                   style={{ boxShadow: 'var(--shadow-card)' }}
                                 >
-                                  <div className="mb-1.5 flex min-h-[24px] items-center justify-between gap-2">
+                                  <div
+                                    draggable
+                                    onDragStart={e => {
+                                      e.stopPropagation();
+                                      setDragItem({ kind: 'viz', id: vp.id, fromSection: sectionName });
+                                    }}
+                                    onDragEnd={() => { setDragItem(null); setDragOverSection(null); }}
+                                    className="mb-1.5 flex min-h-[24px] select-none cursor-grab items-center justify-between gap-2 active:cursor-grabbing"
+                                  >
                                     <div className="flex min-w-0 items-center gap-1">
-                                      <GripVertical className="h-3.5 w-3.5 shrink-0 cursor-grab text-[var(--ink-muted)] opacity-0 transition-opacity group-hover:opacity-65" />
+                                      <GripVertical className="h-3.5 w-3.5 shrink-0 text-[var(--ink-muted)] opacity-0 transition-opacity group-hover:opacity-65" />
                                       <span className="truncate text-sm font-medium text-[var(--ink-primary)]" title={vp.title}>
                                         {vp.title}
                                       </span>
                                     </div>
                                   </div>
-                                  {/* Uniform Hover Actions: Settings | Duplicate | Expand | Delete */}
-                                  <div className="pointer-events-none absolute right-2.5 top-2.5 z-10 flex items-center gap-0.5 rounded-lg bg-[var(--bg-surface)]/95 px-1 py-0.5 opacity-0 shadow-xs backdrop-blur-xs transition-opacity duration-150 group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100">
+                                  {/* Uniform Hover Actions: Settings | CSV | Expand | Delete */}
+                                  <div className="pointer-events-none absolute right-2.5 top-2.5 z-10 flex select-none items-center gap-0.5 rounded-lg bg-[var(--bg-surface)]/95 px-1 py-0.5 opacity-0 shadow-xs backdrop-blur-xs transition-opacity duration-150 group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100">
                                     <button
                                       type="button"
                                       onClick={() => setPanelEditorMode({ kind: 'edit-viz', panel: vp, section: sectionName })}
@@ -2274,11 +2627,11 @@ export function RunsView({
                                     </button>
                                     <button
                                       type="button"
-                                      onClick={() => handleDuplicateVizPanel(vp, sectionName)}
+                                      onClick={() => downloadCsvFile(vp.title, vizPanelToCsv(vp, selectedRunsObj))}
                                       className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
-                                      title={t('metrics.duplicatePanel')}
+                                      title={t('metrics.exportCsv')}
                                     >
-                                      <Copy className="h-3.5 w-3.5" strokeWidth={1.6} />
+                                      <Download className="h-3.5 w-3.5" strokeWidth={1.6} />
                                     </button>
                                     <button
                                       type="button"
@@ -2290,10 +2643,7 @@ export function RunsView({
                                     </button>
                                     <button
                                       type="button"
-                                      onClick={() => {
-                                        setVizPanels(prev => prev.filter(p => p.id !== vp.id));
-                                        markLayoutDirty();
-                                      }}
+                                      onClick={() => setPendingDelete({ kind: 'viz', id: vp.id, title: vp.title })}
                                       className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--status-error)] cursor-pointer"
                                       title={t('common.delete')}
                                     >
@@ -2303,146 +2653,87 @@ export function RunsView({
                                   <div className="w-full min-w-0">
                                     {renderVizPanel(
                                       vp,
-                                      vp.kind === 'parallel' || vp.kind === 'heatmap' || vp.kind === 'radar' ? 216 : 196,
+                                      vp.kind === 'parallel' || vp.kind === 'heatmap' || vp.kind === 'radar' ? 216 : 184,
+                                      {
+                                        maxLegendItems: 4,
+                                        onOverflowLegendClick: () => setExpandedVizPanel(vp),
+                                      },
                                     )}
                                   </div>
                                 </div>
                               ))}
 
-                              {sectionCustomLines.map(panel => {
-                                const spec = panelQuery(panel, panel.metric_keys);
-                                const view = buildLineChartView(panel, panel.metric_keys, spec, false);
-                                const panelTitle = panel.title || panel.metric_keys.map(prettyMetricTitle).join(', ');
-                                return (
-                                  <div
-                                    key={panel.id}
-                                    draggable
-                                    onDragStart={e => {
-                                      e.stopPropagation();
-                                      setDragItem({ kind: 'custom-line', id: panel.id, fromSection: sectionName });
-                                    }}
-                                    onDragOver={e => e.preventDefault()}
-                                    onDrop={e => {
-                                      e.stopPropagation();
-                                      handleDropOnCustomLine(panel.id, sectionName);
-                                    }}
-                                    onDragEnd={() => { setDragItem(null); setDragOverSection(null); }}
-                                    className="group relative flex min-w-0 flex-col overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3 transition-colors hover:border-[var(--border-default)]"
-                                    style={{ boxShadow: 'var(--shadow-card)' }}
-                                  >
-                                    <div className="mb-1.5 flex min-h-[24px] items-center justify-between gap-2">
-                                      <div className="flex min-w-0 items-center gap-1">
-                                        <GripVertical className="h-3.5 w-3.5 shrink-0 cursor-grab text-[var(--ink-muted)] opacity-0 transition-opacity group-hover:opacity-65" />
-                                        <span className="truncate text-sm font-medium text-[var(--ink-primary)]" title={panelTitle}>
-                                          {panelTitle}
-                                        </span>
-                                      </div>
-                                      <div className="flex shrink-0 items-center gap-1">
-                                        {view.hasNaN && (
-                                          <span
-                                            className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 font-mono-num text-xs"
-                                            style={{ background: 'var(--status-warn-soft)', color: 'var(--status-warn)' }}
-                                          >
-                                            <AlertTriangle className="h-3 w-3" />NaN
-                                          </span>
-                                        )}
-                                        {view.logY && <Badge variant="neutral">log</Badge>}
-                                      </div>
-                                    </div>
-                                    {/* Uniform Hover Actions: Settings | Duplicate | Expand | Delete */}
-                                    <div className="pointer-events-none absolute right-2.5 top-2.5 z-10 flex items-center gap-0.5 rounded-lg bg-[var(--bg-surface)]/95 px-1 py-0.5 opacity-0 shadow-xs backdrop-blur-xs transition-opacity duration-150 group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100">
-                                      <button
-                                        type="button"
-                                        onClick={() => setPanelEditorMode({ kind: 'edit-custom-line', panel, section: sectionName })}
-                                        className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
-                                        title={t('metrics.panelSettings')}
-                                      >
-                                        <Settings2 className="h-3.5 w-3.5" strokeWidth={1.6} />
-                                      </button>
-                                      <button
-                                        type="button"
-                                        onClick={() => handleDuplicateCustomLine(panel, sectionName)}
-                                        className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
-                                        title={t('metrics.duplicatePanel')}
-                                      >
-                                        <Copy className="h-3.5 w-3.5" strokeWidth={1.6} />
-                                      </button>
-                                      <button
-                                        type="button"
-                                        onClick={() => setExpandedMetric({ panel, keys: panel.metric_keys, spec, title: panelTitle })}
-                                        className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
-                                        title={t('metrics.expandChart')}
-                                      >
-                                        <Maximize2 className="h-3.5 w-3.5" strokeWidth={1.6} />
-                                      </button>
-                                      <button
-                                        type="button"
-                                        onClick={() => {
-                                          setCustomPanels(prev => prev.filter(p => p.id !== panel.id));
-                                          markLayoutDirty();
-                                        }}
-                                        className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--status-error)] cursor-pointer"
-                                        title={t('common.delete')}
-                                      >
-                                        <Trash2 className="h-3.5 w-3.5" strokeWidth={1.6} />
-                                      </button>
-                                    </div>
-                                    <NotebookChart
-                                      series={view.chartSeries}
-                                      bandSeries={view.bandSeries}
-                                      height={184}
-                                      theme={theme}
-                                      logX={view.logX}
-                                      logY={view.logY}
-                                      ignoreOutliers={view.ignoreOutliers}
-                                      xMin={view.xMin}
-                                      xMax={view.xMax}
-                                      yMin={view.yMin}
-                                      yMax={view.yMax}
-                                      chartStyle={view.chartStyle}
-                                      showLegend={view.showLegend}
-                                      legendPosition={view.legendPosition}
-                                      fontSize={view.fontSize}
-                                      brushRange={panel.x_metric ? null : panelRange(spec.axis)}
-                                      xLabel={view.xLabel}
-                                      yLabel={view.yLabel}
-                                    />
-                                  </div>
-                                );
-                              })}
-
-                              {shown.map(metric => {
-                                const panel = autoPanels.get(metric.key);
-                                const keys = panel?.metric_keys?.length ? panel.metric_keys : [metric.key];
-                                const spec = panelQuery(panel, keys);
-                                const view = buildLineChartView(panel, keys, spec, true);
-                                const panelTitle = panel?.title || prettyMetricTitle(metric.key);
+                              {/* Unified Line Panel Card Renderer shared by BOTH New/Custom Line Panels AND Code-Logged Metric Panels */}
+                              {[
+                                ...sectionCustomLines.map(panel => ({
+                                  kind: 'custom-line' as const,
+                                  cardKey: `custom:${panel.id}`,
+                                  id: panel.id,
+                                  panel,
+                                  keys: panel.metric_keys,
+                                  title: panel.title || panel.metric_keys.map(prettyMetricTitle).join(', '),
+                                  tooltipTitle: panel.title || panel.metric_keys.join(', '),
+                                  allowSeedBand: false,
+                                })),
+                                ...shown.map(metric => {
+                                  const panel = autoPanels.get(metric.key);
+                                  const keys = panel?.metric_keys?.length ? panel.metric_keys : [metric.key];
+                                  return {
+                                    kind: 'logged' as const,
+                                    cardKey: `logged:${metric.key}`,
+                                    id: metric.key,
+                                    panel,
+                                    keys,
+                                    title: panel?.title || prettyMetricTitle(metric.key),
+                                    tooltipTitle: metric.key,
+                                    allowSeedBand: true,
+                                  };
+                                }),
+                              ].map(card => {
+                                const spec = panelQuery(card.panel, card.keys);
+                                const view = buildLineChartView(card.panel, card.keys, spec, card.allowSeedBand);
+                                const syncGrp = card.panel?.x_metric
+                                  ? `metric:${card.panel.x_metric}`
+                                  : `${spec.axis}:${relativeTime ? 'rel' : 'abs'}`;
+                                const openExpand = () =>
+                                  setExpandedTarget(
+                                    card.kind === 'custom-line'
+                                      ? { kind: 'custom', panelId: card.id, section: sectionName }
+                                      : { kind: 'logged', metricKey: card.id, section: sectionName },
+                                  );
 
                                 return (
                                   <div
-                                    key={metric.key}
-                                    draggable
-                                    onDragStart={e => {
-                                      e.stopPropagation();
-                                      setDragItem({ kind: 'metric', key: metric.key, fromSection: sectionName });
-                                    }}
+                                    key={card.cardKey}
                                     onDragOver={e => e.preventDefault()}
                                     onDrop={e => {
                                       e.stopPropagation();
-                                      handleDropOnMetric(metric.key, sectionName);
+                                      if (card.kind === 'custom-line') handleDropOnCustomLine(card.id, sectionName);
+                                      else handleDropOnMetric(card.id, sectionName);
                                     }}
-                                    onDragEnd={() => { setDragItem(null); setDragOverSection(null); }}
                                     className="group relative flex min-w-0 flex-col overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3 transition-colors hover:border-[var(--border-default)]"
                                     style={{ boxShadow: 'var(--shadow-card)' }}
                                   >
-                                    <div className="mb-1.5 flex min-h-[24px] items-center justify-between gap-2">
+                                    <div
+                                      draggable
+                                      onDragStart={e => {
+                                        e.stopPropagation();
+                                        setDragItem(
+                                          card.kind === 'custom-line'
+                                            ? { kind: 'custom-line', id: card.id, fromSection: sectionName }
+                                            : { kind: 'metric', key: card.id, fromSection: sectionName },
+                                        );
+                                      }}
+                                      onDragEnd={() => { setDragItem(null); setDragOverSection(null); }}
+                                      className="mb-1.5 flex min-h-[24px] select-none cursor-grab items-center justify-between gap-2 active:cursor-grabbing"
+                                    >
                                       <div className="flex min-w-0 items-center gap-1">
-                                        <GripVertical className="h-3.5 w-3.5 shrink-0 cursor-grab text-[var(--ink-muted)] opacity-0 transition-opacity group-hover:opacity-65" />
+                                        <GripVertical className="h-3.5 w-3.5 shrink-0 text-[var(--ink-muted)] opacity-0 transition-opacity group-hover:opacity-65" />
                                         <span
                                           className="truncate text-sm font-medium text-[var(--ink-primary)]"
-                                          title={metric.key}
+                                          title={card.tooltipTitle}
                                         >
-                                          {panelTitle}
+                                          {card.title}
                                         </span>
                                       </div>
                                       <div className="flex shrink-0 items-center gap-1">
@@ -2454,21 +2745,20 @@ export function RunsView({
                                             <AlertTriangle className="h-3 w-3" />NaN
                                           </span>
                                         )}
-                                        {view.logY && <Badge variant="neutral">log</Badge>}
+                                        {view.logY && !view.isBar && <Badge variant="neutral">log</Badge>}
                                       </div>
                                     </div>
 
-                                    {/* Uniform Hover Actions: Settings | Duplicate | Expand | Hide */}
-                                    <div className="pointer-events-none absolute right-2.5 top-2.5 z-10 flex items-center gap-0.5 rounded-lg bg-[var(--bg-surface)]/95 px-1 py-0.5 opacity-0 shadow-xs backdrop-blur-xs transition-opacity duration-150 group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100">
+                                    {/* Uniform Hover Actions: Settings | CSV | Expand | Delete */}
+                                    <div className="pointer-events-none absolute right-2.5 top-2.5 z-10 flex select-none items-center gap-0.5 rounded-lg bg-[var(--bg-surface)]/95 px-1 py-0.5 opacity-0 shadow-xs backdrop-blur-xs transition-opacity duration-150 group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100">
                                       <button
                                         type="button"
                                         onClick={() =>
-                                          setPanelEditorMode({
-                                            kind: 'edit-logged',
-                                            metricKey: metric.key,
-                                            panel,
-                                            section: sectionName,
-                                          })
+                                          setPanelEditorMode(
+                                            card.kind === 'custom-line'
+                                              ? { kind: 'edit-custom-line', panel: card.panel, section: sectionName }
+                                              : { kind: 'edit-logged', metricKey: card.id, panel: card.panel, section: sectionName },
+                                          )
                                         }
                                         className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
                                         title={t('metrics.panelSettings')}
@@ -2478,16 +2768,16 @@ export function RunsView({
 
                                       <button
                                         type="button"
-                                        onClick={() => handleDuplicateLoggedMetric(metric.key, sectionName)}
+                                        onClick={() => downloadCsvFile(card.title, seriesToCsv(view.chartSeries, view.bandSeries, view.xLabel))}
                                         className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
-                                        title={t('metrics.duplicatePanel')}
+                                        title={t('metrics.exportCsv')}
                                       >
-                                        <Copy className="h-3.5 w-3.5" strokeWidth={1.6} />
+                                        <Download className="h-3.5 w-3.5" strokeWidth={1.6} />
                                       </button>
 
                                       <button
                                         type="button"
-                                        onClick={() => setExpandedMetric({ panel, keys, spec, title: panelTitle })}
+                                        onClick={openExpand}
                                         className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
                                         title={t('metrics.expandChart')}
                                       >
@@ -2496,9 +2786,9 @@ export function RunsView({
 
                                       <button
                                         type="button"
-                                        onClick={() => handleHideLoggedMetric(metric.key)}
+                                        onClick={() => setPendingDelete({ kind: card.kind, id: card.id, title: card.title })}
                                         className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--status-error)] cursor-pointer"
-                                        title={t('metrics.hidePanel')}
+                                        title={card.kind === 'logged' ? t('metrics.hidePanel') : t('common.delete')}
                                       >
                                         <Trash2 className="h-3.5 w-3.5" strokeWidth={1.6} />
                                       </button>
@@ -2506,6 +2796,13 @@ export function RunsView({
 
                                     {loadingMetrics && view.chartSeries.length === 0 && view.bandSeries.length === 0 ? (
                                       <div className="h-[208px] animate-pulse rounded-lg bg-[var(--bg-subtle)]" />
+                                    ) : view.isBar ? (
+                                      <ScalarBarChart
+                                        items={view.barItems}
+                                        height={184}
+                                        theme={theme}
+                                        onInspectRun={onInspectRun}
+                                      />
                                     ) : (
                                       <NotebookChart
                                         series={view.chartSeries}
@@ -2522,12 +2819,20 @@ export function RunsView({
                                         chartStyle={view.chartStyle}
                                         showLegend={view.showLegend}
                                         legendPosition={view.legendPosition}
+                                        maxLegendItems={4}
+                                        onOverflowLegendClick={openExpand}
                                         fontSize={view.fontSize}
-                                        brushRange={panel?.x_metric ? null : panelRange(spec.axis)}
+                                        brushRange={card.panel?.x_metric ? null : panelRange(spec.axis)}
+                                        syncBus={syncCrosshair ? crosshairBus : null}
+                                        syncGroup={syncGrp}
+                                        hoverBus={hoverBus}
+                                        onLegendClick={handleLegendClick}
+                                        tooltipMode={tooltipMode}
+                                        xAxisFormat={view.xAxisFormat}
                                         xLabel={view.xLabel}
                                         yLabel={view.yLabel}
                                         onPointClick={
-                                          onOpenRolloutsAt && !panel?.x_metric && (spec.axis === 'step' || spec.axis === 'defined')
+                                          onOpenRolloutsAt && !card.panel?.x_metric && (spec.axis === 'step' || spec.axis === 'defined')
                                             ? info => {
                                                 if (Number.isInteger(info.x) && info.x >= 0) {
                                                   setClickedStepJump({ step: info.x, runId: info.runId });
@@ -2573,7 +2878,8 @@ export function RunsView({
                                   projectId={projectId}
                                   runs={runs}
                                   selectedRunIds={selectedRunList}
-                                  hoverRunId={hoverRunId}
+                                  runColorMap={runColorMap}
+                                  hoverRunId={null}
                                   entry={entry}
                                   displayTitle={prettyTableTitle(entry.key, sectionName)}
                                   revision={revision}
@@ -2741,139 +3047,316 @@ export function RunsView({
         </DialogContent>
       </Dialog>
 
-      {/* Fullscreen Panel Expansion & Exact Server Statistics Dialog */}
-      <Dialog open={expandedMetric !== null} onOpenChange={open => { if (!open) setExpandedMetric(null); }}>
-        <DialogContent className="max-w-5xl">
+      {/* Delete Confirmation Dialog (prevents accidental 1-click loss) */}
+      <Dialog open={pendingDelete !== null} onOpenChange={open => { if (!open) setPendingDelete(null); }}>
+        <DialogContent className="max-w-sm" onOpenAutoFocus={e => e.preventDefault()}>
           <DialogHeader>
-            <div className="flex items-center justify-between gap-3">
-              <DialogTitle className="truncate font-mono-num text-sm">{expandedMetric?.title}</DialogTitle>
-              {expandedMetric && (
-                <div className="flex items-center gap-2">
-                  {clickedStepJump && onOpenRolloutsAt && (
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      onClick={() => {
-                        const step = clickedStepJump.step;
-                        setExpandedMetric(null);
-                        onOpenRolloutsAt({
-                          step,
-                          rolloutTab: sampleTableEntries.length > 0 ? 'samples' : 'traces',
-                        });
-                      }}
-                    >
-                      <span>{t('metrics.inspectSamplesAtStep', { step: clickedStepJump.step })}</span>
-                      <ArrowUpRight className="h-3.5 w-3.5" />
-                    </Button>
-                  )}
-                </div>
-              )}
-            </div>
-            <DialogDescription className="font-mono-num">
-              {expandedMetric?.panel?.x_metric || expandedMetric?.spec.axis} · {(expandedMetric?.panel?.smooth ?? smoothing).toFixed(2)} · {(expandedMetric?.panel?.log_y ?? logY) ? 'Log' : 'Linear'}
-            </DialogDescription>
+            <DialogTitle>
+              {pendingDelete?.kind === 'section'
+                ? t('metrics.confirmDeleteSectionTitle')
+                : t('metrics.confirmDeletePanelTitle')}
+            </DialogTitle>
           </DialogHeader>
+          {pendingDelete && (
+            <div className="space-y-4 p-6">
+              <p className="text-sm leading-relaxed text-[var(--ink-secondary)]">
+                {pendingDelete.kind === 'section'
+                  ? t('metrics.confirmDeleteSectionBody', { name: pendingDelete.name })
+                  : pendingDelete.kind === 'logged'
+                  ? t('metrics.confirmHideLoggedBody', { title: pendingDelete.title })
+                  : t('metrics.confirmDeletePanelBody', { title: pendingDelete.title })}
+              </p>
+              <div className="flex justify-end gap-2">
+                <Button type="button" variant="ghost" onClick={() => setPendingDelete(null)}>
+                  {t('common.cancel')}
+                </Button>
+                <Button
+                  type="button"
+                  onClick={handleConfirmDelete}
+                  className="bg-[var(--status-error,#dc2626)] text-white hover:opacity-90"
+                >
+                  {t('common.delete')}
+                </Button>
+              </div>
+            </div>
+          )}
+        </DialogContent>
+      </Dialog>
+
+      {/* Fullscreen Panel Expansion & Exact Server Statistics Dialog */}
+      <Dialog open={expandedMetric !== null} onOpenChange={open => { if (!open) setExpandedTarget(null); }}>
+        <DialogContent className="max-w-5xl" onOpenAutoFocus={e => e.preventDefault()}>
           {expandedMetric && (() => {
             const view = buildLineChartView(expandedMetric.panel, expandedMetric.keys, expandedMetric.spec, true);
             return (
-              <div className="flex-1 space-y-4 overflow-y-auto px-6 py-5">
-                {metricError && <p role="alert" className="text-xs text-[var(--status-err)]">{metricError}</p>}
-                {loadingMetrics && <p role="status" className="text-xs text-[var(--ink-muted)]">{t('common.loading')}</p>}
-                <NotebookChart
-                  series={view.chartSeries}
-                  bandSeries={view.bandSeries}
-                  height={360}
-                  theme={theme}
-                  logX={view.logX}
-                  logY={view.logY}
-                  ignoreOutliers={view.ignoreOutliers}
-                  xMin={view.xMin}
-                  xMax={view.xMax}
-                  yMin={view.yMin}
-                  yMax={view.yMax}
-                  chartStyle={view.chartStyle}
-                  showLegend
-                  legendPosition={view.legendPosition}
-                  fontSize={view.fontSize}
-                  enableZoom
-                  brushRange={expandedMetric.panel?.x_metric ? null : panelRange(expandedMetric.spec.axis)}
-                  xLabel={view.xLabel}
-                  yLabel={view.yLabel}
-                  onPointClick={
-                    onOpenRolloutsAt && !expandedMetric.panel?.x_metric && (expandedMetric.spec.axis === 'step' || expandedMetric.spec.axis === 'defined')
-                      ? info => {
-                          if (Number.isInteger(info.x) && info.x >= 0) {
-                            setClickedStepJump({ step: info.x, runId: info.runId });
-                          }
-                        }
-                      : undefined
-                  }
-                />
-
-                <div className="overflow-x-auto rounded-xl border border-[var(--border-subtle)]">
-                  <Table>
-                    <TableHeader>
-                      <TableRow>
-                        <TableHead>Run</TableHead>
-                        <TableHead>Axis</TableHead>
-                        <TableHead>Points</TableHead>
-                        <TableHead>Sampling</TableHead>
-                        <TableHead>Min</TableHead>
-                        <TableHead>Mean</TableHead>
-                        <TableHead>Max</TableHead>
-                      </TableRow>
-                    </TableHeader>
-                    <TableBody>
-                      {expandedMetric.keys.flatMap(mk =>
-                        (expandedScope?.series.get(mk) ?? []).map(s => (
-                          <TableRow key={`${s.run_id}:${mk}`}>
-                            <TableCell className="font-medium">
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setExpandedMetric(null);
-                                  if (onOpenRunPage) onOpenRunPage(s.run_id);
-                                  else onInspectRun(s.run_id);
-                                }}
-                                className="inline-flex items-center gap-1.5 cursor-pointer"
-                              >
-                                <span className="h-2 w-2 rounded-full" style={{ background: runColorMap.get(s.run_id) ?? '#2563eb' }} />
-                                <span>{runLabelMap.get(s.run_id) ?? s.run_id}</span>
-                              </button>
-                            </TableCell>
-                            <TableCell className="font-mono-num text-xs text-[var(--ink-secondary)]">
-                              {expandedMetric.spec.axis === 'defined' ? expandedScope?.axes[s.run_id]?.[mk] || '_step' : expandedMetric.spec.axis}
-                            </TableCell>
-                            <TableCell className="font-mono-num text-xs">{s.points.length} / {s.original_count}</TableCell>
-                            <TableCell className="font-mono-num text-xs">{s.algorithm}</TableCell>
-                            <TableCell className="font-mono-num text-xs">{formatCompactNumber(s.statistics.min, 5)}</TableCell>
-                            <TableCell className="font-mono-num text-xs font-medium">{formatCompactNumber(s.statistics.mean, 6)}</TableCell>
-                            <TableCell className="font-mono-num text-xs">{formatCompactNumber(s.statistics.max, 5)}</TableCell>
-                          </TableRow>
-                        )),
+              <>
+                <DialogHeader className="px-6 py-3.5">
+                  <div className="flex items-center justify-between gap-4">
+                    <div className="min-w-0 flex-1">
+                      <DialogTitle className="truncate font-mono-num text-base">{expandedMetric.title}</DialogTitle>
+                      <DialogDescription className="mt-0.5 font-mono-num">
+                        {expandedMetric.panel?.x_metric || view.xLabel} · {(expandedMetric.panel?.smooth ?? smoothing).toFixed(2)} · {view.isBar ? 'Bar' : view.logY ? 'Log' : 'Linear'}
+                      </DialogDescription>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      {clickedStepJump && onOpenRolloutsAt && (
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          className="h-8"
+                          onClick={() => {
+                            const step = clickedStepJump.step;
+                            setExpandedTarget(null);
+                            onOpenRolloutsAt({
+                              step,
+                              rolloutTab: sampleTableEntries.length > 0 ? 'samples' : 'traces',
+                            });
+                          }}
+                        >
+                          <span>{t('metrics.inspectSamplesAtStep', { step: clickedStepJump.step })}</span>
+                          <ArrowUpRight className="h-3.5 w-3.5" />
+                        </Button>
                       )}
-                    </TableBody>
-                  </Table>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        className="h-8"
+                        onClick={() =>
+                          view.isBar
+                            ? expandedBarHandleRef.current?.exportPng(expandedMetric.title)
+                            : expandedChartHandleRef.current?.exportPng(expandedMetric.title)
+                        }
+                        title={t('metrics.exportPng')}
+                      >
+                        <Download className="h-3.5 w-3.5" />
+                        <span>PNG</span>
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        className="h-8"
+                        onClick={() => downloadCsvFile(expandedMetric.title, seriesToCsv(view.chartSeries, view.bandSeries, view.xLabel))}
+                        title={t('metrics.exportCsv')}
+                      >
+                        <Download className="h-3.5 w-3.5" />
+                        <span>CSV</span>
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        className="h-8"
+                        onClick={() => {
+                          if (expandedMetric.kind === 'logged') {
+                            setPanelEditorMode({
+                              kind: 'edit-logged',
+                              metricKey: expandedMetric.metricKey,
+                              panel: expandedMetric.panel,
+                              section: expandedMetric.section,
+                            });
+                          } else if (expandedMetric.panel) {
+                            setPanelEditorMode({
+                              kind: 'edit-custom-line',
+                              panel: expandedMetric.panel,
+                              section: expandedMetric.section,
+                            });
+                          }
+                        }}
+                      >
+                        <Settings2 className="h-3.5 w-3.5" />
+                        <span>{t('metrics.panelSettings')}</span>
+                      </Button>
+                      <div className="mx-1 h-4 w-px bg-[var(--border-subtle)]" />
+                      <Button
+                        type="button"
+                        size="icon-sm"
+                        variant="ghost"
+                        className="h-8 w-8"
+                        onClick={() => setExpandedTarget(null)}
+                        aria-label={t('common.close')}
+                        title={t('common.close')}
+                      >
+                        <X className="h-4 w-4" />
+                      </Button>
+                    </div>
+                  </div>
+                </DialogHeader>
+                <div className="flex-1 space-y-4 overflow-y-auto px-6 py-5">
+                  {metricError && <p role="alert" className="text-xs text-[var(--status-err)]">{metricError}</p>}
+                  {loadingMetrics && <p role="status" className="text-xs text-[var(--ink-muted)]">{t('common.loading')}</p>}
+                  {view.isBar ? (
+                    <ScalarBarChart
+                      items={view.barItems}
+                      height={360}
+                      theme={theme}
+                      handleRef={expandedBarHandleRef}
+                      onInspectRun={rid => {
+                        setExpandedTarget(null);
+                        if (onOpenRunPage) onOpenRunPage(rid);
+                        else onInspectRun(rid);
+                      }}
+                    />
+                  ) : (
+                    <NotebookChart
+                      series={view.chartSeries}
+                      bandSeries={view.bandSeries}
+                      height={360}
+                      theme={theme}
+                      logX={view.logX}
+                      logY={view.logY}
+                      ignoreOutliers={view.ignoreOutliers}
+                      xMin={view.xMin}
+                      xMax={view.xMax}
+                      yMin={view.yMin}
+                      yMax={view.yMax}
+                      chartStyle={view.chartStyle}
+                      showLegend
+                      legendPosition={view.legendPosition}
+                      maxLegendItems={0}
+                      fontSize={view.fontSize}
+                      enableZoom
+                      brushRange={expandedMetric.panel?.x_metric ? null : panelRange(expandedMetric.spec.axis)}
+                      hoverBus={hoverBus}
+                      onLegendClick={handleLegendClick}
+                      tooltipMode={tooltipMode}
+                      xAxisFormat={view.xAxisFormat}
+                      xLabel={view.xLabel}
+                      yLabel={view.yLabel}
+                      handleRef={expandedChartHandleRef}
+                      onPointClick={
+                        onOpenRolloutsAt && !expandedMetric.panel?.x_metric && (expandedMetric.spec.axis === 'step' || expandedMetric.spec.axis === 'defined')
+                          ? info => {
+                              if (Number.isInteger(info.x) && info.x >= 0) {
+                                setClickedStepJump({ step: info.x, runId: info.runId });
+                              }
+                            }
+                          : undefined
+                      }
+                    />
+                  )}
+
+                  <div className="overflow-x-auto rounded-xl border border-[var(--border-subtle)]">
+                    <Table>
+                      <TableHeader>
+                        <TableRow>
+                          <TableHead>Run</TableHead>
+                          <TableHead>Axis</TableHead>
+                          <TableHead>Points</TableHead>
+                          <TableHead>Sampling</TableHead>
+                          <TableHead>Min</TableHead>
+                          <TableHead>Mean</TableHead>
+                          <TableHead>Max</TableHead>
+                        </TableRow>
+                      </TableHeader>
+                      <TableBody>
+                        {expandedMetric.keys.flatMap(mk =>
+                          (expandedScope?.series.get(mk) ?? []).map(s => (
+                            <TableRow key={`${s.run_id}:${mk}`}>
+                              <TableCell className="font-medium">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setExpandedTarget(null);
+                                    if (onOpenRunPage) onOpenRunPage(s.run_id);
+                                    else onInspectRun(s.run_id);
+                                  }}
+                                  className="inline-flex items-center gap-1.5 cursor-pointer"
+                                >
+                                  <span className="h-2 w-2 rounded-full" style={{ background: runColorMap.get(s.run_id) ?? '#2563eb' }} />
+                                  <span>{runLabelMap.get(s.run_id) ?? s.run_id}</span>
+                                </button>
+                              </TableCell>
+                              <TableCell className="font-mono-num text-xs text-[var(--ink-secondary)]">
+                                {expandedMetric.spec.axis === 'defined' ? expandedScope?.axes[s.run_id]?.[mk] || '_step' : expandedMetric.spec.axis}
+                              </TableCell>
+                              <TableCell className="font-mono-num text-xs">{s.points.length} / {s.original_count}</TableCell>
+                              <TableCell className="font-mono-num text-xs">{s.algorithm}</TableCell>
+                              <TableCell className="font-mono-num text-xs">{formatCompactNumber(s.statistics.min, 5)}</TableCell>
+                              <TableCell className="font-mono-num text-xs font-medium">{formatCompactNumber(s.statistics.mean, 6)}</TableCell>
+                              <TableCell className="font-mono-num text-xs">{formatCompactNumber(s.statistics.max, 5)}</TableCell>
+                            </TableRow>
+                          )),
+                        )}
+                      </TableBody>
+                    </Table>
+                  </div>
                 </div>
-              </div>
+              </>
             );
           })()}
         </DialogContent>
       </Dialog>
 
-      {/* Expanded Custom Analysis Viz Panel Dialog */}
+      {/* Expanded Custom Analysis Viz Panel Dialog (identical header toolbar & full legend) */}
       <Dialog open={expandedVizPanel !== null} onOpenChange={open => { if (!open) setExpandedVizPanel(null); }}>
-        <DialogContent className="max-w-4xl">
-          <DialogHeader>
-            <DialogTitle className="truncate">{expandedVizPanel?.title}</DialogTitle>
-            <DialogDescription className="font-mono-num">
-              {selectedRunsObj.length} runs
-            </DialogDescription>
-          </DialogHeader>
+        <DialogContent className="max-w-5xl" onOpenAutoFocus={e => e.preventDefault()}>
           {expandedVizPanel && (
-            <div className="p-6">
-              {renderVizPanel(expandedVizPanel, 440)}
-            </div>
+            <>
+              <DialogHeader className="px-6 py-3.5">
+                <div className="flex items-center justify-between gap-4">
+                  <div className="min-w-0 flex-1">
+                    <DialogTitle className="truncate text-base">{expandedVizPanel.title}</DialogTitle>
+                    <DialogDescription className="mt-0.5 font-mono-num">
+                      {expandedVizPanel.kind} · {selectedRunsObj.length} runs
+                    </DialogDescription>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      className="h-8"
+                      onClick={() => expandedVizHandleRef.current?.exportPng(expandedVizPanel.title)}
+                      title={t('metrics.exportPng')}
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      <span>PNG</span>
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      className="h-8"
+                      onClick={() => downloadCsvFile(expandedVizPanel.title, vizPanelToCsv(expandedVizPanel, selectedRunsObj))}
+                      title={t('metrics.exportCsv')}
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      <span>CSV</span>
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      className="h-8"
+                      onClick={() => {
+                        setPanelEditorMode({
+                          kind: 'edit-viz',
+                          panel: expandedVizPanel,
+                          section: expandedVizPanel.section || DEFAULT_CUSTOM_SECTION,
+                        });
+                      }}
+                    >
+                      <Settings2 className="h-3.5 w-3.5" />
+                      <span>{t('metrics.panelSettings')}</span>
+                    </Button>
+                    <div className="mx-1 h-4 w-px bg-[var(--border-subtle)]" />
+                    <Button
+                      type="button"
+                      size="icon-sm"
+                      variant="ghost"
+                      className="h-8 w-8"
+                      onClick={() => setExpandedVizPanel(null)}
+                      aria-label={t('common.close')}
+                      title={t('common.close')}
+                    >
+                      <X className="h-4 w-4" />
+                    </Button>
+                  </div>
+                </div>
+              </DialogHeader>
+              <div className="flex-1 overflow-y-auto px-6 py-5">
+                {renderVizPanel(expandedVizPanel, 420, {
+                  maxLegendItems: 0,
+                  handleRef: expandedVizHandleRef,
+                })}
+              </div>
+            </>
           )}
         </DialogContent>
       </Dialog>
@@ -2896,12 +3379,16 @@ export function RunsView({
           xAxis,
           smoothing,
           smoothMethod,
+          logY,
           ignoreOutliers,
           pointAggregation,
           maxRuns,
           useGrouping,
+          groupBy: runGroupBy,
           groupAgg,
+          groupShading,
           showLegend,
+          relativeTime,
         }}
         onSaveLinePanel={handleSaveEditorLinePanel}
         onResetLoggedPanel={handleResetLoggedPanel}

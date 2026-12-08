@@ -1,10 +1,12 @@
-import { lazy, Suspense, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ChevronsLeft, ChevronsRight, GitBranch, GitCompare, LineChart,
   MessageSquareText, Package, Plus, Sparkles,
 } from 'lucide-react';
 import type { Api, Metric, Project, Run, RunGroup } from '../../lib/api';
 import type { ArtifactSubTab, WorkspaceTab } from '../../lib/liveRoute';
+import { buildRunColorMap, runColor } from '../../lib/colors';
+import { groupExplorerRuns } from '../../lib/runExplorer';
 import { cn } from '../../lib/cn';
 import { useI18n } from '../../lib/i18n';
 import { Popover, PopoverContent, PopoverTrigger } from '../../components/ui/popover';
@@ -17,6 +19,9 @@ interface WorkspaceViewProps {
   api: Api;
   project: Project;
   runs: Run[];
+  runColorMap: Map<string, string>;
+  customRunColors: Record<string, string>;
+  onSyncCustomRunColors: (next: Record<string, string>) => void;
   groups: RunGroup[];
   catalog: Metric[];
   revision: number;
@@ -39,6 +44,9 @@ export function WorkspaceView({
   api,
   project,
   runs,
+  runColorMap,
+  customRunColors,
+  onSyncCustomRunColors,
   groups,
   catalog,
   revision,
@@ -62,6 +70,144 @@ export function WorkspaceView({
   const [plusOpen, setPlusOpen] = useState(false);
   const [addPanelSignal, setAddPanelSignal] = useState(0);
   const [compareSignal, setCompareSignal] = useState(0);
+
+  // Shared Run Explorer state across Metrics & Rollouts (single consistent runs sidebar!)
+  const [selectedRunIds, setSelectedRunIds] = useState<Set<string>>(() => new Set(runs.slice(0, 200).map(r => r.id)));
+  const selectionInitialized = useRef(runs.length > 0);
+  const previousProject = useRef(project.id);
+  const previousGroup = useRef<string | null>(null);
+  const [pinnedRunIds, setPinnedRunIds] = useState<Set<string>>(() => new Set());
+  const [runGroupBy, setRunGroupBy] = useState('');
+  const [sidebarWidth, setSidebarWidth] = useState(276);
+
+  const activeGroup = useMemo(
+    () => (activeGroupId ? groups.find(g => g.id === activeGroupId) ?? null : null),
+    [activeGroupId, groups],
+  );
+
+  // Reset shared selection when switching projects
+  useEffect(() => {
+    if (previousProject.current !== project.id) {
+      previousProject.current = project.id;
+      selectionInitialized.current = runs.length > 0;
+      setSelectedRunIds(new Set(runs.slice(0, 200).map(r => r.id)));
+      setPinnedRunIds(new Set());
+      setRunGroupBy('');
+    }
+  }, [project.id, runs]);
+
+  // Keep shared selection synced with runs & activeGroup
+  useEffect(() => {
+    const changed = (activeGroup?.id ?? null) !== previousGroup.current;
+    previousGroup.current = activeGroup?.id ?? null;
+    if (activeGroup && changed) {
+      selectionInitialized.current = true;
+      setSelectedRunIds(new Set(activeGroup.runs.slice(0, 200)));
+      return;
+    }
+    if (!runs.length) return;
+    const valid = new Set(runs.map(run => run.id));
+    const chooseDefaults = !selectionInitialized.current;
+    selectionInitialized.current = true;
+    setSelectedRunIds(ids => {
+      if (chooseDefaults) return new Set(runs.slice(0, 200).map(run => run.id));
+      const kept = [...ids].filter(id => valid.has(id));
+      return kept.length === ids.size ? ids : new Set(kept);
+    });
+  }, [activeGroup, runs]);
+
+  // Load shared sidebar preferences (pinned runs, group_by, run_colors) from runs layout
+  useEffect(() => {
+    const ctrl = new AbortController();
+    api
+      .getLayout(project.id, 'runs', ctrl.signal)
+      .then(record => {
+        if (ctrl.signal.aborted) return;
+        setPinnedRunIds(new Set(record.payload.pinned_runs ?? []));
+        setRunGroupBy(record.payload.group_by ?? '');
+        if (record.payload.run_colors) {
+          onSyncCustomRunColors(record.payload.run_colors);
+        }
+      })
+      .catch(() => {
+        // Non-blocking fallback
+      });
+    return () => ctrl.abort();
+  }, [api, project.id, onSyncCustomRunColors]);
+
+  const effectiveRunColorMap = useMemo(
+    () => (runColorMap.size > 0 || runs.length === 0 ? runColorMap : buildRunColorMap(runs, customRunColors)),
+    [runColorMap, runs, customRunColors],
+  );
+
+  const groupColorMap = useMemo(() => {
+    const map = new Map<string, string>();
+    if (!runGroupBy) return map;
+    for (const [label] of groupExplorerRuns(runs, runGroupBy)) {
+      if (label !== null) map.set(label, runColor(`group:${label}`));
+    }
+    return map;
+  }, [runs, runGroupBy]);
+
+  const persistSidebarPatch = useCallback(
+    async (patch: { run_colors?: Record<string, string>; pinned_runs?: string[]; group_by?: string }) => {
+      try {
+        const record = await api.getLayout(project.id, 'runs');
+        await api.saveLayout(project.id, 'runs', {
+          expected_revision: record.revision,
+          payload: { ...record.payload, ...patch },
+        });
+      } catch {
+        // Best-effort sync when edited from Rollouts tab
+      }
+    },
+    [api, project.id],
+  );
+
+  const handleToggleRun = useCallback(
+    (id: string) => {
+      onSelectGroup(null);
+      setSelectedRunIds(prev => {
+        const next = new Set(prev);
+        if (next.has(id)) next.delete(id);
+        else if (next.size < 200) next.add(id);
+        return next;
+      });
+    },
+    [onSelectGroup],
+  );
+
+  const handleChangeRunColorFromRollouts = useCallback(
+    (runId: string, color: string | null) => {
+      const next = { ...customRunColors };
+      if (!color) delete next[runId];
+      else next[runId] = color;
+      onSyncCustomRunColors(next);
+      void persistSidebarPatch({ run_colors: next });
+    },
+    [customRunColors, onSyncCustomRunColors, persistSidebarPatch],
+  );
+
+  const handleTogglePinRunFromRollouts = useCallback(
+    (runId: string) => {
+      setPinnedRunIds(prev => {
+        const next = new Set(prev);
+        if (next.has(runId)) next.delete(runId);
+        else next.add(runId);
+        void persistSidebarPatch({ pinned_runs: [...next] });
+        return next;
+      });
+    },
+    [persistSidebarPatch],
+  );
+
+  const handleChangeRunGroupByFromRollouts = useCallback(
+    (field: string) => {
+      setRunGroupBy(field);
+      void persistSidebarPatch({ group_by: field });
+    },
+    [persistSidebarPatch],
+  );
 
   const railItems: { id: WorkspaceTab; label: string; icon: typeof LineChart }[] = [
     { id: 'metrics', label: t('ws.metrics'), icon: LineChart },
@@ -205,6 +351,19 @@ export function WorkspaceView({
               revision={revision}
               theme={theme}
               activeGroupId={activeGroupId}
+              selectedRunIds={selectedRunIds}
+              onSetSelectedRunIds={setSelectedRunIds}
+              onToggleRun={handleToggleRun}
+              runColorMap={effectiveRunColorMap}
+              groupColorMap={groupColorMap}
+              customRunColors={customRunColors}
+              onSyncCustomRunColors={onSyncCustomRunColors}
+              pinnedRunIds={pinnedRunIds}
+              onSyncPinnedRunIds={setPinnedRunIds}
+              runGroupBy={runGroupBy}
+              onSyncRunGroupBy={setRunGroupBy}
+              sidebarWidth={sidebarWidth}
+              onChangeSidebarWidth={setSidebarWidth}
               onSelectGroup={onSelectGroup}
               onInspectRun={onInspectRun}
               onOpenRunPage={onOpenRunPage}
@@ -224,6 +383,19 @@ export function WorkspaceView({
               revision={revision}
               theme={theme}
               activeGroupId={activeGroupId}
+              selectedRunIds={selectedRunIds}
+              onSetSelectedRunIds={setSelectedRunIds}
+              onToggleRun={handleToggleRun}
+              runColorMap={effectiveRunColorMap}
+              groupColorMap={groupColorMap}
+              customRunColors={customRunColors}
+              onChangeRunColor={handleChangeRunColorFromRollouts}
+              pinnedRunIds={pinnedRunIds}
+              onTogglePinRun={handleTogglePinRunFromRollouts}
+              runGroupBy={runGroupBy}
+              onChangeRunGroupBy={handleChangeRunGroupByFromRollouts}
+              sidebarWidth={sidebarWidth}
+              onChangeSidebarWidth={setSidebarWidth}
               initialRunId={episodeFilter.runId}
               initialStep={episodeFilter.step}
               initialEpisodeId={episodeFilter.episodeId}
@@ -237,6 +409,7 @@ export function WorkspaceView({
               api={api}
               project={project}
               runs={runs}
+              runColorMap={effectiveRunColorMap}
               revision={revision}
               activeTab={artifactTab}
               onChangeTab={next => onChangeTab('artifacts', next)}

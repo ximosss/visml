@@ -23,6 +23,7 @@ interface ArtifactsViewProps {
   api: Api;
   project: Project;
   runs: Run[];
+  runColorMap?: Map<string, string>;
   revision: number;
   activeTab: ArtifactSubTab;
   onChangeTab: (tab: ArtifactSubTab) => void;
@@ -41,6 +42,7 @@ export function ArtifactsView({
   api,
   project,
   runs,
+  runColorMap,
   revision,
   activeTab,
   onChangeTab,
@@ -465,7 +467,7 @@ export function ArtifactsView({
                                 <span className="flex min-w-0 items-center gap-1.5">
                                   <span
                                     className="h-2 w-2 shrink-0 rounded-full"
-                                    style={{ background: runColor(link.runId, runIndexMap.get(link.runId) ?? 0) }}
+                                    style={{ background: runColorMap?.get(link.runId) ?? runColor(link.runId, runIndexMap.get(link.runId) ?? 0) }}
                                   />
                                   <span className="truncate font-mono-num text-[11px] font-medium text-[var(--ink-primary)]">
                                     {shortRunLabel(link.runName, link.runId)}
@@ -501,7 +503,7 @@ export function ArtifactsView({
                                 <span className="flex min-w-0 items-center gap-1.5">
                                   <span
                                     className="h-2 w-2 shrink-0 rounded-full"
-                                    style={{ background: runColor(link.runId, runIndexMap.get(link.runId) ?? 0) }}
+                                    style={{ background: runColorMap?.get(link.runId) ?? runColor(link.runId, runIndexMap.get(link.runId) ?? 0) }}
                                   />
                                   <span className="truncate font-mono-num text-[11px] font-medium text-[var(--ink-primary)]">
                                     {shortRunLabel(link.runName, link.runId)}
@@ -673,7 +675,7 @@ export function ArtifactsView({
                               className="flex min-w-0 flex-1 items-center justify-between gap-2 text-left cursor-pointer"
                             >
                               <span className="flex min-w-0 items-center gap-2">
-                                <span className="h-2 w-2 shrink-0 rounded-full" style={{ background: runColor(r.id, runIndexMap.get(r.id) ?? idx) }} />
+                                <span className="h-2 w-2 shrink-0 rounded-full" style={{ background: runColorMap?.get(r.id) ?? runColor(r.id, runIndexMap.get(r.id) ?? idx) }} />
                                 <span className="truncate font-mono-num font-medium">{shortRunLabel(r.name, r.id)}</span>
                               </span>
                               <span className="shrink-0 font-mono-num text-[10.5px] text-[var(--ink-muted)]">

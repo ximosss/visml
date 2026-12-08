@@ -156,6 +156,8 @@ export type SmoothMethod = 'ema' | 'running_avg' | 'gaussian';
 export type ChartStyle = 'line' | 'area' | 'stacked_area';
 export type GroupAggMode = 'mean' | 'min' | 'max';
 export type PanelGroupAggMode = 'none' | GroupAggMode;
+export type GroupShadingMode = 'minmax' | 'std' | 'stderr' | 'none';
+export type TooltipMode = 'all' | 'closest';
 export type LegendPosition = 'north' | 'south' | 'east' | 'west';
 export type ChartFontSize = 'small' | 'medium' | 'large' | 'auto';
 export type PointAggregationMethod = 'full' | 'random';
@@ -185,6 +187,7 @@ export interface LayoutPanel {
   ignore_outliers?: boolean;
   max_runs?: number;
   group_agg?: PanelGroupAggMode;
+  group_shading?: GroupShadingMode;
   show_legend?: boolean;
   legend_position?: LegendPosition;
   font_size?: ChartFontSize;
@@ -201,15 +204,26 @@ export interface LayoutPayload {
   hidden_metrics?: string[];
   global_smooth?: number;
   global_smooth_method?: SmoothMethod;
+  global_log_y?: boolean;
   ignore_outliers?: boolean;
   point_aggregation?: PointAggregationMethod;
   max_runs?: number;
   use_grouping?: boolean;
+  group_by?: string;
   group_agg?: GroupAggMode;
+  group_shading?: GroupShadingMode;
   show_legend?: boolean;
+  sync_crosshair?: boolean;
+  tooltip_mode?: TooltipMode;
+  relative_time?: boolean;
   grid_cols?: 1 | 2 | 3 | 4;
   x_axis?: XAxis;
   filter_regex?: string;
+  run_colors?: Record<string, string>;
+  pinned_runs?: string[];
+  table_section_overrides?: Record<string, string>;
+  summary_table_order?: string[];
+  section_renames?: Record<string, string>;
 }
 
 export interface LayoutRecord {

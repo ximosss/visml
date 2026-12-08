@@ -26,6 +26,7 @@ interface OverviewViewProps {
   api: Api;
   project: Project;
   runs: Run[];
+  runColorMap?: Map<string, string>;
   groups: RunGroup[];
   catalog: Metric[];
   ideaSnapshot: IdeaSnapshot | null;
@@ -44,6 +45,7 @@ export function OverviewView({
   api,
   project,
   runs,
+  runColorMap,
   groups,
   catalog,
   ideaSnapshot,
@@ -475,7 +477,7 @@ export function OverviewView({
                     onClick={() => onInspectRun(run.id)}
                     className="flex min-w-0 flex-1 items-center gap-2.5 text-left cursor-pointer"
                   >
-                    <span className="h-2.5 w-2.5 shrink-0 rounded-full" style={{ background: runColor(run.id, idx) }} />
+                    <span className="h-2.5 w-2.5 shrink-0 rounded-full" style={{ background: runColorMap?.get(run.id) ?? runColor(run.id, idx) }} />
                     <span className="min-w-[100px] truncate text-sm font-medium text-[var(--ink-primary)]">
                       {run.name || run.id}
                     </span>

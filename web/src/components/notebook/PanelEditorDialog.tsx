@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AreaChart,
@@ -12,13 +12,14 @@ import type {
   ChartFontSize,
   ChartStyle,
   GroupAggMode,
+  GroupShadingMode,
   LegendPosition,
   PanelGroupAggMode,
   PointAggregationMethod,
   SmoothMethod,
 } from '../../lib/extendedTypes';
 import { cn } from '../../lib/cn';
-import { runColor } from '../../lib/colors';
+import { runColor, type XAxisFormatMode } from '../../lib/colors';
 import { useI18n } from '../../lib/i18n';
 import {
   alignMetricXYSeries,
@@ -26,14 +27,17 @@ import {
   applySeriesSmoothing,
   computeAggregatedBandPoints,
   extractRunColumns,
+  shouldAutoBarChart,
+  toRelativeTimePoints,
   type CustomVizPanel,
 } from '../../lib/panelBank';
+import { groupExplorerRuns } from '../../lib/runExplorer';
 import { Button } from '../ui/button';
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from '../ui/dialog';
 import { Input } from '../ui/input';
 import { Select } from '../ui/select';
 import { Slider } from '../ui/slider';
-import { NotebookChart, type NotebookBandSeries, type NotebookSeries } from './NotebookChart';
+import { NotebookChart, type LineDashKind, type NotebookBandSeries, type NotebookSeries } from './NotebookChart';
 import {
   BarPanelChart,
   BoxPlotPanelChart,
@@ -43,7 +47,9 @@ import {
   ParallelCoordsChart,
   PiePanelChart,
   RadarPanelChart,
+  ScalarBarChart,
   ScatterPanelChart,
+  type ScalarBarItem,
 } from './PanelCharts';
 
 export type PanelEditorMode =
@@ -56,12 +62,16 @@ export interface WorkspaceChartDefaults {
   xAxis: XAxis;
   smoothing: number;
   smoothMethod: SmoothMethod;
+  logY: boolean;
   ignoreOutliers: boolean;
   pointAggregation: PointAggregationMethod;
   maxRuns: number;
   useGrouping: boolean;
+  groupBy: string;
   groupAgg: GroupAggMode;
+  groupShading: GroupShadingMode;
   showLegend: boolean;
+  relativeTime: boolean;
 }
 
 type EditorChartKind =
@@ -78,6 +88,8 @@ type EditorChartKind =
 
 type LineEditorTab = 'data' | 'grouping' | 'display';
 
+const MULTI_METRIC_DASHES: LineDashKind[] = ['solid', 'dashed', 'dotted', 'dashdot'];
+
 function parseOptNum(raw: string): number | null {
   const s = raw.trim();
   if (!s) return null;
@@ -86,8 +98,9 @@ function parseOptNum(raw: string): number | null {
 }
 
 function prettyKey(key: string): string {
-  const slash = key.indexOf('/');
-  return slash > 0 && slash < key.length - 1 ? key.slice(slash + 1) : key;
+  const parts = key.split('/');
+  if (parts.length <= 1) return key;
+  return parts.slice(1).join(' / ');
 }
 
 function ToggleSwitch({
@@ -182,7 +195,13 @@ export function PanelEditorDialog({
 
   // Shared metadata
   const [title, setTitle] = useState('');
+  const [titleTouched, setTitleTouched] = useState(false);
   const [section, setSection] = useState('');
+
+  // Fixed tall left preview height measurement & Y-picker click-outside ref
+  const previewSlotRef = useRef<HTMLDivElement>(null);
+  const yPickerRef = useRef<HTMLDivElement>(null);
+  const [previewSlotHeight, setPreviewSlotHeight] = useState(420);
 
   // Line / X-Y panel state
   const [xAxisChoice, setXAxisChoice] = useState<string>(''); // '' (follow global) | 'defined'|'step'|'record'|'timestamp' | 'metric:<key>'
@@ -198,14 +217,16 @@ export function PanelEditorDialog({
   const [yMin, setYMin] = useState('');
   const [yMax, setYMax] = useState('');
   const [yLabel, setYLabel] = useState('');
-  const [logY, setLogY] = useState(false);
+  const [logYOverride, setLogYOverride] = useState<boolean | undefined>(undefined);
 
   const [smoothOverride, setSmoothOverride] = useState<number | undefined>(undefined);
   const [smoothMethodOverride, setSmoothMethodOverride] = useState<SmoothMethod | undefined>(undefined);
+  const [chartType, setChartType] = useState<'auto' | 'line' | 'bar'>('auto');
   const [chartStyle, setChartStyle] = useState<ChartStyle>('line');
   const [outliersOverride, setOutliersOverride] = useState<boolean | undefined>(undefined);
   const [maxRunsOverride, setMaxRunsOverride] = useState<number | undefined>(undefined);
   const [groupAggOverride, setGroupAggOverride] = useState<PanelGroupAggMode | undefined>(undefined);
+  const [groupShadingOverride, setGroupShadingOverride] = useState<GroupShadingMode | undefined>(undefined);
   const [showLegendOverride, setShowLegendOverride] = useState<boolean | undefined>(undefined);
   const [legendPosition, setLegendPosition] = useState<LegendPosition>('south');
   const [fontSize, setFontSize] = useState<ChartFontSize>('auto');
@@ -239,6 +260,7 @@ export function PanelEditorDialog({
   useEffect(() => {
     if (!open || !mode) return;
     setLineTab('data');
+    setTitleTouched(false);
     setYQuery('');
     setYDropdownOpen(false);
     setYRegexMode(false);
@@ -256,13 +278,15 @@ export function PanelEditorDialog({
       setYMin('');
       setYMax('');
       setYLabel('');
-      setLogY(false);
+      setLogYOverride(undefined);
       setSmoothOverride(undefined);
       setSmoothMethodOverride(undefined);
+      setChartType('auto');
       setChartStyle('line');
       setOutliersOverride(undefined);
       setMaxRunsOverride(undefined);
       setGroupAggOverride(undefined);
+      setGroupShadingOverride(undefined);
       setShowLegendOverride(undefined);
       setLegendPosition('south');
       setFontSize('auto');
@@ -291,7 +315,10 @@ export function PanelEditorDialog({
     if (mode.kind === 'edit-logged' || mode.kind === 'edit-custom-line') {
       const p = mode.panel;
       setChartKind('line');
+      const initialKeys = p?.metric_keys?.length ? [...p.metric_keys] : mode.kind === 'edit-logged' ? [mode.metricKey] : [];
+      const autoDefaultTitle = initialKeys.map(prettyKey).join(', ');
       setTitle(p?.title ?? (mode.kind === 'edit-logged' ? prettyKey(mode.metricKey) : ''));
+      setTitleTouched(Boolean(p?.title && p.title !== autoDefaultTitle));
       setSection(p?.section ?? mode.section);
       setXAxisChoice(p?.x_metric ? `metric:${p.x_metric}` : (p?.x_axis ?? ''));
       setXMin(p?.x_min !== null && p?.x_min !== undefined ? String(p.x_min) : '');
@@ -302,13 +329,15 @@ export function PanelEditorDialog({
       setYMin(p?.y_min !== null && p?.y_min !== undefined ? String(p.y_min) : '');
       setYMax(p?.y_max !== null && p?.y_max !== undefined ? String(p.y_max) : '');
       setYLabel(p?.y_label ?? '');
-      setLogY(p?.log_y ?? false);
+      setLogYOverride(p?.log_y);
       setSmoothOverride(p?.smooth);
       setSmoothMethodOverride(p?.smooth_method);
+      setChartType(p?.chart_type ?? 'auto');
       setChartStyle(p?.chart_style ?? 'line');
       setOutliersOverride(p?.ignore_outliers);
       setMaxRunsOverride(p?.max_runs);
       setGroupAggOverride(p?.group_agg);
+      setGroupShadingOverride(p?.group_shading);
       setShowLegendOverride(p?.show_legend);
       setLegendPosition(p?.legend_position ?? 'south');
       setFontSize(p?.font_size ?? 'auto');
@@ -327,7 +356,7 @@ export function PanelEditorDialog({
       setSizePath('');
       setGroupBy('');
       setLogX(false);
-      setLogY(false);
+      setLogYOverride(false);
       setShowTrendline(true);
       switch (vp.kind) {
         case 'scatter':
@@ -336,7 +365,7 @@ export function PanelEditorDialog({
           setColorPath(vp.colorPath ?? '');
           setSizePath(vp.sizePath ?? '');
           setLogX(vp.logX ?? false);
-          setLogY(vp.logY ?? false);
+          setLogYOverride(vp.logY ?? false);
           setShowTrendline(vp.showTrendline ?? true);
           break;
         case 'bar':
@@ -379,6 +408,40 @@ export function PanelEditorDialog({
       }
     }
   }, [open, mode]);
+
+  // Close Y-axis metric dropdown on outside click or Escape
+  useEffect(() => {
+    if (!yDropdownOpen) return;
+    const onMouseDown = (e: MouseEvent) => {
+      if (yPickerRef.current && !yPickerRef.current.contains(e.target as Node)) {
+        setYDropdownOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setYDropdownOpen(false);
+    };
+    document.addEventListener('mousedown', onMouseDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onMouseDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [yDropdownOpen]);
+
+  // Measure left preview slot so the chart stretches tall and stays fixed (never floats)
+  useEffect(() => {
+    if (!open) return;
+    const el = previewSlotRef.current;
+    if (!el) return;
+    const update = () => {
+      const h = Math.floor(el.getBoundingClientRect().height);
+      if (h > 160) setPreviewSlotHeight(h);
+    };
+    update();
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [open, chartKind]);
 
   const activeXMetric = xAxisChoice.startsWith('metric:') ? xAxisChoice.slice(7) : '';
   const activeAxis: XAxis = activeXMetric
@@ -437,16 +500,27 @@ export function PanelEditorDialog({
   }, [open, chartKind, api, projectId, previewRunIdsKey, previewMetricKeysKey, activeAxis, defaults.pointAggregation]);
 
   // Build live preview NotebookChart series & bands
+  const effectiveLogY = logYOverride ?? defaults.logY;
   const effectiveSmooth = smoothOverride ?? defaults.smoothing;
   const effectiveSmoothMethod = smoothMethodOverride ?? defaults.smoothMethod;
   const effectiveOutliers = outliersOverride ?? defaults.ignoreOutliers;
   const effectiveMaxRuns = maxRunsOverride ?? defaults.maxRuns;
   const effectiveShowLegend = showLegendOverride ?? (yKeys.length > 1 || defaults.showLegend);
-  const effectiveGroupAgg: PanelGroupAggMode =
-    groupAggOverride ?? (defaults.useGrouping ? defaults.groupAgg : 'none');
+  const effectiveGroupAgg: PanelGroupAggMode = groupAggOverride ?? 'none';
+  const effectiveGroupShading: GroupShadingMode = groupShadingOverride ?? defaults.groupShading;
+  const previewChartHeight = Math.max(
+    280,
+    Math.min(540, previewSlotHeight - (chartKind === 'line' && effectiveShowLegend ? 88 : 16)),
+  );
+  const xAxisFormat: XAxisFormatMode =
+    !activeXMetric && activeAxis === 'timestamp'
+      ? (defaults.relativeTime ? 'relative_time' : 'wall_time')
+      : 'number';
 
-  const { previewSeries, previewBands } = useMemo(() => {
-    const allowedRunIds = new Set(runs.slice(0, effectiveMaxRuns).map(r => r.id));
+  const { previewSeries, previewBands, previewBarItems, previewIsBar } = useMemo(() => {
+    const visibleRuns = runs.slice(0, effectiveMaxRuns);
+    const allowedRunIds = new Set(visibleRuns.map(r => r.id));
+    const runById = new Map(visibleRuns.map(r => [r.id, r]));
     const xByRun = new Map<string, MetricPoint[]>();
     if (activeXMetric) {
       for (const s of previewRawByKey.get(activeXMetric) ?? []) {
@@ -466,6 +540,9 @@ export function PanelEditorDialog({
         let pts = activeXMetric
           ? alignMetricXYSeries(xByRun.get(s.run_id) ?? [], s.points)
           : s.points;
+        if (!activeXMetric && activeAxis === 'timestamp' && defaults.relativeTime) {
+          pts = toRelativeTimePoints(pts);
+        }
         pts = applyPointSampling(pts, defaults.pointAggregation);
         if (effectiveSmooth > 0) {
           pts = applySeriesSmoothing(pts, effectiveSmooth, effectiveSmoothMethod);
@@ -474,25 +551,49 @@ export function PanelEditorDialog({
       }
 
       if (effectiveGroupAgg !== 'none' && perRunPoints.length >= 2) {
-        const aggPts = computeAggregatedBandPoints(
-          perRunPoints.map(p => p.points),
-          effectiveGroupAgg,
-        );
-        if (aggPts.length > 0) {
-          bands.push({
-            label: `${prettyKey(mk)} (${effectiveGroupAgg}, n=${perRunPoints.length})`,
-            color: metricPalette[mIdx % metricPalette.length],
-            points: aggPts,
+        if (defaults.groupBy) {
+          const groupedRuns = groupExplorerRuns(
+            perRunPoints.map(p => runById.get(p.runId)).filter((r): r is Run => Boolean(r)),
+            defaults.groupBy,
+          );
+          const ptsByRun = new Map(perRunPoints.map(p => [p.runId, p.points]));
+          groupedRuns.forEach(([grpLabel, grpRuns]) => {
+            const label = grpLabel ?? 'All';
+            const grpPts = grpRuns.map(r => ptsByRun.get(r.id)).filter((p): p is MetricPoint[] => Boolean(p));
+            const aggPts = computeAggregatedBandPoints(grpPts, effectiveGroupAgg, effectiveGroupShading);
+            if (aggPts.length > 0) {
+              bands.push({
+                label: yKeys.length > 1
+                  ? `${label} · ${prettyKey(mk)} (n=${grpPts.length})`
+                  : `${label} (n=${grpPts.length})`,
+                color: runColor(`group:${label}`),
+                points: aggPts,
+              });
+            }
           });
+        } else {
+          const aggPts = computeAggregatedBandPoints(
+            perRunPoints.map(p => p.points),
+            effectiveGroupAgg,
+            effectiveGroupShading,
+          );
+          if (aggPts.length > 0) {
+            bands.push({
+              label: `${prettyKey(mk)} (${effectiveGroupAgg}, n=${perRunPoints.length})`,
+              color: metricPalette[mIdx % metricPalette.length],
+              points: aggPts,
+            });
+          }
         }
       } else {
         for (const item of perRunPoints) {
           const color =
             colorByMetric && yKeys.length > 1
               ? metricPalette[mIdx % metricPalette.length]
-              : (runColorMap.get(item.runId) ?? runColor(`${item.runId}-${mIdx}`, mIdx));
+              : (runColorMap.get(item.runId) ?? runColor(item.runId));
           builtSeries.push({
             runId: `${item.runId}:${mk}`,
+            baseRunId: item.runId,
             label:
               yKeys.length > 1
                 ? `${runLabelMap.get(item.runId) ?? item.runId} · ${prettyKey(mk)}`
@@ -500,22 +601,60 @@ export function PanelEditorDialog({
             color,
             points: item.points,
             dashed: !colorByMetric && yKeys.length > 1 && mIdx > 0,
+            lineDash: !colorByMetric && yKeys.length > 1
+              ? MULTI_METRIC_DASHES[mIdx % MULTI_METRIC_DASHES.length]
+              : 'solid',
           });
         }
       }
     });
 
-    return { previewSeries: builtSeries, previewBands: bands };
+    const isBar =
+      chartType === 'bar'
+      || (chartType === 'auto' && shouldAutoBarChart(builtSeries, bands));
+
+    const barItems: ScalarBarItem[] = [];
+    if (isBar) {
+      if (bands.length > 0) {
+        for (const b of bands) {
+          const last = b.points[b.points.length - 1];
+          if (last && Number.isFinite(last.mean)) {
+            barItems.push({ id: b.label, label: b.label, value: last.mean, std: last.std, color: b.color });
+          }
+        }
+      } else {
+        for (const s of builtSeries) {
+          let lastVal: number | null = null;
+          for (let i = s.points.length - 1; i >= 0; i--) {
+            const y = s.points[i].y;
+            if (y !== null && Number.isFinite(y)) {
+              lastVal = y;
+              break;
+            }
+          }
+          if (lastVal !== null) {
+            barItems.push({ id: s.runId, label: s.label, value: lastVal, color: s.color, runId: s.baseRunId });
+          }
+        }
+      }
+    }
+
+    return { previewSeries: builtSeries, previewBands: bands, previewBarItems: barItems, previewIsBar: isBar };
   }, [
     runs,
     effectiveMaxRuns,
     activeXMetric,
+    activeAxis,
     previewRawByKey,
     yKeys,
     defaults.pointAggregation,
+    defaults.relativeTime,
+    defaults.groupBy,
     effectiveSmooth,
     effectiveSmoothMethod,
     effectiveGroupAgg,
+    effectiveGroupShading,
+    chartType,
     colorByMetric,
     runColorMap,
     runLabelMap,
@@ -575,7 +714,7 @@ export function PanelEditorDialog({
           ...(colorPath ? { colorPath } : {}),
           ...(sizePath ? { sizePath } : {}),
           logX,
-          logY,
+          logY: Boolean(logYOverride),
           showTrendline,
         };
       case 'bar':
@@ -681,7 +820,7 @@ export function PanelEditorDialog({
     colorPath,
     sizePath,
     logX,
-    logY,
+    logYOverride,
     showTrendline,
     groupBy,
     orientation,
@@ -696,7 +835,7 @@ export function PanelEditorDialog({
     impMethod,
   ]);
 
-  function renderVizPreview(vp: CustomVizPanel) {
+  function renderVizPreview(vp: CustomVizPanel, h: number) {
     switch (vp.kind) {
       case 'scatter':
         return (
@@ -710,8 +849,10 @@ export function PanelEditorDialog({
             logX={vp.logX}
             logY={vp.logY}
             showTrendline={vp.showTrendline}
-            height={300}
+            height={Math.max(260, h - 44)}
             theme={theme}
+            showLegend={defaults.showLegend}
+            maxLegendItems={0}
           />
         );
       case 'bar':
@@ -723,7 +864,7 @@ export function PanelEditorDialog({
             orientation={vp.orientation}
             groupBy={vp.groupBy}
             sort={vp.sort}
-            height={300}
+            height={h}
             theme={theme}
           />
         );
@@ -733,7 +874,7 @@ export function PanelEditorDialog({
             runs={runs}
             dimensions={vp.dimensions}
             colorPath={vp.colorPath}
-            height={300}
+            height={h}
             theme={theme}
           />
         );
@@ -746,7 +887,7 @@ export function PanelEditorDialog({
             groupBy={vp.groupBy}
             valuePath={vp.valuePath}
             donut={vp.donut}
-            height={300}
+            height={h}
             theme={theme}
           />
         );
@@ -756,7 +897,7 @@ export function PanelEditorDialog({
             runs={runs}
             valuePath={vp.valuePath}
             bins={vp.bins}
-            height={300}
+            height={h}
             theme={theme}
           />
         );
@@ -766,7 +907,7 @@ export function PanelEditorDialog({
             runs={runs}
             valuePath={vp.valuePath}
             groupBy={vp.groupBy}
-            height={300}
+            height={h}
             theme={theme}
           />
         );
@@ -777,7 +918,7 @@ export function PanelEditorDialog({
             xPath={vp.xPath}
             yPath={vp.yPath}
             valuePath={vp.valuePath}
-            height={300}
+            height={h}
             theme={theme}
           />
         );
@@ -788,7 +929,7 @@ export function PanelEditorDialog({
             colorMap={runColorMap}
             metricPaths={vp.metricPaths}
             normalize={vp.normalize}
-            height={300}
+            height={h}
             theme={theme}
           />
         );
@@ -798,7 +939,7 @@ export function PanelEditorDialog({
             runs={runs}
             targetPath={vp.targetPath}
             method={vp.method}
-            height={300}
+            height={h}
             theme={theme}
           />
         );
@@ -823,10 +964,13 @@ export function PanelEditorDialog({
           ? mode.panel?.id
           : undefined;
       const defaultTitle = yKeys.map(prettyKey).join(', ');
+      const resolvedTitle = titleTouched && title.trim() ? title.trim() : defaultTitle;
       const panel: LayoutPanel = {
         id: existingId ?? crypto.randomUUID(),
         metric_keys: yKeys,
-        ...(title.trim() && (isCustom || title.trim() !== prettyKey(yKeys[0])) ? { title: title.trim() } : isCustom ? { title: defaultTitle } : {}),
+        ...(isCustom || (titleTouched && title.trim() && title.trim() !== prettyKey(yKeys[0]))
+          ? { title: resolvedTitle }
+          : {}),
         section: targetSec,
         pinned: false,
         ...(isCustom ? { custom: true } : {}),
@@ -842,13 +986,15 @@ export function PanelEditorDialog({
         ...(xLabel.trim() ? { x_label: xLabel.trim() } : {}),
         ...(yLabel.trim() ? { y_label: yLabel.trim() } : {}),
         ...(logX ? { log_x: true } : {}),
-        ...(logY ? { log_y: true } : {}),
+        ...(logYOverride !== undefined ? { log_y: logYOverride } : {}),
         ...(smoothOverride !== undefined ? { smooth: smoothOverride } : {}),
         ...(smoothMethodOverride !== undefined ? { smooth_method: smoothMethodOverride } : {}),
+        ...(chartType !== 'auto' ? { chart_type: chartType } : {}),
         ...(chartStyle !== 'line' ? { chart_style: chartStyle } : {}),
         ...(outliersOverride !== undefined ? { ignore_outliers: outliersOverride } : {}),
         ...(maxRunsOverride !== undefined ? { max_runs: maxRunsOverride } : {}),
         ...(groupAggOverride !== undefined ? { group_agg: groupAggOverride } : {}),
+        ...(groupShadingOverride !== undefined ? { group_shading: groupShadingOverride } : {}),
         ...(showLegendOverride !== undefined ? { show_legend: showLegendOverride } : {}),
         ...(legendPosition !== 'south' ? { legend_position: legendPosition } : {}),
         ...(fontSize !== 'auto' ? { font_size: fontSize } : {}),
@@ -880,10 +1026,10 @@ export function PanelEditorDialog({
 
   const canSubmit = chartKind === 'line' ? yKeys.length > 0 : draftVizPanel !== null;
   const previewTitle =
-    title.trim() ||
+    (titleTouched && title.trim()) ||
     (chartKind === 'line'
       ? (yKeys.length > 0 ? yKeys.map(prettyKey).join(', ') : (zh ? '折线图预览' : 'Line Plot Preview'))
-      : (draftVizPanel?.title ?? (zh ? '图表预览' : 'Chart Preview')));
+      : (title.trim() || draftVizPanel?.title || (zh ? '图表预览' : 'Chart Preview')));
 
   const resolvedXLabel =
     xLabel.trim() || (activeXMetric ? prettyKey(activeXMetric) : activeAxis === 'defined' ? 'step' : activeAxis);
@@ -893,99 +1039,128 @@ export function PanelEditorDialog({
 
   return (
     <Dialog open={open} onOpenChange={next => { if (!next) onClose(); }}>
-      <DialogContent className="max-w-5xl gap-0 overflow-hidden p-0">
-        <DialogHeader className="border-b border-[var(--border-subtle)] px-6 py-4">
-          <div className="flex flex-wrap items-center justify-between gap-3 pr-6">
+      <DialogContent
+        className="flex h-[86vh] max-h-[86vh] w-[calc(100vw-2.5rem)] max-w-6xl flex-col gap-0 overflow-hidden p-0"
+        onOpenAutoFocus={e => e.preventDefault()}
+      >
+        <DialogHeader className="shrink-0 border-b border-[var(--border-subtle)] px-6 py-3.5">
+          <div className="flex flex-wrap items-center justify-between gap-3">
             <DialogTitle className="text-base">
               {isCreateMode ? t('metrics.addPanelTitle') : t('metrics.editPanelTitle')}
             </DialogTitle>
-            {isCreateMode && (
-              <div className="flex flex-wrap items-center gap-1 rounded-lg bg-[var(--bg-subtle)] p-1 text-xs">
-                {([
-                  ['line', t('metrics.tabLine')],
-                  ['bar', t('metrics.tabBar')],
-                  ['scatter', t('metrics.tabScatter')],
-                  ['parallel', t('metrics.tabParallel')],
-                  ['histogram', t('metrics.tabHistogram')],
-                  ['boxplot', t('metrics.tabBoxplot')],
-                  ['heatmap', t('metrics.tabHeatmap')],
-                  ['pie', t('metrics.tabPie')],
-                  ['radar', t('metrics.tabRadar')],
-                  ['importance', t('metrics.tabImportance')],
-                ] as const).map(([id, label]) => (
-                  <button
-                    key={id}
-                    type="button"
-                    onClick={() => setChartKind(id)}
-                    className={cn(
-                      'rounded-md px-2 py-1 font-medium transition-colors cursor-pointer',
-                      chartKind === id
-                        ? 'bg-[var(--bg-surface)] text-[var(--ink-primary)] shadow-xs'
-                        : 'text-[var(--ink-muted)] hover:text-[var(--ink-primary)]',
-                    )}
-                  >
-                    {label}
-                  </button>
-                ))}
-              </div>
-            )}
+            <div className="flex flex-wrap items-center gap-2">
+              {isCreateMode && (
+                <div className="flex flex-wrap items-center gap-1 rounded-lg bg-[var(--bg-subtle)] p-1 text-xs">
+                  {([
+                    ['line', t('metrics.tabLine')],
+                    ['bar', t('metrics.tabBar')],
+                    ['scatter', t('metrics.tabScatter')],
+                    ['parallel', t('metrics.tabParallel')],
+                    ['histogram', t('metrics.tabHistogram')],
+                    ['boxplot', t('metrics.tabBoxplot')],
+                    ['heatmap', t('metrics.tabHeatmap')],
+                    ['pie', t('metrics.tabPie')],
+                    ['radar', t('metrics.tabRadar')],
+                    ['importance', t('metrics.tabImportance')],
+                  ] as const).map(([id, label]) => (
+                    <button
+                      key={id}
+                      type="button"
+                      onClick={() => setChartKind(id)}
+                      className={cn(
+                        'rounded-md px-2 py-1 font-medium transition-colors cursor-pointer',
+                        chartKind === id
+                          ? 'bg-[var(--bg-surface)] text-[var(--ink-primary)] shadow-xs'
+                          : 'text-[var(--ink-muted)] hover:text-[var(--ink-primary)]',
+                      )}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+              )}
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon-sm"
+                className="h-8 w-8"
+                onClick={onClose}
+                aria-label={t('common.close')}
+                title={t('common.close')}
+              >
+                <X className="h-4 w-4" />
+              </Button>
+            </div>
           </div>
         </DialogHeader>
 
-        <form onSubmit={handleSubmit} className="flex flex-col">
-          <div className="grid max-h-[72vh] grid-cols-1 divide-y divide-[var(--border-subtle)] overflow-y-auto md:grid-cols-12 md:divide-x md:divide-y-0">
-            {/* LEFT: Live Interactive Chart Preview */}
-            <div className="flex flex-col justify-center bg-[var(--bg-canvas)]/50 p-5 md:col-span-6">
-              <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 shadow-xs">
-                <div className="mb-2 flex items-center justify-between gap-2">
-                  <span className="truncate text-sm font-medium text-[var(--ink-primary)]">{previewTitle}</span>
+        <form onSubmit={handleSubmit} className="flex min-h-0 flex-1 flex-col overflow-hidden">
+          <div className="flex min-h-0 flex-1 flex-col overflow-hidden md:flex-row">
+            {/* LEFT (~64%): Fixed, Stretched, Tall Live Interactive Chart Preview (NEVER floats) */}
+            <div className="flex min-h-[300px] min-w-0 flex-1 flex-col overflow-hidden bg-[var(--bg-canvas)]/50 p-5">
+              <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 shadow-xs">
+                <div className="mb-2 flex shrink-0 items-center justify-between gap-2">
+                  <span className="truncate text-sm font-medium text-[var(--ink-primary)]" title={previewTitle}>
+                    {previewTitle}
+                  </span>
                   {previewLoading && (
-                    <span className="text-[11px] text-[var(--ink-muted)]">{t('metrics.syncing')}</span>
+                    <span className="shrink-0 text-[11px] text-[var(--ink-muted)]">{t('metrics.syncing')}</span>
                   )}
                 </div>
 
-                {chartKind === 'line' ? (
-                  yKeys.length === 0 ? (
-                    <div className="flex h-[300px] items-center justify-center rounded-lg border border-dashed border-[var(--border-subtle)] text-xs text-[var(--ink-muted)]">
-                      {zh ? '请在右侧选择至少一个 Y 轴指标' : 'Select at least one Y-axis metric on the right'}
-                    </div>
+                <div ref={previewSlotRef} className="flex min-h-0 flex-1 flex-col overflow-hidden">
+                  {chartKind === 'line' ? (
+                    yKeys.length === 0 ? (
+                      <div className="flex flex-1 items-center justify-center rounded-lg border border-dashed border-[var(--border-subtle)] text-xs text-[var(--ink-muted)]">
+                        {zh ? '请在右侧选择至少一个 Y 轴指标' : 'Select at least one Y-axis metric on the right'}
+                      </div>
+                    ) : previewIsBar ? (
+                      <ScalarBarChart
+                        items={previewBarItems}
+                        height={previewChartHeight}
+                        theme={theme}
+                      />
+                    ) : (
+                      <NotebookChart
+                        series={previewSeries}
+                        bandSeries={previewBands}
+                        height={previewChartHeight}
+                        theme={theme}
+                        logX={logX}
+                        logY={effectiveLogY}
+                        ignoreOutliers={effectiveOutliers}
+                        xMin={parseOptNum(xMin)}
+                        xMax={parseOptNum(xMax)}
+                        yMin={parseOptNum(yMin)}
+                        yMax={parseOptNum(yMax)}
+                        chartStyle={chartStyle}
+                        showLegend={effectiveShowLegend}
+                        legendPosition={legendPosition}
+                        maxLegendItems={0}
+                        legendScrollable
+                        fontSize={fontSize}
+                        xAxisFormat={xAxisFormat}
+                        xLabel={resolvedXLabel}
+                        yLabel={yLabel.trim() || undefined}
+                      />
+                    )
+                  ) : draftVizPanel ? (
+                    renderVizPreview(draftVizPanel, previewChartHeight)
                   ) : (
-                    <NotebookChart
-                      series={previewSeries}
-                      bandSeries={previewBands}
-                      height={290}
-                      theme={theme}
-                      logX={logX}
-                      logY={logY}
-                      ignoreOutliers={effectiveOutliers}
-                      xMin={parseOptNum(xMin)}
-                      xMax={parseOptNum(xMax)}
-                      yMin={parseOptNum(yMin)}
-                      yMax={parseOptNum(yMax)}
-                      chartStyle={chartStyle}
-                      showLegend={effectiveShowLegend}
-                      legendPosition={legendPosition}
-                      fontSize={fontSize}
-                      xLabel={resolvedXLabel}
-                      yLabel={yLabel.trim() || undefined}
-                    />
-                  )
-                ) : draftVizPanel ? (
-                  renderVizPreview(draftVizPanel)
-                ) : (
-                  <div className="flex h-[300px] items-center justify-center rounded-lg border border-dashed border-[var(--border-subtle)] text-xs text-[var(--ink-muted)]">
-                    {zh ? '请在右侧补全图表字段以预览' : 'Complete the fields on the right to preview'}
-                  </div>
-                )}
+                    <div className="flex flex-1 items-center justify-center rounded-lg border border-dashed border-[var(--border-subtle)] text-xs text-[var(--ink-muted)]">
+                      {zh ? '请在右侧补全图表字段以预览' : 'Complete the fields on the right to preview'}
+                    </div>
+                  )}
+                </div>
               </div>
             </div>
 
-            {/* RIGHT: Tabbed Configuration Panel */}
-            <div className="flex flex-col md:col-span-6">
+            {/* RIGHT (~36%): Compact Independently Scrollable Tabbed Configuration Panel */}
+            <div className="flex min-h-0 w-full flex-col overflow-hidden border-t border-[var(--border-subtle)] bg-[var(--bg-surface)] md:w-[390px] md:shrink-0 md:border-l md:border-t-0 lg:w-[410px]">
               {chartKind === 'line' ? (
                 <>
                   {/* W&B-style underline tabs: Data | Grouping | Display */}
-                  <div className="flex border-b border-[var(--border-subtle)] px-5 text-xs">
+                  <div className="flex shrink-0 border-b border-[var(--border-subtle)] px-4 text-xs">
                     {([
                       ['data', zh ? '数据 (Data)' : 'Data'],
                       ['grouping', zh ? '聚合 (Grouping)' : 'Grouping'],
@@ -1007,16 +1182,19 @@ export function PanelEditorDialog({
                     ))}
                   </div>
 
-                  <div className="flex-1 space-y-4 overflow-y-auto p-5 text-xs">
+                  <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-4 text-xs">
                     {lineTab === 'data' && (
                       <>
                         {/* Chart title & Section */}
-                        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
                           <div className="space-y-1">
                             <label className="font-medium text-[var(--ink-secondary)]">{t('metrics.panelTitle')}</label>
                             <Input
-                              value={title}
-                              onChange={e => setTitle(e.target.value)}
+                              value={titleTouched ? title : (yKeys.length > 0 ? yKeys.map(prettyKey).join(', ') : title)}
+                              onChange={e => {
+                                setTitle(e.target.value);
+                                setTitleTouched(e.target.value.trim().length > 0);
+                              }}
                               placeholder={yKeys.map(prettyKey).join(', ') || (zh ? '自动标题' : 'Auto title')}
                               maxLength={500}
                             />
@@ -1111,7 +1289,7 @@ export function PanelEditorDialog({
                         </div>
 
                         {/* Y Axis block (W&B multi-chip combobox + regex button) */}
-                        <div className="space-y-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/40 p-3">
+                        <div ref={yPickerRef} className="space-y-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/40 p-3">
                           <div className="flex items-center justify-between gap-2">
                             <label className="font-medium text-[var(--ink-primary)]">
                               {t('metrics.yAxis')} ({yKeys.length})
@@ -1131,25 +1309,25 @@ export function PanelEditorDialog({
                             </button>
                           </div>
 
-                          {/* Selected Y metric chips */}
-                          <div className="flex flex-wrap gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2">
+                          {/* Selected Y metric chips (bounded scroll so multi-Y never blows out layout) */}
+                          <div className="flex max-h-24 flex-wrap gap-1.5 overflow-y-auto rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2">
                             {yKeys.map(k => (
                               <span
                                 key={k}
-                                className="inline-flex items-center gap-1 rounded-md bg-[var(--accent-soft)] px-2 py-0.5 font-mono-num text-[11px] text-[var(--accent)]"
+                                className="inline-flex max-w-full items-center gap-1 rounded-md bg-[var(--accent-soft)] px-2 py-0.5 font-mono-num text-[11px] text-[var(--accent)]"
                               >
-                                <span className="max-w-[220px] truncate">{k}</span>
+                                <span className="max-w-[200px] truncate">{k}</span>
                                 <button
                                   type="button"
                                   onClick={() => removeYMetric(k)}
-                                  className="hover:opacity-75 cursor-pointer"
+                                  className="shrink-0 hover:opacity-75 cursor-pointer"
                                   aria-label={`Remove ${k}`}
                                 >
                                   <X className="h-3 w-3" />
                                 </button>
                               </span>
                             ))}
-                            <div className="relative flex min-w-[140px] flex-1 items-center gap-1">
+                            <div className="relative flex min-w-[120px] flex-1 items-center gap-1">
                               <Search className="h-3 w-3 shrink-0 text-[var(--ink-muted)]" />
                               <input
                                 type="text"
@@ -1182,8 +1360,8 @@ export function PanelEditorDialog({
 
                           {/* Metric dropdown list */}
                           {yDropdownOpen && (
-                            <div className="max-h-36 overflow-y-auto rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] p-1 shadow-xs">
-                              <div className="mb-1 flex items-center justify-between px-2 py-0.5 text-[10px] text-[var(--ink-muted)]">
+                            <div className="max-h-40 overflow-y-auto rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] p-1 shadow-xs">
+                              <div className="sticky top-0 mb-1 flex items-center justify-between bg-[var(--bg-surface)] px-2 py-0.5 text-[10px] text-[var(--ink-muted)]">
                                 <span>{filteredYMetrics.length} metrics</span>
                                 <button
                                   type="button"
@@ -1204,14 +1382,14 @@ export function PanelEditorDialog({
                                       else addYMetric(m.key);
                                     }}
                                     className={cn(
-                                      'flex w-full items-center justify-between rounded-md px-2 py-1 text-left font-mono-num text-[11px] cursor-pointer',
+                                      'flex w-full items-center justify-between gap-2 rounded-md px-2 py-1 text-left font-mono-num text-[11px] cursor-pointer',
                                       picked
                                         ? 'bg-[var(--accent-soft)] text-[var(--accent)] font-medium'
                                         : 'text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]',
                                     )}
                                   >
-                                    <span className="truncate"># {m.key}</span>
-                                    {picked && <span className="text-[10px]">✓</span>}
+                                    <span className="min-w-0 truncate"># {m.key}</span>
+                                    {picked && <span className="shrink-0 text-[10px]">✓</span>}
                                   </button>
                                 );
                               })}
@@ -1235,17 +1413,27 @@ export function PanelEditorDialog({
                               />
                               <button
                                 type="button"
-                                onClick={() => setLogY(v => !v)}
+                                onClick={() => setLogYOverride(!effectiveLogY)}
                                 title={t('metrics.logY')}
                                 className={cn(
                                   'inline-flex h-7 shrink-0 items-center rounded-md border px-2 font-mono-num text-[11px] font-medium transition-colors cursor-pointer',
-                                  logY
+                                  effectiveLogY
                                     ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
                                     : 'border-[var(--border-subtle)] text-[var(--ink-muted)] hover:text-[var(--ink-primary)]',
                                 )}
                               >
                                 log
                               </button>
+                              {logYOverride !== undefined && (
+                                <button
+                                  type="button"
+                                  onClick={() => setLogYOverride(undefined)}
+                                  title={t('metrics.resetDefaults')}
+                                  className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] cursor-pointer"
+                                >
+                                  <RotateCcw className="h-3 w-3" />
+                                </button>
+                              )}
                             </div>
                             <div className="flex items-center gap-2">
                               <span className="w-12 shrink-0 text-[var(--ink-muted)]">Label</span>
@@ -1273,30 +1461,53 @@ export function PanelEditorDialog({
                           </div>
                           <ToggleSwitch
                             checked={effectiveGroupAgg !== 'none'}
-                            onChange={on => setGroupAggOverride(on ? defaults.groupAgg : 'none')}
+                            onChange={on => setGroupAggOverride(on ? (defaults.groupAgg || 'mean') : 'none')}
                             label={t('metrics.useGrouping')}
                           />
                         </div>
 
                         {effectiveGroupAgg !== 'none' && (
-                          <div className="flex items-center justify-between gap-4">
-                            <span className="font-medium text-[var(--ink-secondary)]">{t('metrics.aggregation')}</span>
-                            <div className="inline-flex rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-0.5">
-                              {(['mean', 'min', 'max'] as const).map(m => (
-                                <button
-                                  key={m}
-                                  type="button"
-                                  onClick={() => setGroupAggOverride(m)}
-                                  className={cn(
-                                    'rounded-md px-3 py-1 text-xs font-medium transition-colors cursor-pointer',
-                                    effectiveGroupAgg === m
-                                      ? 'bg-[var(--accent)] text-white shadow-xs'
-                                      : 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]',
-                                  )}
-                                >
-                                  {t(`metrics.agg.${m}`)}
-                                </button>
-                              ))}
+                          <div className="space-y-3">
+                            <div className="flex items-center justify-between gap-4">
+                              <span className="font-medium text-[var(--ink-secondary)]">{t('metrics.aggregation')}</span>
+                              <div className="inline-flex rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-0.5">
+                                {(['mean', 'min', 'max'] as const).map(m => (
+                                  <button
+                                    key={m}
+                                    type="button"
+                                    onClick={() => setGroupAggOverride(m)}
+                                    className={cn(
+                                      'rounded-md px-3 py-1 text-xs font-medium transition-colors cursor-pointer',
+                                      effectiveGroupAgg === m
+                                        ? 'bg-[var(--accent)] text-white shadow-xs'
+                                        : 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]',
+                                    )}
+                                  >
+                                    {t(`metrics.agg.${m}`)}
+                                  </button>
+                                ))}
+                              </div>
+                            </div>
+
+                            <div className="flex items-center justify-between gap-4">
+                              <span className="font-medium text-[var(--ink-secondary)]">{t('metrics.shading')}</span>
+                              <div className="inline-flex rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-0.5">
+                                {(['minmax', 'std', 'stderr', 'none'] as const).map(sh => (
+                                  <button
+                                    key={sh}
+                                    type="button"
+                                    onClick={() => setGroupShadingOverride(sh)}
+                                    className={cn(
+                                      'rounded-md px-2 py-1 text-xs font-medium transition-colors cursor-pointer',
+                                      effectiveGroupShading === sh
+                                        ? 'bg-[var(--accent)] text-white shadow-xs'
+                                        : 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]',
+                                    )}
+                                  >
+                                    {t(`metrics.shading.${sh}`)}
+                                  </button>
+                                ))}
+                              </div>
                             </div>
                           </div>
                         )}
@@ -1391,6 +1602,28 @@ export function PanelEditorDialog({
                               }}
                               className="h-7 w-16 text-center font-mono-num text-xs"
                             />
+                          </div>
+                        </div>
+
+                        {/* Plot Mode: Auto | Line | Bar */}
+                        <div className="flex items-center justify-between gap-4 border-t border-[var(--border-subtle)] pt-3">
+                          <span className="font-medium text-[var(--ink-primary)]">{t('metrics.chartMode')}</span>
+                          <div className="inline-flex rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-0.5">
+                            {(['auto', 'line', 'bar'] as const).map(ct => (
+                              <button
+                                key={ct}
+                                type="button"
+                                onClick={() => setChartType(ct)}
+                                className={cn(
+                                  'rounded-md px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer',
+                                  chartType === ct
+                                    ? 'bg-[var(--accent)] text-white shadow-xs'
+                                    : 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]',
+                                )}
+                              >
+                                {t(`metrics.chartMode.${ct}`)}
+                              </button>
+                            ))}
                           </div>
                         </div>
 
@@ -1513,7 +1746,7 @@ export function PanelEditorDialog({
                 </>
               ) : (
                 /* Analysis Viz Form (Bar, Scatter, Parallel, Pie, Histogram, BoxPlot, Heatmap, Radar, Importance) */
-                <div className="flex-1 space-y-4 overflow-y-auto p-5 text-xs">
+                <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-4 text-xs">
                   <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                     <div className="space-y-1">
                       <label className="font-medium text-[var(--ink-secondary)]">{t('metrics.panelTitle')}</label>
@@ -1647,7 +1880,7 @@ export function PanelEditorDialog({
                           <span>Log X</span>
                         </label>
                         <label className="flex items-center gap-1.5 cursor-pointer">
-                          <input type="checkbox" checked={logY} onChange={e => setLogY(e.target.checked)} />
+                          <input type="checkbox" checked={Boolean(logYOverride)} onChange={e => setLogYOverride(e.target.checked)} />
                           <span>Log Y</span>
                         </label>
                       </div>
@@ -1888,7 +2121,7 @@ export function PanelEditorDialog({
             </div>
           </div>
 
-          <div className="flex items-center justify-between gap-2 border-t border-[var(--border-subtle)] bg-[var(--bg-surface)] px-6 py-3">
+          <div className="flex shrink-0 items-center justify-between gap-2 border-t border-[var(--border-subtle)] bg-[var(--bg-surface)] px-6 py-3">
             <div>
               {isEditingLogged && onResetLoggedPanel && mode?.kind === 'edit-logged' && (
                 <Button

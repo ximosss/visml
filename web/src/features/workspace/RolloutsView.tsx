@@ -34,6 +34,19 @@ interface RolloutsViewProps {
   revision: number;
   theme: 'light' | 'dark';
   activeGroupId: string | null;
+  selectedRunIds: Set<string>;
+  onSetSelectedRunIds: (ids: Set<string>) => void;
+  onToggleRun: (runId: string) => void;
+  runColorMap: Map<string, string>;
+  groupColorMap: Map<string, string>;
+  customRunColors: Record<string, string>;
+  onChangeRunColor: (runId: string, color: string | null) => void;
+  pinnedRunIds: Set<string>;
+  onTogglePinRun: (runId: string) => void;
+  runGroupBy: string;
+  onChangeRunGroupBy: (field: string) => void;
+  sidebarWidth: number;
+  onChangeSidebarWidth: (width: number) => void;
   initialRunId?: string | null;
   initialStep?: number | null;
   initialEpisodeId?: string | null;
@@ -56,6 +69,19 @@ export function RolloutsView({
   revision,
   theme,
   activeGroupId,
+  selectedRunIds,
+  onSetSelectedRunIds,
+  onToggleRun,
+  runColorMap,
+  groupColorMap,
+  customRunColors,
+  onChangeRunColor,
+  pinnedRunIds,
+  onTogglePinRun,
+  runGroupBy,
+  onChangeRunGroupBy,
+  sidebarWidth,
+  onChangeSidebarWidth,
   initialRunId = null,
   initialStep = null,
   initialEpisodeId = null,
@@ -83,19 +109,9 @@ export function RolloutsView({
   const [rolloutTab, setRolloutTab] = useState<'traces' | 'samples'>(() => initialRolloutTab ?? 'traces');
   const userChoseTab = useRef(Boolean(initialRolloutTab));
   const [tableCatalog, setTableCatalog] = useState<TableCatalogEntry[]>([]);
-  const [selectedRunIds, setSelectedRunIds] = useState<Set<string>>(() =>
-    initialRunId ? new Set([initialRunId]) : new Set(runs.map(r => r.id)),
-  );
   const [hoverRunId, setHoverRunId] = useState<string | null>(null);
-  const selectionInitialized = useRef(Boolean(initialRunId) || runs.length > 0);
-  const previousGroup = useRef<string | null>(null);
   const [compareRunsOpen, setCompareRunsOpen] = useState(false);
   const [compareRunsInitial, setCompareRunsInitial] = useState<[string, string] | null>(null);
-
-  const activeGroup = useMemo(
-    () => (activeGroupId ? groups.find(g => g.id === activeGroupId) ?? null : null),
-    [activeGroupId, groups],
-  );
 
   // Unified Toolbar State (shared Search, independent per-table sort overrides in Samples)
   const [search, setSearch] = useState('');
@@ -149,11 +165,10 @@ export function RolloutsView({
   // Sync external initial navigation intents
   useEffect(() => {
     if (initialRunId) {
-      selectionInitialized.current = true;
-      setSelectedRunIds(new Set([initialRunId]));
+      onSetSelectedRunIds(new Set([initialRunId]));
       setOffset(0);
     }
-  }, [initialRunId]);
+  }, [initialRunId, onSetSelectedRunIds]);
 
   useEffect(() => {
     if (initialRolloutTab) {
@@ -184,39 +199,13 @@ export function RolloutsView({
     }
   }, [initialEpisodeId]);
 
-  useEffect(() => {
-    const changed = (activeGroup?.id ?? null) !== previousGroup.current;
-    previousGroup.current = activeGroup?.id ?? null;
-    if (activeGroup && changed) {
-      selectionInitialized.current = true;
-      setSelectedRunIds(new Set(activeGroup.runs.slice(0, 200)));
-      setOffset(0);
-      return;
-    }
-    if (!runs.length) return;
-    const valid = new Set(runs.map(run => run.id));
-    const chooseDefaults = !selectionInitialized.current;
-    selectionInitialized.current = true;
-    setSelectedRunIds(ids => {
-      if (chooseDefaults) return new Set(runs.map(run => run.id));
-      const kept = [...ids].filter(id => valid.has(id));
-      return kept.length === ids.size ? ids : new Set(kept);
-    });
-  }, [activeGroup, runs]);
-
-  const runColorMap = useMemo(() => {
-    const map = new Map<string, string>();
-    runs.forEach((r, idx) => map.set(r.id, runColor(r.id, idx)));
-    return map;
-  }, [runs]);
-
   const runMetaMap = useMemo(() => {
     const map = new Map<string, { label: string; color: string }>();
-    runs.forEach((r, idx) => {
-      map.set(r.id, { label: shortRunLabel(r.name, r.id), color: runColor(r.id, idx) });
+    runs.forEach(r => {
+      map.set(r.id, { label: shortRunLabel(r.name, r.id), color: runColorMap.get(r.id) ?? runColor(r.id) });
     });
     return map;
-  }, [runs]);
+  }, [runs, runColorMap]);
 
   const selectedRunList = useMemo(
     () => runs.filter(r => selectedRunIds.has(r.id)).map(r => r.id),
@@ -427,14 +416,8 @@ export function RolloutsView({
   );
 
   function toggleRunSelection(runId: string) {
-    onSelectGroup(null);
     setOffset(0);
-    setSelectedRunIds(prev => {
-      const next = new Set(prev);
-      if (next.has(runId)) next.delete(runId);
-      else if (next.size < 200) next.add(runId);
-      return next;
-    });
+    onToggleRun(runId);
   }
 
   function handleTraceSortHeader(col: string) {
@@ -618,7 +601,7 @@ export function RolloutsView({
         onSelectGroup={onSelectGroup}
         onToggleRun={toggleRunSelection}
         onSetSelectedRunIds={ids => {
-          setSelectedRunIds(ids);
+          onSetSelectedRunIds(ids);
           setOffset(0);
         }}
         onInspectRun={onInspectRun}
@@ -628,6 +611,15 @@ export function RolloutsView({
           setCompareRunsOpen(true);
         }}
         onGroupsChanged={onGroupsChanged}
+        runGroupBy={runGroupBy}
+        onChangeRunGroupBy={onChangeRunGroupBy}
+        pinnedRunIds={pinnedRunIds}
+        onTogglePinRun={onTogglePinRun}
+        customRunColors={customRunColors}
+        onChangeRunColor={onChangeRunColor}
+        groupColorMap={groupColorMap}
+        sidebarWidth={sidebarWidth}
+        onChangeSidebarWidth={onChangeSidebarWidth}
       />
 
       {/* Right Main Area */}
@@ -947,6 +939,7 @@ export function RolloutsView({
                         projectId={projectId}
                         runs={runs}
                         selectedRunIds={selectedRunList}
+                        runColorMap={runColorMap}
                         hoverRunId={hoverRunId}
                         entry={entry}
                         revision={revision}

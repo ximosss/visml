@@ -32,6 +32,7 @@ export function middleTruncate(text: string, maxLen = 24): string {
 function readField(run: Run, field: string): unknown {
   if (field === 'name') return run.name || run.id;
   if (field === 'status') return run.status;
+  if (field === 'groups') return run.groups.join(', ');
   if (field === 'tags') return run.tags.join(' ');
   if (field === 'last_step') return run.last_step ?? 0;
   if (field === 'last_timestamp') return run.last_timestamp ? Date.parse(run.last_timestamp) : 0;

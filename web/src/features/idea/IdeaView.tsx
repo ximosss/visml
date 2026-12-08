@@ -33,6 +33,7 @@ interface IdeaViewProps {
   onConsumedInitialNote?: () => void;
   snapshot: IdeaSnapshot | null;
   groups: RunGroup[];
+  runColorMap?: Map<string, string>;
   onRefresh: () => void;
   onOpenGroupInRuns: (groupId: string) => void;
   onVisLink: (href: string) => void;
@@ -49,6 +50,7 @@ export function IdeaView({
   onConsumedInitialNote,
   snapshot,
   groups,
+  runColorMap,
   onRefresh,
   onOpenGroupInRuns,
   onVisLink,
@@ -708,6 +710,7 @@ export function IdeaView({
                           <NotionThoughtCard
                             key={block.card.id}
                             block={block}
+                            runColorMap={runColorMap}
                             onDragStart={() => setDraggingCardId(block.card.id)}
                             onClick={() => setSelectedCardId(block.card.id)}
                           />
@@ -826,7 +829,7 @@ export function IdeaView({
                                   <span
                                     key={r.address}
                                     className="h-2.5 w-2.5 rounded-full ring-2 ring-[var(--bg-surface)]"
-                                    style={{ background: runColor(r.id, i) }}
+                                    style={{ background: runColorMap?.get(r.id) ?? runColor(r.id, i) }}
                                   />
                                 ))}
                               </div>
@@ -859,6 +862,7 @@ export function IdeaView({
                             key={root.card.id}
                             block={root}
                             allBlocks={blocks}
+                            runColorMap={runColorMap}
                             depth={0}
                             onSelect={id => setSelectedCardId(id)}
                             onVisLink={onVisLink}
@@ -881,7 +885,7 @@ export function IdeaView({
                       {(snapshot?.lineage.orphan_runs ?? []).map((run, idx) => (
                         <div key={run.id} className="flex items-center justify-between gap-4 px-4 py-3">
                           <div className="flex min-w-0 items-center gap-2.5">
-                            <span className="h-2 w-2 shrink-0 rounded-full" style={{ background: runColor(run.id, idx) }} />
+                            <span className="h-2 w-2 shrink-0 rounded-full" style={{ background: runColorMap?.get(run.id) ?? runColor(run.id, idx) }} />
                             <span className="truncate text-sm font-medium">{shortRunLabel(run.name, run.id)}</span>
                             <RunStatusDot status={run.status} />
                             <span className="font-mono-num text-xs text-[var(--ink-muted)]">step {run.last_step ?? 0}</span>
@@ -1085,6 +1089,7 @@ export function IdeaView({
         block={activeBlock}
         allBlocks={blocks}
         groups={groups}
+        runColorMap={runColorMap}
         onClose={() => setSelectedCardId(null)}
         onSelectBlock={id => setSelectedCardId(id)}
         onChanged={onRefresh}
@@ -1184,10 +1189,12 @@ export function IdeaView({
 /** Minimalist Notion-style Board Card */
 function NotionThoughtCard({
   block,
+  runColorMap,
   onClick,
   onDragStart,
 }: {
   block: ThoughtBlock;
+  runColorMap?: Map<string, string>;
   onClick: () => void;
   onDragStart: () => void;
 }) {
@@ -1216,7 +1223,7 @@ function NotionThoughtCard({
                 <span
                   key={r.address}
                   className="h-2 w-2 rounded-full ring-2 ring-[var(--bg-surface)]"
-                  style={{ background: runColor(r.id, i) }}
+                  style={{ background: runColorMap?.get(r.id) ?? runColor(r.id, i) }}
                 />
               ))}
             </div>
@@ -1303,12 +1310,14 @@ function NoteTreeBranch({
 function LineageBranch({
   block,
   allBlocks,
+  runColorMap,
   depth,
   onSelect,
   onVisLink,
 }: {
   block: ThoughtBlock;
   allBlocks: ThoughtBlock[];
+  runColorMap?: Map<string, string>;
   depth: number;
   onSelect: (id: string) => void;
   onVisLink: (href: string) => void;
@@ -1344,7 +1353,7 @@ function LineageBranch({
               onClick={() => onVisLink(r.address)}
               className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] px-2 py-0.5 font-mono-num text-xs text-[var(--ink-secondary)] hover:border-[var(--accent)] cursor-pointer"
             >
-              <span className="h-1.5 w-1.5 rounded-full" style={{ background: runColor(r.id, i) }} />
+              <span className="h-1.5 w-1.5 rounded-full" style={{ background: runColorMap?.get(r.id) ?? runColor(r.id, i) }} />
               <span>{shortRunLabel(r.name, r.id)}</span>
             </button>
           ))}
@@ -1354,7 +1363,7 @@ function LineageBranch({
       {children.length > 0 && (
         <div className="ml-4 border-l border-[var(--border-default)] pl-1">
           {children.map(child => (
-            <LineageBranch key={child.card.id} block={child} allBlocks={allBlocks} depth={depth + 1} onSelect={onSelect} onVisLink={onVisLink} />
+            <LineageBranch key={child.card.id} block={child} allBlocks={allBlocks} runColorMap={runColorMap} depth={depth + 1} onSelect={onSelect} onVisLink={onVisLink} />
           ))}
         </div>
       )}
