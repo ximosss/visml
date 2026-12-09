@@ -14,6 +14,8 @@ import { Button } from '../ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '../ui/dialog';
 import { Popover, PopoverContent, PopoverTrigger } from '../ui/popover';
 import { MediaAsset } from './MediaAsset';
+import { OpenInTabButton } from './OpenInTabButton';
+import type { TabTarget } from '../../lib/openTab';
 
 const PAGE_SIZE = 50;
 
@@ -57,6 +59,10 @@ export interface CollapsibleTableSectionProps {
   onHeaderDragStart?: () => void;
   onHeaderDragEnd?: () => void;
   onSectionDrop?: () => void;
+  /** When set, the header shows an "open in tab" action for this table. */
+  tabTarget?: TabTarget;
+  /** `section`: collapsible block with its own header; `card`: a panel-style card inside a metrics section (always expanded). */
+  variant?: 'section' | 'card';
   className?: string;
 }
 
@@ -165,10 +171,13 @@ export function CollapsibleTableSection({
   onHeaderDragStart,
   onHeaderDragEnd,
   onSectionDrop,
+  tabTarget,
+  variant = 'section',
   className,
 }: CollapsibleTableSectionProps) {
   const { locale, t } = useI18n();
   const zh = locale === 'zh-CN';
+  const asCard = variant === 'card';
 
   // Strictly follow runs enabled in the left Run Explorer
   const availableRunIds = useMemo(() => {
@@ -412,22 +421,31 @@ export function CollapsibleTableSection({
     <section
       onDragOver={onSectionDrop ? e => e.preventDefault() : undefined}
       onDrop={onSectionDrop ? e => { e.stopPropagation(); onSectionDrop(); } : undefined}
-      className={cn('space-y-2', className)}
+      className={cn(
+        asCard
+          ? 'group relative space-y-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3 transition-colors hover:border-[var(--border-default)]'
+          : 'space-y-2',
+        className,
+      )}
+      style={asCard ? { boxShadow: 'var(--shadow-card)' } : undefined}
     >
       {/* Collapsible Section Header */}
       <div
         draggable={draggableHeader}
         onDragStart={onHeaderDragStart}
         onDragEnd={onHeaderDragEnd}
-        className="group flex items-center justify-between gap-2"
+        className={cn('group flex items-center justify-between gap-2', asCard && 'relative min-h-[24px] cursor-grab active:cursor-grabbing')}
       >
         <div className="flex min-w-0 items-center gap-1.5">
           <button
             type="button"
-            onClick={onToggleExpanded}
-            className="inline-flex min-w-0 items-center gap-1.5 text-sm font-medium text-[var(--ink-secondary)] transition-colors hover:text-[var(--ink-primary)] cursor-pointer"
+            onClick={asCard ? undefined : onToggleExpanded}
+            className={cn(
+              'inline-flex min-w-0 items-center gap-1.5 text-sm font-medium text-[var(--ink-secondary)] transition-colors',
+              asCard ? 'cursor-[inherit]' : 'hover:text-[var(--ink-primary)] cursor-pointer',
+            )}
           >
-            {expanded ? <ChevronDown className="h-3.5 w-3.5 shrink-0" /> : <ChevronRight className="h-3.5 w-3.5 shrink-0" />}
+            {!asCard && (expanded ? <ChevronDown className="h-3.5 w-3.5 shrink-0" /> : <ChevronRight className="h-3.5 w-3.5 shrink-0" />)}
             <span className="truncate text-sm font-medium text-[var(--ink-primary)]">{displayTitle ?? entry.key}</span>
             <span className="shrink-0 font-mono-num text-xs opacity-70">
               {zh ? `${displayCount} 行` : `${displayCount} rows`}
@@ -439,12 +457,27 @@ export function CollapsibleTableSection({
             )}
           </button>
           {draggableHeader && (
-            <GripVertical className="h-3.5 w-3.5 shrink-0 cursor-grab text-[var(--ink-muted)] opacity-0 transition-opacity group-hover:opacity-75" />
+            <GripVertical
+              className={cn(
+                'text-[var(--ink-muted)] opacity-0 transition-opacity',
+                asCard
+                  ? 'absolute -left-3 top-1/2 h-3 w-3 -translate-y-1/2 group-hover:opacity-65'
+                  : 'h-3.5 w-3.5 shrink-0 cursor-grab group-hover:opacity-75',
+              )}
+            />
           )}
           {headerPrefixExtra}
         </div>
 
         <div className="flex shrink-0 items-center gap-1">
+          {tabTarget && (
+            <OpenInTabButton
+              variant="icon"
+              target={tabTarget}
+              title={displayTitle ?? entry.key}
+              className="h-6 w-6 opacity-0 transition-opacity group-hover:opacity-100 focus-visible:opacity-100"
+            />
+          )}
           {headerActionsExtra}
           {(onMoveUp || onMoveDown) && (
             <div className="flex items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100">
@@ -543,8 +576,11 @@ export function CollapsibleTableSection({
       {/* Collapsible Table Card */}
       {expanded && (
         <div
-          className="overflow-hidden rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]"
-          style={{ boxShadow: 'var(--shadow-card)' }}
+          className={cn(
+            'overflow-hidden border border-[var(--border-subtle)] bg-[var(--bg-surface)]',
+            asCard ? 'rounded-lg' : 'rounded-2xl',
+          )}
+          style={asCard ? undefined : { boxShadow: 'var(--shadow-card)' }}
         >
           {error && (
             <div className="px-4 py-2.5 text-xs" style={{ background: 'var(--status-err-soft)', color: 'var(--status-err)' }}>
@@ -686,33 +722,67 @@ export function CollapsibleTableSection({
       {/* Full Row Detail Dialog (no top-right X button) */}
       <Dialog open={inspectRow !== null} onOpenChange={open => { if (!open) setInspectRow(null); }}>
         <DialogContent className="max-w-3xl">
-          <DialogHeader>
-            <DialogTitle className="font-mono-num text-sm">
-              {inspectRow?.key} · step {inspectRow?.step} · #{inspectRow?.row_index}
-            </DialogTitle>
-            <DialogDescription className="font-mono-num">
-              {inspectRow ? (runMetaMap.get(inspectRow.run_id)?.label ?? inspectRow.run_id) : ''}
-            </DialogDescription>
-          </DialogHeader>
           {inspectRow && (
-            <div className="max-h-[70vh] space-y-4 overflow-y-auto px-6 py-5 text-xs">
-              {Object.entries(inspectRow.cells).map(([col, val]) => (
-                <div key={col} className="space-y-1.5 border-b border-[var(--border-subtle)] pb-3 last:border-b-0 last:pb-0">
-                  <div className="font-mono-num text-[11px] font-semibold text-[var(--ink-muted)]">{col}</div>
-                  <div>
-                    {renderCellContent(val, {
-                      api,
-                      projectId,
-                      runId: inspectRow.run_id,
-                      compact: false,
-                    })}
-                  </div>
-                </div>
-              ))}
-            </div>
+            <SampleRowDetail
+              api={api}
+              projectId={projectId}
+              row={inspectRow}
+              runLabel={runMetaMap.get(inspectRow.run_id)?.label ?? inspectRow.run_id}
+              onOpenedInTab={() => setInspectRow(null)}
+            />
           )}
         </DialogContent>
       </Dialog>
     </section>
+  );
+}
+
+/** Full detail of one table/sample row; shared by the row dialog and the sample tab page. */
+export function SampleRowDetail({
+  api,
+  projectId,
+  row,
+  runLabel,
+  onOpenedInTab,
+}: {
+  api: Api;
+  projectId: string;
+  row: TableRowRecord;
+  runLabel: string;
+  onOpenedInTab?: () => void;
+}) {
+  return (
+    <>
+      <DialogHeader>
+        <div className="flex items-start justify-between gap-3">
+          <div className="min-w-0">
+            <DialogTitle className="font-mono-num text-sm">
+              {row.key} · step {row.step} · #{row.row_index}
+            </DialogTitle>
+            <DialogDescription className="font-mono-num">{runLabel}</DialogDescription>
+          </div>
+          <OpenInTabButton
+            target={{ kind: 'sample', row: { runId: row.run_id, key: row.key, step: row.step, rowIndex: row.row_index } }}
+            title={`${row.key} #${row.row_index}`}
+            onOpened={onOpenedInTab}
+          />
+        </div>
+      </DialogHeader>
+      <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-6 py-5 text-xs">
+        {Object.entries(row.cells).map(([col, val]) => (
+          <div key={col} className="space-y-1.5 border-b border-[var(--border-subtle)] pb-3 last:border-b-0 last:pb-0">
+            <div className="font-mono-num text-[11px] font-semibold text-[var(--ink-muted)]">{col}</div>
+            <div>
+              {renderCellContent(val, {
+                api,
+                projectId,
+                runId: row.run_id,
+                compact: false,
+              })}
+            </div>
+          </div>
+        ))}
+      </div>
+    </>
   );
 }

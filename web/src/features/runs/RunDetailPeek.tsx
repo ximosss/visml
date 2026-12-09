@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ArrowLeft, Copy, Download, Eye, GitBranch, Maximize2,
+  ArrowLeft, Copy, Download, Eye, GitBranch,
   RefreshCw, Search, Terminal,
 } from 'lucide-react';
 import type {
@@ -21,6 +21,7 @@ import { DiffView } from '../../components/notebook/DiffView';
 import { NotebookChart } from '../../components/notebook/NotebookChart';
 import { SystemMetricsGrid } from '../../components/notebook/PanelCharts';
 import { RunStatusDot } from '../../components/notebook/StatusGlyph';
+import { OpenInTabButton } from '../../components/notebook/OpenInTabButton';
 
 interface SharedRunBodyProps {
   api: Api;
@@ -796,7 +797,6 @@ interface RunDetailPeekProps {
   theme?: 'light' | 'dark';
   onClose: () => void;
   onOpenEpisodes?: (runId: string) => void;
-  onOpenFullPage?: (runId: string) => void;
 }
 
 export function RunDetailPeek({
@@ -808,7 +808,6 @@ export function RunDetailPeek({
   revision,
   theme = 'light',
   onClose,
-  onOpenFullPage,
 }: RunDetailPeekProps) {
   const { locale } = useI18n();
   const zh = locale === 'zh-CN';
@@ -841,21 +840,13 @@ export function RunDetailPeek({
                 </Badge>
               )}
             </div>
-            {runId && onOpenFullPage && (
-              <div className="flex shrink-0 items-center gap-1">
-                <Button
-                  size="icon-sm"
-                  variant="ghost"
-                  onClick={() => {
-                    onClose();
-                    onOpenFullPage(runId);
-                  }}
-                  title={zh ? '独立页打开' : 'Open in full page'}
-                  aria-label={zh ? '独立页打开' : 'Open in full page'}
-                >
-                  <Maximize2 className="h-4 w-4" strokeWidth={1.65} />
-                </Button>
-              </div>
+            {runId && (
+              <OpenInTabButton
+                target={{ kind: 'run', runId }}
+                title={meta?.name || runId}
+                onOpened={onClose}
+                className="shrink-0"
+              />
             )}
           </div>
           <DialogDescription className="font-mono-num">

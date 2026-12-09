@@ -4,7 +4,7 @@ import {
   MessageSquareText, Package, Plus, Sparkles,
 } from 'lucide-react';
 import type { Api, Metric, Project, Run, RunGroup } from '../../lib/api';
-import type { ArtifactSubTab, WorkspaceTab } from '../../lib/liveRoute';
+import type { ArtifactSubTab, ViewTarget, WorkspaceTab } from '../../lib/liveRoute';
 import { buildRunColorMap, runColor } from '../../lib/colors';
 import { groupExplorerRuns } from '../../lib/runExplorer';
 import { cn } from '../../lib/cn';
@@ -38,6 +38,8 @@ interface WorkspaceViewProps {
   onOpenRolloutsAt?: (opts: { runId?: string | null; step?: number | null; rolloutTab?: 'traces' | 'samples' | null }) => void;
   onGroupsChanged: () => void;
   onVisLink: (href: string) => void;
+  /** Panel/table tab: render only that item, but keep the workspace's live selection and layout state. */
+  focus?: Extract<ViewTarget, { kind: 'panel' | 'table' }> | null;
 }
 
 export function WorkspaceView({
@@ -63,6 +65,7 @@ export function WorkspaceView({
   onOpenRolloutsAt,
   onGroupsChanged,
   onVisLink,
+  focus = null,
 }: WorkspaceViewProps) {
   const { t } = useI18n();
   // Default collapsed for generous horizontal canvas space
@@ -218,6 +221,7 @@ export function WorkspaceView({
   return (
     <div className="flex min-h-0 flex-1 overflow-hidden">
       {/* Compact Collapsible Left Workspace Rail (default collapsed, tight width when expanded) */}
+      {!focus && (
       <nav
         aria-label={t('ws.railLabel')}
         className={cn(
@@ -337,6 +341,7 @@ export function WorkspaceView({
           </div>
         </div>
       </nav>
+      )}
 
       {/* Active Workspace Sub-view */}
       <div className="flex min-w-0 flex-1 overflow-hidden">
@@ -372,6 +377,7 @@ export function WorkspaceView({
               onGroupsChanged={onGroupsChanged}
               openAddPanelSignal={addPanelSignal}
               openCompareSignal={compareSignal}
+              focus={focus}
             />
           ) : activeTab === 'rollouts' ? (
             <RolloutsView

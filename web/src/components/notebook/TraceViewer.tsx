@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
-  Check, ChevronDown, ChevronRight, Copy, ExternalLink, Maximize2, Sparkles,
+  Check, ChevronDown, ChevronRight, Copy, ExternalLink, Sparkles,
 } from 'lucide-react';
 import type { Api, EpisodeContentPart, EpisodeDetail } from '../../lib/api';
 import {
@@ -11,6 +11,7 @@ import { cn } from '../../lib/cn';
 import { useI18n } from '../../lib/i18n';
 import { Badge } from '../ui/badge';
 import { Button } from '../ui/button';
+import { OpenInTabButton } from './OpenInTabButton';
 import { Select } from '../ui/select';
 import { MediaAsset } from './MediaAsset';
 
@@ -290,7 +291,8 @@ export interface TraceInspectorProps {
   runDotColor: string;
   defaultSystemExpanded: boolean;
   onInspectRun: (runId: string) => void;
-  onPopUp?: () => void;
+  /** Called after the trace was opened as an in-app tab (e.g. to close the hosting dialog). */
+  onOpenedInTab?: () => void;
 }
 
 export function TraceInspector({
@@ -301,7 +303,7 @@ export function TraceInspector({
   runDotColor,
   defaultSystemExpanded,
   onInspectRun,
-  onPopUp,
+  onOpenedInTab,
 }: TraceInspectorProps) {
   const { locale } = useI18n();
   const zh = locale === 'zh-CN';
@@ -331,7 +333,7 @@ export function TraceInspector({
 
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-      {/* Compact Header Strip: Identity left + Collapse/Expand + Icon-only Pop up right */}
+      {/* Compact Header Strip: Identity left + Collapse/Expand + Open in tab right */}
       <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-subtle)]/55 px-3.5 py-2 text-xs">
         <div className="flex flex-wrap items-center gap-2 font-mono-num">
           <span className="h-2 w-2 rounded-full" style={{ background: runDotColor }} />
@@ -402,17 +404,12 @@ export function TraceInspector({
             </>
           )}
 
-          {onPopUp && (
-            <Button
-              size="icon-sm"
-              variant="ghost"
-              onClick={onPopUp}
-              title={zh ? '弹窗查看完整轨迹' : 'Open trace in dialog'}
-              aria-label={zh ? '弹窗查看完整轨迹' : 'Open trace in dialog'}
-            >
-              <Maximize2 className="h-3.5 w-3.5" strokeWidth={1.65} />
-            </Button>
-          )}
+          <OpenInTabButton
+            separated
+            target={{ kind: 'trace', episodeId: detail.id }}
+            title={detail.sample_id || detail.id}
+            onOpened={onOpenedInTab}
+          />
         </div>
       </div>
 

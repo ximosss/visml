@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { parseLiveRoute, liveHref } = require('../.test-build/lib/liveRoute.js');
+const { parseLiveRoute, liveHref, viewHref, viewTabKey, isWorkspaceFocusView } = require('../.test-build/lib/liveRoute.js');
 
 test('live hashes preserve project and run workspace identity', () => {
   for (const page of ['overview', 'runs', 'idea', 'episodes']) {
@@ -12,6 +12,46 @@ test('live hashes preserve project and run workspace identity', () => {
 
 test('malformed routes never fabricate live page identities', () => {
   for (const hash of ['#/', '#/p/p/unknown', '#/p/p/history', '#/p/p/page', '#/p/p/page/a', '#/p/p/run/', '#/p/%zz/runs', '#/p/p/run/%zz', '#/p/p/run/a/extra']) {
+    assert.deepEqual(parseLiveRoute(hash), { project: '', page: 'overview' });
+  }
+});
+
+test('view tabs round-trip every target kind with its title', () => {
+  const targets = [
+    { kind: 'panel', panel: 'logged', id: 'eval/pass@4' },
+    { kind: 'panel', panel: 'viz', id: 'a1b2' },
+    { kind: 'table', key: 'eval/summary table' },
+    { kind: 'trace', episodeId: 'ep/1?x' },
+    { kind: 'sample', row: { runId: 'run a', key: 'samples', step: 40, rowIndex: 0 } },
+    { kind: 'compare-runs', left: 'run/1', right: 'run#2' },
+    { kind: 'compare-samples', rows: [{ runId: 'r1', key: 'k', step: 1, rowIndex: 2 }, { runId: 'r2', key: 'k', step: 1, rowIndex: 3 }] },
+    { kind: 'compare-traces', episodeIds: ['e1', 'e,2'] },
+  ];
+  for (const view of targets) {
+    assert.deepEqual(parseLiveRoute(viewHref('bird/rl', view, 'pass@4 · 中文')), {
+      project: 'bird/rl',
+      page: 'view',
+      view,
+      viewTitle: 'pass@4 · 中文',
+    });
+    assert.deepEqual(parseLiveRoute(viewHref('p', view)), { project: 'p', page: 'view', view });
+    assert.equal(viewTabKey('p', view), viewHref('p', view));
+  }
+  assert.equal(isWorkspaceFocusView({ kind: 'table', key: 'k' }), true);
+  assert.equal(isWorkspaceFocusView({ kind: 'trace', episodeId: 'e' }), false);
+});
+
+test('malformed view tabs fall back to overview', () => {
+  for (const hash of [
+    '#/p/p/view/panel?p=other&id=x',
+    '#/p/p/view/panel?p=logged',
+    '#/p/p/view/unknown?id=x',
+    '#/p/p/view/sample?run=r&key=k&step=1.5&row=0',
+    '#/p/p/view/compare-samples?rows=not-json',
+    '#/p/p/view/compare-samples?rows=%5B%5D',
+    '#/p/p/view/compare-traces?eps=%5B1%5D',
+    '#/p/p/view/trace',
+  ]) {
     assert.deepEqual(parseLiveRoute(hash), { project: '', page: 'overview' });
   }
 });

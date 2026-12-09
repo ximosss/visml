@@ -7,10 +7,11 @@ import { cn } from '../../lib/cn';
 import { useI18n } from '../../lib/i18n';
 import { Badge } from '../ui/badge';
 import { Button } from '../ui/button';
-import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '../ui/dialog';
+import { DialogDescription, DialogHeader, DialogOrPage, DialogTitle } from '../ui/dialog';
 import { Popover, PopoverContent, PopoverTrigger } from '../ui/popover';
 import { MediaAsset } from './MediaAsset';
 import { TraceStreamPanel } from './TraceViewer';
+import { OpenInTabButton } from './OpenInTabButton';
 
 function renderCompareCell(
   value: TableCellValue | undefined,
@@ -67,6 +68,8 @@ export interface SampleRowsCompareDialogProps {
   rows: TableRowRecord[];
   runMetaMap: Map<string, { label: string; color: string }>;
   onRemoveRow?: (rowId: string) => void;
+  /** Render as a full tab page instead of a modal dialog. */
+  asPage?: boolean;
 }
 
 /**
@@ -82,6 +85,7 @@ export function SampleRowsCompareDialog({
   rows,
   runMetaMap,
   onRemoveRow,
+  asPage = false,
 }: SampleRowsCompareDialogProps) {
   const { locale } = useI18n();
   const zh = locale === 'zh-CN';
@@ -124,141 +128,153 @@ export function SampleRowsCompareDialog({
   }
 
   return (
-    <Dialog open={open && rows.length > 0} onOpenChange={onOpenChange}>
-      <DialogContent className="flex h-[86vh] max-w-6xl flex-col overflow-hidden p-0">
-        <DialogHeader className="shrink-0 border-b border-[var(--border-subtle)] px-5 py-3.5">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <DialogTitle className="font-mono-num text-sm">
-                {title} · {zh ? `对比 ${rows.length} 行` : `Compare ${rows.length} rows`}
-              </DialogTitle>
-              <DialogDescription className="sr-only">
-                {zh ? `并排对比 ${rows.length} 行样本` : `Side-by-side comparison of ${rows.length} rows`}
-              </DialogDescription>
-            </div>
-            <div className="flex items-center gap-2 text-xs">
-              <label className="inline-flex items-center gap-1.5 text-[var(--ink-secondary)] cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={diffOnly}
-                  onChange={e => setDiffOnly(e.target.checked)}
-                  className="accent-[var(--accent)]"
-                />
-                <span>{zh ? '仅看差异字段' : 'Differences only'}</span>
-              </label>
-              {allColumns.length > 0 && (
-                <Popover>
-                  <PopoverTrigger asChild>
-                    <Button size="sm" variant="ghost" className="h-7 px-2 text-xs">
-                      <Columns3 className="h-3.5 w-3.5" />
-                      <span>{zh ? '列' : 'Columns'}</span>
-                    </Button>
-                  </PopoverTrigger>
-                  <PopoverContent align="end" className="w-52 space-y-1 p-2.5 text-xs">
-                    {allColumns.map(col => (
-                      <label key={col} className="flex items-center gap-2 rounded px-1.5 py-1 hover:bg-[var(--bg-hover)] cursor-pointer">
-                        <input
-                          type="checkbox"
-                          checked={!hiddenCols.has(col)}
-                          onChange={() => toggleCol(col)}
-                          className="accent-[var(--accent)]"
-                        />
-                        <span className="truncate font-mono-num">{col}</span>
-                      </label>
-                    ))}
-                  </PopoverContent>
-                </Popover>
-              )}
-            </div>
+    <DialogOrPage
+      asPage={asPage}
+      open={open && rows.length > 0}
+      onOpenChange={onOpenChange}
+      className="flex h-[86vh] max-w-6xl flex-col overflow-hidden p-0"
+    >
+      <DialogHeader className="shrink-0 border-b border-[var(--border-subtle)] px-5 py-3.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <DialogTitle className="font-mono-num text-sm">
+              {title} · {zh ? `对比 ${rows.length} 行` : `Compare ${rows.length} rows`}
+            </DialogTitle>
+            <DialogDescription className="sr-only">
+              {zh ? `并排对比 ${rows.length} 行样本` : `Side-by-side comparison of ${rows.length} rows`}
+            </DialogDescription>
           </div>
-        </DialogHeader>
+          <div className="flex items-center gap-2 text-xs">
+            <label className="inline-flex items-center gap-1.5 text-[var(--ink-secondary)] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={diffOnly}
+                onChange={e => setDiffOnly(e.target.checked)}
+                className="accent-[var(--accent)]"
+              />
+              <span>{zh ? '仅看差异字段' : 'Differences only'}</span>
+            </label>
+            {allColumns.length > 0 && (
+              <Popover>
+                <PopoverTrigger asChild>
+                  <Button size="sm" variant="ghost" className="h-7 px-2 text-xs">
+                    <Columns3 className="h-3.5 w-3.5" />
+                    <span>{zh ? '列' : 'Columns'}</span>
+                  </Button>
+                </PopoverTrigger>
+                <PopoverContent align="end" className="w-52 space-y-1 p-2.5 text-xs">
+                  {allColumns.map(col => (
+                    <label key={col} className="flex items-center gap-2 rounded px-1.5 py-1 hover:bg-[var(--bg-hover)] cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={!hiddenCols.has(col)}
+                        onChange={() => toggleCol(col)}
+                        className="accent-[var(--accent)]"
+                      />
+                      <span className="truncate font-mono-num">{col}</span>
+                    </label>
+                  ))}
+                </PopoverContent>
+              </Popover>
+            )}
+            <OpenInTabButton
+              separated
+              target={{
+                kind: 'compare-samples',
+                rows: rows.map(r => ({ runId: r.run_id, key: r.key, step: r.step, rowIndex: r.row_index })),
+              }}
+              title={title}
+              onOpened={() => onOpenChange(false)}
+            />
+          </div>
+        </div>
+      </DialogHeader>
 
-        <div className="min-h-0 flex-1 overflow-auto">
-          <table className="w-full border-collapse text-left text-xs">
-            <thead className="sticky top-0 z-10 bg-[var(--bg-subtle)]">
-              <tr className="border-b border-[var(--border-subtle)]">
-                <th className="sticky left-0 z-20 w-40 min-w-[140px] border-r border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3.5 py-2.5 font-mono-num text-[11px] font-semibold text-[var(--ink-muted)]">
-                  {zh ? '字段' : 'Field'}
-                </th>
-                {rows.map(row => {
-                  const meta = runMetaMap.get(row.run_id) ?? { label: row.run_id, color: '#2563eb' };
-                  return (
-                    <th
-                      key={row.id}
-                      className="min-w-[260px] max-w-[360px] border-r border-[var(--border-subtle)] px-3.5 py-2.5 align-top last:border-r-0"
-                    >
-                      <div className="flex items-start justify-between gap-2">
-                        <div className="min-w-0 space-y-0.5 font-mono-num">
-                          <div className="flex items-center gap-1.5">
-                            <span className="h-2 w-2 shrink-0 rounded-full" style={{ background: meta.color }} />
-                            <span className="truncate text-xs font-semibold text-[var(--ink-primary)]">{meta.label}</span>
-                          </div>
-                          <div className="text-[10.5px] font-normal text-[var(--ink-muted)]">
-                            step {row.step} · #{row.row_index}
-                            {rows.some(r => r.key !== row.key) ? ` · ${row.key}` : ''}
-                          </div>
+      <div className="min-h-0 flex-1 overflow-auto">
+        <table className="w-full border-collapse text-left text-xs">
+          <thead className="sticky top-0 z-10 bg-[var(--bg-subtle)]">
+            <tr className="border-b border-[var(--border-subtle)]">
+              <th className="sticky left-0 z-20 w-40 min-w-[140px] border-r border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3.5 py-2.5 font-mono-num text-[11px] font-semibold text-[var(--ink-muted)]">
+                {zh ? '字段' : 'Field'}
+              </th>
+              {rows.map(row => {
+                const meta = runMetaMap.get(row.run_id) ?? { label: row.run_id, color: '#2563eb' };
+                return (
+                  <th
+                    key={row.id}
+                    className="min-w-[260px] max-w-[360px] border-r border-[var(--border-subtle)] px-3.5 py-2.5 align-top last:border-r-0"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0 space-y-0.5 font-mono-num">
+                        <div className="flex items-center gap-1.5">
+                          <span className="h-2 w-2 shrink-0 rounded-full" style={{ background: meta.color }} />
+                          <span className="truncate text-xs font-semibold text-[var(--ink-primary)]">{meta.label}</span>
                         </div>
-                        {onRemoveRow && rows.length > 1 && (
-                          <button
-                            type="button"
-                            onClick={() => onRemoveRow(row.id)}
-                            className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
-                            title={zh ? '移出对比' : 'Remove from comparison'}
-                            aria-label={zh ? '移出对比' : 'Remove from comparison'}
-                          >
-                            <X className="h-3.5 w-3.5" />
-                          </button>
+                        <div className="text-[10.5px] font-normal text-[var(--ink-muted)]">
+                          step {row.step} · #{row.row_index}
+                          {rows.some(r => r.key !== row.key) ? ` · ${row.key}` : ''}
+                        </div>
+                      </div>
+                      {onRemoveRow && rows.length > 1 && (
+                        <button
+                          type="button"
+                          onClick={() => onRemoveRow(row.id)}
+                          className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
+                          title={zh ? '移出对比' : 'Remove from comparison'}
+                          aria-label={zh ? '移出对比' : 'Remove from comparison'}
+                        >
+                          <X className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  </th>
+                );
+              })}
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-[var(--border-subtle)]">
+            {displayColumns.length === 0 ? (
+              <tr>
+                <td colSpan={rows.length + 1} className="px-6 py-10 text-center text-xs text-[var(--ink-muted)]">
+                  {zh ? '当前设置下无差异或可见字段。' : 'No differing or visible fields.'}
+                </td>
+              </tr>
+            ) : (
+              displayColumns.map(col => {
+                const hasDiff = diffCols.has(col);
+                return (
+                  <tr key={col} className={cn('align-top', hasDiff && 'bg-[var(--accent-soft)]/25')}>
+                    <td className="sticky left-0 z-10 border-r border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-3 font-mono-num text-[11.5px] font-medium text-[var(--ink-secondary)]">
+                      <div className="flex items-center gap-1.5">
+                        <span className="truncate" title={col}>{col}</span>
+                        {hasDiff && (
+                          <span
+                            className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--accent)]"
+                            title={zh ? '各行取值不同' : 'Differs across rows'}
+                          />
                         )}
                       </div>
-                    </th>
-                  );
-                })}
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-[var(--border-subtle)]">
-              {displayColumns.length === 0 ? (
-                <tr>
-                  <td colSpan={rows.length + 1} className="px-6 py-10 text-center text-xs text-[var(--ink-muted)]">
-                    {zh ? '当前设置下无差异或可见字段。' : 'No differing or visible fields.'}
-                  </td>
-                </tr>
-              ) : (
-                displayColumns.map(col => {
-                  const hasDiff = diffCols.has(col);
-                  return (
-                    <tr key={col} className={cn('align-top', hasDiff && 'bg-[var(--accent-soft)]/25')}>
-                      <td className="sticky left-0 z-10 border-r border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-3 font-mono-num text-[11.5px] font-medium text-[var(--ink-secondary)]">
-                        <div className="flex items-center gap-1.5">
-                          <span className="truncate" title={col}>{col}</span>
-                          {hasDiff && (
-                            <span
-                              className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--accent)]"
-                              title={zh ? '各行取值不同' : 'Differs across rows'}
-                            />
-                          )}
-                        </div>
+                    </td>
+                    {rows.map(row => (
+                      <td
+                        key={`${row.id}-${col}`}
+                        className="max-w-[360px] border-r border-[var(--border-subtle)] px-3.5 py-3 last:border-r-0"
+                      >
+                        {renderCompareCell(row.cells[col], {
+                          api,
+                          projectId,
+                          runId: row.run_id,
+                        })}
                       </td>
-                      {rows.map(row => (
-                        <td
-                          key={`${row.id}-${col}`}
-                          className="max-w-[360px] border-r border-[var(--border-subtle)] px-3.5 py-3 last:border-r-0"
-                        >
-                          {renderCompareCell(row.cells[col], {
-                            api,
-                            projectId,
-                            runId: row.run_id,
-                          })}
-                        </td>
-                      ))}
-                    </tr>
-                  );
-                })
-              )}
-            </tbody>
-          </table>
-        </div>
-      </DialogContent>
-    </Dialog>
+                    ))}
+                  </tr>
+                );
+              })
+            )}
+          </tbody>
+        </table>
+      </div>
+    </DialogOrPage>
   );
 }
 
@@ -272,6 +288,8 @@ export interface TraceRowsCompareDialogProps {
   onLoadedDetail: (detail: EpisodeDetail) => void;
   runMetaMap: Map<string, { label: string; color: string }>;
   onRemoveEpisode?: (episodeId: string) => void;
+  /** Render as a full tab page instead of a modal dialog. */
+  asPage?: boolean;
 }
 
 /**
@@ -288,6 +306,7 @@ export function TraceRowsCompareDialog({
   onLoadedDetail,
   runMetaMap,
   onRemoveEpisode,
+  asPage = false,
 }: TraceRowsCompareDialogProps) {
   const { locale } = useI18n();
   const zh = locale === 'zh-CN';
@@ -317,119 +336,128 @@ export function TraceRowsCompareDialog({
   }, [api, projectId, open, missingKey]);
 
   return (
-    <Dialog open={open && episodes.length > 0} onOpenChange={onOpenChange}>
-      <DialogContent className="flex h-[88vh] max-w-[92vw] flex-col overflow-hidden p-0">
-        <DialogHeader className="shrink-0 border-b border-[var(--border-subtle)] px-5 py-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <DialogTitle className="font-mono-num text-sm">
-                {zh ? `对比 ${episodes.length} 条轨迹` : `Compare ${episodes.length} traces`}
-              </DialogTitle>
-              <DialogDescription className="sr-only">
-                {zh ? `并排对比 ${episodes.length} 条轨迹` : `Side-by-side comparison of ${episodes.length} traces`}
-              </DialogDescription>
-            </div>
-            <div className="flex items-center gap-1">
-              <Button
-                size="sm"
-                variant="ghost"
-                className="h-6 px-2 font-mono-num text-[11px]"
-                onClick={() => setCollapseSignal(s => s + 1)}
-              >
-                {zh ? '全部折叠' : 'Collapse'}
-              </Button>
-              <Button
-                size="sm"
-                variant="ghost"
-                className="h-6 px-2 font-mono-num text-[11px]"
-                onClick={() => setExpandSignal(s => s + 1)}
-              >
-                {zh ? '全部展开' : 'Expand'}
-              </Button>
-            </div>
+    <DialogOrPage
+      asPage={asPage}
+      open={open && episodes.length > 0}
+      onOpenChange={onOpenChange}
+      className="flex h-[88vh] max-w-[92vw] flex-col overflow-hidden p-0"
+    >
+      <DialogHeader className="shrink-0 border-b border-[var(--border-subtle)] px-5 py-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <DialogTitle className="font-mono-num text-sm">
+              {zh ? `对比 ${episodes.length} 条轨迹` : `Compare ${episodes.length} traces`}
+            </DialogTitle>
+            <DialogDescription className="sr-only">
+              {zh ? `并排对比 ${episodes.length} 条轨迹` : `Side-by-side comparison of ${episodes.length} traces`}
+            </DialogDescription>
           </div>
-        </DialogHeader>
-
-        <div className="flex min-h-0 flex-1 divide-x divide-[var(--border-subtle)] overflow-x-auto bg-[var(--bg-surface)]">
-          {episodes.map(ep => {
-            const meta = runMetaMap.get(ep.run_id) ?? { label: ep.run_id, color: '#2563eb' };
-            const detail = detailCache[ep.id];
-            const scoreEntries = Object.entries(detail?.scores ?? ep.scores ?? {});
-            const rcEntries = Object.entries(ep.reward_components ?? {});
-
-            return (
-              <div key={ep.id} className="flex min-w-[420px] flex-1 flex-col overflow-hidden">
-                {/* Column Header */}
-                <div className="shrink-0 space-y-2 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 px-3.5 py-2.5 text-xs">
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="min-w-0 font-mono-num">
-                      <div className="flex items-center gap-1.5">
-                        <span className="h-2 w-2 shrink-0 rounded-full" style={{ background: meta.color }} />
-                        <span className="truncate font-semibold text-[var(--ink-primary)]">{meta.label}</span>
-                        <span className="text-[var(--ink-muted)]">/</span>
-                        <span className="truncate font-medium text-[var(--ink-primary)]">{ep.sample_id}</span>
-                      </div>
-                      <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[11px] text-[var(--ink-muted)]">
-                        <span>step {ep.step}</span>
-                        <span>reward {ep.reward !== null ? formatCompactNumber(ep.reward, 3) : '—'}</span>
-                        <span>{ep.num_turns}t · {ep.num_tokens} tok</span>
-                        <Badge variant={ep.status === 'normal' ? 'ok' : ep.status === 'error' ? 'err' : 'warn'}>
-                          {ep.status}
-                        </Badge>
-                      </div>
-                    </div>
-                    {onRemoveEpisode && episodes.length > 1 && (
-                      <button
-                        type="button"
-                        onClick={() => onRemoveEpisode(ep.id)}
-                        className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
-                        title={zh ? '移出对比' : 'Remove from comparison'}
-                        aria-label={zh ? '移出对比' : 'Remove from comparison'}
-                      >
-                        <X className="h-3.5 w-3.5" />
-                      </button>
-                    )}
-                  </div>
-
-                  {(rcEntries.length > 0 || scoreEntries.length > 0) && (
-                    <div className="flex flex-wrap gap-1.5 font-mono-num text-[10.5px]">
-                      {rcEntries.map(([k, v]) => (
-                        <span key={`rc-${k}`} className="rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[var(--ink-secondary)]">
-                          {k}={formatCompactNumber(v, 3)}
-                        </span>
-                      ))}
-                      {scoreEntries.map(([k, v]) => (
-                        <span key={`sc-${k}`} className="rounded bg-[var(--accent-soft)]/60 px-1.5 py-0.5 text-[var(--ink-primary)]">
-                          {k}={typeof v === 'number' ? formatCompactNumber(v, 3) : String(v)}
-                        </span>
-                      ))}
-                    </div>
-                  )}
-                </div>
-
-                {/* Raw Trace Stream */}
-                <div className="min-h-0 flex-1 overflow-y-auto p-3">
-                  {detail ? (
-                    <TraceStreamPanel
-                      api={api}
-                      projectId={projectId}
-                      detail={detail}
-                      defaultSystemExpanded={false}
-                      compactMedia
-                      collapseAllSignal={collapseSignal}
-                      expandAllSignal={expandSignal}
-                    />
-                  ) : (
-                    <div className="py-10 text-center text-xs text-[var(--ink-muted)]">
-                      {zh ? '正在加载轨迹…' : 'Loading trace…'}
-                    </div>
-                  )}
-                </div>
-              </div>
-            );
-          })}
+          <div className="flex items-center gap-1">
+            <Button
+              size="sm"
+              variant="ghost"
+              className="h-6 px-2 font-mono-num text-[11px]"
+              onClick={() => setCollapseSignal(s => s + 1)}
+            >
+              {zh ? '全部折叠' : 'Collapse'}
+            </Button>
+            <Button
+              size="sm"
+              variant="ghost"
+              className="h-6 px-2 font-mono-num text-[11px]"
+              onClick={() => setExpandSignal(s => s + 1)}
+            >
+              {zh ? '全部展开' : 'Expand'}
+            </Button>
+            <OpenInTabButton
+              separated
+              target={{ kind: 'compare-traces', episodeIds: episodes.map(ep => ep.id) }}
+              title={zh ? `对比 ${episodes.length} 条轨迹` : `Compare ${episodes.length} traces`}
+              onOpened={() => onOpenChange(false)}
+            />
+          </div>
         </div>
-      </DialogContent>
-    </Dialog>
+      </DialogHeader>
+
+      <div className="flex min-h-0 flex-1 divide-x divide-[var(--border-subtle)] overflow-x-auto bg-[var(--bg-surface)]">
+        {episodes.map(ep => {
+          const meta = runMetaMap.get(ep.run_id) ?? { label: ep.run_id, color: '#2563eb' };
+          const detail = detailCache[ep.id];
+          const scoreEntries = Object.entries(detail?.scores ?? ep.scores ?? {});
+          const rcEntries = Object.entries(ep.reward_components ?? {});
+
+          return (
+            <div key={ep.id} className="flex min-w-[420px] flex-1 flex-col overflow-hidden">
+              {/* Column Header */}
+              <div className="shrink-0 space-y-2 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 px-3.5 py-2.5 text-xs">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0 font-mono-num">
+                    <div className="flex items-center gap-1.5">
+                      <span className="h-2 w-2 shrink-0 rounded-full" style={{ background: meta.color }} />
+                      <span className="truncate font-semibold text-[var(--ink-primary)]">{meta.label}</span>
+                      <span className="text-[var(--ink-muted)]">/</span>
+                      <span className="truncate font-medium text-[var(--ink-primary)]">{ep.sample_id}</span>
+                    </div>
+                    <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[11px] text-[var(--ink-muted)]">
+                      <span>step {ep.step}</span>
+                      <span>reward {ep.reward !== null ? formatCompactNumber(ep.reward, 3) : '—'}</span>
+                      <span>{ep.num_turns}t · {ep.num_tokens} tok</span>
+                      <Badge variant={ep.status === 'normal' ? 'ok' : ep.status === 'error' ? 'err' : 'warn'}>
+                        {ep.status}
+                      </Badge>
+                    </div>
+                  </div>
+                  {onRemoveEpisode && episodes.length > 1 && (
+                    <button
+                      type="button"
+                      onClick={() => onRemoveEpisode(ep.id)}
+                      className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
+                      title={zh ? '移出对比' : 'Remove from comparison'}
+                      aria-label={zh ? '移出对比' : 'Remove from comparison'}
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </div>
+
+                {(rcEntries.length > 0 || scoreEntries.length > 0) && (
+                  <div className="flex flex-wrap gap-1.5 font-mono-num text-[10.5px]">
+                    {rcEntries.map(([k, v]) => (
+                      <span key={`rc-${k}`} className="rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[var(--ink-secondary)]">
+                        {k}={formatCompactNumber(v, 3)}
+                      </span>
+                    ))}
+                    {scoreEntries.map(([k, v]) => (
+                      <span key={`sc-${k}`} className="rounded bg-[var(--accent-soft)]/60 px-1.5 py-0.5 text-[var(--ink-primary)]">
+                        {k}={typeof v === 'number' ? formatCompactNumber(v, 3) : String(v)}
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              {/* Raw Trace Stream */}
+              <div className="min-h-0 flex-1 overflow-y-auto p-3">
+                {detail ? (
+                  <TraceStreamPanel
+                    api={api}
+                    projectId={projectId}
+                    detail={detail}
+                    defaultSystemExpanded={false}
+                    compactMedia
+                    collapseAllSignal={collapseSignal}
+                    expandAllSignal={expandSignal}
+                  />
+                ) : (
+                  <div className="py-10 text-center text-xs text-[var(--ink-muted)]">
+                    {zh ? '正在加载轨迹…' : 'Loading trace…'}
+                  </div>
+                )}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </DialogOrPage>
   );
 }

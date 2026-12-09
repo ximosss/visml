@@ -92,6 +92,41 @@ function cssVar(name: string, fallback: string): string {
   return val || fallback;
 }
 
+const AXIS_FONT_FAMILY = '"SF Mono", "JetBrains Mono", ui-monospace, monospace';
+const GRID_RIGHT = 12;
+const Y_LABEL_MARGIN = 8;
+let measureCtx: CanvasRenderingContext2D | null | undefined;
+
+function measureText(text: string, fontPx: number): number {
+  if (measureCtx === undefined) {
+    measureCtx = typeof document === 'undefined' ? null : document.createElement('canvas').getContext('2d');
+  }
+  if (!measureCtx) return text.length * fontPx * 0.62;
+  measureCtx.font = `${fontPx}px ${AXIS_FONT_FAMILY}`;
+  return measureCtx.measureText(text).width;
+}
+
+/** Tight left gutter: widest rendered Y tick label + label margin (no fixed 52px dead zone). */
+function fitYAxisGutter(chart: echarts.ECharts, fontPx: number): number | null {
+  try {
+    const model = (chart as unknown as { getModel: () => { getComponent: (t: string, i: number) => unknown } }).getModel();
+    const axisModel = model.getComponent('yAxis', 0) as { axis?: { scale?: { getTicks: () => Array<{ value: number }> } } } | undefined;
+    const ticks = axisModel?.axis?.scale?.getTicks();
+    if (!ticks || ticks.length === 0) return null;
+    let widest = 0;
+    for (const tick of ticks) {
+      widest = Math.max(widest, measureText(formatCompactNumber(tick.value, 3), fontPx));
+    }
+    return Math.max(22, Math.min(88, Math.ceil(widest) + Y_LABEL_MARGIN + 1));
+  } catch {
+    return null;
+  }
+}
+
+function seriesHasFiniteData(item: NotebookSeries): boolean {
+  return item.points.some(p => p.y !== null && Number.isFinite(p.y));
+}
+
 function extractBaseRunId(item: NotebookSeries): string {
   if (item.baseRunId) return item.baseRunId;
   const colon = item.runId.indexOf(':');
@@ -163,6 +198,7 @@ export function NotebookChart({
 
   const [localZoom, setLocalZoom] = useState<LocalZoomBounds | null>(null);
   const [legendExpanded, setLegendExpanded] = useState(false);
+  const gridLeftRef = useRef(yLabel ? 64 : 40);
 
   // Reset local zoom if explicit external axis bounds or axis mode changes
   useEffect(() => {
@@ -289,8 +325,8 @@ export function NotebookChart({
         const h = chart.getHeight();
         const top = 12;
         const bottom = Math.max(top + 10, h - (xLabel ? 36 : 22));
-        const left = yLabel ? 64 : 52;
-        const right = w - 14;
+        const left = gridLeftRef.current;
+        const right = w - GRID_RIGHT;
         if (px < left || px > right) {
           hideLine();
           return;
@@ -847,14 +883,14 @@ export function NotebookChart({
         : outlierBounds?.max;
 
     const bottomPad = xLabel ? 36 : 22;
-    const leftPad = yLabel ? 64 : 52;
+    const leftPad = gridLeftRef.current;
 
     chart.setOption(
       {
         animation: false,
         grid: {
           left: leftPad,
-          right: 14,
+          right: GRID_RIGHT,
           top: 12,
           bottom: bottomPad,
           containLabel: false,
@@ -1029,6 +1065,18 @@ export function NotebookChart({
       },
       true,
     );
+    // Shrink/grow the left gutter to the real tick-label width so the plot uses the card's full width.
+    const labelGutter = fitYAxisGutter(chart, axisFontPx);
+    if (labelGutter !== null) {
+      const nextLeft = yLabel ? labelGutter + axisFontPx + 10 : labelGutter;
+      if (Math.abs(nextLeft - gridLeftRef.current) > 1 || yLabel) {
+        gridLeftRef.current = nextLeft;
+        chart.setOption({
+          grid: { left: nextLeft },
+          ...(yLabel ? { yAxis: { nameGap: labelGutter } } : {}),
+        });
+      }
+    }
     chart.resize();
   }, [
     series,
@@ -1068,6 +1116,8 @@ export function NotebookChart({
       lineDash?: LineDashKind;
     }[] = [];
     series.forEach(item => {
+      // Runs that never logged this metric draw nothing; listing them only adds legend noise.
+      if (!seriesHasFiniteData(item)) return;
       items.push({
         key: `s:${item.runId}`,
         baseRunId: extractBaseRunId(item),
@@ -1094,10 +1144,12 @@ export function NotebookChart({
       ? 'text-xs'
       : 'text-[11px]';
 
+  const isSideLegendPos = legendPosition === 'east' || legendPosition === 'west';
+  // In the grid layout the "+N more" chip takes one cell, so the block keeps a tidy N-cell footprint.
   const visibleLegendItems =
     (allowLegendExpand && legendExpanded) || maxLegendItems <= 0 || legendItems.length <= maxLegendItems
       ? legendItems
-      : legendItems.slice(0, maxLegendItems);
+      : legendItems.slice(0, Math.max(1, isSideLegendPos ? maxLegendItems : maxLegendItems - 1));
   const overflowLegendCount = legendItems.length - visibleLegendItems.length;
 
   const emitHover = (rid: string | null) => {
@@ -1110,16 +1162,24 @@ export function NotebookChart({
       <div
         ref={legendHostRef}
         className={cn(
-          'flex leading-snug text-[var(--ink-secondary)]',
+          'leading-snug text-[var(--ink-secondary)]',
           legendTextClass,
-          legendPosition === 'east' || legendPosition === 'west'
-            ? 'max-w-[34%] shrink-0 flex-col justify-center gap-1 overflow-y-auto px-1.5'
-            : 'flex-wrap items-center justify-center gap-x-2.5 gap-y-0.5 px-1',
-          legendScrollable && legendPosition !== 'east' && legendPosition !== 'west' && 'max-h-20 overflow-y-auto py-0.5',
-          legendPosition === 'north' && 'mb-1',
-          legendPosition === 'south' && 'mt-1.5',
+          isSideLegendPos
+            ? 'flex max-w-[34%] shrink-0 flex-col justify-center gap-1 overflow-y-auto px-1.5'
+            : 'grid items-center gap-x-3 gap-y-1',
+          legendScrollable && !isSideLegendPos && 'max-h-20 overflow-y-auto py-0.5',
+          legendPosition === 'north' && 'mb-1.5',
+          legendPosition === 'south' && 'mt-1',
         )}
-        style={legendPosition === 'east' || legendPosition === 'west' ? { maxHeight: height } : undefined}
+        style={
+          isSideLegendPos
+            ? { maxHeight: height }
+            : {
+                // Columns line up under the plot area instead of a ragged centered wrap.
+                gridTemplateColumns: 'repeat(auto-fill, minmax(min(100%, 120px), 1fr))',
+                paddingRight: GRID_RIGHT - 4,
+              }
+        }
       >
         {visibleLegendItems.map(item => {
           const interactive = Boolean(item.baseRunId && (hoverBus || onHoverRun || onLegendClick));
@@ -1141,7 +1201,8 @@ export function NotebookChart({
               }}
               title={item.label}
               className={cn(
-                'inline-flex max-w-[160px] items-center gap-1.5 rounded px-0.5 transition-opacity',
+                'inline-flex min-w-0 items-center gap-1.5 rounded px-0.5 text-left transition-opacity',
+                isSideLegendPos ? 'max-w-[160px]' : 'max-w-full justify-self-start',
                 interactive ? 'cursor-pointer hover:text-[var(--ink-primary)]' : 'cursor-default',
                 item.dimmed && 'opacity-30',
               )}
@@ -1176,7 +1237,7 @@ export function NotebookChart({
             <button
               type="button"
               onClick={() => setLegendExpanded(true)}
-              className="rounded px-1 text-[10px] font-medium text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
+              className="justify-self-start rounded px-1 text-[10px] font-medium text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
             >
               {t('metrics.moreLegend', { n: overflowLegendCount })}
             </button>
@@ -1185,12 +1246,12 @@ export function NotebookChart({
               type="button"
               onClick={onOverflowLegendClick}
               title={t('metrics.expandLegendHint', { n: legendItems.length })}
-              className="rounded px-1 text-[10px] font-medium text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
+              className="justify-self-start rounded px-1 text-[10px] font-medium text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
             >
               {t('metrics.moreLegend', { n: overflowLegendCount })}
             </button>
           ) : (
-            <span className="rounded px-1 text-[10px] font-medium text-[var(--ink-muted)]">
+            <span className="justify-self-start rounded px-1 text-[10px] font-medium text-[var(--ink-muted)]">
               {t('metrics.moreLegend', { n: overflowLegendCount })}
             </span>
           )
@@ -1199,7 +1260,7 @@ export function NotebookChart({
           <button
             type="button"
             onClick={() => setLegendExpanded(false)}
-            className="rounded px-1 text-[10px] font-medium text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
+            className="justify-self-start rounded px-1 text-[10px] font-medium text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
           >
             {t('metrics.lessLegend')}
           </button>

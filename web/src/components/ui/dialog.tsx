@@ -1,11 +1,25 @@
 import * as React from 'react';
 import * as DialogPrimitive from '@radix-ui/react-dialog';
+import { Slot } from '@radix-ui/react-slot';
 import { cn } from '../../lib/cn';
 
 export const Dialog = DialogPrimitive.Root;
 export const DialogTrigger = DialogPrimitive.Trigger;
 export const DialogPortal = DialogPrimitive.Portal;
 export const DialogClose = DialogPrimitive.Close;
+
+const PageSurfaceContext = React.createContext(false);
+
+/** Renders dialog body markup as a full page (e.g. inside an in-app tab); DialogTitle/Description adapt automatically. */
+export function PageSurface({ className, children }: { className?: string; children: React.ReactNode }) {
+  return (
+    <PageSurfaceContext.Provider value={true}>
+      <div className={cn('flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-[var(--bg-surface)] text-[var(--ink-primary)]', className)}>
+        {children}
+      </div>
+    </PageSurfaceContext.Provider>
+  );
+}
 
 export const DialogOverlay = React.forwardRef<
   React.ComponentRef<typeof DialogPrimitive.Overlay>,
@@ -50,15 +64,47 @@ export function DialogHeader({ className, ...props }: React.HTMLAttributes<HTMLD
 export const DialogTitle = React.forwardRef<
   React.ComponentRef<typeof DialogPrimitive.Title>,
   React.ComponentPropsWithoutRef<typeof DialogPrimitive.Title>
->(({ className, ...props }, ref) => (
-  <DialogPrimitive.Title ref={ref} className={cn('text-lg font-semibold tracking-tight text-[var(--ink-primary)]', className)} {...props} />
-));
+>(({ className, asChild, ...props }, ref) => {
+  const cls = cn('text-lg font-semibold tracking-tight text-[var(--ink-primary)]', className);
+  if (React.useContext(PageSurfaceContext)) {
+    const Comp = asChild ? Slot : 'h1';
+    return <Comp ref={ref} className={cls} {...props} />;
+  }
+  return <DialogPrimitive.Title ref={ref} asChild={asChild} className={cls} {...props} />;
+});
 DialogTitle.displayName = DialogPrimitive.Title.displayName;
 
 export const DialogDescription = React.forwardRef<
   React.ComponentRef<typeof DialogPrimitive.Description>,
   React.ComponentPropsWithoutRef<typeof DialogPrimitive.Description>
->(({ className, ...props }, ref) => (
-  <DialogPrimitive.Description ref={ref} className={cn('text-xs text-[var(--ink-muted)]', className)} {...props} />
-));
+>(({ className, asChild, ...props }, ref) => {
+  const cls = cn('text-xs text-[var(--ink-muted)]', className);
+  if (React.useContext(PageSurfaceContext)) {
+    const Comp = asChild ? Slot : 'p';
+    return <Comp ref={ref} className={cls} {...props} />;
+  }
+  return <DialogPrimitive.Description ref={ref} asChild={asChild} className={cls} {...props} />;
+});
 DialogDescription.displayName = DialogPrimitive.Description.displayName;
+
+/** Same body markup either inside a modal dialog or as a full tab page. */
+export function DialogOrPage({
+  asPage = false,
+  open,
+  onOpenChange,
+  className,
+  children,
+}: {
+  asPage?: boolean;
+  open: boolean;
+  onOpenChange?: (open: boolean) => void;
+  className?: string;
+  children: React.ReactNode;
+}) {
+  if (asPage) return <PageSurface>{children}</PageSurface>;
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className={className}>{children}</DialogContent>
+    </Dialog>
+  );
+}

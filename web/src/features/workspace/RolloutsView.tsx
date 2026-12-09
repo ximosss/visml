@@ -1204,6 +1204,7 @@ export function RolloutsView({
                 setOpenTraceId(null);
                 onInspectRun(rid);
               }}
+              onOpenedInTab={() => setOpenTraceId(null)}
             />
           ) : (
             <div className="flex flex-1 items-center justify-center p-10 text-xs text-[var(--ink-muted)]">

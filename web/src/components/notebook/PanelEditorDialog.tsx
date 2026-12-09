@@ -86,7 +86,7 @@ type EditorChartKind =
   | 'radar'
   | 'importance';
 
-type LineEditorTab = 'data' | 'grouping' | 'display';
+type LineEditorTab = 'data' | 'display';
 
 const MULTI_METRIC_DASHES: LineDashKind[] = ['solid', 'dashed', 'dotted', 'dashdot'];
 
@@ -510,7 +510,7 @@ export function PanelEditorDialog({
   const effectiveGroupShading: GroupShadingMode = groupShadingOverride ?? defaults.groupShading;
   const previewChartHeight = Math.max(
     280,
-    Math.min(540, previewSlotHeight - (chartKind === 'line' && effectiveShowLegend ? 88 : 16)),
+    previewSlotHeight - (chartKind === 'line' && effectiveShowLegend ? 88 : 8),
   );
   const xAxisFormat: XAxisFormatMode =
     !activeXMetric && activeAxis === 'timestamp'
@@ -1079,17 +1079,6 @@ export function PanelEditorDialog({
                   ))}
                 </div>
               )}
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon-sm"
-                className="h-8 w-8"
-                onClick={onClose}
-                aria-label={t('common.close')}
-                title={t('common.close')}
-              >
-                <X className="h-4 w-4" />
-              </Button>
             </div>
           </div>
         </DialogHeader>
@@ -1097,9 +1086,9 @@ export function PanelEditorDialog({
         <form onSubmit={handleSubmit} className="flex min-h-0 flex-1 flex-col overflow-hidden">
           <div className="flex min-h-0 flex-1 flex-col overflow-hidden md:flex-row">
             {/* LEFT (~64%): Fixed, Stretched, Tall Live Interactive Chart Preview (NEVER floats) */}
-            <div className="flex min-h-[300px] min-w-0 flex-1 flex-col overflow-hidden bg-[var(--bg-canvas)]/50 p-5">
-              <div className="flex min-h-0 flex-1 flex-col overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 shadow-xs">
-                <div className="mb-2 flex shrink-0 items-center justify-between gap-2">
+            <div className="flex min-h-[300px] min-w-0 flex-1 flex-col overflow-hidden bg-[var(--bg-surface)] px-5 pb-4 pt-4">
+              <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+                <div className="mb-3 flex shrink-0 items-center justify-between gap-2">
                   <span className="truncate text-sm font-medium text-[var(--ink-primary)]" title={previewTitle}>
                     {previewTitle}
                   </span>
@@ -1159,11 +1148,10 @@ export function PanelEditorDialog({
             <div className="flex min-h-0 w-full flex-col overflow-hidden border-t border-[var(--border-subtle)] bg-[var(--bg-surface)] md:w-[390px] md:shrink-0 md:border-l md:border-t-0 lg:w-[410px]">
               {chartKind === 'line' ? (
                 <>
-                  {/* W&B-style underline tabs: Data | Grouping | Display */}
+                  {/* W&B-style underline tabs: Data | Display (grouping lives inside Display) */}
                   <div className="flex shrink-0 border-b border-[var(--border-subtle)] px-4 text-xs">
                     {([
                       ['data', zh ? '数据 (Data)' : 'Data'],
-                      ['grouping', zh ? '聚合 (Grouping)' : 'Grouping'],
                       ['display', zh ? '显示 (Display)' : 'Display'],
                     ] as const).map(([id, label]) => (
                       <button
@@ -1201,16 +1189,13 @@ export function PanelEditorDialog({
                           </div>
                           <div className="space-y-1">
                             <label className="font-medium text-[var(--ink-secondary)]">{t('metrics.moveToSection')}</label>
-                            <Input
+                            <SectionPicker
                               value={section}
-                              list="panel-editor-sections"
-                              onChange={e => setSection(e.target.value)}
-                              placeholder={allSectionNames[0] ?? defaultCustomSection}
-                              className="font-mono-num text-xs"
+                              onChange={setSection}
+                              sections={allSectionNames}
+                              placeholder={defaultCustomSection}
+                              newLabel={t('metrics.newSection')}
                             />
-                            <datalist id="panel-editor-sections">
-                              {allSectionNames.map(sec => <option key={sec} value={sec} />)}
-                            </datalist>
                           </div>
                         </div>
 
@@ -1450,106 +1435,6 @@ export function PanelEditorDialog({
                       </>
                     )}
 
-                    {lineTab === 'grouping' && (
-                      <div className="space-y-5">
-                        <div className="flex items-center justify-between gap-4">
-                          <div>
-                            <div className="font-medium text-[var(--ink-primary)]">{t('metrics.useGrouping')}</div>
-                            <div className="text-[11px] text-[var(--ink-muted)]">
-                              {zh ? '将多条实验曲线按 X 轴对齐聚合，并展示包络区间' : 'Align and aggregate selected runs into a summary line with range envelope'}
-                            </div>
-                          </div>
-                          <ToggleSwitch
-                            checked={effectiveGroupAgg !== 'none'}
-                            onChange={on => setGroupAggOverride(on ? (defaults.groupAgg || 'mean') : 'none')}
-                            label={t('metrics.useGrouping')}
-                          />
-                        </div>
-
-                        {effectiveGroupAgg !== 'none' && (
-                          <div className="space-y-3">
-                            <div className="flex items-center justify-between gap-4">
-                              <span className="font-medium text-[var(--ink-secondary)]">{t('metrics.aggregation')}</span>
-                              <div className="inline-flex rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-0.5">
-                                {(['mean', 'min', 'max'] as const).map(m => (
-                                  <button
-                                    key={m}
-                                    type="button"
-                                    onClick={() => setGroupAggOverride(m)}
-                                    className={cn(
-                                      'rounded-md px-3 py-1 text-xs font-medium transition-colors cursor-pointer',
-                                      effectiveGroupAgg === m
-                                        ? 'bg-[var(--accent)] text-white shadow-xs'
-                                        : 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]',
-                                    )}
-                                  >
-                                    {t(`metrics.agg.${m}`)}
-                                  </button>
-                                ))}
-                              </div>
-                            </div>
-
-                            <div className="flex items-center justify-between gap-4">
-                              <span className="font-medium text-[var(--ink-secondary)]">{t('metrics.shading')}</span>
-                              <div className="inline-flex rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-0.5">
-                                {(['minmax', 'std', 'stderr', 'none'] as const).map(sh => (
-                                  <button
-                                    key={sh}
-                                    type="button"
-                                    onClick={() => setGroupShadingOverride(sh)}
-                                    className={cn(
-                                      'rounded-md px-2 py-1 text-xs font-medium transition-colors cursor-pointer',
-                                      effectiveGroupShading === sh
-                                        ? 'bg-[var(--accent)] text-white shadow-xs'
-                                        : 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]',
-                                    )}
-                                  >
-                                    {t(`metrics.shading.${sh}`)}
-                                  </button>
-                                ))}
-                              </div>
-                            </div>
-                          </div>
-                        )}
-
-                        <div className="space-y-2 border-t border-[var(--border-subtle)] pt-4">
-                          <div className="flex items-center justify-between">
-                            <span className="font-medium text-[var(--ink-primary)]">{t('metrics.maxRuns')}</span>
-                            <div className="flex items-center gap-1.5">
-                              <Input
-                                type="number"
-                                min={1}
-                                max={200}
-                                value={effectiveMaxRuns}
-                                onChange={e => {
-                                  const v = Math.max(1, Math.min(200, Math.round(Number(e.target.value) || 1)));
-                                  setMaxRunsOverride(v);
-                                }}
-                                className="h-7 w-16 text-center font-mono-num text-xs"
-                              />
-                              {maxRunsOverride !== undefined && (
-                                <button
-                                  type="button"
-                                  onClick={() => setMaxRunsOverride(undefined)}
-                                  title={t('metrics.resetDefaults')}
-                                  className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] cursor-pointer"
-                                >
-                                  <RotateCcw className="h-3.5 w-3.5" />
-                                </button>
-                              )}
-                            </div>
-                          </div>
-                          <Slider
-                            min={1}
-                            max={50}
-                            step={1}
-                            value={[Math.min(50, effectiveMaxRuns)]}
-                            onValueChange={([v]) => setMaxRunsOverride(v ?? defaults.maxRuns)}
-                          />
-                        </div>
-                      </div>
-                    )}
-
                     {lineTab === 'display' && (
                       <div className="space-y-4">
                         {/* Smoothing */}
@@ -1740,6 +1625,103 @@ export function PanelEditorDialog({
                             />
                           </div>
                         </div>
+                        <div className="space-y-4 border-t border-[var(--border-subtle)] pt-3">
+                          <div className="flex items-center justify-between gap-4">
+                            <div>
+                              <div className="font-medium text-[var(--ink-primary)]">{t('metrics.useGrouping')}</div>
+                              <div className="text-[11px] text-[var(--ink-muted)]">
+                                {zh ? '将多条实验曲线按 X 轴对齐聚合，并展示包络区间' : 'Align and aggregate selected runs into a summary line with range envelope'}
+                              </div>
+                            </div>
+                            <ToggleSwitch
+                              checked={effectiveGroupAgg !== 'none'}
+                              onChange={on => setGroupAggOverride(on ? (defaults.groupAgg || 'mean') : 'none')}
+                              label={t('metrics.useGrouping')}
+                            />
+                          </div>
+
+                          {effectiveGroupAgg !== 'none' && (
+                            <div className="space-y-3">
+                              <div className="flex items-center justify-between gap-4">
+                                <span className="font-medium text-[var(--ink-secondary)]">{t('metrics.aggregation')}</span>
+                                <div className="inline-flex rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-0.5">
+                                  {(['mean', 'min', 'max'] as const).map(m => (
+                                    <button
+                                      key={m}
+                                      type="button"
+                                      onClick={() => setGroupAggOverride(m)}
+                                      className={cn(
+                                        'rounded-md px-3 py-1 text-xs font-medium transition-colors cursor-pointer',
+                                        effectiveGroupAgg === m
+                                          ? 'bg-[var(--accent)] text-white shadow-xs'
+                                          : 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]',
+                                      )}
+                                    >
+                                      {t(`metrics.agg.${m}`)}
+                                    </button>
+                                  ))}
+                                </div>
+                              </div>
+
+                              <div className="flex items-center justify-between gap-4">
+                                <span className="font-medium text-[var(--ink-secondary)]">{t('metrics.shading')}</span>
+                                <div className="inline-flex rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-0.5">
+                                  {(['minmax', 'std', 'stderr', 'none'] as const).map(sh => (
+                                    <button
+                                      key={sh}
+                                      type="button"
+                                      onClick={() => setGroupShadingOverride(sh)}
+                                      className={cn(
+                                        'rounded-md px-2 py-1 text-xs font-medium transition-colors cursor-pointer',
+                                        effectiveGroupShading === sh
+                                          ? 'bg-[var(--accent)] text-white shadow-xs'
+                                          : 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]',
+                                      )}
+                                    >
+                                      {t(`metrics.shading.${sh}`)}
+                                    </button>
+                                  ))}
+                                </div>
+                              </div>
+                            </div>
+                          )}
+
+                          <div className="space-y-2 border-t border-[var(--border-subtle)] pt-4">
+                            <div className="flex items-center justify-between">
+                              <span className="font-medium text-[var(--ink-primary)]">{t('metrics.maxRuns')}</span>
+                              <div className="flex items-center gap-1.5">
+                                <Input
+                                  type="number"
+                                  min={1}
+                                  max={200}
+                                  value={effectiveMaxRuns}
+                                  onChange={e => {
+                                    const v = Math.max(1, Math.min(200, Math.round(Number(e.target.value) || 1)));
+                                    setMaxRunsOverride(v);
+                                  }}
+                                  className="h-7 w-16 text-center font-mono-num text-xs"
+                                />
+                                {maxRunsOverride !== undefined && (
+                                  <button
+                                    type="button"
+                                    onClick={() => setMaxRunsOverride(undefined)}
+                                    title={t('metrics.resetDefaults')}
+                                    className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] cursor-pointer"
+                                  >
+                                    <RotateCcw className="h-3.5 w-3.5" />
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                            <Slider
+                              min={1}
+                              max={50}
+                              step={1}
+                              value={[Math.min(50, effectiveMaxRuns)]}
+                              onValueChange={([v]) => setMaxRunsOverride(v ?? defaults.maxRuns)}
+                            />
+                          </div>
+                        </div>
                       </div>
                     )}
                   </div>
@@ -1754,16 +1736,13 @@ export function PanelEditorDialog({
                     </div>
                     <div className="space-y-1">
                       <label className="font-medium text-[var(--ink-secondary)]">{t('metrics.moveToSection')}</label>
-                      <Input
+                      <SectionPicker
                         value={section}
-                        list="panel-editor-sections-viz"
-                        onChange={e => setSection(e.target.value)}
-                        placeholder={allSectionNames[0] ?? defaultCustomSection}
-                        className="font-mono-num text-xs"
+                        onChange={setSection}
+                        sections={allSectionNames}
+                        placeholder={defaultCustomSection}
+                        newLabel={t('metrics.newSection')}
                       />
-                      <datalist id="panel-editor-sections-viz">
-                        {allSectionNames.map(sec => <option key={sec} value={sec} />)}
-                      </datalist>
                     </div>
                   </div>
 
@@ -2150,5 +2129,68 @@ export function PanelEditorDialog({
         </form>
       </DialogContent>
     </Dialog>
+  );
+}
+
+const NEW_SECTION_OPTION = '\u0000new-section';
+
+/** Section chooser styled like the other editor selects; the last option switches to typing a new section name. */
+function SectionPicker({
+  value,
+  onChange,
+  sections,
+  placeholder,
+  newLabel,
+}: {
+  value: string;
+  onChange: (next: string) => void;
+  sections: string[];
+  placeholder: string;
+  newLabel: string;
+}) {
+  const { t } = useI18n();
+  const [creating, setCreating] = useState(() => value.trim() !== '' && !sections.includes(value));
+  if (creating || sections.length === 0) {
+    return (
+      <div className="relative">
+        <Input
+          autoFocus={creating}
+          value={value}
+          onChange={e => onChange(e.target.value)}
+          placeholder={placeholder}
+          maxLength={200}
+          className={cn(sections.length > 0 && 'pr-8')}
+        />
+        {sections.length > 0 && (
+          <button
+            type="button"
+            onClick={() => {
+              setCreating(false);
+              onChange(sections[0] ?? '');
+            }}
+            title={t('common.cancel')}
+            aria-label={t('common.cancel')}
+            className="absolute right-1.5 top-1/2 inline-flex h-5 w-5 -translate-y-1/2 items-center justify-center rounded text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
+          >
+            <X className="h-3 w-3" />
+          </button>
+        )}
+      </div>
+    );
+  }
+  return (
+    <Select
+      value={sections.includes(value) ? value : (sections[0] ?? '')}
+      onValueChange={next => {
+        if (next === NEW_SECTION_OPTION) {
+          setCreating(true);
+          onChange('');
+        } else {
+          onChange(next);
+        }
+      }}
+      options={[...sections.map(sec => ({ value: sec, label: sec })), { value: NEW_SECTION_OPTION, label: `+ ${newLabel}…` }]}
+      className="w-full text-sm"
+    />
   );
 }

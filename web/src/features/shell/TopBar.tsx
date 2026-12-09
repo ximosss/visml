@@ -1,15 +1,16 @@
 import { useState } from 'react';
 import {
-  Activity, FolderKanban, Home, Info, Moon, MoreHorizontal,
-  Pause, Play, RefreshCw, Settings2, Sun, X,
+  Activity, Columns2, FolderKanban, GitCompare, Home, Info, LineChart, ListTree, Moon, MoreHorizontal,
+  Pause, Play, RefreshCw, Rows3, Settings2, Sun, Table2, X, type LucideIcon,
 } from 'lucide-react';
 import type {
   ConnectionStatus, Project, Run,
 } from '../../lib/api';
 import type { LiveSection } from '../../lib/liveRoute';
-import { shortRunLabel } from '../../lib/colors';
+import type { TabTarget } from '../../lib/openTab';
 import { cn } from '../../lib/cn';
 import { useI18n } from '../../lib/i18n';
+import type { MessageKey } from '../../lib/i18nDict';
 import { Button } from '../../components/ui/button';
 import { Popover, PopoverContent, PopoverTrigger } from '../../components/ui/popover';
 import {
@@ -20,12 +21,32 @@ import type { SettingsTabId } from './SettingsDialog';
 
 export type StaticTabId = 'overview' | 'idea' | 'workspace';
 
+export interface TopBarTab {
+  key: string;
+  kind: TabTarget['kind'];
+  /** Short label shown in the tab; empty falls back to the kind name. */
+  label: string;
+  /** Full name for the hover tooltip. */
+  hint: string;
+  active: boolean;
+}
+
+const TAB_KIND_META: Record<TabTarget['kind'], { icon: LucideIcon; fallbackKey: MessageKey }> = {
+  run: { icon: Activity, fallbackKey: 'tab.run' },
+  panel: { icon: LineChart, fallbackKey: 'tab.panel' },
+  table: { icon: Table2, fallbackKey: 'tab.table' },
+  trace: { icon: ListTree, fallbackKey: 'tab.trace' },
+  sample: { icon: Rows3, fallbackKey: 'tab.sample' },
+  'compare-runs': { icon: GitCompare, fallbackKey: 'tab.compareRuns' },
+  'compare-samples': { icon: Columns2, fallbackKey: 'tab.compareSamples' },
+  'compare-traces': { icon: Columns2, fallbackKey: 'tab.compareTraces' },
+};
+
 interface TopBarProps {
   project: Project | null;
   projects: Project[];
   activeSection: LiveSection;
-  activeRunId: string | null;
-  openRunTabs: Run[];
+  openTabs: TopBarTab[];
   runs: Run[];
   connectionStatus: ConnectionStatus;
   autoRefresh: boolean;
@@ -39,8 +60,8 @@ interface TopBarProps {
   onShowAllProjects: () => void;
   onOpenAbout: () => void;
   onNavigate: (section: StaticTabId) => void;
-  onSelectRunTab: (runId: string) => void;
-  onCloseRunTab: (runId: string) => void;
+  onSelectTab: (key: string) => void;
+  onCloseTab: (key: string) => void;
   onOpenSettings: (tab?: SettingsTabId) => void;
   onRefresh: () => void;
 }
@@ -49,8 +70,7 @@ export function TopBar({
   project,
   projects,
   activeSection,
-  activeRunId,
-  openRunTabs,
+  openTabs,
   runs,
   connectionStatus,
   autoRefresh,
@@ -64,8 +84,8 @@ export function TopBar({
   onShowAllProjects,
   onOpenAbout,
   onNavigate,
-  onSelectRunTab,
-  onCloseRunTab,
+  onSelectTab,
+  onCloseTab,
   onOpenSettings,
   onRefresh,
 }: TopBarProps) {
@@ -182,39 +202,41 @@ export function TopBar({
             })}
           </nav>
 
-          {openRunTabs.length > 0 && (
+          {openTabs.length > 0 && (
             <div className="mx-1 h-4 w-px shrink-0 bg-[var(--border-default)]" />
           )}
 
-          {/* Dynamic Tabs: Run Detail */}
+          {/* Dynamic Tabs: run detail, panels, tables, rollouts, samples and comparisons */}
           <div className="no-scrollbar flex min-w-0 flex-1 items-center gap-1 overflow-x-auto py-0.5">
-            {openRunTabs.map(run => {
-              const active = activeSection === 'run' && activeRunId === run.id;
+            {openTabs.map(tab => {
+              const meta = TAB_KIND_META[tab.kind];
+              const Icon = meta.icon;
+              const label = tab.label || t(meta.fallbackKey);
               return (
                 <div
-                  key={`run-${run.id}`}
-                  onClick={() => onSelectRunTab(run.id)}
+                  key={tab.key}
+                  onClick={() => onSelectTab(tab.key)}
                   className={cn(
                     'group flex max-w-[190px] shrink-0 cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs transition-all',
-                    active
+                    tab.active
                       ? 'border-[var(--border-default)] bg-[var(--bg-surface)] font-medium text-[var(--ink-primary)] shadow-xs'
                       : 'border-transparent text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]',
                   )}
-                  title={run.name || run.id}
+                  title={tab.hint || label}
                 >
-                  <Activity className="h-3 w-3 shrink-0 text-[var(--ink-muted)]" />
-                  <span className="truncate font-mono-num">{shortRunLabel(run.name, run.id)}</span>
+                  <Icon className="h-3 w-3 shrink-0 text-[var(--ink-muted)]" />
+                  <span className={cn('truncate', tab.kind === 'run' && 'font-mono-num')}>{label}</span>
                   <button
                     type="button"
                     onClick={event => {
                       event.stopPropagation();
-                      onCloseRunTab(run.id);
+                      onCloseTab(tab.key);
                     }}
                     className={cn(
                       'inline-flex h-4 w-4 shrink-0 items-center justify-center rounded text-[var(--ink-muted)] transition-opacity hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer',
-                      active ? 'opacity-70 hover:opacity-100' : 'opacity-0 group-hover:opacity-75',
+                      tab.active ? 'opacity-70 hover:opacity-100' : 'opacity-0 group-hover:opacity-75',
                     )}
-                    aria-label={`${t('common.close')} ${run.name || run.id}`}
+                    aria-label={`${t('common.close')} ${tab.hint || label}`}
                     title={t('nav.closeTab')}
                   >
                     <X className="h-3 w-3" strokeWidth={1.8} />

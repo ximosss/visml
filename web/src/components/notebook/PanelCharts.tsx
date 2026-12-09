@@ -99,10 +99,13 @@ function PanelLegendStrip({
 }) {
   const { t } = useI18n();
   if (items.length === 0) return null;
-  const visible = maxItems > 0 && items.length > maxItems ? items.slice(0, maxItems) : items;
+  const visible = maxItems > 0 && items.length > maxItems ? items.slice(0, Math.max(1, maxItems - 1)) : items;
   const overflow = items.length - visible.length;
   return (
-    <div className="mt-1.5 flex flex-wrap items-center justify-center gap-x-2.5 gap-y-0.5 px-1 text-[11px] leading-snug text-[var(--ink-secondary)]">
+    <div
+      className="mt-1 grid items-center gap-x-3 gap-y-1 px-1 text-[11px] leading-snug text-[var(--ink-secondary)]"
+      style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(min(100%, 120px), 1fr))' }}
+    >
       {visible.map(item => (
         <button
           key={item.key}
@@ -112,8 +115,8 @@ function PanelLegendStrip({
           title={item.label}
           className={
             item.runId && onClickItem
-              ? 'inline-flex max-w-[160px] items-center gap-1.5 rounded px-0.5 cursor-pointer hover:text-[var(--ink-primary)]'
-              : 'inline-flex max-w-[160px] items-center gap-1.5 rounded px-0.5 cursor-default'
+              ? 'inline-flex min-w-0 max-w-full justify-self-start items-center gap-1.5 rounded px-0.5 text-left cursor-pointer hover:text-[var(--ink-primary)]'
+              : 'inline-flex min-w-0 max-w-full justify-self-start items-center gap-1.5 rounded px-0.5 text-left cursor-default'
           }
         >
           <span className="h-2 w-2 shrink-0 rounded-full" style={{ background: item.color }} />
@@ -126,7 +129,7 @@ function PanelLegendStrip({
             type="button"
             onClick={onOverflowClick}
             title={t('metrics.expandLegendHint', { n: items.length })}
-            className="rounded px-1 text-[10px] font-medium text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
+            className="justify-self-start rounded px-1 text-[10px] font-medium text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
           >
             {t('metrics.moreLegend', { n: overflow })}
           </button>

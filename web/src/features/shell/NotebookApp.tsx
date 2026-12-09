@@ -5,10 +5,11 @@ import {
   type Project, type ProjectPatchRequest, type Run, type RunGroup,
 } from '../../lib/api';
 import {
-  liveHref, parseLiveRoute, resolveWorkspaceTab,
+  isWorkspaceFocusView, liveHref, parseLiveRoute, resolveWorkspaceTab, viewHref, viewTabKey,
   type ArtifactSubTab, type LiveHrefOptions, type LiveRoute, type LiveSection, type WorkspaceTab,
 } from '../../lib/liveRoute';
-import { buildRunColorMap, runColor } from '../../lib/colors';
+import { OpenTabContext, type OpenTabApi, type TabTarget } from '../../lib/openTab';
+import { buildRunColorMap, runColor, shortRunLabel } from '../../lib/colors';
 import {
   fontScalePx, I18nProvider, translate, type FontScaleId, type Locale,
 } from '../../lib/i18n';
@@ -16,7 +17,7 @@ import { TooltipProvider } from '../../components/ui/tooltip';
 import { Button } from '../../components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '../../components/ui/dialog';
 import { NotebookErrorBoundary } from '../../components/notebook/ErrorBoundary';
-import { TopBar, type StaticTabId } from './TopBar';
+import { TopBar, type StaticTabId, type TopBarTab } from './TopBar';
 import { AllProjectsPage, FrontPage } from './FrontPage';
 import { SettingsDialog, type SettingsTabId } from './SettingsDialog';
 
@@ -24,7 +25,28 @@ const OverviewView = lazy(() => import('../overview/OverviewView').then(module =
 const WorkspaceView = lazy(() => import('../workspace/WorkspaceView').then(module => ({ default: module.WorkspaceView })));
 const RunDetailPeek = lazy(() => import('../runs/RunDetailPeek').then(module => ({ default: module.RunDetailPeek })));
 const RunWorkspacePage = lazy(() => import('../runs/RunDetailPeek').then(module => ({ default: module.RunWorkspacePage })));
+const ViewTabPage = lazy(() => import('./ViewTabPage').then(module => ({ default: module.ViewTabPage })));
 const IdeaView = lazy(() => import('../idea/IdeaView').then(module => ({ default: module.IdeaView })));
+
+interface OpenTabEntry {
+  key: string;
+  target: TabTarget;
+  title: string;
+}
+
+function tabKeyOf(project: string, target: TabTarget): string {
+  return target.kind === 'run' ? liveHref(project, 'run', target.runId) : viewTabKey(project, target);
+}
+
+function tabHrefOf(project: string, target: TabTarget, title: string): string {
+  return target.kind === 'run' ? liveHref(project, 'run', target.runId) : viewHref(project, target, title);
+}
+
+function routeTabTarget(route: LiveRoute): TabTarget | null {
+  if (route.page === 'run' && route.runId) return { kind: 'run', runId: route.runId };
+  if (route.page === 'view' && route.view) return route.view;
+  return null;
+}
 
 export function NotebookApp() {
   const [theme, setTheme] = useState<'light' | 'dark'>('light');
@@ -68,7 +90,7 @@ export function NotebookApp() {
   // Cross-view UI state
   const [activeGroupId, setActiveGroupId] = useState<string | null>(null);
   const [inspectRunId, setInspectRunId] = useState<string | null>(null);
-  const [openRunTabIds, setOpenRunTabIds] = useState<string[]>([]);
+  const [openTabs, setOpenTabs] = useState<OpenTabEntry[]>([]);
   const [lastWorkspaceTab, setLastWorkspaceTab] = useState<WorkspaceTab>('metrics');
   const [lastArtifactTab, setLastArtifactTab] = useState<ArtifactSubTab>('model');
   const [pendingIdeaNotePath, setPendingIdeaNotePath] = useState<string | null>(null);
@@ -103,8 +125,18 @@ export function NotebookApp() {
       setLastWorkspaceTab(resolveWorkspaceTab(route));
       if (route.artifactTab) setLastArtifactTab(route.artifactTab);
     }
-    if (route.page === 'run' && route.runId) {
-      setOpenRunTabIds(prev => (prev.includes(route.runId!) ? prev : [...prev, route.runId!]));
+    // A metrics → rollouts jump is a one-shot intent: once the user leaves Rollouts it must not be re-applied.
+    const onRollouts = route.page === 'episodes' || (route.page === 'workspace' && resolveWorkspaceTab(route) === 'rollouts');
+    if (!onRollouts) setEpisodeFilter(prev => (Object.keys(prev).length > 0 ? {} : prev));
+    const target = routeTabTarget(route);
+    if (target && route.project) {
+      const key = tabKeyOf(route.project, target);
+      const title = route.viewTitle ?? '';
+      setOpenTabs(prev =>
+        prev.some(tab => tab.key === key)
+          ? prev.map(tab => (tab.key === key && title && tab.title !== title ? { ...tab, title } : tab))
+          : [...prev, { key, target, title }],
+      );
     }
   }, [route]);
 
@@ -156,7 +188,9 @@ export function NotebookApp() {
     setCustomRunColors({});
     setPendingUpdates(false);
     setInspectRunId(null);
-    setOpenRunTabIds([]);
+    // Tabs are per project; keep the ones of the project being opened (e.g. the tab restored from the URL).
+    const projectPrefix = route.project ? `#/p/${encodeURIComponent(route.project)}/` : null;
+    setOpenTabs(prev => (projectPrefix ? prev.filter(tab => tab.key.startsWith(projectPrefix)) : []));
   }
 
   const loadProjectData = useCallback(async (projectId: string) => {
@@ -232,27 +266,22 @@ export function NotebookApp() {
     };
   }, [api, route.project, loadProjectData]);
 
-  const openRunTabs = useMemo(() => {
+  const currentTabTarget = routeTabTarget(route);
+  const currentTabKey = currentTabTarget && route.project ? tabKeyOf(route.project, currentTabTarget) : null;
+
+  const topBarTabs = useMemo<TopBarTab[]>(() => {
     const byId = new Map(runs.map(r => [r.id, r]));
-    return openRunTabIds.map(id => byId.get(id) ?? {
-      id,
-      name: id,
-      config: {},
-      status: 'unknown',
-      shared: null,
-      exit_code: null,
-      last_step: null,
-      last_timestamp: null,
-      row_count: 0,
-      revision: 0,
-      summary: {},
-      tags: [],
-      notes: '',
-      groups: [],
-      source: '',
-      provenance: {},
+    return openTabs.map(tab => {
+      const run = tab.target.kind === 'run' ? byId.get(tab.target.runId) : undefined;
+      return {
+        key: tab.key,
+        kind: tab.target.kind,
+        label: tab.target.kind === 'run' ? shortRunLabel(run?.name ?? tab.target.runId, tab.target.runId) : tab.title,
+        hint: tab.target.kind === 'run' ? (run?.name || tab.target.runId) : tab.title,
+        active: tab.key === currentTabKey,
+      };
     });
-  }, [openRunTabIds, runs]);
+  }, [openTabs, runs, currentTabKey]);
 
   async function handleSelectProject(id: string) {
     setActiveGroupId(null);
@@ -288,12 +317,32 @@ export function NotebookApp() {
     }
   }
 
-  function handleCloseRunTab(runId: string) {
-    setOpenRunTabIds(prev => prev.filter(id => id !== runId));
-    if (route.project && route.page === 'run' && route.runId === runId) {
+  function handleSelectTab(key: string) {
+    const tab = openTabs.find(item => item.key === key);
+    if (!tab || !route.project) return;
+    const nextHash = tabHrefOf(route.project, tab.target, tab.title);
+    if (window.location.hash !== nextHash) window.location.hash = nextHash;
+  }
+
+  function handleCloseTab(key: string) {
+    setOpenTabs(prev => prev.filter(tab => tab.key !== key));
+    if (route.project && key === currentTabKey) {
       navigateHash(route.project, 'workspace', { workspaceTab: lastWorkspaceTab });
     }
   }
+
+  const openTabApi = useMemo<OpenTabApi | null>(() => {
+    const project = route.project;
+    if (!project) return null;
+    return {
+      href: (target, title) => tabHrefOf(project, target, title),
+      open: (target, title) => {
+        const nextHash = tabHrefOf(project, target, title);
+        if (window.location.hash !== nextHash) window.location.hash = nextHash;
+      },
+      isCurrent: target => tabKeyOf(project, target) === currentTabKey,
+    };
+  }, [route.project, currentTabKey]);
 
   async function handleVisLink(href: string) {
     let decoded = href;
@@ -368,18 +417,19 @@ export function NotebookApp() {
     return runColorMap.get(targetId) ?? runColor(targetId);
   }, [inspectRunId, route.runId, runColorMap]);
 
-  const isWorkspaceRoute = route.page === 'workspace' || route.page === 'runs' || route.page === 'episodes';
+  const workspaceFocus = route.page === 'view' && isWorkspaceFocusView(route.view) ? route.view : null;
+  const isWorkspaceRoute = route.page === 'workspace' || route.page === 'runs' || route.page === 'episodes' || workspaceFocus !== null;
 
   return (
     <I18nProvider locale={locale} onChangeLocale={setLocale}>
+      <OpenTabContext.Provider value={openTabApi}>
       <TooltipProvider delayDuration={250}>
         <div className="flex h-screen flex-col overflow-hidden bg-[var(--bg-canvas)] text-[var(--ink-primary)]">
           <TopBar
             project={activeProject}
             projects={projects}
             activeSection={route.page}
-            activeRunId={route.runId ?? null}
-            openRunTabs={openRunTabs}
+            openTabs={topBarTabs}
             runs={runs}
             connectionStatus={connectionStatus}
             autoRefresh={autoRefresh}
@@ -402,8 +452,8 @@ export function NotebookApp() {
             onShowAllProjects={() => navigateHash('', 'projects')}
             onOpenAbout={() => setAboutOpen(true)}
             onNavigate={handleNavigateStatic}
-            onSelectRunTab={rid => route.project && navigateHash(route.project, 'run', rid)}
-            onCloseRunTab={handleCloseRunTab}
+            onSelectTab={handleSelectTab}
+            onCloseTab={handleCloseTab}
             onOpenSettings={tab => {
               setSettingsTab(tab ?? 'general');
               setSettingsOpen(true);
@@ -472,7 +522,8 @@ export function NotebookApp() {
                     catalog={catalog}
                     revision={revision}
                     theme={theme}
-                    activeTab={resolveWorkspaceTab(route)}
+                    activeTab={workspaceFocus ? 'metrics' : resolveWorkspaceTab(route)}
+                    focus={workspaceFocus}
                     artifactTab={route.artifactTab ?? lastArtifactTab}
                     activeGroupId={activeGroupId}
                     episodeFilter={episodeFilter}
@@ -500,6 +551,19 @@ export function NotebookApp() {
                     }}
                     onGroupsChanged={() => void loadProjectData(activeProject.id)}
                     onVisLink={href => void handleVisLink(href)}
+                  />
+                ) : route.page === 'view' && route.view ? (
+                  <ViewTabPage
+                    key={currentTabKey ?? ''}
+                    api={api}
+                    projectId={activeProject.id}
+                    target={route.view}
+                    title={route.viewTitle ?? ''}
+                    runs={runs}
+                    catalog={catalog}
+                    runColorMap={runColorMap}
+                    theme={theme}
+                    onInspectRun={rid => setInspectRunId(rid)}
                   />
                 ) : route.page === 'run' && route.runId ? (
                   <RunWorkspacePage
@@ -548,7 +612,6 @@ export function NotebookApp() {
                 revision={revision}
                 theme={theme}
                 onClose={() => setInspectRunId(null)}
-                onOpenFullPage={rid => navigateHash(activeProject.id, 'run', rid)}
                 onOpenEpisodes={runId => {
                   setEpisodeFilter({ runId, step: null, episodeId: null });
                   navigateHash(activeProject.id, 'workspace', { workspaceTab: 'rollouts' });
@@ -623,6 +686,7 @@ export function NotebookApp() {
 
         </div>
       </TooltipProvider>
+      </OpenTabContext.Provider>
     </I18nProvider>
   );
 }

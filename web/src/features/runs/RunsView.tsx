@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle, ArrowDown, ArrowUp, ArrowUpRight,
-  ChevronDown, ChevronRight, Download, FolderPlus, GalleryThumbnails,
+  ChevronDown, ChevronRight, Download, EyeOff, FolderPlus, GalleryThumbnails,
   GripVertical, Layers, LayoutGrid, Maximize2,
   MoreHorizontal, Pencil, Pin, Plus, RotateCcw,
   Search, Settings2, Trash2, X,
@@ -31,7 +31,7 @@ import {
 } from '../../lib/panelBank';
 import { Badge } from '../../components/ui/badge';
 import { Button } from '../../components/ui/button';
-import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '../../components/ui/dialog';
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, PageSurface } from '../../components/ui/dialog';
 import { Input } from '../../components/ui/input';
 import { Popover, PopoverContent, PopoverTrigger } from '../../components/ui/popover';
 import { Select } from '../../components/ui/select';
@@ -50,6 +50,8 @@ import {
 import { PanelEditorDialog, type PanelEditorMode } from '../../components/notebook/PanelEditorDialog';
 import { CollapsibleTableSection } from '../../components/notebook/DataTablePanel';
 import { SampleRowsCompareDialog } from '../../components/notebook/RowCompareDialog';
+import { OpenInTabButton } from '../../components/notebook/OpenInTabButton';
+import type { ViewTarget } from '../../lib/liveRoute';
 import { RunExplorerSidebar } from './RunExplorerSidebar';
 import { metricScopeKey, useWorkspaceMetrics, type PanelQuery } from './useWorkspaceMetrics';
 import { RunCompareDialog } from './RunCompareDialog';
@@ -84,6 +86,8 @@ interface RunsViewProps {
   onGroupsChanged?: () => void;
   openAddPanelSignal?: number;
   openCompareSignal?: number;
+  /** Render only this panel/table as a full page (in-app tab), sharing the live layout state. */
+  focus?: Extract<ViewTarget, { kind: 'panel' | 'table' }> | null;
 }
 
 const DEFAULT_SECTION_LIMIT = 9;
@@ -145,6 +149,7 @@ export function RunsView({
   onGroupsChanged,
   openAddPanelSignal,
   openCompareSignal,
+  focus = null,
 }: RunsViewProps) {
   const { t } = useI18n();
   // Only Explorer + Charts (default) or Full-Width Table (no split-table mode!)
@@ -182,7 +187,7 @@ export function RunsView({
   const [groupAgg, setGroupAgg] = useState<GroupAggMode>('mean');
   const [groupShading, setGroupShading] = useState<GroupShadingMode>('minmax');
   const [showLegend, setShowLegend] = useState(true);
-  const [syncCrosshair, setSyncCrosshair] = useState(true);
+  const [syncCrosshair, setSyncCrosshair] = useState(false);
   const [tooltipMode, setTooltipMode] = useState<TooltipMode>('all');
   const [relativeTime, setRelativeTime] = useState(true);
   const [gridCols, setGridCols] = useState<1 | 2 | 3 | 4>(3);
@@ -204,6 +209,12 @@ export function RunsView({
   const [customSectionNames, setCustomSectionNames] = useState<string[]>([]);
   const [sectionRenames, setSectionRenames] = useState<Record<string, string>>({});
   const [hiddenMetrics, setHiddenMetrics] = useState<string[]>([]);
+  const [hiddenUndo, setHiddenUndo] = useState<{ key: string; title: string } | null>(null);
+  useEffect(() => {
+    if (!hiddenUndo) return;
+    const timer = window.setTimeout(() => setHiddenUndo(null), 8000);
+    return () => window.clearTimeout(timer);
+  }, [hiddenUndo]);
   const [newSectionOpen, setNewSectionOpen] = useState(false);
   const [newSectionDraft, setNewSectionDraft] = useState('');
   const [renameSectionState, setRenameSectionState] = useState<{ from: string; draft: string } | null>(null);
@@ -241,7 +252,6 @@ export function RunsView({
 
   // Logged Tables & Media catalog: Plan A keeps summary small tables inside matching metric sections, sample/media tables in Rollouts
   const [tableCatalog, setTableCatalog] = useState<TableCatalogEntry[]>([]);
-  const [expandedSummaryTables, setExpandedSummaryTables] = useState<Record<string, boolean>>({});
   const [summaryTableOrder, setSummaryTableOrder] = useState<string[]>([]);
   const [tableSectionOverrides, setTableSectionOverrides] = useState<Record<string, string>>({});
   const [pickedSummaryRows, setPickedSummaryRows] = useState<Record<string, TableRowRecord>>({});
@@ -322,7 +332,7 @@ export function RunsView({
       setGroupAgg(record.payload.group_agg ?? 'mean');
       setGroupShading(record.payload.group_shading ?? 'minmax');
       setShowLegend(record.payload.show_legend ?? true);
-      setSyncCrosshair(record.payload.sync_crosshair ?? true);
+      setSyncCrosshair(record.payload.sync_crosshair ?? false);
       setTooltipMode(record.payload.tooltip_mode ?? 'all');
       setRelativeTime(record.payload.relative_time ?? true);
       setGridCols(record.payload.grid_cols ?? 3);
@@ -651,20 +661,6 @@ export function RunsView({
     return map;
   }, [runs, runColorMap]);
 
-  useEffect(() => {
-    setExpandedSummaryTables(prev => {
-      let changed = false;
-      const next = { ...prev };
-      summaryTableEntries.forEach(entry => {
-        if (next[entry.key] === undefined) {
-          next[entry.key] = true;
-          changed = true;
-        }
-      });
-      return changed ? next : prev;
-    });
-  }, [summaryTableEntries]);
-
   function moveSummaryTableBy(sectionName: string, key: string, delta: -1 | 1) {
     const list = summaryTablesBySection.get(sectionName) ?? [];
     const keys = list.map(e => e.key);
@@ -759,40 +755,46 @@ export function RunsView({
     return axis === xAxis ? appliedRange : null;
   }
 
+  const focusPanelTarget = focus?.kind === 'panel' && focus.panel !== 'viz' ? focus : null;
   const expandedMetric = useMemo(() => {
-    if (!expandedTarget) return null;
-    if (expandedTarget.kind === 'logged') {
-      const panel = autoPanels.get(expandedTarget.metricKey);
-      const keys = panel?.metric_keys?.length ? panel.metric_keys : [expandedTarget.metricKey];
+    const resolved = focusPanelTarget
+      ? focusPanelTarget.panel === 'logged'
+        ? { kind: 'logged' as const, metricKey: focusPanelTarget.id, section: '' }
+        : { kind: 'custom' as const, panelId: focusPanelTarget.id, section: '' }
+      : expandedTarget;
+    if (!resolved) return null;
+    if (resolved.kind === 'logged') {
+      const panel = autoPanels.get(resolved.metricKey);
+      const keys = panel?.metric_keys?.length ? panel.metric_keys : [resolved.metricKey];
       const spec = panelQuery(panel, keys);
-      const title = panel?.title || prettyMetricTitle(expandedTarget.metricKey);
+      const title = panel?.title || prettyMetricTitle(resolved.metricKey);
       return {
         kind: 'logged' as const,
-        metricKey: expandedTarget.metricKey,
-        section: panel?.section || expandedTarget.section,
+        metricKey: resolved.metricKey,
+        section: panel?.section || resolved.section,
         panel,
         keys,
         spec,
         title,
       };
     }
-    const panel = customPanels.find(p => p.id === expandedTarget.panelId);
+    const panel = customPanels.find(p => p.id === resolved.panelId);
     if (!panel) return null;
     const spec = panelQuery(panel, panel.metric_keys);
     const title = panel.title || panel.metric_keys.map(prettyMetricTitle).join(', ');
     return {
       kind: 'custom' as const,
       panelId: panel.id,
-      section: panel.section || expandedTarget.section,
+      section: panel.section || resolved.section,
       panel,
       keys: panel.metric_keys,
       spec,
       title,
     };
-  }, [expandedTarget, autoPanels, customPanels, smoothMethod, smoothing, xAxis]);
+  }, [expandedTarget, focusPanelTarget?.panel, focusPanelTarget?.id, autoPanels, customPanels, smoothMethod, smoothing, xAxis]);
 
-  const chartPanels = customPanels.map(panel => panelQuery(panel, panel.metric_keys));
-  for (const [section, metrics] of sections) {
+  const chartPanels = focus ? [] : customPanels.map(panel => panelQuery(panel, panel.metric_keys));
+  for (const [section, metrics] of focus ? [] : sections) {
     if (collapsedSections.has(section)) continue;
     for (const metric of metrics.slice(0, sectionLimits[section] ?? DEFAULT_SECTION_LIMIT)) {
       const ap = autoPanels.get(metric.key);
@@ -1543,6 +1545,7 @@ export function RunsView({
     if (!pendingDelete) return;
     if (pendingDelete.kind === 'logged') {
       handleHideLoggedMetric(pendingDelete.id);
+      setHiddenUndo({ key: pendingDelete.id, title: pendingDelete.title });
     } else if (pendingDelete.kind === 'custom-line') {
       setCustomPanels(prev => prev.filter(p => p.id !== pendingDelete.id));
       setExpandedTarget(prev => (prev?.kind === 'custom' && prev.panelId === pendingDelete.id ? null : prev));
@@ -1559,11 +1562,13 @@ export function RunsView({
 
   function handleRestoreHiddenMetric(metricKey: string) {
     setHiddenMetrics(prev => prev.filter(k => k !== metricKey));
+    setHiddenUndo(prev => (prev?.key === metricKey ? null : prev));
     markLayoutDirty();
   }
 
   function handleRestoreAllHiddenMetrics() {
     setHiddenMetrics([]);
+    setHiddenUndo(null);
     markLayoutDirty();
   }
 
@@ -1843,6 +1848,284 @@ export function RunsView({
       ? 'grid-cols-1 md:grid-cols-2 xl:grid-cols-4'
       : 'grid-cols-1 md:grid-cols-2 xl:grid-cols-3';
 
+  const expandedMetricBody = expandedMetric ? (() => {
+    const view = buildLineChartView(expandedMetric.panel, expandedMetric.keys, expandedMetric.spec, true);
+    return (
+      <>
+        <DialogHeader className="px-6 py-3.5">
+          <div className="flex items-center justify-between gap-4">
+            <div className="min-w-0 flex-1">
+              <DialogTitle className="truncate font-mono-num text-base">{expandedMetric.title}</DialogTitle>
+              <DialogDescription className="mt-0.5 font-mono-num">
+                {expandedMetric.panel?.x_metric || view.xLabel} · {(expandedMetric.panel?.smooth ?? smoothing).toFixed(2)} · {view.isBar ? 'Bar' : view.logY ? 'Log' : 'Linear'}
+              </DialogDescription>
+            </div>
+            <div className="flex shrink-0 items-center gap-1.5">
+              {clickedStepJump && onOpenRolloutsAt && (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="h-8"
+                  onClick={() => {
+                    const step = clickedStepJump.step;
+                    setExpandedTarget(null);
+                    setClickedStepJump(null);
+                    onOpenRolloutsAt({
+                      step,
+                      rolloutTab: sampleTableEntries.length > 0 ? 'samples' : 'traces',
+                    });
+                  }}
+                >
+                  <span>{t('metrics.inspectSamplesAtStep', { step: clickedStepJump.step })}</span>
+                  <ArrowUpRight className="h-3.5 w-3.5" />
+                </Button>
+              )}
+              <ExportButtonGroup
+                pngTitle={t('metrics.exportPng')}
+                csvTitle={t('metrics.exportCsv')}
+                onPng={() =>
+                  view.isBar
+                    ? expandedBarHandleRef.current?.exportPng(expandedMetric.title)
+                    : expandedChartHandleRef.current?.exportPng(expandedMetric.title)
+                }
+                onCsv={() => downloadCsvFile(expandedMetric.title, seriesToCsv(view.chartSeries, view.bandSeries, view.xLabel))}
+              />
+              <OpenInTabButton
+                separated
+                target={
+                  expandedMetric.kind === 'logged'
+                    ? { kind: 'panel', panel: 'logged', id: expandedMetric.metricKey }
+                    : { kind: 'panel', panel: 'custom', id: expandedMetric.panelId }
+                }
+                title={expandedMetric.title}
+                onOpened={() => setExpandedTarget(null)}
+              />
+            </div>
+          </div>
+        </DialogHeader>
+        <div className="flex-1 space-y-4 overflow-y-auto px-6 py-5">
+          {metricError && <p role="alert" className="text-xs text-[var(--status-err)]">{metricError}</p>}
+          {loadingMetrics && <p role="status" className="text-xs text-[var(--ink-muted)]">{t('common.loading')}</p>}
+          {view.isBar ? (
+            <ScalarBarChart
+              items={view.barItems}
+              height={focus ? 520 : 360}
+              theme={theme}
+              handleRef={expandedBarHandleRef}
+              onInspectRun={rid => {
+                setExpandedTarget(null);
+                if (onOpenRunPage) onOpenRunPage(rid);
+                else onInspectRun(rid);
+              }}
+            />
+          ) : (
+            <NotebookChart
+              series={view.chartSeries}
+              bandSeries={view.bandSeries}
+              height={focus ? 520 : 360}
+              theme={theme}
+              logX={view.logX}
+              logY={view.logY}
+              ignoreOutliers={view.ignoreOutliers}
+              xMin={view.xMin}
+              xMax={view.xMax}
+              yMin={view.yMin}
+              yMax={view.yMax}
+              chartStyle={view.chartStyle}
+              showLegend
+              legendPosition={view.legendPosition}
+              maxLegendItems={0}
+              fontSize={view.fontSize}
+              enableZoom
+              brushRange={expandedMetric.panel?.x_metric ? null : panelRange(expandedMetric.spec.axis)}
+              hoverBus={hoverBus}
+              onLegendClick={handleLegendClick}
+              tooltipMode={tooltipMode}
+              xAxisFormat={view.xAxisFormat}
+              xLabel={view.xLabel}
+              yLabel={view.yLabel}
+              handleRef={expandedChartHandleRef}
+              onPointClick={
+                onOpenRolloutsAt && !expandedMetric.panel?.x_metric && (expandedMetric.spec.axis === 'step' || expandedMetric.spec.axis === 'defined')
+                  ? info => {
+                      if (Number.isInteger(info.x) && info.x >= 0) {
+                        setClickedStepJump({ step: info.x, runId: info.runId });
+                      }
+                    }
+                  : undefined
+              }
+            />
+          )}
+
+          <div className="overflow-x-auto rounded-xl border border-[var(--border-subtle)]">
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>Run</TableHead>
+                  <TableHead>Axis</TableHead>
+                  <TableHead>Points</TableHead>
+                  <TableHead>Sampling</TableHead>
+                  <TableHead>Min</TableHead>
+                  <TableHead>Mean</TableHead>
+                  <TableHead>Max</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {expandedMetric.keys.flatMap(mk =>
+                  (expandedScope?.series.get(mk) ?? []).map(s => (
+                    <TableRow key={`${s.run_id}:${mk}`}>
+                      <TableCell className="font-medium">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setExpandedTarget(null);
+                            if (onOpenRunPage) onOpenRunPage(s.run_id);
+                            else onInspectRun(s.run_id);
+                          }}
+                          className="inline-flex items-center gap-1.5 cursor-pointer"
+                        >
+                          <span className="h-2 w-2 rounded-full" style={{ background: runColorMap.get(s.run_id) ?? '#2563eb' }} />
+                          <span>{runLabelMap.get(s.run_id) ?? s.run_id}</span>
+                        </button>
+                      </TableCell>
+                      <TableCell className="font-mono-num text-xs text-[var(--ink-secondary)]">
+                        {expandedMetric.spec.axis === 'defined' ? expandedScope?.axes[s.run_id]?.[mk] || '_step' : expandedMetric.spec.axis}
+                      </TableCell>
+                      <TableCell className="font-mono-num text-xs">{s.points.length} / {s.original_count}</TableCell>
+                      <TableCell className="font-mono-num text-xs">{s.algorithm}</TableCell>
+                      <TableCell className="font-mono-num text-xs">{formatCompactNumber(s.statistics.min, 5)}</TableCell>
+                      <TableCell className="font-mono-num text-xs font-medium">{formatCompactNumber(s.statistics.mean, 6)}</TableCell>
+                      <TableCell className="font-mono-num text-xs">{formatCompactNumber(s.statistics.max, 5)}</TableCell>
+                    </TableRow>
+                  )),
+                )}
+              </TableBody>
+            </Table>
+          </div>
+        </div>
+      </>
+    );
+  })() : null;
+
+  const shownVizPanel = focus?.kind === 'panel' && focus.panel === 'viz'
+    ? vizPanels.find(p => p.id === focus.id) ?? null
+    : expandedVizPanel;
+  const expandedVizBody = shownVizPanel ? (
+    <>
+      <DialogHeader className="px-6 py-3.5">
+        <div className="flex items-center justify-between gap-4">
+          <div className="min-w-0 flex-1">
+            <DialogTitle className="truncate text-base">{shownVizPanel.title}</DialogTitle>
+            <DialogDescription className="mt-0.5 font-mono-num">
+              {shownVizPanel.kind} · {selectedRunsObj.length} runs
+            </DialogDescription>
+          </div>
+          <div className="flex shrink-0 items-center gap-1.5">
+            <ExportButtonGroup
+              pngTitle={t('metrics.exportPng')}
+              csvTitle={t('metrics.exportCsv')}
+              onPng={() => expandedVizHandleRef.current?.exportPng(shownVizPanel.title)}
+              onCsv={() => downloadCsvFile(shownVizPanel.title, vizPanelToCsv(shownVizPanel, selectedRunsObj))}
+            />
+            <OpenInTabButton
+              separated
+              target={{ kind: 'panel', panel: 'viz', id: shownVizPanel.id }}
+              title={shownVizPanel.title}
+              onOpened={() => setExpandedVizPanel(null)}
+            />
+          </div>
+        </div>
+      </DialogHeader>
+      <div className="flex-1 overflow-y-auto px-6 py-5">
+        {renderVizPanel(shownVizPanel, focus ? 560 : 420, {
+          maxLegendItems: 0,
+          handleRef: expandedVizHandleRef,
+        })}
+      </div>
+    </>
+  ) : null;
+
+  const summaryCompareDialog = (
+    <SampleRowsCompareDialog
+      api={api}
+      projectId={projectId}
+      open={summaryCompareState !== null}
+      onOpenChange={open => { if (!open) setSummaryCompareState(null); }}
+      title={summaryCompareState?.title ?? ''}
+      rows={summaryCompareState?.rows ?? []}
+      runMetaMap={runMetaMap}
+      onRemoveRow={id => {
+        setSummaryCompareState(prev => {
+          if (!prev) return null;
+          const nextRows = prev.rows.filter(r => r.id !== id);
+          return nextRows.length > 0 ? { ...prev, rows: nextRows } : null;
+        });
+        setPickedSummaryRows(prev => {
+          const next = { ...prev };
+          delete next[id];
+          return next;
+        });
+      }}
+    />
+  );
+
+  if (focus) {
+    const focusTable = focus.kind === 'table' ? tableCatalog.find(entry => entry.key === focus.key) : undefined;
+    const focusBody = focus.kind === 'table'
+      ? focusTable && (
+          <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5">
+            <CollapsibleTableSection
+              api={api}
+              projectId={projectId}
+              runs={runs}
+              selectedRunIds={selectedRunList}
+              runColorMap={runColorMap}
+              hoverRunId={null}
+              entry={focusTable}
+              displayTitle={focusTable.key}
+              revision={revision}
+              expanded
+              onToggleExpanded={() => {}}
+              defaultGroupByRun
+              selectedRowIds={pickedSummaryRowIds}
+              onToggleSelectRow={row => {
+                setPickedSummaryRows(prev => {
+                  const next = { ...prev };
+                  if (next[row.id]) delete next[row.id];
+                  else next[row.id] = row;
+                  return next;
+                });
+              }}
+              onToggleSelectMany={(rowsToToggle, select) => {
+                setPickedSummaryRows(prev => {
+                  const next = { ...prev };
+                  for (const r of rowsToToggle) {
+                    if (select) next[r.id] = r;
+                    else delete next[r.id];
+                  }
+                  return next;
+                });
+              }}
+              onCompareRows={(title, rowsToCompare) => setSummaryCompareState({ title, rows: rowsToCompare })}
+              onInspectRun={onInspectRun}
+            />
+          </div>
+        )
+      : focus.panel === 'viz'
+      ? expandedVizBody
+      : expandedMetricBody;
+    return (
+      <PageSurface>
+        {focusBody || (
+          <div className="flex flex-1 items-center justify-center p-10 text-xs text-[var(--ink-muted)]">
+            {layoutLoaded ? t('tab.panelMissing') : t('common.loading')}
+          </div>
+        )}
+        {summaryCompareDialog}
+      </PageSurface>
+    );
+  }
+
   return (
     <div className="flex min-h-0 flex-1 overflow-hidden">
       {/* Left W&B + VS Code Run Explorer OR Full-Width Table */}
@@ -1952,6 +2235,7 @@ export function RunsView({
                   <button
                     type="button"
                     onClick={() => {
+                      setClickedStepJump(null);
                       onOpenRolloutsAt({
                         step: clickedStepJump.step,
                         rolloutTab: sampleTableEntries.length > 0 ? 'samples' : 'traces',
@@ -2305,17 +2589,45 @@ export function RunsView({
                         {loadingMetrics ? ` · ${t('metrics.syncing')}` : ''}
                       </span>
                       {hiddenMetrics.length > 0 && (
-                        <>
-                          <span>·</span>
-                          <span>{t('metrics.hiddenPanelsCount', { n: hiddenMetrics.length })}</span>
-                          <button
-                            type="button"
-                            onClick={handleRestoreAllHiddenMetrics}
-                            className="font-medium text-[var(--accent)] hover:underline cursor-pointer"
-                          >
-                            {t('metrics.restoreAll')}
-                          </button>
-                        </>
+                        <Popover>
+                          <PopoverTrigger asChild>
+                            <button
+                              type="button"
+                              className="inline-flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 font-medium text-[var(--ink-secondary)] hover:border-[var(--border-default)] hover:text-[var(--ink-primary)] cursor-pointer"
+                            >
+                              <EyeOff className="h-3 w-3" />
+                              <span>{t('metrics.hiddenPanelsChip', { n: hiddenMetrics.length })}</span>
+                            </button>
+                          </PopoverTrigger>
+                          <PopoverContent align="start" className="w-64 p-1.5">
+                            <div className="flex items-center justify-between px-2 py-1.5">
+                              <span className="text-[11px] font-medium text-[var(--ink-muted)]">
+                                {t('metrics.hiddenPanelsCount', { n: hiddenMetrics.length })}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={handleRestoreAllHiddenMetrics}
+                                className="text-[11px] font-medium text-[var(--accent)] hover:underline cursor-pointer"
+                              >
+                                {t('metrics.restoreAll')}
+                              </button>
+                            </div>
+                            <div className="max-h-64 overflow-y-auto">
+                              {hiddenMetrics.map(mk => (
+                                <button
+                                  key={mk}
+                                  type="button"
+                                  onClick={() => handleRestoreHiddenMetric(mk)}
+                                  title={mk}
+                                  className="group/restore flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-xs text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] cursor-pointer"
+                                >
+                                  <span className="truncate">{prettyMetricTitle(mk)}</span>
+                                  <RotateCcw className="h-3 w-3 shrink-0 text-[var(--ink-muted)] group-hover/restore:text-[var(--accent)]" />
+                                </button>
+                              ))}
+                            </div>
+                          </PopoverContent>
+                        </Popover>
                       )}
                     </div>
                     {sections.length > 1 && (
@@ -2419,6 +2731,7 @@ export function RunsView({
                           onHeaderDragStart={() => setDragItem({ kind: 'table', key: onlyTable.key, fromSection: sectionName })}
                           onHeaderDragEnd={() => { setDragItem(null); setDragOverSection(null); }}
                           onSectionDrop={() => handleDropOnTable(onlyTable.key, sectionName)}
+                          tabTarget={{ kind: 'table', key: onlyTable.key }}
                           headerPrefixExtra={
                             isSectionPinned ? <Pin className="h-3 w-3 text-[var(--accent)]" strokeWidth={1.8} /> : undefined
                           }
@@ -2606,17 +2919,17 @@ export function RunsView({
                                       setDragItem({ kind: 'viz', id: vp.id, fromSection: sectionName });
                                     }}
                                     onDragEnd={() => { setDragItem(null); setDragOverSection(null); }}
-                                    className="mb-1.5 flex min-h-[24px] select-none cursor-grab items-center justify-between gap-2 active:cursor-grabbing"
+                                    className="relative mb-1.5 flex min-h-[24px] select-none cursor-grab items-center justify-between gap-2 active:cursor-grabbing"
                                   >
                                     <div className="flex min-w-0 items-center gap-1">
-                                      <GripVertical className="h-3.5 w-3.5 shrink-0 text-[var(--ink-muted)] opacity-0 transition-opacity group-hover:opacity-65" />
+                                      <GripVertical className="absolute -left-3 top-1/2 h-3 w-3 -translate-y-1/2 text-[var(--ink-muted)] opacity-0 transition-opacity group-hover:opacity-65" />
                                       <span className="truncate text-sm font-medium text-[var(--ink-primary)]" title={vp.title}>
                                         {vp.title}
                                       </span>
                                     </div>
                                   </div>
                                   {/* Uniform Hover Actions: Settings | CSV | Expand | Delete */}
-                                  <div className="pointer-events-none absolute right-2.5 top-2.5 z-10 flex select-none items-center gap-0.5 rounded-lg bg-[var(--bg-surface)]/95 px-1 py-0.5 opacity-0 shadow-xs backdrop-blur-xs transition-opacity duration-150 group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100">
+                                  <div className="pointer-events-none absolute right-2.5 top-2.5 z-10 flex select-none items-center gap-0.5 rounded-lg bg-[var(--bg-surface)]/95 px-1 py-0.5 opacity-0 shadow-xs backdrop-blur-xs transition-opacity duration-150 group-has-[:focus-visible]:pointer-events-auto group-has-[:focus-visible]:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100">
                                     <button
                                       type="button"
                                       onClick={() => setPanelEditorMode({ kind: 'edit-viz', panel: vp, section: sectionName })}
@@ -2633,6 +2946,11 @@ export function RunsView({
                                     >
                                       <Download className="h-3.5 w-3.5" strokeWidth={1.6} />
                                     </button>
+                                    <OpenInTabButton
+                                      variant="icon"
+                                      target={{ kind: 'panel', panel: 'viz', id: vp.id }}
+                                      title={vp.title}
+                                    />
                                     <button
                                       type="button"
                                       onClick={() => setExpandedVizPanel(vp)}
@@ -2725,10 +3043,10 @@ export function RunsView({
                                         );
                                       }}
                                       onDragEnd={() => { setDragItem(null); setDragOverSection(null); }}
-                                      className="mb-1.5 flex min-h-[24px] select-none cursor-grab items-center justify-between gap-2 active:cursor-grabbing"
+                                      className="relative mb-1.5 flex min-h-[24px] select-none cursor-grab items-center justify-between gap-2 active:cursor-grabbing"
                                     >
                                       <div className="flex min-w-0 items-center gap-1">
-                                        <GripVertical className="h-3.5 w-3.5 shrink-0 text-[var(--ink-muted)] opacity-0 transition-opacity group-hover:opacity-65" />
+                                        <GripVertical className="absolute -left-3 top-1/2 h-3 w-3 -translate-y-1/2 text-[var(--ink-muted)] opacity-0 transition-opacity group-hover:opacity-65" />
                                         <span
                                           className="truncate text-sm font-medium text-[var(--ink-primary)]"
                                           title={card.tooltipTitle}
@@ -2750,7 +3068,7 @@ export function RunsView({
                                     </div>
 
                                     {/* Uniform Hover Actions: Settings | CSV | Expand | Delete */}
-                                    <div className="pointer-events-none absolute right-2.5 top-2.5 z-10 flex select-none items-center gap-0.5 rounded-lg bg-[var(--bg-surface)]/95 px-1 py-0.5 opacity-0 shadow-xs backdrop-blur-xs transition-opacity duration-150 group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100">
+                                    <div className="pointer-events-none absolute right-2.5 top-2.5 z-10 flex select-none items-center gap-0.5 rounded-lg bg-[var(--bg-surface)]/95 px-1 py-0.5 opacity-0 shadow-xs backdrop-blur-xs transition-opacity duration-150 group-has-[:focus-visible]:pointer-events-auto group-has-[:focus-visible]:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100">
                                       <button
                                         type="button"
                                         onClick={() =>
@@ -2774,6 +3092,12 @@ export function RunsView({
                                       >
                                         <Download className="h-3.5 w-3.5" strokeWidth={1.6} />
                                       </button>
+
+                                      <OpenInTabButton
+                                        variant="icon"
+                                        target={{ kind: 'panel', panel: card.kind === 'custom-line' ? 'custom' : 'logged', id: card.id }}
+                                        title={card.title}
+                                      />
 
                                       <button
                                         type="button"
@@ -2883,13 +3207,9 @@ export function RunsView({
                                   entry={entry}
                                   displayTitle={prettyTableTitle(entry.key, sectionName)}
                                   revision={revision}
-                                  expanded={expandedSummaryTables[entry.key] ?? true}
-                                  onToggleExpanded={() =>
-                                    setExpandedSummaryTables(prev => ({
-                                      ...prev,
-                                      [entry.key]: !(prev[entry.key] ?? true),
-                                    }))
-                                  }
+                                  variant="card"
+                                  expanded
+                                  onToggleExpanded={() => {}}
                                   defaultGroupByRun
                                   defaultExpandOnlyFirstRunGroup
                                   selectedRowIds={pickedSummaryRowIds}
@@ -2918,6 +3238,7 @@ export function RunsView({
                                   onHeaderDragStart={() => setDragItem({ kind: 'table', key: entry.key, fromSection: sectionName })}
                                   onHeaderDragEnd={() => { setDragItem(null); setDragOverSection(null); }}
                                   onSectionDrop={() => handleDropOnTable(entry.key, sectionName)}
+                                  tabTarget={{ kind: 'table', key: entry.key }}
                                   canMoveUp={tIdx > 0}
                                   canMoveDown={tIdx < sectionTables.length - 1}
                                   onMoveUp={sectionTables.length > 1 ? () => moveSummaryTableBy(sectionName, entry.key, -1) : undefined}
@@ -2938,27 +3259,7 @@ export function RunsView({
       )}
 
       {/* Summary Table Row Compare Dialog */}
-      <SampleRowsCompareDialog
-        api={api}
-        projectId={projectId}
-        open={summaryCompareState !== null}
-        onOpenChange={open => { if (!open) setSummaryCompareState(null); }}
-        title={summaryCompareState?.title ?? ''}
-        rows={summaryCompareState?.rows ?? []}
-        runMetaMap={runMetaMap}
-        onRemoveRow={id => {
-          setSummaryCompareState(prev => {
-            if (!prev) return null;
-            const nextRows = prev.rows.filter(r => r.id !== id);
-            return nextRows.length > 0 ? { ...prev, rows: nextRows } : null;
-          });
-          setPickedSummaryRows(prev => {
-            const next = { ...prev };
-            delete next[id];
-            return next;
-          });
-        }}
-      />
+      {summaryCompareDialog}
 
       {/* Run Compare Dialog */}
       {compareOpen && (
@@ -3084,280 +3385,16 @@ export function RunsView({
       </Dialog>
 
       {/* Fullscreen Panel Expansion & Exact Server Statistics Dialog */}
-      <Dialog open={expandedMetric !== null} onOpenChange={open => { if (!open) setExpandedTarget(null); }}>
+      <Dialog open={!focus && expandedMetric !== null} onOpenChange={open => { if (!open) setExpandedTarget(null); }}>
         <DialogContent className="max-w-5xl" onOpenAutoFocus={e => e.preventDefault()}>
-          {expandedMetric && (() => {
-            const view = buildLineChartView(expandedMetric.panel, expandedMetric.keys, expandedMetric.spec, true);
-            return (
-              <>
-                <DialogHeader className="px-6 py-3.5">
-                  <div className="flex items-center justify-between gap-4">
-                    <div className="min-w-0 flex-1">
-                      <DialogTitle className="truncate font-mono-num text-base">{expandedMetric.title}</DialogTitle>
-                      <DialogDescription className="mt-0.5 font-mono-num">
-                        {expandedMetric.panel?.x_metric || view.xLabel} · {(expandedMetric.panel?.smooth ?? smoothing).toFixed(2)} · {view.isBar ? 'Bar' : view.logY ? 'Log' : 'Linear'}
-                      </DialogDescription>
-                    </div>
-                    <div className="flex shrink-0 items-center gap-1.5">
-                      {clickedStepJump && onOpenRolloutsAt && (
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          className="h-8"
-                          onClick={() => {
-                            const step = clickedStepJump.step;
-                            setExpandedTarget(null);
-                            onOpenRolloutsAt({
-                              step,
-                              rolloutTab: sampleTableEntries.length > 0 ? 'samples' : 'traces',
-                            });
-                          }}
-                        >
-                          <span>{t('metrics.inspectSamplesAtStep', { step: clickedStepJump.step })}</span>
-                          <ArrowUpRight className="h-3.5 w-3.5" />
-                        </Button>
-                      )}
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        className="h-8"
-                        onClick={() =>
-                          view.isBar
-                            ? expandedBarHandleRef.current?.exportPng(expandedMetric.title)
-                            : expandedChartHandleRef.current?.exportPng(expandedMetric.title)
-                        }
-                        title={t('metrics.exportPng')}
-                      >
-                        <Download className="h-3.5 w-3.5" />
-                        <span>PNG</span>
-                      </Button>
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        className="h-8"
-                        onClick={() => downloadCsvFile(expandedMetric.title, seriesToCsv(view.chartSeries, view.bandSeries, view.xLabel))}
-                        title={t('metrics.exportCsv')}
-                      >
-                        <Download className="h-3.5 w-3.5" />
-                        <span>CSV</span>
-                      </Button>
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        className="h-8"
-                        onClick={() => {
-                          if (expandedMetric.kind === 'logged') {
-                            setPanelEditorMode({
-                              kind: 'edit-logged',
-                              metricKey: expandedMetric.metricKey,
-                              panel: expandedMetric.panel,
-                              section: expandedMetric.section,
-                            });
-                          } else if (expandedMetric.panel) {
-                            setPanelEditorMode({
-                              kind: 'edit-custom-line',
-                              panel: expandedMetric.panel,
-                              section: expandedMetric.section,
-                            });
-                          }
-                        }}
-                      >
-                        <Settings2 className="h-3.5 w-3.5" />
-                        <span>{t('metrics.panelSettings')}</span>
-                      </Button>
-                      <div className="mx-1 h-4 w-px bg-[var(--border-subtle)]" />
-                      <Button
-                        type="button"
-                        size="icon-sm"
-                        variant="ghost"
-                        className="h-8 w-8"
-                        onClick={() => setExpandedTarget(null)}
-                        aria-label={t('common.close')}
-                        title={t('common.close')}
-                      >
-                        <X className="h-4 w-4" />
-                      </Button>
-                    </div>
-                  </div>
-                </DialogHeader>
-                <div className="flex-1 space-y-4 overflow-y-auto px-6 py-5">
-                  {metricError && <p role="alert" className="text-xs text-[var(--status-err)]">{metricError}</p>}
-                  {loadingMetrics && <p role="status" className="text-xs text-[var(--ink-muted)]">{t('common.loading')}</p>}
-                  {view.isBar ? (
-                    <ScalarBarChart
-                      items={view.barItems}
-                      height={360}
-                      theme={theme}
-                      handleRef={expandedBarHandleRef}
-                      onInspectRun={rid => {
-                        setExpandedTarget(null);
-                        if (onOpenRunPage) onOpenRunPage(rid);
-                        else onInspectRun(rid);
-                      }}
-                    />
-                  ) : (
-                    <NotebookChart
-                      series={view.chartSeries}
-                      bandSeries={view.bandSeries}
-                      height={360}
-                      theme={theme}
-                      logX={view.logX}
-                      logY={view.logY}
-                      ignoreOutliers={view.ignoreOutliers}
-                      xMin={view.xMin}
-                      xMax={view.xMax}
-                      yMin={view.yMin}
-                      yMax={view.yMax}
-                      chartStyle={view.chartStyle}
-                      showLegend
-                      legendPosition={view.legendPosition}
-                      maxLegendItems={0}
-                      fontSize={view.fontSize}
-                      enableZoom
-                      brushRange={expandedMetric.panel?.x_metric ? null : panelRange(expandedMetric.spec.axis)}
-                      hoverBus={hoverBus}
-                      onLegendClick={handleLegendClick}
-                      tooltipMode={tooltipMode}
-                      xAxisFormat={view.xAxisFormat}
-                      xLabel={view.xLabel}
-                      yLabel={view.yLabel}
-                      handleRef={expandedChartHandleRef}
-                      onPointClick={
-                        onOpenRolloutsAt && !expandedMetric.panel?.x_metric && (expandedMetric.spec.axis === 'step' || expandedMetric.spec.axis === 'defined')
-                          ? info => {
-                              if (Number.isInteger(info.x) && info.x >= 0) {
-                                setClickedStepJump({ step: info.x, runId: info.runId });
-                              }
-                            }
-                          : undefined
-                      }
-                    />
-                  )}
-
-                  <div className="overflow-x-auto rounded-xl border border-[var(--border-subtle)]">
-                    <Table>
-                      <TableHeader>
-                        <TableRow>
-                          <TableHead>Run</TableHead>
-                          <TableHead>Axis</TableHead>
-                          <TableHead>Points</TableHead>
-                          <TableHead>Sampling</TableHead>
-                          <TableHead>Min</TableHead>
-                          <TableHead>Mean</TableHead>
-                          <TableHead>Max</TableHead>
-                        </TableRow>
-                      </TableHeader>
-                      <TableBody>
-                        {expandedMetric.keys.flatMap(mk =>
-                          (expandedScope?.series.get(mk) ?? []).map(s => (
-                            <TableRow key={`${s.run_id}:${mk}`}>
-                              <TableCell className="font-medium">
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setExpandedTarget(null);
-                                    if (onOpenRunPage) onOpenRunPage(s.run_id);
-                                    else onInspectRun(s.run_id);
-                                  }}
-                                  className="inline-flex items-center gap-1.5 cursor-pointer"
-                                >
-                                  <span className="h-2 w-2 rounded-full" style={{ background: runColorMap.get(s.run_id) ?? '#2563eb' }} />
-                                  <span>{runLabelMap.get(s.run_id) ?? s.run_id}</span>
-                                </button>
-                              </TableCell>
-                              <TableCell className="font-mono-num text-xs text-[var(--ink-secondary)]">
-                                {expandedMetric.spec.axis === 'defined' ? expandedScope?.axes[s.run_id]?.[mk] || '_step' : expandedMetric.spec.axis}
-                              </TableCell>
-                              <TableCell className="font-mono-num text-xs">{s.points.length} / {s.original_count}</TableCell>
-                              <TableCell className="font-mono-num text-xs">{s.algorithm}</TableCell>
-                              <TableCell className="font-mono-num text-xs">{formatCompactNumber(s.statistics.min, 5)}</TableCell>
-                              <TableCell className="font-mono-num text-xs font-medium">{formatCompactNumber(s.statistics.mean, 6)}</TableCell>
-                              <TableCell className="font-mono-num text-xs">{formatCompactNumber(s.statistics.max, 5)}</TableCell>
-                            </TableRow>
-                          )),
-                        )}
-                      </TableBody>
-                    </Table>
-                  </div>
-                </div>
-              </>
-            );
-          })()}
+          {!focus && expandedMetricBody}
         </DialogContent>
       </Dialog>
 
       {/* Expanded Custom Analysis Viz Panel Dialog (identical header toolbar & full legend) */}
-      <Dialog open={expandedVizPanel !== null} onOpenChange={open => { if (!open) setExpandedVizPanel(null); }}>
+      <Dialog open={!focus && expandedVizPanel !== null} onOpenChange={open => { if (!open) setExpandedVizPanel(null); }}>
         <DialogContent className="max-w-5xl" onOpenAutoFocus={e => e.preventDefault()}>
-          {expandedVizPanel && (
-            <>
-              <DialogHeader className="px-6 py-3.5">
-                <div className="flex items-center justify-between gap-4">
-                  <div className="min-w-0 flex-1">
-                    <DialogTitle className="truncate text-base">{expandedVizPanel.title}</DialogTitle>
-                    <DialogDescription className="mt-0.5 font-mono-num">
-                      {expandedVizPanel.kind} · {selectedRunsObj.length} runs
-                    </DialogDescription>
-                  </div>
-                  <div className="flex shrink-0 items-center gap-1.5">
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      className="h-8"
-                      onClick={() => expandedVizHandleRef.current?.exportPng(expandedVizPanel.title)}
-                      title={t('metrics.exportPng')}
-                    >
-                      <Download className="h-3.5 w-3.5" />
-                      <span>PNG</span>
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      className="h-8"
-                      onClick={() => downloadCsvFile(expandedVizPanel.title, vizPanelToCsv(expandedVizPanel, selectedRunsObj))}
-                      title={t('metrics.exportCsv')}
-                    >
-                      <Download className="h-3.5 w-3.5" />
-                      <span>CSV</span>
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      className="h-8"
-                      onClick={() => {
-                        setPanelEditorMode({
-                          kind: 'edit-viz',
-                          panel: expandedVizPanel,
-                          section: expandedVizPanel.section || DEFAULT_CUSTOM_SECTION,
-                        });
-                      }}
-                    >
-                      <Settings2 className="h-3.5 w-3.5" />
-                      <span>{t('metrics.panelSettings')}</span>
-                    </Button>
-                    <div className="mx-1 h-4 w-px bg-[var(--border-subtle)]" />
-                    <Button
-                      type="button"
-                      size="icon-sm"
-                      variant="ghost"
-                      className="h-8 w-8"
-                      onClick={() => setExpandedVizPanel(null)}
-                      aria-label={t('common.close')}
-                      title={t('common.close')}
-                    >
-                      <X className="h-4 w-4" />
-                    </Button>
-                  </div>
-                </div>
-              </DialogHeader>
-              <div className="flex-1 overflow-y-auto px-6 py-5">
-                {renderVizPanel(expandedVizPanel, 420, {
-                  maxLegendItems: 0,
-                  handleRef: expandedVizHandleRef,
-                })}
-              </div>
-            </>
-          )}
+          {!focus && expandedVizBody}
         </DialogContent>
       </Dialog>
 
@@ -3394,6 +3431,61 @@ export function RunsView({
         onResetLoggedPanel={handleResetLoggedPanel}
         onSaveVizPanel={handleSaveEditorVizPanel}
       />
+      {hiddenUndo && (
+        <div
+          role="status"
+          className="fixed bottom-5 left-1/2 z-50 flex -translate-x-1/2 items-center gap-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] py-2 pl-3.5 pr-2 text-xs text-[var(--ink-primary)] nb-animate-pop"
+          style={{ boxShadow: 'var(--shadow-popover)' }}
+        >
+          <EyeOff className="h-3.5 w-3.5 shrink-0 text-[var(--ink-muted)]" />
+          <span className="max-w-[260px] truncate">{t('metrics.panelHiddenToast', { title: hiddenUndo.title })}</span>
+          <button
+            type="button"
+            onClick={() => handleRestoreHiddenMetric(hiddenUndo.key)}
+            className="rounded-md px-2 py-1 font-medium text-[var(--accent)] hover:bg-[var(--bg-hover)] cursor-pointer"
+          >
+            {t('common.undo')}
+          </button>
+          <button
+            type="button"
+            onClick={() => setHiddenUndo(null)}
+            aria-label={t('common.close')}
+            className="inline-flex h-6 w-6 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
+          >
+            <X className="h-3 w-3" />
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** Compact segmented export control used in expanded-panel popups (no close/settings chrome). */
+function ExportButtonGroup({
+  onPng,
+  onCsv,
+  pngTitle,
+  csvTitle,
+}: {
+  onPng: () => void;
+  onCsv: () => void;
+  pngTitle: string;
+  csvTitle: string;
+}) {
+  const segment =
+    'inline-flex h-full items-center px-2.5 transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer';
+  return (
+    <div className="inline-flex h-8 items-center overflow-hidden rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] text-xs font-medium text-[var(--ink-secondary)] shadow-xs">
+      <span className="inline-flex h-full items-center pl-2.5 pr-0.5 text-[var(--ink-muted)]" aria-hidden>
+        <Download className="h-3.5 w-3.5" />
+      </span>
+      <button type="button" onClick={onPng} title={pngTitle} className={segment}>
+        PNG
+      </button>
+      <span className="h-4 w-px bg-[var(--border-subtle)]" aria-hidden />
+      <button type="button" onClick={onCsv} title={csvTitle} className={segment}>
+        CSV
+      </button>
     </div>
   );
 }
