@@ -152,8 +152,10 @@ export function useWorkspaceMetrics(
         }
       }
       try {
-        for (let index = 0; index < batches.length; index += 4) {
-          const slice = batches.slice(index, index + 4);
+        // Limit to 2 concurrent metric queries so Chromium's 6-connection HTTP/1.1 pool
+        // always keeps sockets free for navigation, layouts, run queries, and WebSockets.
+        for (let index = 0; index < batches.length; index += 2) {
+          const slice = batches.slice(index, index + 2);
           const responses = await Promise.all(
             slice.map(async ({ scope, body }) => ({
               scope,

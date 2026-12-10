@@ -348,7 +348,7 @@ export function RunsView({
       if (record.payload.x_axis) setXAxis(record.payload.x_axis);
       setSearch(record.payload.filter_regex ?? '');
       setCollapsedSections(new Set(record.payload.collapsed_sections ?? []));
-      autoCollapseAppliedRef.current = record.payload.collapsed_sections !== undefined;
+      autoCollapseAppliedRef.current = !record.generated && record.revision > 0;
       setSectionOrder(record.payload.section_order ?? []);
       setPinnedSections(record.payload.pinned_sections ?? []);
       setLayoutLoaded(true);
