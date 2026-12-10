@@ -387,16 +387,43 @@ def defined_axis(run, key):
     return resolve_definition(run._vis_metric_defs, key)
 
 
-def resolve_definition(definitions, key):
-    matches = sorted(
-        (
-            (pattern, value)
-            for pattern, value in definitions.items()
-            if fnmatch.fnmatchcase(key, pattern)
-        ),
-        key=lambda pair: len(pair[0]),
-    )
+def compile_definitions(definitions):
+    """Split exact metric definitions from wildcard patterns while preserving precedence."""
+    exact = {}
+    wildcards = []
+    for idx, (pattern, value) in enumerate(definitions.items()):
+        if "*" in pattern or "?" in pattern or "[" in pattern:
+            wildcards.append((len(pattern), idx, pattern, value))
+        else:
+            exact[pattern] = (len(pattern), idx, value)
+    wildcards.sort()
+    return exact, wildcards
+
+
+def resolve_compiled_definition(compiled, key):
+    exact, wildcards = compiled
+    hit = exact.get(key)
+    if not wildcards:
+        if hit is None:
+            return {}
+        return {k: v for k, v in hit[2].items() if v is not None}
+    matches = [
+        (length, idx, value)
+        for length, idx, pattern, value in wildcards
+        if fnmatch.fnmatchcase(key, pattern)
+    ]
+    if hit is not None:
+        matches.append(hit)
+    if not matches:
+        return {}
+    matches.sort(key=lambda item: (item[0], item[1]))
     result = {}
-    for _, definition in matches:
+    for _, _, definition in matches:
         result.update({k: v for k, v in definition.items() if v is not None})
     return result
+
+
+def resolve_definition(definitions, key):
+    if not definitions:
+        return {}
+    return resolve_compiled_definition(compile_definitions(definitions), key)

@@ -241,14 +241,36 @@ def resolve(address, run_ids=None, max_points=200, *, _visited=None):
             bounds = list(map(int, selector.split("..")))
             range_ = bounds if len(bounds) == 2 else [bounds[0], bounds[0]]
         # Min/max sampling preserves extrema plus endpoints with a budget of at least four.
-        # Resolve dynamic selectors from the SAME read snapshot; never paginate across live revisions.
-        data = tracking.metric_query(
-            project,
-            ids,
-            [target["metric_key"]],
-            range=range_,
-            max_points=max(4, max_points),
-        )
+        # Resolve dynamic selectors from the SAME read snapshot; chunk large projects (>200 runs).
+        if len(ids) <= 200:
+            data = tracking.metric_query(
+                project,
+                ids,
+                [target["metric_key"]],
+                range=range_,
+                max_points=max(4, max_points),
+            )
+        else:
+            merged_series = []
+            merged_watermark = {}
+            last_chunk = None
+            for start in range(0, len(ids), 200):
+                chunk = tracking.metric_query(
+                    project,
+                    ids[start : start + 200],
+                    [target["metric_key"]],
+                    range=range_,
+                    max_points=max(4, max_points),
+                )
+                merged_series.extend(chunk["series"])
+                merged_watermark.update(chunk["watermark"])
+                last_chunk = chunk
+            assert last_chunk is not None
+            data = {
+                **last_chunk,
+                "series": merged_series,
+                "watermark": merged_watermark,
+            }
         if not any(s["original_count"] for s in data["series"]):
             raise FileNotFoundError("No observations for address")
         if selector in ("final", "min", "max"):

@@ -82,16 +82,31 @@ def _hash(handle, max_bytes):
     return result.hexdigest()
 
 
+def _reject_nonfinite(token):
+    raise ValueError(f"Out of range float values are not JSON compliant: {token}")
+
+
+def _parse_finite_float(text):
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError("Out of range float values are not JSON compliant")
+    return value
+
+
 def _line(handle, limit):
     raw = handle.readline(limit + 1)
     if len(raw) > limit:
         raise ValueError("JSONL line exceeds max_line_bytes")
     if not raw:
         return None
-    value = json.loads(raw, object_pairs_hook=_unique_object)
+    value = json.loads(
+        raw,
+        object_pairs_hook=_unique_object,
+        parse_constant=_reject_nonfinite,
+        parse_float=_parse_finite_float,
+    )
     if not isinstance(value, dict):
         raise ValueError("JSONL line must be an object")
-    dumps(value)  # Reject non-finite JSON numbers, including nested metadata.
     return value
 
 
@@ -415,6 +430,7 @@ def run_import_job(project, job_id, *, batch_size=1000, max_batches=None):
                     counts = Counter(report["metric_counts"])
                     handle.seek(saved["offset"])
                     complete = False
+                    batch_rows = []
                     for _ in range(batch_size):
                         line_number = ordinal + 2
                         value = _line(handle, limits["max_line_bytes"])
@@ -424,8 +440,7 @@ def run_import_job(project, job_id, *, batch_size=1000, max_batches=None):
                         if ordinal >= limits["max_rows"]:
                             raise ValueError("History exceeds max_rows")
                         scalar, omitted, timestamp = _scalar_row(value)
-                        conn.execute(
-                            "INSERT INTO metrics(timestamp,run_id,run_name,step,metrics,log_id) VALUES(?,?,?,?,?,?)",
+                        batch_rows.append(
                             (
                                 timestamp,
                                 run["id"],
@@ -433,7 +448,7 @@ def run_import_job(project, job_id, *, batch_size=1000, max_batches=None):
                                 scalar["_step"],
                                 dumps(scalar),
                                 "wandb:" + digest([saved["source"], ordinal]),
-                            ),
+                            )
                         )
                         counts.update(scalar.keys())
                         if len(counts) > limits["max_metric_keys"]:
@@ -451,6 +466,11 @@ def run_import_job(project, job_id, *, batch_size=1000, max_batches=None):
                             else step
                         )
                         ordinal += 1
+                    if batch_rows:
+                        conn.executemany(
+                            "INSERT INTO metrics(timestamp,run_id,run_name,step,metrics,log_id) VALUES(?,?,?,?,?,?)",
+                            batch_rows,
+                        )
                     offset = handle.tell()
                     if complete:
                         if _hash(handle, limits["max_bytes"]) != saved["input_hash"]:

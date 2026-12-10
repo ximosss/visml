@@ -237,6 +237,7 @@ def parser():
     s.add_argument("--id")
     s.add_argument("--batch-size", type=int, default=1000)
     s.add_argument("--max-batches", type=int)
+    s.add_argument("--max-rows", type=int)
 
     s = sub.add_parser("backup", help="Create a verified local backup archive")
     s.add_argument("--output", type=Path, required=True)
@@ -547,7 +548,10 @@ def execute(a):
         if a.action == "create":
             if not a.file:
                 raise ValueError("--file is required")
-            return import_jobs.create_import_job(a.project, a.file)
+            kwargs = {}
+            if a.max_rows is not None:
+                kwargs["max_rows"] = a.max_rows
+            return import_jobs.create_import_job(a.project, a.file, **kwargs)
         if not a.id:
             raise ValueError("--id is required")
         if a.action == "show":

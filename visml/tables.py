@@ -14,9 +14,11 @@ import stat
 from pathlib import Path
 from typing import Any
 
+import orjson
+
 from trackio.utils import canonical_project_name
 from visml import tracking
-from visml.storage import data_root, db
+from visml.storage import data_root, db, digest, dumps
 
 MAX_PAGE_SIZE = 500
 MAX_MEDIA_BYTES = 64 * 1024 * 1024
@@ -246,22 +248,39 @@ def table_catalog(
 ) -> list[dict[str, Any]]:
     """Discover all logged Table and Media keys across a project's metrics rows."""
     tracking.project_info(project)
-    clauses: list[str] = []
+    clauses: list[str] = ["instr(metrics, '\"_type\"') > 0"]
     args: list[Any] = []
     if run_ids is not None:
         if not isinstance(run_ids, list) or not 1 <= len(run_ids) <= 200:
             raise ValueError("run_ids must contain 1..200 run IDs")
         clauses.append("run_id IN (" + ",".join("?" for _ in run_ids) + ")")
         args.extend(run_ids)
-    where = " WHERE " + " AND ".join(clauses) if clauses else ""
+    where = " WHERE " + " AND ".join(clauses)
 
     entries: dict[str, dict[str, Any]] = {}
+    watermark: str | None = None
     with db(project) as conn:
+        if run_ids is None:
+            conn.execute("BEGIN")
+            watermark = digest(
+                [
+                    (r[0], r[1])
+                    for r in conn.execute(
+                        "SELECT run_id,revision FROM vis_data_revisions ORDER BY run_id"
+                    )
+                ]
+            )
+            cached = conn.execute(
+                "SELECT payload FROM vis_query_cache WHERE kind='table_catalog' AND watermark=?",
+                (watermark,),
+            ).fetchone()
+            if cached:
+                return orjson.loads(cached[0])
         for row in conn.execute(
             f"SELECT id, run_id, step, timestamp, metrics FROM metrics{where} ORDER BY id",
             args,
         ):
-            payload = json.loads(row["metrics"])
+            payload = orjson.loads(row["metrics"])
             if not isinstance(payload, dict):
                 continue
             rid = str(row["run_id"])
@@ -324,6 +343,13 @@ def table_catalog(
                 },
             }
         )
+    if run_ids is None and watermark is not None:
+        with db(project) as conn:
+            conn.execute(
+                "INSERT INTO vis_query_cache VALUES('table_catalog',?,?) "
+                "ON CONFLICT(kind) DO UPDATE SET watermark=excluded.watermark,payload=excluded.payload",
+                (watermark, dumps(_result_cat)),
+            )
     return _result_cat
 
 

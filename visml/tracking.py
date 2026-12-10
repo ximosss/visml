@@ -9,6 +9,8 @@ import time
 from datetime import datetime
 from typing import Any
 
+import orjson
+
 from visml.storage import db, digest, dumps, project_path, uid
 
 
@@ -94,16 +96,45 @@ def projects():
 
 
 def runs(project):
+    records_to_cache: tuple[str, dict[str, dict[str, Any]]] | None = None
     with db(project) as conn:
+        conn.execute("BEGIN")
         configs = {r["run_id"]: dict(r) for r in conn.execute("SELECT * FROM configs")}
-        metric_rows = conn.execute(
-            "SELECT run_id,run_name,COUNT(*) n,MAX(step) last_step,MAX(timestamp) last_timestamp FROM metrics GROUP BY run_id"
-        ).fetchall()
-        records = {r["run_id"]: dict(r) for r in metric_rows}
+        revisions = dict(
+            conn.execute(
+                "SELECT run_id,revision FROM vis_data_revisions ORDER BY run_id"
+            )
+        )
+        watermark = digest(list(revisions.items()))
+        cached_agg = conn.execute(
+            "SELECT payload FROM vis_query_cache WHERE kind='runs_agg' AND watermark=?",
+            (watermark,),
+        ).fetchone()
+        if cached_agg:
+            records = orjson.loads(cached_agg[0])
+        else:
+            # Split into two covering-index scans (idx_metrics_run_step + idx_metrics_run_record)
+            # so SQLite never full-scans gigabytes of inline `metrics` JSON text.
+            records = {
+                r["run_id"]: {
+                    "run_id": r["run_id"],
+                    "n": r["n"],
+                    "last_step": r["last_step"],
+                }
+                for r in conn.execute(
+                    "SELECT run_id,COUNT(*) n,MAX(step) last_step FROM metrics GROUP BY run_id"
+                )
+            }
+            for r in conn.execute(
+                "SELECT run_id,MAX(run_name) run_name,MAX(timestamp) last_timestamp FROM metrics GROUP BY run_id"
+            ):
+                entry = records.setdefault(r["run_id"], {"run_id": r["run_id"], "n": 0})
+                entry["run_name"] = r["run_name"]
+                entry["last_timestamp"] = r["last_timestamp"]
+            records_to_cache = (watermark, records)
         states = {
             r["run_id"]: dict(r) for r in conn.execute("SELECT * FROM vis_run_state")
         }
-        revisions = dict(conn.execute("SELECT run_id,revision FROM vis_data_revisions"))
         memberships: dict[str, list[str]] = {}
         for row in conn.execute("SELECT run_id,group_id FROM vis_group_runs"):
             memberships.setdefault(row[0], []).append(row[1])
@@ -120,13 +151,23 @@ def runs(project):
             for row in conn.execute(
                 "SELECT metrics FROM metrics WHERE run_id=? ORDER BY id", (rid,)
             ):
-                latest.setdefault(rid, {}).update(json.loads(row[0]))
+                latest.setdefault(rid, {}).update(orjson.loads(row[0]))
+    if records_to_cache is not None:
+        with db(project) as conn:
+            conn.execute(
+                "INSERT INTO vis_query_cache VALUES('runs_agg',?,?) "
+                "ON CONFLICT(kind) DO UPDATE SET watermark=excluded.watermark,payload=excluded.payload",
+                (records_to_cache[0], dumps(records_to_cache[1])),
+            )
     result = []
     for rid in sorted(configs.keys() | records.keys() | states.keys()):
         raw = records.get(rid, {})
         cfg = configs.get(rid, {})
         state = states.get(rid, {})
-        summary = {**latest.get(rid, {}), **json.loads(state.get("summary", "{}"))}
+        summary = {
+            **latest.get(rid, {}),
+            **orjson.loads(state.get("summary", "{}")),
+        }
         if state.get("source") == "sdk-shared":
             from visml.shared import summary_values
 
@@ -135,7 +176,7 @@ def runs(project):
             {
                 "id": rid,
                 "name": cfg.get("run_name", raw.get("run_name", rid)),
-                "config": json.loads(cfg.get("config", "{}")),
+                "config": orjson.loads(cfg.get("config", "{}")),
                 "status": "stale"
                 if state.get("status") == "running"
                 and shared.get(rid)
@@ -149,11 +190,11 @@ def runs(project):
                 "row_count": raw.get("n", 0),
                 "revision": revisions.get(rid, 0),
                 "summary": clean(summary),
-                "tags": json.loads(state.get("tags", "[]")),
+                "tags": orjson.loads(state.get("tags", "[]")),
                 "notes": state.get("notes", ""),
                 "groups": memberships.get(rid, []),
                 "source": state.get("source", "trackio"),
-                "provenance": json.loads(state.get("provenance", "{}")),
+                "provenance": orjson.loads(state.get("provenance", "{}")),
             }
         )
     return result
@@ -362,27 +403,43 @@ def catalog(project):
             (watermark,),
         ).fetchone()
         if cached:
-            return json.loads(cached[0])
+            return orjson.loads(cached[0])
         for row in conn.execute("SELECT run_id,metrics FROM metrics ORDER BY id"):
-            for key, value in json.loads(row[1]).items():
-                info = entries.setdefault(
-                    key,
-                    {
+            rid = row[0]
+            for key, value in orjson.loads(row[1]).items():
+                info = entries.get(key)
+                if info is None:
+                    info = {
                         "key": key,
                         "section": key.split("/")[0],
                         "runs": set(),
                         "count": 0,
-                        "numeric": True,
-                    },
-                )
-                info["runs"].add(row[0])
+                        "has_numeric": False,
+                        "has_non_numeric": False,
+                    }
+                    entries[key] = info
+                info["runs"].add(rid)
                 info["count"] += 1
-                info["numeric"] &= (
+                if value is None:
+                    continue
+                if (
                     isinstance(value, (int, float)) and not isinstance(value, bool)
                 ) or (
                     isinstance(value, str) and value in ("NaN", "Infinity", "-Infinity")
-                )
-        result = [{**v, "runs": sorted(v["runs"])} for _, v in sorted(entries.items())]
+                ):
+                    info["has_numeric"] = True
+                else:
+                    info["has_non_numeric"] = True
+        result = [
+            {
+                "key": v["key"],
+                "section": v["section"],
+                "runs": sorted(v["runs"]),
+                "count": v["count"],
+                "numeric": v["has_numeric"] and not v["has_non_numeric"],
+            }
+            for _, v in sorted(entries.items())
+        ]
     # Cache is derived and tagged with its read watermark; concurrent SDK writes make it a miss.
     with db(project) as conn:
         conn.execute(
@@ -424,24 +481,37 @@ def metric_query(
         conn.execute(
             "BEGIN"
         )  # One consistent read watermark for revisions AND all points.
-        revisions = dict(conn.execute("SELECT run_id,revision FROM vis_data_revisions"))
-        for state in conn.execute("SELECT run_id,metric_defs FROM vis_run_state"):
-            definitions[state[0]] = json.loads(state[1])
+        revisions = dict(
+            conn.execute(
+                "SELECT run_id,revision FROM vis_data_revisions ORDER BY run_id"
+            )
+        )
+        run_placeholders = ",".join("?" for _ in run_ids)
+        if x_axis == "defined":
+            for state in conn.execute(
+                f"SELECT run_id,metric_defs FROM vis_run_state WHERE run_id IN ({run_placeholders})",
+                run_ids,
+            ):
+                definitions[state[0]] = orjson.loads(state[1])
         known = {
             r[0]
             for r in conn.execute(
-                "SELECT run_id FROM configs UNION SELECT run_id FROM metrics"
+                f"SELECT run_id FROM configs WHERE run_id IN ({run_placeholders})",
+                run_ids,
             )
         }
+        for rid in set(run_ids) - known:
+            if conn.execute(
+                "SELECT 1 FROM metrics WHERE run_id=? LIMIT 1", (rid,)
+            ).fetchone():
+                known.add(rid)
         if set(run_ids) - known:
             raise FileNotFoundError(f"Unknown runs: {sorted(set(run_ids) - known)}")
         if producer_ids:
             known_producers = {
                 r[0]
                 for r in conn.execute(
-                    "SELECT id FROM vis_run_producers WHERE run_id IN ("
-                    + ",".join("?" for _ in run_ids)
-                    + ")",
+                    f"SELECT id FROM vis_run_producers WHERE run_id IN ({run_placeholders})",
                     run_ids,
                 )
             }
@@ -472,19 +542,42 @@ def metric_query(
             (cache_key, watermark),
         ).fetchone()
         if cached:
-            return json.loads(cached[0])
+            return orjson.loads(cached[0])
         points: dict[tuple[str, str], list[dict[str, Any]]] = {
             (rid, key): [] for rid in run_ids for key in metric_keys
         }
+        from visml.sdk import compile_definitions, resolve_compiled_definition
+
         axis_cache = {}
         for rid in run_ids:
-            for key in metric_keys:
-                from visml.sdk import resolve_definition
+            if x_axis == "defined":
+                compiled = compile_definitions(definitions.get(rid, {}))
+                for key in metric_keys:
+                    axis_cache[(rid, key)] = resolve_compiled_definition(
+                        compiled, key
+                    ).get("step_metric")
+            else:
+                for key in metric_keys:
+                    axis_cache[(rid, key)] = None
 
-                axis_cache[(rid, key)] = resolve_definition(
-                    definitions.get(rid, {}), key
-                ).get("step_metric")
+        # If a fresh project catalog exists at the exact same read snapshot, skip runs
+        # guaranteed to have zero observations for any requested metric key.
+        relevant_runs: set[str] | None = None
+        full_watermark = digest(list(revisions.items()))
+        cached_catalog = conn.execute(
+            "SELECT payload FROM vis_query_cache WHERE kind='catalog' AND watermark=?",
+            (full_watermark,),
+        ).fetchone()
+        if cached_catalog:
+            wanted = set(metric_keys)
+            relevant_runs = set()
+            for entry in orjson.loads(cached_catalog[0]):
+                if entry["key"] in wanted:
+                    relevant_runs.update(entry["runs"])
+
         for rid in run_ids:
+            if relevant_runs is not None and rid not in relevant_runs:
+                continue
             fetch_keys = sorted(
                 set(metric_keys)
                 | {"_timestamp"}
@@ -494,42 +587,57 @@ def metric_query(
                     if axis_cache[(rid, key)]
                 }
             )
-            expressions, parameters = [], []
-            for index, key in enumerate(fetch_keys):
-                expressions.extend(
-                    [
-                        f"json_extract(metrics,?) AS v{index}",
-                        f"json_type(metrics,?) AS t{index}",
-                    ]
-                )
-                path = "$." + json.dumps(key, ensure_ascii=False)
-                parameters.extend([path, path])
-            # Project only requested fields in SQLite; do not move/parse multi-GB JSON rows in Python.
-            query = (
-                "SELECT m.id,m.step,m.timestamp,p.producer_id,"
-                + ",".join(expressions)
-                + " FROM metrics AS m LEFT JOIN vis_metric_producers AS p ON p.log_id=m.log_id AND p.run_id=m.run_id WHERE m.run_id=?"
-                + (
-                    " AND p.producer_id IN (SELECT value FROM json_each(?))"
-                    if producer_ids
-                    else ""
-                )
-                + " ORDER BY m.id"
+            paths = ["$." + json.dumps(key, ensure_ascii=False) for key in fetch_keys]
+            extract_paths = paths if len(paths) >= 2 else [paths[0], paths[0]]
+            extract_expr = (
+                "json_extract(m.metrics," + ",".join("?" for _ in extract_paths) + ")"
             )
+            has_producers = (
+                producer_ids is not None
+                or conn.execute(
+                    "SELECT 1 FROM vis_metric_producers WHERE run_id=? LIMIT 1",
+                    (rid,),
+                ).fetchone()
+                is not None
+            )
+            # Single-pass multi-path json_extract in SQLite when the row has no JSON `null`
+            # literal (making `None` unambiguous for missing keys), falling back to orjson
+            # on rows containing `null` so explicit null observations are preserved identically.
+            if has_producers:
+                query = (
+                    "SELECT m.id,m.step,m.timestamp,p.producer_id,"
+                    "CASE WHEN instr(m.metrics,'null')>0 THEN m.metrics ELSE NULL END AS raw_metrics,"
+                    f"CASE WHEN instr(m.metrics,'null')>0 THEN NULL ELSE {extract_expr} END AS vals"
+                    " FROM metrics AS m LEFT JOIN vis_metric_producers AS p"
+                    " ON p.log_id=m.log_id AND p.run_id=m.run_id WHERE m.run_id=?"
+                    + (
+                        " AND p.producer_id IN (SELECT value FROM json_each(?))"
+                        if producer_ids
+                        else ""
+                    )
+                    + " ORDER BY m.id"
+                )
+            else:
+                query = (
+                    "SELECT m.id,m.step,m.timestamp,NULL AS producer_id,"
+                    "CASE WHEN instr(m.metrics,'null')>0 THEN m.metrics ELSE NULL END AS raw_metrics,"
+                    f"CASE WHEN instr(m.metrics,'null')>0 THEN NULL ELSE {extract_expr} END AS vals"
+                    " FROM metrics AS m WHERE m.run_id=? ORDER BY m.id"
+                )
             for row in conn.execute(
                 query,
-                (*parameters, rid, *([dumps(producer_ids)] if producer_ids else [])),
+                (*extract_paths, rid, *([dumps(producer_ids)] if producer_ids else [])),
             ):
-                values = {}
-                for index, key in enumerate(fetch_keys):
-                    kind, value = row[f"t{index}"], row[f"v{index}"]
-                    if kind is None:
-                        continue
-                    if kind in ("object", "array"):
-                        value = json.loads(value)
-                    elif kind in ("true", "false"):
-                        value = kind == "true"
-                    values[key] = value
+                raw_metrics = row["raw_metrics"]
+                if raw_metrics is not None:
+                    values = orjson.loads(raw_metrics)
+                else:
+                    extracted = orjson.loads(row["vals"])
+                    values = {
+                        key: val
+                        for key, val in zip(fetch_keys, extracted)
+                        if val is not None
+                    }
                 for key in metric_keys:
                     if key not in values:
                         continue

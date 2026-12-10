@@ -1,6 +1,18 @@
 import type { JsonObject, MetricPoint, Run } from './api';
 import type { GroupAggMode, GroupShadingMode, PointAggregationMethod, SmoothMethod } from './extendedTypes';
 
+export const MAX_RUNS_PER_QUERY = 200;
+
+export function chunkRunIds(runIds: string[], maxRuns = MAX_RUNS_PER_QUERY): string[][] {
+  if (runIds.length === 0) return [];
+  const step = Math.max(1, maxRuns);
+  const chunks: string[][] = [];
+  for (let i = 0; i < runIds.length; i += step) {
+    chunks.push(runIds.slice(i, i + step));
+  }
+  return chunks;
+}
+
 export interface MetricBatchPlan {
   metricKeys: string[];
   maxPoints: number;

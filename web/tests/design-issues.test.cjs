@@ -23,6 +23,7 @@ const {
   extractMarkdownHeadings,
   extractPreviewFrontmatter,
 } = require('../.test-build/lib/markdownOutline.js');
+const { chunkRunIds } = require('../.test-build/lib/panelBank.js');
 const {
   filterAndSortRuns,
   groupExplorerRuns,
@@ -220,4 +221,12 @@ test('global notes grouping, cross-project copy path suggestion, frontmatter rew
   );
   assert.equal(buildRenamedNotePath('projects/bird-rl/notes/code-map.md', '../escape'), null);
   assert.equal(buildRenamedNotePath('projects/bird-rl/notes/code-map.md', '   '), null);
+
+  // Large projects (>200 runs like cm-ssl) are chunked to stay within backend run_ids limit
+  const runIds248 = Array.from({ length: 248 }, (_, i) => `run-${i}`);
+  const chunks = chunkRunIds(runIds248);
+  assert.equal(chunks.length, 2);
+  assert.equal(chunks[0].length, 200);
+  assert.equal(chunks[1].length, 48);
+  assert.deepEqual(chunkRunIds([]), []);
 });

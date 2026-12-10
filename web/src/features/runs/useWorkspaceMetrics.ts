@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import type { Api, MetricQuery, MetricQueryResult, XAxis } from '../../lib/api';
-import { planMetricBatches } from '../../lib/panelBank';
+import { chunkRunIds, planMetricBatches } from '../../lib/panelBank';
 
 export interface PanelQuery {
   keys: string[];
@@ -109,6 +109,7 @@ export function useWorkspaceMetrics(
         ? new Map([...cacheRef.current.loadedKeys.entries()].map(([k, v]) => [k, new Set(v)]))
         : new Map<string, Set<string>>();
 
+      const runChunks = chunkRunIds(base.runs);
       const batches: { scope: string; body: MetricQuery }[] = [];
       for (const spec of parsed.panels) {
         const already = workingLoaded.get(spec.scope);
@@ -116,18 +117,20 @@ export function useWorkspaceMetrics(
           ? spec.keys.filter(k => !already.has(k))
           : spec.keys;
         if (missingKeys.length === 0) continue;
-        for (const batch of planMetricBatches(base.runs.length, missingKeys, base.desiredMaxPoints, 12)) {
-          batches.push({
-            scope: spec.scope,
-            body: {
-              run_ids: base.runs,
-              metric_keys: batch.metricKeys,
-              max_points: batch.maxPoints,
-              x_axis: spec.axis,
-              smooth: spec.smooth,
-              range: spec.axis === base.axis ? base.range : null,
-            },
-          });
+        for (const runChunk of runChunks) {
+          for (const batch of planMetricBatches(runChunk.length, missingKeys, base.desiredMaxPoints, 12)) {
+            batches.push({
+              scope: spec.scope,
+              body: {
+                run_ids: runChunk,
+                metric_keys: batch.metricKeys,
+                max_points: batch.maxPoints,
+                x_axis: spec.axis,
+                smooth: spec.smooth,
+                range: spec.axis === base.axis ? base.range : null,
+              },
+            });
+          }
         }
       }
 
@@ -140,6 +143,14 @@ export function useWorkspaceMetrics(
       }
 
       setInFlight(true);
+      const clearedThisLoad = new Map<string, Set<string>>();
+      const remainingChunksByScopeKey = new Map<string, number>();
+      for (const batch of batches) {
+        for (const mk of batch.body.metric_keys) {
+          const sk = `${batch.scope}\u0000${mk}`;
+          remainingChunksByScopeKey.set(sk, (remainingChunksByScopeKey.get(sk) ?? 0) + 1);
+        }
+      }
       try {
         for (let index = 0; index < batches.length; index += 4) {
           const slice = batches.slice(index, index + 4);
@@ -155,10 +166,18 @@ export function useWorkspaceMetrics(
           for (const { scope, requestedKeys, data } of responses) {
             const entry = workingScopes.get(scope) ?? { series: new Map(), axes: Object.create(null) };
             const loadedSet = workingLoaded.get(scope) ?? new Set<string>();
+            const clearedSet = clearedThisLoad.get(scope) ?? new Set<string>();
             for (const mk of requestedKeys) {
-              entry.series.set(mk, []);
-              loadedSet.add(mk);
+              if (!clearedSet.has(mk)) {
+                entry.series.set(mk, []);
+                clearedSet.add(mk);
+              }
+              const sk = `${scope}\u0000${mk}`;
+              const left = (remainingChunksByScopeKey.get(sk) ?? 1) - 1;
+              remainingChunksByScopeKey.set(sk, left);
+              if (left <= 0) loadedSet.add(mk);
             }
+            clearedThisLoad.set(scope, clearedSet);
             for (const item of data.series) {
               const rows = entry.series.get(item.metric_key) ?? [];
               rows.push(item);
