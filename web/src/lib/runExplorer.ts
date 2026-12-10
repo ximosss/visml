@@ -161,8 +161,8 @@ export function orderMetricSections(
     if (aOrd !== undefined) return -1;
     if (bOrd !== undefined) return 1;
 
-    const pa = DEFAULT_SECTION_PRIORITY[a] ?? 50;
-    const pb = DEFAULT_SECTION_PRIORITY[b] ?? 50;
+    const pa = DEFAULT_SECTION_PRIORITY[a] ?? (a.startsWith('_') ? 999 : 50);
+    const pb = DEFAULT_SECTION_PRIORITY[b] ?? (b.startsWith('_') ? 999 : 50);
     return pa !== pb ? pa - pb : a.localeCompare(b);
   });
 }

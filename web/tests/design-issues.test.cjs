@@ -229,4 +229,10 @@ test('global notes grouping, cross-project copy path suggestion, frontmatter rew
   assert.equal(chunks[0].length, 200);
   assert.equal(chunks[1].length, 48);
   assert.deepEqual(chunkRunIds([]), []);
+
+  // Internal W&B underscore sections (_runtime, _step, _timestamp) sort after real metric sections
+  assert.deepEqual(
+    orderMetricSections(['_step', '_runtime', 'vital', 'eval', 'run_1'], [], []),
+    ['eval', 'run_1', 'vital', '_runtime', '_step'],
+  );
 });
