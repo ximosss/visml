@@ -71,12 +71,19 @@ class NoteWrite(RequestModel):
     force: bool = False
 
 
+class NoteRename(RequestModel):
+    old_path: str = Field(min_length=1, max_length=1024)
+    new_path: str = Field(min_length=1, max_length=1024)
+
+
 class IdeaCreate(RequestModel):
     title: str = Field(min_length=1, max_length=500)
     hypothesis: str = ""
     groups: list[str] = Field(default_factory=list)
     parent: str | None = None
     runs: list[str] = Field(default_factory=list, max_length=200)
+    related_cards: list[str] = Field(default_factory=list, max_length=200)
+    related_notes: list[str] = Field(default_factory=list, max_length=200)
     target_steps: int | None = Field(default=None, gt=0)
 
 

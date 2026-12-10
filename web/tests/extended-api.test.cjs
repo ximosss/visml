@@ -29,6 +29,7 @@ test('extended backend API methods align with visml/app.py routes, methods and e
     [() => api.notesTree(p, signal), 'GET', `/projects/${enc}/notes/tree`, undefined],
     [() => api.searchNotes(p, 'reward', 20, signal), 'GET', `/projects/${enc}/notes/search?q=reward&limit=20`, undefined],
     [() => api.deleteNote('notes/a.md', signal), 'DELETE', '/notes/notes/a.md', undefined],
+    [() => api.renameNote('notes/a.md', 'notes/b.md', signal), 'POST', '/notes/rename', { old_path: 'notes/a.md', new_path: 'notes/b.md' }],
     [() => api.ideaLineage(p, signal), 'GET', `/projects/${enc}/ideas/lineage`, undefined],
     [() => api.queryEpisodes(p, { run_id: 'r1', sort_by: 'reward', descending: true }, signal), 'POST', `/projects/${enc}/episodes/query`, { run_id: 'r1', sort_by: 'reward', descending: true }],
     [() => api.getEpisode(p, 'ep /?', signal), 'GET', `/projects/${enc}/episodes/ep%20%2F%3F`, undefined],

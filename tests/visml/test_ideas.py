@@ -190,3 +190,112 @@ def test_external_cycle_is_reported_not_recursed(experiment):
         any("cycle" in issue for issue in card["issues"])
         for card in ideas.cards("test-project")
     )
+
+
+def test_agent_written_related_cards_and_notes(experiment):
+    tracking.create_project("other")
+    a = ideas.create_card("test-project", "Primary idea")
+    b = ideas.create_card("test-project", "Follow-up idea")
+    foreign = ideas.create_card("other", "Cross-project hypothesis")
+    local_note = notes.write_note(
+        "projects/test-project/notes/analysis.md",
+        "---\nproject: test-project\n---\n\n# Reward Analysis\nDetails here.\n",
+        None,
+    )
+    foreign_note = notes.write_note(
+        "projects/other/notes/shared-tricks.md",
+        "---\ntitle: Shared Tricks\nproject: other\n---\n\nUseful prompt tips.\n",
+        None,
+    )
+
+    # Self-link and missing links are rejected on write
+    with pytest.raises(ValueError, match="itself"):
+        ideas.update_card(
+            a["path"], {"related_cards": [a["frontmatter"]["id"]]}, force=True
+        )
+    with pytest.raises(FileNotFoundError):
+        ideas.update_card(
+            a["path"],
+            {"related_notes": ["projects/test-project/notes/nope.md"]},
+            force=True,
+        )
+
+    # Agent writes related_cards (by ID & cross-project path) and related_notes
+    ideas.update_card(
+        a["path"],
+        {
+            "runs": ["vis://test-project/run/r1"],
+            "related_cards": [b["frontmatter"]["id"], foreign["path"]],
+            "related_notes": [
+                local_note["path"],
+                f"vis://other/note/{foreign_note['path']}",
+            ],
+        },
+        force=True,
+    )
+
+    cards_by_id = {c["id"]: c for c in ideas.cards("test-project")}
+    primary = cards_by_id[a["frontmatter"]["id"]]
+    assert [c["title"] for c in primary["related_cards"]] == [
+        "Follow-up idea",
+        "Cross-project hypothesis",
+    ]
+    assert primary["related_cards"][0]["cross_project"] is False
+    assert primary["related_cards"][1]["cross_project"] is True
+    assert [n["title"] for n in primary["related_notes"]] == [
+        "Reward Analysis",
+        "Shared Tricks",
+    ]
+    assert primary["related_notes"][0]["cross_project"] is False
+    assert primary["related_notes"][1]["cross_project"] is True
+
+    # Externally deleting a linked note surfaces a missing status without breaking reads
+    notes.delete_note(local_note["path"])
+    refreshed = {c["id"]: c for c in ideas.cards("test-project")}[
+        a["frontmatter"]["id"]
+    ]
+    assert refreshed["related_notes"][0]["status"] == "missing"
+    assert any("Missing related note" in issue for issue in refreshed["issues"])
+
+
+def test_global_notes_search_across_projects(experiment):
+    tracking.create_project("other")
+    notes.write_note(
+        "projects/test-project/notes/local.md",
+        "---\nproject: test-project\n---\n\nGRPO kl_coef experiment\n",
+        None,
+    )
+    notes.write_note(
+        "projects/other/notes/remote.md",
+        "---\nproject: other\n---\n\nAnother kl_coef observation\n",
+        None,
+    )
+    all_hits = notes.search_notes("kl_coef")
+    assert {h["path"] for h in all_hits} == {
+        "projects/test-project/notes/local.md",
+        "projects/other/notes/remote.md",
+    }
+    assert all_hits[0]["matching_lines"][0]["line"] > 0
+    assert "kl_coef" in all_hits[0]["matching_lines"][0]["text"]
+
+    scoped_hits = notes.search_notes("kl_coef", project="test-project")
+    assert [h["path"] for h in scoped_hits] == ["projects/test-project/notes/local.md"]
+
+
+def test_rename_note_atomic_and_conflict_safe(experiment):
+    src = "projects/test-project/notes/draft.md"
+    dst = "projects/test-project/notes/final.md"
+    other = "projects/test-project/notes/existing.md"
+    notes.write_note(src, "# Draft\nBody text\n", None)
+    notes.write_note(other, "# Existing\n", None)
+
+    with pytest.raises(notes.Conflict):
+        notes.rename_note(src, other)
+    with pytest.raises(FileNotFoundError):
+        notes.rename_note("projects/test-project/notes/missing.md", dst)
+
+    renamed = notes.rename_note(src, dst)
+    assert renamed["path"] == dst
+    assert "# Draft" in renamed["text"]
+    assert not notes.safe_path(src).exists()
+    assert notes.read_note(dst)["text"] == "# Draft\nBody text\n"

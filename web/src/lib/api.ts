@@ -1,7 +1,7 @@
 import type {
   IdeaCard, IdeaCreateRequest, IdeaLineage,
   IdeaSnapshot, IdeaStatus, IdeaUpdateRequest,
-  NoteDeleteResult, NoteFile, NoteSearchHit, NoteTreeEntry,
+  NoteDeleteResult, NoteFile, NoteListItem, NoteSearchHit, NoteTreeEntry,
   ProjectPatchRequest, RunGroup, RunGroupSaveRequest,
 } from './ideaTypes';
 import type {
@@ -292,6 +292,10 @@ export class Api {
     return this.request(`/notes/${path.split('/').map(encodeURIComponent).join('/')}`, signal, undefined, 'DELETE');
   }
 
+  renameNote(oldPath: string, newPath: string, signal?: AbortSignal): Promise<NoteFile> {
+    return this.request('/notes/rename', signal, { old_path: oldPath, new_path: newPath }, 'POST');
+  }
+
   diagnostics(checkStorage = false, signal?: AbortSignal): Promise<DiagnosticsReport> {
     return this.request(`/diagnostics${checkStorage ? '?check_storage=1' : ''}`, signal);
   }
@@ -367,9 +371,15 @@ export class Api {
     return this.request(`${projectPath(project)}/contexts/search`, signal, body, 'POST');
   }
 
-  listNotes(project?: string, signal?: AbortSignal): Promise<NoteFile[]> {
+  listNotes(project?: string, signal?: AbortSignal): Promise<NoteListItem[]> {
     const query = project ? `?project=${encodeURIComponent(project)}` : '';
     return this.request(`/notes${query}`, signal);
+  }
+
+  searchAllNotes(q: string, project?: string, limit = 100, signal?: AbortSignal): Promise<NoteSearchHit[]> {
+    const params = new URLSearchParams({ q, limit: String(limit) });
+    if (project) params.set('project', project);
+    return this.request(`/notes/search?${params.toString()}`, signal);
   }
 
   notesTree(project: string, signal?: AbortSignal): Promise<NoteTreeEntry[]> {

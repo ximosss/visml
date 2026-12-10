@@ -150,6 +150,40 @@ def list_notes(project=None):
     return result
 
 
+def search_notes(query, project=None, limit=100):
+    """Case-insensitive full-text search across notes (all projects when project is None)."""
+    if not isinstance(query, str) or not query.strip() or len(query) > 1000:
+        raise ValueError("Expected a nonempty search query of at most 1000 characters")
+    if type(limit) is not int or not 1 <= limit <= 1000:
+        raise ValueError("Invalid search limit")
+    needle = query.casefold()
+    result = []
+    for item in list_notes(project):
+        try:
+            note = read_note(item["path"])
+        except (ValueError, FileNotFoundError):
+            continue
+        if needle not in note["text"].casefold():
+            continue
+        matches = [
+            {"line": i, "text": line.strip()[:240]}
+            for i, line in enumerate(note["text"].splitlines(), 1)
+            if needle in line.casefold()
+        ][:8]
+        result.append(
+            {
+                "path": note["path"],
+                "hash": note["hash"],
+                "frontmatter": note["frontmatter"],
+                "parse_error": note["parse_error"],
+                "matching_lines": matches,
+            }
+        )
+        if len(result) == limit:
+            break
+    return result
+
+
 @contextlib.contextmanager
 def write_lock():
     with (root() / ".vis-write.lock").open("a") as lock:
@@ -281,6 +315,79 @@ def delete_note(name):
         except subprocess.SubprocessError:
             pass
     return {"path": name, "deleted": True}
+
+
+def rename_note(old_name, new_name):
+    """Atomically rename/move a note inside the notes repository with git commit."""
+    old_path = safe_path(old_name)
+    new_path = safe_path(new_name)
+    if old_path == new_path:
+        return read_note(old_name)
+    with write_lock():
+        _no_symlinks(old_name)
+        _no_symlinks(new_name)
+        if not old_path.is_file():
+            raise FileNotFoundError(f"Note not found: {old_name}")
+        if new_path.exists():
+            raise Conflict(f"Note already exists: {new_name}")
+        new_path.parent.mkdir(parents=True, exist_ok=True)
+        new_path = safe_path(new_name)
+        old_rel = old_path.relative_to(root()).as_posix()
+        new_rel = new_path.relative_to(root()).as_posix()
+        os.replace(old_path, new_path)
+        commit_info: dict[str, object] = {}
+        try:
+            if not (root() / ".git").exists():
+                subprocess.run(
+                    ["git", "-C", str(root()), "init", "-q"],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    check=True,
+                )
+            subprocess.run(
+                ["git", "-C", str(root()), "add", "-A", "--", old_rel, new_rel],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=True,
+            )
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(root()),
+                    "-c",
+                    "user.name=Vis-ML",
+                    "-c",
+                    "user.email=visml@localhost",
+                    "commit",
+                    "-q",
+                    "-m",
+                    f"Rename {old_rel} to {new_rel}",
+                    "--",
+                    old_rel,
+                    new_rel,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=True,
+            )
+            head = subprocess.run(
+                ["git", "-C", str(root()), "rev-parse", "HEAD"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=True,
+            ).stdout.strip()
+            commit_info = {"commit": head}
+        except subprocess.SubprocessError:
+            commit_info = {
+                "commit": None,
+                "git_warning": "File renamed; git commit failed",
+            }
+    return {**read_note(new_name), **commit_info}
 
 
 def _no_symlinks(name):

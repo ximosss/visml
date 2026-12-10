@@ -1,4 +1,4 @@
-import type { IdeaCard, IdeaStatus, NoteTreeEntry } from './api';
+import type { IdeaCard, IdeaStatus, NoteListItem, NoteTreeEntry } from './api';
 
 export const BOARDS_NOTE_FILENAME = '.visml-boards.md';
 
@@ -244,4 +244,232 @@ export function buildNoteTree(entries: NoteTreeEntry[], currentProjectId: string
   }
 
   return sortNodes(topLevel);
+}
+
+export interface GlobalNoteProjectGroup {
+  /** Project ID, or null for unassigned workspace/root notes outside projects/. */
+  projectId: string | null;
+  label: string;
+  isCurrentProject: boolean;
+  noteCount: number;
+  tree: NoteTreeNode[];
+}
+
+/** Determines which project owns a note path (path prefix takes precedence, then frontmatter.project). */
+export function extractNoteProject(
+  path: string,
+  frontmatter?: Record<string, unknown> | null,
+): string | null {
+  const parts = path.split('/');
+  if (parts.length >= 3 && parts[0] === 'projects' && parts[1]) {
+    return parts[1];
+  }
+  const fmProj = frontmatter?.project;
+  if (typeof fmProj === 'string' && fmProj.trim()) {
+    return fmProj.trim();
+  }
+  return null;
+}
+
+/** Builds a clean relative tree for notes belonging to a single scope (stripping optional path prefix for display). */
+function buildScopedSubtree(paths: string[], stripPrefix: string, isCurrentProject: boolean): NoteTreeNode[] {
+  const byPath = new Map<string, NoteTreeNode>();
+  const topLevel: NoteTreeNode[] = [];
+
+  function getOrCreateDir(relPath: string): NoteTreeNode {
+    const existing = byPath.get(relPath);
+    if (existing) return existing;
+    const parts = relPath.split('/');
+    const name = parts[parts.length - 1] ?? relPath;
+    const fullPath = stripPrefix ? `${stripPrefix}/${relPath}` : relPath;
+    const node: NoteTreeNode = {
+      name,
+      path: fullPath,
+      kind: 'directory',
+      isCurrentProject,
+      children: [],
+    };
+    byPath.set(relPath, node);
+    if (parts.length === 1) {
+      topLevel.push(node);
+    } else {
+      const parent = getOrCreateDir(parts.slice(0, -1).join('/'));
+      parent.children.push(node);
+    }
+    return node;
+  }
+
+  for (const fullPath of paths) {
+    const rel = stripPrefix && fullPath.startsWith(`${stripPrefix}/`)
+      ? fullPath.slice(stripPrefix.length + 1)
+      : fullPath;
+    const parts = rel.split('/');
+    const name = parts[parts.length - 1] ?? fullPath;
+    const fileNode: NoteTreeNode = {
+      name,
+      path: fullPath,
+      kind: 'file',
+      isCurrentProject,
+      children: [],
+    };
+    if (parts.length === 1) {
+      topLevel.push(fileNode);
+    } else {
+      const parent = getOrCreateDir(parts.slice(0, -1).join('/'));
+      parent.children.push(fileNode);
+    }
+  }
+
+  function sortTree(nodes: NoteTreeNode[]): NoteTreeNode[] {
+    nodes.sort((a, b) => {
+      if (a.kind !== b.kind) return a.kind === 'directory' ? -1 : 1;
+      return a.name.localeCompare(b.name);
+    });
+    for (const node of nodes) {
+      if (node.children.length > 0) sortTree(node.children);
+    }
+    return nodes;
+  }
+
+  return sortTree(topLevel);
+}
+
+/**
+ * Groups all notes across the entire Vis-ML system by project for the Global Notes Navigator:
+ * 1. Current project first
+ * 2. Other projects alphabetically
+ * 3. Shared/root notes (outside projects/) last if present
+ */
+export function buildGlobalNoteGroups(
+  allNotes: Pick<NoteListItem, 'path' | 'frontmatter'>[],
+  currentProjectId: string,
+  projects: { id: string; name?: string | null }[] = [],
+): GlobalNoteProjectGroup[] {
+  const filtered = allNotes.filter(n => !isInternalBoardNote(n.path));
+  const byProject = new Map<string | null, string[]>();
+
+  for (const note of filtered) {
+    const owner = extractNoteProject(note.path, note.frontmatter);
+    const list = byProject.get(owner) ?? [];
+    list.push(note.path);
+    byProject.set(owner, list);
+  }
+
+  const projectNames = new Map<string, string>();
+  for (const p of projects) {
+    projectNames.set(p.id, p.name?.trim() || p.id);
+  }
+
+  const groups: GlobalNoteProjectGroup[] = [];
+  for (const [projId, paths] of byProject.entries()) {
+    const isCurrent = projId === currentProjectId;
+    const prefix = projId ? `projects/${projId}` : '';
+    groups.push({
+      projectId: projId,
+      label: projId ? (projectNames.get(projId) ?? projId) : 'Shared',
+      isCurrentProject: isCurrent,
+      noteCount: paths.length,
+      tree: buildScopedSubtree(paths, prefix, isCurrent),
+    });
+  }
+
+  groups.sort((a, b) => {
+    if (a.isCurrentProject !== b.isCurrentProject) return a.isCurrentProject ? -1 : 1;
+    if (a.projectId === null && b.projectId !== null) return 1;
+    if (a.projectId !== null && b.projectId === null) return -1;
+    return a.label.localeCompare(b.label);
+  });
+
+  return groups;
+}
+
+/** Suggests a collision-free target path inside targetProjectId for copying a note from another project. */
+export function suggestCopyTargetPath(
+  sourcePath: string,
+  targetProjectId: string,
+  existingPaths: Iterable<string>,
+): string {
+  const existing = new Set(existingPaths);
+  const parts = sourcePath.split('/').filter(Boolean);
+  let baseRel: string;
+  if (parts.length >= 4 && parts[0] === 'projects' && parts[2] === 'cards') {
+    // Copy Idea cards into notes/ as reference notes so they don't collide with target project's cards/
+    baseRel = `notes/${parts.slice(3).join('/')}`;
+  } else if (parts.length >= 3 && parts[0] === 'projects') {
+    baseRel = parts.slice(2).join('/');
+  } else {
+    baseRel = `notes/${parts.join('/')}`;
+  }
+  if (!baseRel.endsWith('.md')) baseRel = `${baseRel}.md`;
+
+  const candidate = `projects/${targetProjectId}/${baseRel}`;
+  if (!existing.has(candidate)) return candidate;
+
+  const stem = candidate.slice(0, -3);
+  const firstCopy = `${stem}-copy.md`;
+  if (!existing.has(firstCopy)) return firstCopy;
+
+  for (let i = 2; i < 1000; i += 1) {
+    const numbered = `${stem}-copy-${i}.md`;
+    if (!existing.has(numbered)) return numbered;
+  }
+  return `${stem}-${Date.now().toString(36)}.md`;
+}
+
+/** Rewrites frontmatter safely when copying a note into targetProjectId (prevents duplicate card IDs and preserves provenance). */
+export function prepareCopiedNoteContent(
+  rawText: string,
+  sourcePath: string,
+  targetProjectId: string,
+): string {
+  const { frontmatterBlock, body } = splitFrontmatter(rawText);
+  const safeYamlString = (val: string) => (
+    /[:#[\]{}&*!|>'"%@`\n\r]/.test(val) || val.trim() !== val ? JSON.stringify(val) : val
+  );
+
+  if (!frontmatterBlock) {
+    const header = `---\nproject: ${safeYamlString(targetProjectId)}\ncopied_from: ${safeYamlString(sourcePath)}\n---\n`;
+    const sep = body.startsWith('\n') ? '' : '\n';
+    return `${header}${sep}${body}`;
+  }
+
+  const innerMatch = /^---\r?\n([\s\S]*?)\r?\n---/.exec(frontmatterBlock);
+  const lines = innerMatch ? innerMatch[1].split(/\r?\n/) : [];
+  const isCardCopy = sourcePath.includes('/cards/') || lines.some(l => /^id:\s*idea-/.test(l));
+
+  const nextLines: string[] = [];
+  let sawProject = false;
+  let sawCopiedFrom = false;
+  for (const line of lines) {
+    if (isCardCopy && /^id:\s*/.test(line)) {
+      continue;
+    }
+    if (/^project:\s*/.test(line)) {
+      nextLines.push(`project: ${safeYamlString(targetProjectId)}`);
+      sawProject = true;
+      continue;
+    }
+    if (/^copied_from:\s*/.test(line)) {
+      nextLines.push(`copied_from: ${safeYamlString(sourcePath)}`);
+      sawCopiedFrom = true;
+      continue;
+    }
+    nextLines.push(line);
+  }
+  if (!sawProject) nextLines.push(`project: ${safeYamlString(targetProjectId)}`);
+  if (!sawCopiedFrom) nextLines.push(`copied_from: ${safeYamlString(sourcePath)}`);
+
+  return `---\n${nextLines.join('\n')}\n---\n${body}`;
+}
+
+/** Builds a safe sibling path when renaming a note file in place (auto-appends .md). */
+export function buildRenamedNotePath(currentPath: string, nextFileName: string): string | null {
+  const raw = nextFileName.trim();
+  if (!raw || raw.includes('/') || raw.includes('\\') || raw === '.' || raw === '..') {
+    return null;
+  }
+  const normalized = raw.endsWith('.md') ? raw : `${raw}.md`;
+  if (normalized === '.md') return null;
+  const slashIdx = currentPath.lastIndexOf('/');
+  return slashIdx >= 0 ? `${currentPath.slice(0, slashIdx + 1)}${normalized}` : normalized;
 }

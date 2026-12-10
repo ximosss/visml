@@ -12,7 +12,9 @@ from __future__ import annotations
 import contextlib
 import fcntl
 import math
+import re
 from collections import Counter
+from pathlib import Path
 from urllib.parse import quote
 
 import yaml
@@ -30,6 +32,8 @@ FIELDS = {
     "parent",
     "conclusion",
     "target_steps",
+    "related_cards",
+    "related_notes",
 }
 
 
@@ -112,7 +116,146 @@ def _is_card(note):
     return "id" in fm and "project" in fm and "title" in fm
 
 
-def _validate(fm, *, references=True):
+def _note_project(path, fm):
+    proj = fm.get("project") if isinstance(fm, dict) else None
+    if isinstance(proj, str) and proj:
+        return proj
+    parts = path.split("/") if isinstance(path, str) else []
+    if len(parts) >= 3 and parts[0] == "projects":
+        return parts[1]
+    return None
+
+
+def _note_title(note):
+    fm = note.get("frontmatter") or {}
+    title = fm.get("title")
+    if isinstance(title, str) and title.strip():
+        return title.strip()
+    body = note.get("body") or ""
+    match = re.search(r"^#\s+(.+)$", body, flags=re.MULTILINE)
+    if match:
+        return match.group(1).strip()
+    return Path(note["path"]).stem
+
+
+def _parse_card_ref(value):
+    if not isinstance(value, str) or not value.strip() or len(value) > 1024:
+        raise ValueError("Invalid related card reference")
+    if value.startswith("vis://"):
+        target = address.parse(value)
+        if target["kind"] != "idea" or target["selector"] is not None:
+            raise ValueError("Expected a canonical vis:// idea address")
+        project_path(target["project"], must_exist=False)
+        target_id = target["id"]
+        if target_id.endswith(".md"):
+            notes.safe_path(target_id)
+            return {"project": target["project"], "path": target_id, "id": None}
+        _identity(target_id)
+        return {"project": target["project"], "path": None, "id": target_id}
+    if value.endswith(".md") or "/" in value:
+        notes.safe_path(value)
+        return {"project": None, "path": value, "id": None}
+    _identity(value)
+    return {"project": None, "path": None, "id": value}
+
+
+def _resolve_card_ref(value, own_project, inventory):
+    parsed = _parse_card_ref(value)
+    matched = None
+    if parsed["path"] is not None:
+        for item in inventory:
+            if _is_card(item) and item["path"] == parsed["path"]:
+                if (
+                    parsed["project"] is None
+                    or item["frontmatter"].get("project") == parsed["project"]
+                ):
+                    matched = item
+                    break
+    else:
+        candidates = [
+            item
+            for item in inventory
+            if _is_card(item)
+            and item["frontmatter"].get("id") == parsed["id"]
+            and (
+                parsed["project"] is None
+                or item["frontmatter"].get("project") == parsed["project"]
+            )
+        ]
+        matched = next(
+            (c for c in candidates if c["frontmatter"].get("project") == own_project),
+            candidates[0] if candidates else None,
+        )
+    if matched is None:
+        return {
+            "ref": value,
+            "id": parsed["id"],
+            "project": parsed["project"],
+            "path": parsed["path"],
+            "title": Path(parsed["path"]).stem if parsed["path"] else value,
+            "status": "missing",
+            "cross_project": parsed["project"] not in (None, own_project),
+            "address": None,
+            "error": f"Card not found: {value}",
+        }
+    target_fm = matched["frontmatter"]
+    target_project = target_fm["project"]
+    return {
+        "ref": value,
+        "id": target_fm["id"],
+        "project": target_project,
+        "path": matched["path"],
+        "title": target_fm["title"],
+        "status": "resolved",
+        "cross_project": target_project != own_project,
+        "address": f"vis://{target_project}/idea/{quote(matched['path'], safe='/')}",
+    }
+
+
+def _parse_note_ref(value):
+    if not isinstance(value, str) or not value.strip() or len(value) > 1024:
+        raise ValueError("Invalid related note reference")
+    if value.startswith("vis://"):
+        target = address.parse(value)
+        if target["kind"] != "note" or target["selector"] is not None:
+            raise ValueError("Expected a canonical vis:// note address")
+        project_path(target["project"], must_exist=False)
+        notes.safe_path(target["id"])
+        return {"project": target["project"], "path": target["id"]}
+    notes.safe_path(value)
+    return {"project": None, "path": value}
+
+
+def _resolve_note_ref(value, own_project, inventory_by_path):
+    parsed = _parse_note_ref(value)
+    path = parsed["path"]
+    matched = inventory_by_path.get(path)
+    if matched is None:
+        proj = parsed["project"] or _note_project(path, {})
+        return {
+            "ref": value,
+            "path": path,
+            "project": proj,
+            "title": Path(path).stem,
+            "status": "missing",
+            "cross_project": proj not in (None, own_project),
+            "address": None,
+            "error": f"Note not found: {value}",
+        }
+    proj = _note_project(path, matched["frontmatter"])
+    addr_project = proj or own_project
+    return {
+        "ref": value,
+        "path": path,
+        "project": proj,
+        "title": _note_title(matched),
+        "status": "resolved",
+        "cross_project": proj not in (None, own_project),
+        "address": f"vis://{addr_project}/note/{quote(path, safe='/')}",
+    }
+
+
+def _validate(fm, *, references=True, inventory=None):
     _project(fm.get("project"))
     _identity(fm.get("id"))
     if not isinstance(fm.get("title"), str) or not fm["title"].strip():
@@ -137,6 +280,31 @@ def _validate(fm, *, references=True):
                 ref = resolve_reference(value, kind)
                 if ref["status"] != "resolved":
                     raise FileNotFoundError(ref["error"])
+    related_cards = fm.get("related_cards", [])
+    if not isinstance(related_cards, list) or len(related_cards) > 200:
+        raise ValueError("related_cards must be a reference list (at most 200)")
+    related_notes = fm.get("related_notes", [])
+    if not isinstance(related_notes, list) or len(related_notes) > 200:
+        raise ValueError("related_notes must be a reference list (at most 200)")
+    inv = None
+    inv_by_path = None
+    if references and (related_cards or related_notes):
+        inv = _inventory() if inventory is None else inventory
+        inv_by_path = {item["path"]: item for item in inv}
+    for value in related_cards:
+        _parse_card_ref(value)
+        if references and inv is not None:
+            resolved = _resolve_card_ref(value, fm["project"], inv)
+            if resolved["status"] != "resolved":
+                raise FileNotFoundError(resolved["error"])
+            if resolved["id"] == fm["id"] and resolved["project"] == fm["project"]:
+                raise ValueError("Card cannot link to itself")
+    for value in related_notes:
+        _parse_note_ref(value)
+        if references and inv_by_path is not None:
+            resolved = _resolve_note_ref(value, fm["project"], inv_by_path)
+            if resolved["status"] != "resolved":
+                raise FileNotFoundError(resolved["error"])
 
 
 def _parent_check(fm, inventory):
@@ -193,6 +361,8 @@ def create_card(
     *,
     runs=None,
     target_steps=None,
+    related_cards=None,
+    related_notes=None,
 ):
     """Create a human-authored card; linked objects and parent must exist."""
     fm = {
@@ -203,13 +373,16 @@ def create_card(
         "status": "idea",
         "groups": groups or [],
         "runs": runs or [],
+        "related_cards": related_cards or [],
+        "related_notes": related_notes or [],
         "parent": parent,
         "conclusion": None,
         "target_steps": target_steps,
     }
     with _graph_lock():
-        _validate(fm)
-        _parent_check(fm, _inventory())
+        inventory = _inventory()
+        _validate(fm, inventory=inventory)
+        _parent_check(fm, inventory)
         return notes.write_note(
             f"projects/{project}/cards/{fm['id']}.md",
             _render(fm, "\n"),
@@ -231,8 +404,9 @@ def update_card(name, patch, expected_hash=None, *, force=False):
         if note["parse_error"] or not _is_card(note):
             raise ValueError("Not a valid card")
         fm = {**note["frontmatter"], **patch}
-        _validate(fm)
-        _parent_check(fm, _inventory())
+        inventory = _inventory()
+        _validate(fm, inventory=inventory)
+        _parent_check(fm, inventory)
         return notes.write_note(
             name,
             _render(fm, note["body"]),
@@ -287,9 +461,12 @@ def _progress(rows, target_steps=None):
     }
 
 
-def _card(note):
+def _card(note, *, inventory=None):
     fm = note["frontmatter"]
     issues, refs, rows = [], [], {}
+    inv = _inventory() if inventory is None else inventory
+    inv_by_path = {item["path"]: item for item in inv}
+    own_project = fm.get("project")
     try:
         _validate(fm, references=False)
     except (ValueError, FileNotFoundError) as exc:
@@ -342,6 +519,61 @@ def _card(note):
                 }
                 issues.append(f"Invalid reference: {value}")
             refs.append(ref)
+    resolved_cards = []
+    seen_cards = set()
+    raw_related_cards = fm.get("related_cards", [])
+    if isinstance(raw_related_cards, list):
+        for value in raw_related_cards:
+            try:
+                cref = _resolve_card_ref(value, own_project, inv)
+                if cref["status"] != "resolved":
+                    issues.append(f"Missing related card: {value}")
+                key = cref["path"] or cref["ref"]
+                if key not in seen_cards:
+                    seen_cards.add(key)
+                    resolved_cards.append(cref)
+            except (ValueError, TypeError) as exc:
+                resolved_cards.append(
+                    {
+                        "ref": str(value),
+                        "id": None,
+                        "project": None,
+                        "path": None,
+                        "title": str(value),
+                        "status": "invalid",
+                        "cross_project": False,
+                        "address": None,
+                        "error": str(exc),
+                    }
+                )
+                issues.append(f"Invalid related card: {value}")
+    resolved_notes = []
+    seen_notes = set()
+    raw_related_notes = fm.get("related_notes", [])
+    if isinstance(raw_related_notes, list):
+        for value in raw_related_notes:
+            try:
+                nref = _resolve_note_ref(value, own_project, inv_by_path)
+                if nref["status"] != "resolved":
+                    issues.append(f"Missing related note: {value}")
+                key = nref["path"] or nref["ref"]
+                if key not in seen_notes:
+                    seen_notes.add(key)
+                    resolved_notes.append(nref)
+            except (ValueError, TypeError) as exc:
+                resolved_notes.append(
+                    {
+                        "ref": str(value),
+                        "path": None,
+                        "project": None,
+                        "title": str(value),
+                        "status": "invalid",
+                        "cross_project": False,
+                        "address": None,
+                        "error": str(exc),
+                    }
+                )
+                issues.append(f"Invalid related note: {value}")
     target = fm.get("target_steps")
     progress = _progress(
         list(rows.values()), target if type(target) is int and target > 0 else None
@@ -353,9 +585,11 @@ def _card(note):
         "hash": note["hash"],
         "frontmatter": fm,
         "id": fm.get("id"),
-        "source_project": fm.get("project"),
+        "source_project": own_project,
         "references": refs,
         "runs": list(rows.values()),
+        "related_cards": resolved_cards,
+        "related_notes": resolved_notes,
         "progress": progress,
         "issues": issues,
     }
@@ -365,11 +599,13 @@ def cards(project):
     """Owned cards plus cards explicitly linking this project's groups/runs.
 
     Each card includes source_project, cross_project, references (resolved/missing/
-    invalid), unique runs, observed status counts and nullable progress.fraction.
+    invalid), unique runs, related_cards, related_notes, observed status counts
+    and nullable progress.fraction.
     """
     _project(project)
+    inventory = _inventory()
     result = []
-    for note in _inventory():
+    for note in inventory:
         if not _is_card(note):
             continue
         fm = note["frontmatter"]
@@ -383,10 +619,12 @@ def cards(project):
                     pass
         if visible:
             result.append(
-                {**_card(note), "cross_project": fm.get("project") != project}
+                {
+                    **_card(note, inventory=inventory),
+                    "cross_project": fm.get("project") != project,
+                }
             )
     # Validate externally edited parent relationships without hiding broken cards.
-    inventory = _inventory()
     for card in result:
         try:
             _parent_check(card["frontmatter"], inventory)
@@ -539,7 +777,16 @@ def propose_maintenance(name, text, base_hash):
     return notes.propose(name, text, base_hash, source="agent")
 
 
-IDEA_AGENT_FIELDS = {"status", "conclusion", "groups", "runs", "parent", "target_steps"}
+IDEA_AGENT_FIELDS = {
+    "status",
+    "conclusion",
+    "groups",
+    "runs",
+    "parent",
+    "target_steps",
+    "related_cards",
+    "related_notes",
+}
 
 
 def _validate_update_proposal(value):

@@ -389,6 +389,21 @@ def create_app(*, token=None, lock=True, allowed_hosts=None):
     route(
         "/notes", "GET", lambda req: notes.list_notes(req.query_params.get("project"))
     )
+    route(
+        "/notes/search",
+        "GET",
+        lambda req: notes.search_notes(
+            req.query_params.get("q", ""),
+            project=req.query_params.get("project") or None,
+            limit=int(req.query_params.get("limit", 100)),
+        ),
+    )
+    route(
+        "/notes/rename",
+        "POST",
+        lambda req, **kw: notes.rename_note(kw["old_path"], kw["new_path"]),
+        c.NoteRename,
+    )
     route("/notes/{path:path}", "GET", lambda req, path: notes.read_note(path))
 
     # Preserve explicit expected_hash=null (create-only CAS) vs omitted expected_hash (direct write).

@@ -1,18 +1,20 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ChevronDown, ChevronLeft, ChevronRight, Code2, FilePlus, FileText, Folder,
-  FolderPlus, GitFork, Kanban, List, PanelLeftClose, PanelLeftOpen,
-  Plus, Save, Search, Trash2, X,
+  Check, ChevronDown, ChevronLeft, ChevronRight, Columns2, Copy, CopyPlus,
+  Eye, FilePlus, FileText, Folder, FolderPlus, GitFork, Globe, Kanban, Link2,
+  List, PanelLeftClose, PanelLeftOpen, Pencil, Plus, Save, Search, Trash2, X,
 } from 'lucide-react';
 import type {
-  Api, IdeaSnapshot, NoteFile,
-  NoteSearchHit, RunGroup,
+  Api, IdeaSnapshot, NoteFile, NoteListItem,
+  NoteSearchHit, Project, RunGroup,
 } from '../../lib/api';
 import { buildThoughtBlocks, type ThoughtBlock } from '../../lib/thoughtBlocks';
 import {
-  boardsNotePath, buildNoteTree, defaultProjectBoards, isInternalBoardNote,
-  parseBoardsNote, replaceNoteBody, resolveCardColumn, serializeBoardsNote,
-  splitFrontmatter, type BoardColumn, type IdeaBoard, type NoteTreeNode, type ProjectBoardsDoc,
+  boardsNotePath, buildGlobalNoteGroups, buildRenamedNotePath, defaultProjectBoards,
+  extractNoteProject, isInternalBoardNote, parseBoardsNote, prepareCopiedNoteContent,
+  resolveCardColumn, serializeBoardsNote, suggestCopyTargetPath,
+  type BoardColumn, type GlobalNoteProjectGroup, type IdeaBoard, type NoteTreeNode,
+  type ProjectBoardsDoc,
 } from '../../lib/boards';
 import { runColor, shortRunLabel } from '../../lib/colors';
 import { cn } from '../../lib/cn';
@@ -23,12 +25,15 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { Input } from '../../components/ui/input';
 import { Tabs, TabsList, TabsTrigger } from '../../components/ui/tabs';
 import { RunStatusDot } from '../../components/notebook/StatusGlyph';
-import { LiveMarkdownEditor } from '../../components/notebook/LiveMarkdownEditor';
+import {
+  MarkdownSplitReader, type MarkdownReaderMode,
+} from '../../components/notebook/MarkdownSplitReader';
 import { ThoughtBlockPeek } from './ThoughtBlockPeek';
 
 interface IdeaViewProps {
   api: Api;
   projectId: string;
+  projects?: Project[];
   initialNotePath?: string | null;
   onConsumedInitialNote?: () => void;
   snapshot: IdeaSnapshot | null;
@@ -43,9 +48,16 @@ function makeShortId(prefix: string): string {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
 }
 
+function formatSearchHitLine(item: number | { line: number; text: string } | undefined): string | null {
+  if (item === undefined) return null;
+  if (typeof item === 'number') return `L${item}`;
+  return `L${item.line}: ${item.text}`;
+}
+
 export function IdeaView({
   api,
   projectId,
+  projects = [],
   initialNotePath,
   onConsumedInitialNote,
   snapshot,
@@ -85,17 +97,28 @@ export function IdeaView({
   const [newRunAddress, setNewRunAddress] = useState('');
   const [createError, setCreateError] = useState<string | null>(null);
 
-  // Notes collapsible sidebar + tree + editor state
+  // Notes sidebar, global navigation, VS Code preview/split/source reader & copy-to-project state
   const [notesSidebarOpen, setNotesSidebarOpen] = useState(true);
+  const [notesScope, setNotesScope] = useState<'current' | 'global'>('current');
+  const [allSystemNotes, setAllSystemNotes] = useState<NoteListItem[]>([]);
+  const [globalNotesRev, setGlobalNotesRev] = useState(0);
   const [collapsedDirs, setCollapsedDirs] = useState<Set<string>>(() => new Set());
-  const dirsInitializedRef = useRef<string>('');
+  const [collapsedProjects, setCollapsedProjects] = useState<Set<string>>(() => new Set());
   const [selectedNotePath, setSelectedNotePath] = useState<string | null>(null);
   const [noteFile, setNoteFile] = useState<NoteFile | null>(null);
-  const [noteBodyDraft, setNoteBodyDraft] = useState('');
-  const [noteRawDraft, setNoteRawDraft] = useState('');
-  const [noteRawSource, setNoteRawSource] = useState(false);
+  const [noteDraft, setNoteDraft] = useState('');
+  const [noteReaderMode, setNoteReaderMode] = useState<MarkdownReaderMode>('preview');
+  const [copiedMarkdown, setCopiedMarkdown] = useState(false);
   const [savingNote, setSavingNote] = useState(false);
   const [noteError, setNoteError] = useState<string | null>(null);
+  const [noteToast, setNoteToast] = useState<string | null>(null);
+
+  // Inline note rename (sidebar tree & header)
+  const [renamingNotePath, setRenamingNotePath] = useState<string | null>(null);
+  const [renamingInHeader, setRenamingInHeader] = useState(false);
+  const [renameNoteDraft, setRenameNoteDraft] = useState('');
+  const [renamingBusy, setRenamingBusy] = useState(false);
+
   const [newNoteOpen, setNewNoteOpen] = useState(false);
   const [newNotePath, setNewNotePath] = useState(`projects/${projectId}/notes/note.md`);
   const [newFolderOpen, setNewFolderOpen] = useState(false);
@@ -103,10 +126,25 @@ export function IdeaView({
   const [noteSearchQuery, setNoteSearchQuery] = useState('');
   const [noteSearchHits, setNoteSearchHits] = useState<NoteSearchHit[] | null>(null);
 
+  // Copy note from another project to current project dialog
+  const [copySourcePath, setCopySourcePath] = useState<string | null>(null);
+  const [copyTargetPath, setCopyTargetPath] = useState('');
+  const [copyOpenAfter, setCopyOpenAfter] = useState(true);
+  const [copyBusy, setCopyBusy] = useState(false);
+  const [copyError, setCopyError] = useState<string | null>(null);
+
   const blocks = useMemo(
     () => buildThoughtBlocks(snapshot?.cards ?? []),
     [snapshot],
   );
+
+  // Keep newNotePath synced when switching projects
+  useEffect(() => {
+    setNewNotePath(`projects/${projectId}/notes/note.md`);
+    setSelectedNotePath(null);
+    setNoteFile(null);
+    setNoteDraft('');
+  }, [projectId]);
 
   // Load persisted project boards definition
   useEffect(() => {
@@ -138,7 +176,6 @@ export function IdeaView({
       );
       boardsHashRef.current = saved.hash;
     } catch {
-      // Retry without CAS hash if note was created/updated externally
       try {
         const fresh = await api.readNote(boardsNotePath(projectId));
         const saved = await api.writeNote(boardsNotePath(projectId), serializeBoardsNote(nextDoc), fresh.hash);
@@ -163,39 +200,63 @@ export function IdeaView({
     void persistBoards(nextDoc);
   }, [boardsDoc, activeBoard.id, persistBoards]);
 
-  const treeEntries = useMemo(
-    () => (snapshot?.files ?? []).filter(f => !isInternalBoardNote(f.path)),
-    [snapshot],
-  );
-  const noteFiles = useMemo(() => treeEntries.filter(f => f.kind === 'file'), [treeEntries]);
-  const noteTree = useMemo(() => buildNoteTree(treeEntries, projectId), [treeEntries, projectId]);
-
-  // Collapse non-current project folders by default once per project
+  // Load all notes across the entire Vis-ML system for Global Navigation & cross-project copying
   useEffect(() => {
-    if (dirsInitializedRef.current === projectId || noteTree.length === 0) return;
-    dirsInitializedRef.current = projectId;
-    const initialCollapsed = new Set<string>();
-    for (const node of noteTree) {
-      if (node.kind === 'directory' && !node.isCurrentProject) {
-        initialCollapsed.add(node.path);
-      }
-    }
-    setCollapsedDirs(initialCollapsed);
-  }, [noteTree, projectId]);
+    const ctrl = new AbortController();
+    api
+      .listNotes(undefined, ctrl.signal)
+      .then(list => {
+        if (!ctrl.signal.aborted) {
+          setAllSystemNotes(list.filter(n => !isInternalBoardNote(n.path)));
+        }
+      })
+      .catch(() => { /* keep existing list if temporarily unavailable */ });
+    return () => ctrl.abort();
+  }, [api, projectId, section, snapshot?.revision, globalNotesRev]);
+
+  const globalNoteGroups = useMemo<GlobalNoteProjectGroup[]>(
+    () => buildGlobalNoteGroups(allSystemNotes, projectId, projects),
+    [allSystemNotes, projectId, projects],
+  );
+
+  const currentProjectGroup = useMemo(
+    () => globalNoteGroups.find(g => g.isCurrentProject) ?? null,
+    [globalNoteGroups],
+  );
+
+  const otherProjectGroups = useMemo(
+    () => globalNoteGroups.filter(g => !g.isCurrentProject),
+    [globalNoteGroups],
+  );
+
+  const currentProjectNoteCount = currentProjectGroup?.noteCount ?? 0;
+  const totalSystemNoteCount = allSystemNotes.length;
+
+  const allExistingNotePaths = useMemo(
+    () => new Set(allSystemNotes.map(n => n.path)),
+    [allSystemNotes],
+  );
 
   const activeBlock = useMemo(
     () => (selectedCardId ? blocks.find(b => b.card.id === selectedCardId) ?? null : null),
     [blocks, selectedCardId],
   );
 
-  // Open a requested note directly (e.g., Code Map shortcut from Overview or vis:// note link)
-  useEffect(() => {
-    if (!initialNotePath) return;
+  const openNoteByPath = useCallback((path: string) => {
+    const owner = extractNoteProject(path);
     setSection('notes');
-    setSelectedNotePath(initialNotePath);
+    if (owner && owner !== projectId) {
+      setNotesScope('global');
+      setCollapsedProjects(prev => {
+        const next = new Set(prev);
+        next.delete(owner);
+        return next;
+      });
+    }
+    setSelectedNotePath(path);
     setCollapsedDirs(prev => {
       const next = new Set(prev);
-      const parts = initialNotePath.split('/');
+      const parts = path.split('/');
       let cur = '';
       for (let i = 0; i < parts.length - 1; i += 1) {
         cur = cur ? `${cur}/${parts[i]}` : parts[i];
@@ -203,16 +264,22 @@ export function IdeaView({
       }
       return next;
     });
+  }, [projectId]);
+
+  // Open a requested note directly (e.g., Code Map shortcut from Overview or vis:// note link)
+  useEffect(() => {
+    if (!initialNotePath) return;
+    openNoteByPath(initialNotePath);
     onConsumedInitialNote?.();
-  }, [initialNotePath, onConsumedInitialNote]);
+  }, [initialNotePath, openNoteByPath, onConsumedInitialNote]);
 
   // Auto-select first note in current project when opening Notes tab
   useEffect(() => {
-    if (section === 'notes' && !selectedNotePath && noteFiles.length > 0) {
-      const ownFirst = noteFiles.find(f => f.path.startsWith(`projects/${projectId}/`));
-      setSelectedNotePath((ownFirst ?? noteFiles[0]).path);
+    if (section === 'notes' && !selectedNotePath && allSystemNotes.length > 0) {
+      const ownFirst = allSystemNotes.find(n => extractNoteProject(n.path, n.frontmatter) === projectId);
+      setSelectedNotePath((ownFirst ?? allSystemNotes[0]).path);
     }
-  }, [section, selectedNotePath, noteFiles, projectId]);
+  }, [section, selectedNotePath, allSystemNotes, projectId]);
 
   // Load selected note content
   useEffect(() => {
@@ -223,17 +290,16 @@ export function IdeaView({
       .readNote(selectedNotePath, ctrl.signal)
       .then(file => {
         setNoteFile(file);
-        setNoteRawDraft(file.text);
-        setNoteBodyDraft(splitFrontmatter(file.text).body);
+        setNoteDraft(file.text);
       })
       .catch(err => {
         if (err instanceof Error && err.name === 'AbortError') return;
         setNoteError(err instanceof Error ? err.message : 'Failed to load note');
       });
     return () => ctrl.abort();
-  }, [api, section, selectedNotePath, snapshot?.revision]);
+  }, [api, section, selectedNotePath, snapshot?.revision, globalNotesRev]);
 
-  // Full-text note search
+  // Full-text note search (scoped to current project or all projects)
   useEffect(() => {
     const q = noteSearchQuery.trim();
     if (section !== 'notes' || !q) {
@@ -241,12 +307,152 @@ export function IdeaView({
       return;
     }
     const ctrl = new AbortController();
+    const searchProject = notesScope === 'current' ? projectId : undefined;
     api
-      .searchNotes(projectId, q, 50, ctrl.signal)
+      .searchAllNotes(q, searchProject, 60, ctrl.signal)
       .then(hits => setNoteSearchHits(hits.filter(h => !isInternalBoardNote(h.path))))
-      .catch(() => { /* ignore */ });
+      .catch(() => {
+        // Fallback to project-scoped endpoint if needed
+        if (notesScope === 'current') {
+          api
+            .searchNotes(projectId, q, 60, ctrl.signal)
+            .then(hits => setNoteSearchHits(hits.filter(h => !isInternalBoardNote(h.path))))
+            .catch(() => { /* ignore */ });
+        }
+      });
     return () => ctrl.abort();
-  }, [api, projectId, section, noteSearchQuery]);
+  }, [api, projectId, section, noteSearchQuery, notesScope]);
+
+  // Ephemeral toast cleanup
+  useEffect(() => {
+    if (!noteToast) return;
+    const timer = window.setTimeout(() => setNoteToast(null), 3500);
+    return () => window.clearTimeout(timer);
+  }, [noteToast]);
+
+  const noteDirty = noteFile ? noteDraft !== noteFile.text : false;
+
+  const handleSaveNote = useCallback(async () => {
+    if (!noteFile) return;
+    setSavingNote(true);
+    setNoteError(null);
+    try {
+      const updated = await api.writeNote(noteFile.path, noteDraft, noteFile.hash);
+      setNoteFile(updated);
+      setNoteDraft(updated.text);
+      setGlobalNotesRev(v => v + 1);
+      onRefresh();
+    } catch (err) {
+      setNoteError(err instanceof Error ? err.message : 'Failed to save note');
+    } finally {
+      setSavingNote(false);
+    }
+  }, [api, noteFile, noteDraft, onRefresh]);
+
+  // VS Code keyboard shortcuts inside Notes view (Cmd/Ctrl+S, Cmd/Ctrl+\, Cmd/Ctrl+Shift+V)
+  useEffect(() => {
+    if (section !== 'notes' || !noteFile) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (!(event.metaKey || event.ctrlKey)) return;
+      const key = event.key.toLowerCase();
+      if (key === 's') {
+        event.preventDefault();
+        if (noteDirty && !savingNote) void handleSaveNote();
+      } else if (key === '\\' || (event.shiftKey && key === 'v')) {
+        event.preventDefault();
+        setNoteReaderMode(curr => (curr === 'split' ? 'preview' : 'split'));
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [section, noteFile, noteDirty, savingNote, handleSaveNote]);
+
+  const activeNoteOwner = useMemo(
+    () => (noteFile ? extractNoteProject(noteFile.path, noteFile.frontmatter) : null),
+    [noteFile],
+  );
+  const isForeignNote = Boolean(noteFile && activeNoteOwner !== projectId);
+
+  function startRenameNote(path: string, inHeader = false) {
+    const fileName = path.split('/').pop() ?? path;
+    setRenamingNotePath(path);
+    setRenamingInHeader(inHeader);
+    setRenameNoteDraft(fileName.endsWith('.md') ? fileName.slice(0, -3) : fileName);
+    setNoteError(null);
+  }
+
+  function cancelRenameNote() {
+    setRenamingNotePath(null);
+    setRenamingInHeader(false);
+    setRenameNoteDraft('');
+  }
+
+  async function handleConfirmRenameNote(oldPath: string) {
+    if (renamingBusy) return;
+    const nextPath = buildRenamedNotePath(oldPath, renameNoteDraft);
+    if (!nextPath || nextPath === oldPath) {
+      cancelRenameNote();
+      return;
+    }
+    setRenamingBusy(true);
+    setNoteError(null);
+    try {
+      if (noteFile && noteFile.path === oldPath && noteDirty) {
+        await api.writeNote(oldPath, noteDraft, noteFile.hash);
+      }
+      const renamed = await api.renameNote(oldPath, nextPath);
+      cancelRenameNote();
+      if (selectedNotePath === oldPath) {
+        setSelectedNotePath(renamed.path);
+        setNoteFile(renamed);
+        setNoteDraft(renamed.text);
+      }
+      setGlobalNotesRev(v => v + 1);
+      onRefresh();
+      setNoteToast(t('notes.renamedToast', { name: renamed.path.split('/').pop() ?? renamed.path }));
+    } catch (err) {
+      setNoteError(err instanceof Error ? err.message : 'Failed to rename note');
+    } finally {
+      setRenamingBusy(false);
+    }
+  }
+
+  function openCopyToCurrentDialog(sourcePath: string) {
+    setCopySourcePath(sourcePath);
+    setCopyTargetPath(suggestCopyTargetPath(sourcePath, projectId, allExistingNotePaths));
+    setCopyOpenAfter(true);
+    setCopyError(null);
+  }
+
+  async function handleConfirmCopyNote(event: React.FormEvent) {
+    event.preventDefault();
+    const src = copySourcePath;
+    const dst = copyTargetPath.trim();
+    if (!src || !dst) return;
+    setCopyBusy(true);
+    setCopyError(null);
+    try {
+      const sourceFile = noteFile && noteFile.path === src
+        ? noteFile
+        : await api.readNote(src);
+      const nextText = prepareCopiedNoteContent(sourceFile.text, src, projectId);
+      const created = await api.writeNote(dst, nextText, null);
+      setCopySourcePath(null);
+      setGlobalNotesRev(v => v + 1);
+      onRefresh();
+      setNoteToast(t('notes.copiedToast', { path: created.path }));
+      if (copyOpenAfter) {
+        setNotesScope('current');
+        openNoteByPath(created.path);
+        setNoteFile(created);
+        setNoteDraft(created.text);
+      }
+    } catch (err) {
+      setCopyError(err instanceof Error ? err.message : 'Failed to copy note');
+    } finally {
+      setCopyBusy(false);
+    }
+  }
 
   async function createCardInColumn(title: string, colId?: string, runAddr?: string) {
     const trimmed = title.trim();
@@ -272,6 +478,7 @@ export function IdeaView({
           placements: { ...b.placements, [createdId]: targetColId },
         }));
       }
+      setGlobalNotesRev(v => v + 1);
       onRefresh();
       if (createdId) setSelectedCardId(createdId);
     } catch (err) {
@@ -385,26 +592,6 @@ export function IdeaView({
     });
   }
 
-  async function handleSaveNote() {
-    if (!noteFile) return;
-    setSavingNote(true);
-    setNoteError(null);
-    try {
-      const nextText = noteRawSource
-        ? noteRawDraft
-        : replaceNoteBody(noteFile.text, noteBodyDraft);
-      const updated = await api.writeNote(noteFile.path, nextText, noteFile.hash);
-      setNoteFile(updated);
-      setNoteRawDraft(updated.text);
-      setNoteBodyDraft(splitFrontmatter(updated.text).body);
-      onRefresh();
-    } catch (err) {
-      setNoteError(err instanceof Error ? err.message : 'Failed to save note');
-    } finally {
-      setSavingNote(false);
-    }
-  }
-
   async function handleCreateNewNote(event: React.FormEvent) {
     event.preventDefault();
     const path = newNotePath.trim();
@@ -413,12 +600,17 @@ export function IdeaView({
     setNoteError(null);
     try {
       const heading = path.split('/').pop()?.replace(/\.md$/, '') ?? 'Note';
-      const created = await api.writeNote(path, `# ${heading}\n\n`, null);
+      const created = await api.writeNote(
+        path,
+        `---\nproject: ${projectId}\n---\n\n# ${heading}\n\n`,
+        null,
+      );
       setNewNoteOpen(false);
       setSelectedNotePath(created.path);
       setNoteFile(created);
-      setNoteRawDraft(created.text);
-      setNoteBodyDraft(splitFrontmatter(created.text).body);
+      setNoteDraft(created.text);
+      setNoteReaderMode('split');
+      setGlobalNotesRev(v => v + 1);
       onRefresh();
     } catch (err) {
       setNoteError(err instanceof Error ? err.message : 'Failed to create note');
@@ -439,19 +631,18 @@ export function IdeaView({
         : `projects/${projectId}/${clean}`;
       const indexPath = `${folderPath}/index.md`;
       const heading = clean.split('/').pop() || 'Notes';
-      const created = await api.writeNote(indexPath, `# ${heading}\n\n`, null);
+      const created = await api.writeNote(
+        indexPath,
+        `---\nproject: ${projectId}\n---\n\n# ${heading}\n\n`,
+        null,
+      );
       setNewFolderOpen(false);
       setNewFolderName('');
-      setCollapsedDirs(prev => {
-        const next = new Set(prev);
-        next.delete(`projects/${projectId}`);
-        next.delete(folderPath);
-        return next;
-      });
-      setSelectedNotePath(created.path);
+      openNoteByPath(created.path);
       setNoteFile(created);
-      setNoteRawDraft(created.text);
-      setNoteBodyDraft(splitFrontmatter(created.text).body);
+      setNoteDraft(created.text);
+      setNoteReaderMode('split');
+      setGlobalNotesRev(v => v + 1);
       onRefresh();
     } catch (err) {
       setNoteError(err instanceof Error ? err.message : 'Failed to create folder');
@@ -459,12 +650,6 @@ export function IdeaView({
       setSavingNote(false);
     }
   }
-
-  const noteDirty = noteFile
-    ? (noteRawSource
-      ? noteRawDraft !== noteFile.text
-      : noteBodyDraft !== splitFrontmatter(noteFile.text).body)
-    : false;
 
   // Group cards by active board's columns
   const cardsByColumn = useMemo(() => {
@@ -479,6 +664,8 @@ export function IdeaView({
     return map;
   }, [activeBoard, blocks, isPrimaryBoard]);
 
+  const copyTargetExists = copyTargetPath.trim() !== '' && allExistingNotePaths.has(copyTargetPath.trim());
+
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
       {/* Quiet Sub-Header */}
@@ -487,7 +674,7 @@ export function IdeaView({
           <Tabs value={section} onValueChange={v => setSection(v as 'blocks' | 'notes')}>
             <TabsList>
               <TabsTrigger value="blocks">{t('idea.tab.blocks')}</TabsTrigger>
-              <TabsTrigger value="notes">{t('idea.tab.notes')} ({noteFiles.length})</TabsTrigger>
+              <TabsTrigger value="notes">{t('idea.tab.notes')} ({currentProjectNoteCount})</TabsTrigger>
             </TabsList>
           </Tabs>
 
@@ -530,7 +717,6 @@ export function IdeaView({
       {/* SECTION 1: MULTI-BOARD KANBAN + LIST + LINEAGE */}
       {section === 'blocks' && (
         <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-          {/* Multi-Board Switcher Bar (click active board name directly to rename; zero ... clutter) */}
           {blockLayout === 'board' && (
             <div className="no-scrollbar flex shrink-0 items-center gap-1.5 overflow-x-auto border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-6 py-2">
               {boardsDoc.boards.map(board => {
@@ -630,7 +816,7 @@ export function IdeaView({
               </div>
             )}
 
-            {/* Open Customizable Board View (Notion-style) */}
+            {/* Open Customizable Board View */}
             {blockLayout === 'board' && (
               <div className="flex items-start gap-5 pb-8">
                 {activeBoard.columns.map((col, colIndex) => {
@@ -647,7 +833,6 @@ export function IdeaView({
                       }}
                       className="w-[290px] shrink-0 space-y-2.5 rounded-xl p-1"
                     >
-                      {/* Editable Column Header */}
                       <div className="group flex items-center justify-between gap-1 px-1">
                         {editingColId === col.id ? (
                           <form
@@ -704,7 +889,6 @@ export function IdeaView({
                         </div>
                       </div>
 
-                      {/* Cards */}
                       <div className="min-h-[60px] space-y-2">
                         {items.map(block => (
                           <NotionThoughtCard
@@ -716,7 +900,6 @@ export function IdeaView({
                           />
                         ))}
 
-                        {/* Inline "+ New" card creator (like Notion's "+ New page") */}
                         {inlineAddColId === col.id ? (
                           <form
                             onSubmit={e => {
@@ -813,29 +996,47 @@ export function IdeaView({
                         <span className="font-mono-num text-xs text-[var(--ink-muted)]">{items.length}</span>
                       </div>
                       <div className="divide-y divide-[var(--border-subtle)] rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]" style={{ boxShadow: 'var(--shadow-card)' }}>
-                        {items.map(block => (
-                          <button
-                            key={block.card.id}
-                            type="button"
-                            onClick={() => setSelectedCardId(block.card.id)}
-                            className="flex w-full items-center justify-between gap-4 px-4 py-3 text-left transition-colors hover:bg-[var(--bg-hover)]/65 cursor-pointer"
-                          >
-                            <span className="truncate text-sm font-medium text-[var(--ink-primary)]">
-                              {block.card.frontmatter.title}
-                            </span>
-                            {block.card.runs.length > 0 && (
-                              <div className="flex shrink-0 items-center -space-x-1">
-                                {block.card.runs.slice(0, 4).map((r, i) => (
-                                  <span
-                                    key={r.address}
-                                    className="h-2.5 w-2.5 rounded-full ring-2 ring-[var(--bg-surface)]"
-                                    style={{ background: runColorMap?.get(r.id) ?? runColor(r.id, i) }}
-                                  />
-                                ))}
+                        {items.map(block => {
+                          const relCardsCount = (block.card.related_cards?.length ?? 0) + block.childIds.length + (block.card.frontmatter.parent ? 1 : 0);
+                          const relNotesCount = block.card.related_notes?.length ?? 0;
+                          return (
+                            <button
+                              key={block.card.id}
+                              type="button"
+                              onClick={() => setSelectedCardId(block.card.id)}
+                              className="flex w-full items-center justify-between gap-4 px-4 py-3 text-left transition-colors hover:bg-[var(--bg-hover)]/65 cursor-pointer"
+                            >
+                              <span className="truncate text-sm font-medium text-[var(--ink-primary)]">
+                                {block.card.frontmatter.title}
+                              </span>
+                              <div className="flex shrink-0 items-center gap-2.5 text-xs text-[var(--ink-muted)]">
+                                {relCardsCount > 0 && (
+                                  <span className="inline-flex items-center gap-1 font-mono-num">
+                                    <Link2 className="h-3 w-3 opacity-70" />
+                                    {relCardsCount}
+                                  </span>
+                                )}
+                                {relNotesCount > 0 && (
+                                  <span className="inline-flex items-center gap-1 font-mono-num">
+                                    <FileText className="h-3 w-3 opacity-70" />
+                                    {relNotesCount}
+                                  </span>
+                                )}
+                                {block.card.runs.length > 0 && (
+                                  <div className="flex items-center -space-x-1">
+                                    {block.card.runs.slice(0, 4).map((r, i) => (
+                                      <span
+                                        key={r.address}
+                                        className="h-2.5 w-2.5 rounded-full ring-2 ring-[var(--bg-surface)]"
+                                        style={{ background: runColorMap?.get(r.id) ?? runColor(r.id, i) }}
+                                      />
+                                    ))}
+                                  </div>
+                                )}
                               </div>
-                            )}
-                          </button>
-                        ))}
+                            </button>
+                          );
+                        })}
                       </div>
                     </div>
                   );
@@ -865,6 +1066,7 @@ export function IdeaView({
                             runColorMap={runColorMap}
                             depth={0}
                             onSelect={id => setSelectedCardId(id)}
+                            onOpenNote={openNoteByPath}
                             onVisLink={onVisLink}
                           />
                         ))}
@@ -912,12 +1114,12 @@ export function IdeaView({
         </div>
       )}
 
-      {/* SECTION 2: COLLAPSIBLE NOTES TREE (Current project FIRST) + MARKDOWN EDITOR */}
+      {/* SECTION 2: NOTES GLOBAL NAVIGATION + VS CODE PREVIEW / SPLIT / SOURCE READER */}
       {section === 'notes' && (
         <div className="flex min-h-0 flex-1 overflow-hidden">
           {notesSidebarOpen && (
-            <aside className="flex w-64 shrink-0 flex-col border-r border-[var(--border-subtle)] bg-[var(--bg-surface)]">
-              <div className="space-y-2 border-b border-[var(--border-subtle)] p-3">
+            <aside className="flex w-72 shrink-0 flex-col border-r border-[var(--border-subtle)] bg-[var(--bg-surface)]">
+              <div className="space-y-2.5 border-b border-[var(--border-subtle)] p-3">
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-medium text-[var(--ink-muted)]">{t('notes.sidebarTitle')}</span>
                   <div className="flex items-center gap-0.5">
@@ -932,13 +1134,46 @@ export function IdeaView({
                     </Button>
                   </div>
                 </div>
+
+                {/* System-wide Scope Switcher: Current Project vs All Projects Global Navigation */}
+                <div className="grid grid-cols-2 gap-1 rounded-lg bg-[var(--bg-subtle)] p-0.5 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => setNotesScope('current')}
+                    className={cn(
+                      'inline-flex items-center justify-center gap-1.5 rounded-md px-2 py-1 transition-colors cursor-pointer',
+                      notesScope === 'current'
+                        ? 'bg-[var(--bg-surface)] font-medium text-[var(--ink-primary)] shadow-xs'
+                        : 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]',
+                    )}
+                  >
+                    <Folder className="h-3 w-3 opacity-70" />
+                    <span className="truncate">{t('notes.scopeCurrent')}</span>
+                    <span className="font-mono-num text-[10px] text-[var(--ink-muted)]">{currentProjectNoteCount}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setNotesScope('global')}
+                    className={cn(
+                      'inline-flex items-center justify-center gap-1.5 rounded-md px-2 py-1 transition-colors cursor-pointer',
+                      notesScope === 'global'
+                        ? 'bg-[var(--bg-surface)] font-medium text-[var(--ink-primary)] shadow-xs'
+                        : 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]',
+                    )}
+                  >
+                    <Globe className="h-3 w-3 opacity-70" />
+                    <span className="truncate">{t('notes.scopeGlobal')}</span>
+                    <span className="font-mono-num text-[10px] text-[var(--ink-muted)]">{totalSystemNoteCount}</span>
+                  </button>
+                </div>
+
                 <div className="flex items-center gap-1.5 rounded-lg border border-[var(--border-default)] px-2 py-1 text-xs">
-                  <Search className="h-3.5 w-3.5 text-[var(--ink-muted)]" />
+                  <Search className="h-3.5 w-3.5 shrink-0 text-[var(--ink-muted)]" />
                   <input
                     type="text"
                     value={noteSearchQuery}
                     onChange={e => setNoteSearchQuery(e.target.value)}
-                    placeholder={t('notes.searchPlaceholder')}
+                    placeholder={notesScope === 'global' ? t('notes.searchGlobalPlaceholder') : t('notes.searchPlaceholder')}
                     className="w-full bg-transparent text-xs focus:outline-none"
                   />
                   {noteSearchQuery && (
@@ -955,34 +1190,112 @@ export function IdeaView({
                     <p className="px-2 py-4 text-xs text-[var(--ink-muted)]">{t('notes.noMatches')}</p>
                   ) : (
                     <div className="space-y-1.5">
-                      {noteSearchHits.map(hit => (
-                        <button
-                          key={hit.path}
-                          type="button"
-                          onClick={() => setSelectedNotePath(hit.path)}
-                          className="w-full rounded-lg border border-[var(--border-subtle)] p-2 text-left text-xs hover:bg-[var(--bg-hover)] cursor-pointer"
-                        >
-                          <div className="truncate font-mono-num font-medium">{hit.path}</div>
-                          {hit.matching_lines[0] && (
-                            <div className="mt-0.5 truncate text-xs text-[var(--ink-muted)]">
-                              L{hit.matching_lines[0].line}: {hit.matching_lines[0].text}
-                            </div>
-                          )}
-                        </button>
+                      {noteSearchHits.map(hit => {
+                        const hitOwner = extractNoteProject(hit.path, hit.frontmatter);
+                        const isForeignHit = hitOwner !== projectId;
+                        const snippet = formatSearchHitLine(hit.matching_lines[0]);
+                        return (
+                          <div
+                            key={hit.path}
+                            className="group flex items-start gap-1 rounded-lg border border-[var(--border-subtle)] p-2 hover:bg-[var(--bg-hover)]"
+                          >
+                            <button
+                              type="button"
+                              onClick={() => openNoteByPath(hit.path)}
+                              className="min-w-0 flex-1 text-left text-xs cursor-pointer"
+                            >
+                              <div className="flex items-center gap-1.5">
+                                <span className="truncate font-mono-num font-medium">{hit.path.split('/').pop()}</span>
+                                {notesScope === 'global' && hitOwner && (
+                                  <Badge variant={hitOwner === projectId ? 'accent' : 'neutral'} className="shrink-0">
+                                    {hitOwner}
+                                  </Badge>
+                                )}
+                              </div>
+                              <div className="mt-0.5 truncate font-mono-num text-[10px] text-[var(--ink-muted)]">
+                                {hit.path}
+                              </div>
+                              {snippet && (
+                                <div className="mt-0.5 truncate text-xs text-[var(--ink-secondary)]">
+                                  {snippet}
+                                </div>
+                              )}
+                            </button>
+                            {isForeignHit && (
+                              <button
+                                type="button"
+                                onClick={() => openCopyToCurrentDialog(hit.path)}
+                                title={t('notes.copyToProject', { project: projectId })}
+                                aria-label={t('notes.copyToProject', { project: projectId })}
+                                className="rounded p-1 text-[var(--ink-muted)] opacity-0 transition-opacity hover:bg-[var(--bg-subtle)] hover:text-[var(--accent)] group-hover:opacity-100 cursor-pointer"
+                              >
+                                <CopyPlus className="h-3.5 w-3.5" />
+                              </button>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )
+                ) : notesScope === 'current' ? (
+                  !currentProjectGroup || currentProjectGroup.tree.length === 0 ? (
+                    <p className="px-2 py-4 text-xs text-[var(--ink-muted)]">{t('notes.emptyTree')}</p>
+                  ) : (
+                    <div className="space-y-0.5">
+                      {currentProjectGroup.tree.map(node => (
+                        <NoteTreeBranch
+                          key={node.path}
+                          node={node}
+                          depth={0}
+                          selectedPath={selectedNotePath}
+                          collapsedDirs={collapsedDirs}
+                          allowCopy={false}
+                          allowRename={true}
+                          renamingPath={!renamingInHeader ? renamingNotePath : null}
+                          renameDraft={renameNoteDraft}
+                          renamingBusy={renamingBusy}
+                          onChangeRenameDraft={setRenameNoteDraft}
+                          onStartRename={p => startRenameNote(p, false)}
+                          onConfirmRename={p => void handleConfirmRenameNote(p)}
+                          onCancelRename={cancelRenameNote}
+                          onToggleDir={dirPath => {
+                            setCollapsedDirs(prev => {
+                              const next = new Set(prev);
+                              if (next.has(dirPath)) next.delete(dirPath);
+                              else next.add(dirPath);
+                              return next;
+                            });
+                          }}
+                          onSelectFile={setSelectedNotePath}
+                        />
                       ))}
                     </div>
                   )
-                ) : noteTree.length === 0 ? (
-                  <p className="px-2 py-4 text-xs text-[var(--ink-muted)]">{t('notes.emptyTree')}</p>
                 ) : (
-                  <div className="space-y-0.5">
-                    {noteTree.map(node => (
-                      <NoteTreeBranch
-                        key={node.path}
-                        node={node}
-                        depth={0}
+                  /* System-wide Global Notes Navigator */
+                  <div className="space-y-3">
+                    {currentProjectGroup && (
+                      <ProjectNotesGroupSection
+                        group={currentProjectGroup}
+                        collapsed={collapsedProjects.has(currentProjectGroup.projectId ?? '__shared__')}
                         selectedPath={selectedNotePath}
                         collapsedDirs={collapsedDirs}
+                        renamingPath={!renamingInHeader ? renamingNotePath : null}
+                        renameDraft={renameNoteDraft}
+                        renamingBusy={renamingBusy}
+                        onChangeRenameDraft={setRenameNoteDraft}
+                        onStartRename={p => startRenameNote(p, false)}
+                        onConfirmRename={p => void handleConfirmRenameNote(p)}
+                        onCancelRename={cancelRenameNote}
+                        onToggleGroup={() => {
+                          const key = currentProjectGroup.projectId ?? '__shared__';
+                          setCollapsedProjects(prev => {
+                            const next = new Set(prev);
+                            if (next.has(key)) next.delete(key);
+                            else next.add(key);
+                            return next;
+                          });
+                        }}
                         onToggleDir={dirPath => {
                           setCollapsedDirs(prev => {
                             const next = new Set(prev);
@@ -993,86 +1306,223 @@ export function IdeaView({
                         }}
                         onSelectFile={setSelectedNotePath}
                       />
-                    ))}
+                    )}
+
+                    <div className="space-y-1.5 border-t border-[var(--border-subtle)] pt-2.5">
+                      <div className="px-2 text-[10px] font-semibold uppercase tracking-wider text-[var(--ink-muted)]">
+                        {t('notes.globalOtherProjects')}
+                      </div>
+                      {otherProjectGroups.length === 0 ? (
+                        <p className="px-2 py-2 text-xs text-[var(--ink-muted)]">
+                          {t('notes.noOtherProjectNotes')}
+                        </p>
+                      ) : (
+                        otherProjectGroups.map(group => {
+                          const groupKey = group.projectId ?? '__shared__';
+                          return (
+                            <ProjectNotesGroupSection
+                              key={groupKey}
+                              group={group}
+                              collapsed={collapsedProjects.has(groupKey)}
+                              selectedPath={selectedNotePath}
+                              collapsedDirs={collapsedDirs}
+                              onToggleGroup={() => {
+                                setCollapsedProjects(prev => {
+                                  const next = new Set(prev);
+                                  if (next.has(groupKey)) next.delete(groupKey);
+                                  else next.add(groupKey);
+                                  return next;
+                                });
+                              }}
+                              onToggleDir={dirPath => {
+                                setCollapsedDirs(prev => {
+                                  const next = new Set(prev);
+                                  if (next.has(dirPath)) next.delete(dirPath);
+                                  else next.add(dirPath);
+                                  return next;
+                                });
+                              }}
+                              onSelectFile={setSelectedNotePath}
+                              onCopyToCurrent={openCopyToCurrentDialog}
+                            />
+                          );
+                        })
+                      )}
+                    </div>
                   </div>
                 )}
               </div>
             </aside>
           )}
 
+          {/* Main Notes Reader / Split Editor Pane */}
           <section className="flex min-w-0 flex-1 flex-col overflow-hidden">
             <div className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4">
               <div className="flex min-w-0 items-center gap-2">
                 {!notesSidebarOpen && (
-                  <Button size="icon-sm" variant="ghost" onClick={() => setNotesSidebarOpen(true)} title={t('notes.expandSidebar')}>
+                  <Button size="icon-sm" variant="ghost" onClick={() => setNotesSidebarOpen(true)} title={t('notes.expandSidebar')} aria-label={t('notes.expandSidebar')}>
                     <PanelLeftOpen className="h-4 w-4" />
                   </Button>
                 )}
-                <span className="truncate font-mono-num text-xs text-[var(--ink-secondary)]">
-                  {noteFile?.path ?? t('notes.sidebarTitle')}
-                </span>
+                {noteFile && renamingInHeader && renamingNotePath === noteFile.path ? (
+                  <form
+                    onSubmit={e => {
+                      e.preventDefault();
+                      void handleConfirmRenameNote(noteFile.path);
+                    }}
+                    className="flex min-w-0 items-center gap-1"
+                  >
+                    <span className="hidden truncate font-mono-num text-xs text-[var(--ink-muted)] sm:inline">
+                      {noteFile.path.slice(0, noteFile.path.lastIndexOf('/') + 1)}
+                    </span>
+                    <Input
+                      value={renameNoteDraft}
+                      onChange={e => setRenameNoteDraft(e.target.value)}
+                      onKeyDown={e => { if (e.key === 'Escape') cancelRenameNote(); }}
+                      disabled={renamingBusy}
+                      placeholder={t('notes.renamePlaceholder')}
+                      className="h-7 w-44 font-mono-num text-xs"
+                      autoFocus
+                    />
+                    <span className="font-mono-num text-xs text-[var(--ink-muted)]">.md</span>
+                    <Button type="submit" size="icon-sm" variant="ghost" disabled={renamingBusy} title={t('common.save')} aria-label={t('common.save')}>
+                      <Check className="h-3.5 w-3.5 text-[var(--status-ok)]" />
+                    </Button>
+                    <Button type="button" size="icon-sm" variant="ghost" onClick={cancelRenameNote} title={t('common.cancel')} aria-label={t('common.cancel')}>
+                      <X className="h-3.5 w-3.5" />
+                    </Button>
+                  </form>
+                ) : (
+                  <>
+                    <span className="truncate font-mono-num text-xs text-[var(--ink-secondary)]">
+                      {noteFile?.path ?? t('notes.sidebarTitle')}
+                    </span>
+                    {noteFile && !isForeignNote && (
+                      <Button
+                        size="icon-sm"
+                        variant="ghost"
+                        onClick={() => startRenameNote(noteFile.path, true)}
+                        title={t('notes.renameNote')}
+                        aria-label={t('notes.renameNote')}
+                      >
+                        <Pencil className="h-3.5 w-3.5 text-[var(--ink-muted)]" />
+                      </Button>
+                    )}
+                  </>
+                )}
+                {noteDirty && (
+                  <span
+                    className="h-2 w-2 shrink-0 rounded-full"
+                    style={{ background: 'var(--accent)' }}
+                    title={t('notes.saveChanges')}
+                  />
+                )}
+                {isForeignNote && (
+                  <Badge variant="accent" className="shrink-0">
+                    {activeNoteOwner ?? t('notes.globalShared')}
+                  </Badge>
+                )}
               </div>
 
               {noteFile && (
-                <div className="flex shrink-0 items-center gap-1">
+                <div className="flex shrink-0 items-center gap-1.5">
                   {noteDirty && (
                     <Button
-                      size="icon-sm"
+                      size="sm"
                       disabled={savingNote}
                       onClick={() => void handleSaveNote()}
                       title={savingNote ? t('common.saving') : t('notes.saveChanges')}
-                      aria-label={t('notes.saveChanges')}
                     >
                       <Save className="h-3.5 w-3.5" />
+                      <span>{savingNote ? t('common.saving') : t('notes.saveChanges')}</span>
                     </Button>
                   )}
 
+                  {/* Copy raw Markdown to clipboard (positioned left of Preview | Split) */}
                   <Button
                     size="icon-sm"
-                    variant={noteRawSource ? 'secondary' : 'ghost'}
-                    onClick={() => setNoteRawSource(v => !v)}
-                    title={t('notes.mode.source')}
-                    aria-label={t('notes.mode.source')}
+                    variant="ghost"
+                    onClick={() => {
+                      void navigator.clipboard?.writeText(noteDraft);
+                      setCopiedMarkdown(true);
+                      window.setTimeout(() => setCopiedMarkdown(false), 1500);
+                    }}
+                    title={copiedMarkdown ? t('common.copied') : t('notes.copyMarkdown')}
+                    aria-label={t('notes.copyMarkdown')}
                   >
-                    <Code2 className="h-4 w-4" strokeWidth={1.65} />
+                    {copiedMarkdown ? <Check className="h-3.5 w-3.5 text-[var(--status-ok)]" /> : <Copy className="h-3.5 w-3.5" />}
                   </Button>
+
+                  {/* VS Code Mode Switcher: Preview | Split */}
+                  <div className="flex items-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-0.5">
+                    {([
+                      ['preview', Eye, t('notes.mode.preview')],
+                      ['split', Columns2, t('notes.mode.split')],
+                    ] as const).map(([modeKey, Icon, label]) => (
+                      <button
+                        key={modeKey}
+                        type="button"
+                        onClick={() => setNoteReaderMode(modeKey)}
+                        title={label}
+                        aria-label={label}
+                        aria-pressed={noteReaderMode === modeKey}
+                        className={cn(
+                          'inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs transition-colors cursor-pointer',
+                          noteReaderMode === modeKey
+                            ? 'bg-[var(--bg-surface)] font-medium text-[var(--ink-primary)] shadow-xs'
+                            : 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]',
+                        )}
+                      >
+                        <Icon className="h-3.5 w-3.5" strokeWidth={1.65} />
+                        <span className="hidden md:inline">{label}</span>
+                      </button>
+                    ))}
+                  </div>
                 </div>
               )}
             </div>
 
+            {/* Cross-project viewing banner */}
+            {noteFile && isForeignNote && (
+              <div className="flex shrink-0 items-center justify-between gap-3 border-b border-[var(--border-subtle)] bg-[var(--accent-soft)] px-4 py-1.5 text-xs">
+                <span className="truncate text-[var(--ink-secondary)]">
+                  {t('notes.viewingOtherProject', { project: activeNoteOwner ?? t('notes.globalShared') })}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => openCopyToCurrentDialog(noteFile.path)}
+                  className="inline-flex shrink-0 items-center gap-1 font-medium text-[var(--accent)] hover:underline cursor-pointer"
+                >
+                  <CopyPlus className="h-3.5 w-3.5" />
+                  <span>{t('notes.copyToProject', { project: projectId })}</span>
+                </button>
+              </div>
+            )}
+
+            {noteToast && (
+              <div className="flex shrink-0 items-center justify-between gap-2 px-4 py-1.5 text-xs" style={{ background: 'var(--status-ok-soft)', color: 'var(--status-ok)' }}>
+                <span className="truncate">{noteToast}</span>
+                <button type="button" onClick={() => setNoteToast(null)} className="cursor-pointer">
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            )}
+
             {noteError && (
-              <div className="px-6 py-2 text-xs" style={{ background: 'var(--status-err-soft)', color: 'var(--status-err)' }}>
+              <div className="shrink-0 px-6 py-2 text-xs" style={{ background: 'var(--status-err-soft)', color: 'var(--status-err)' }}>
                 {noteError}
               </div>
             )}
 
             {noteFile ? (
-              <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-                {noteRawSource ? (
-                  <textarea
-                    value={noteRawDraft}
-                    onChange={e => setNoteRawDraft(e.target.value)}
-                    onKeyDown={e => {
-                      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
-                        e.preventDefault();
-                        if (noteDirty && !savingNote) void handleSaveNote();
-                      }
-                    }}
-                    className="h-full w-full flex-1 resize-none bg-[var(--code-bg)] p-6 font-mono-num text-sm leading-relaxed text-[var(--ink-primary)] focus:outline-none"
-                  />
-                ) : (
-                  <div className="flex-1 overflow-y-auto bg-[var(--bg-surface)] px-10 py-8">
-                    <LiveMarkdownEditor
-                      value={noteBodyDraft}
-                      onChange={setNoteBodyDraft}
-                      onSave={() => { if (noteDirty && !savingNote) void handleSaveNote(); }}
-                      onVisLink={onVisLink}
-                      placeholder={t('block.markdownPlaceholder')}
-                      className="mx-auto max-w-[68ch]"
-                    />
-                  </div>
-                )}
-              </div>
+              <MarkdownSplitReader
+                value={noteDraft}
+                mode={noteReaderMode}
+                onChange={setNoteDraft}
+                onSave={() => { if (noteDirty && !savingNote) void handleSaveNote(); }}
+                onVisLink={onVisLink}
+                placeholder={t('block.markdownPlaceholder')}
+              />
             ) : (
               <div className="flex flex-1 items-center justify-center text-sm text-[var(--ink-muted)]">
                 {t('notes.selectHint')}
@@ -1082,7 +1532,7 @@ export function IdeaView({
         </div>
       )}
 
-      {/* Notion-style Center Peek for Thought Block */}
+      {/* Minimalist Thought Card Modal (Agent-populated supplementary info) */}
       <ThoughtBlockPeek
         api={api}
         projectId={projectId}
@@ -1092,12 +1542,19 @@ export function IdeaView({
         runColorMap={runColorMap}
         onClose={() => setSelectedCardId(null)}
         onSelectBlock={id => setSelectedCardId(id)}
-        onChanged={onRefresh}
+        onOpenNote={path => {
+          setSelectedCardId(null);
+          openNoteByPath(path);
+        }}
+        onChanged={() => {
+          setGlobalNotesRev(v => v + 1);
+          onRefresh();
+        }}
         onOpenGroupInRuns={onOpenGroupInRuns}
         onVisLink={onVisLink}
       />
 
-      {/* Minimal Create Thought Block Dialog (just a title!) */}
+      {/* Minimal Create Thought Block Dialog */}
       <Dialog open={createOpen} onOpenChange={setCreateOpen}>
         <DialogContent className="max-w-md">
           <DialogHeader>
@@ -1182,11 +1639,64 @@ export function IdeaView({
           </form>
         </DialogContent>
       </Dialog>
+
+      {/* Copy Note From Another Project Dialog */}
+      <Dialog open={copySourcePath !== null} onOpenChange={open => { if (!open) setCopySourcePath(null); }}>
+        <DialogContent className="max-w-lg">
+          <DialogHeader>
+            <DialogTitle>{t('notes.copyDialogTitle')}</DialogTitle>
+            <DialogDescription>{t('notes.copyDialogDesc', { project: projectId })}</DialogDescription>
+          </DialogHeader>
+          <form onSubmit={handleConfirmCopyNote} className="space-y-4 p-6 text-xs">
+            <div className="space-y-1.5">
+              <div className="font-medium text-[var(--ink-secondary)]">{t('notes.copySource')}</div>
+              <div className="truncate rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3 py-2 font-mono-num text-[var(--ink-secondary)]">
+                {copySourcePath}
+              </div>
+            </div>
+            <div className="space-y-1.5">
+              <label className="font-medium text-[var(--ink-secondary)]">
+                {t('notes.copyDestination', { project: projectId })}
+              </label>
+              <Input
+                value={copyTargetPath}
+                onChange={e => setCopyTargetPath(e.target.value)}
+                className="font-mono-num text-xs"
+                required
+                autoFocus
+              />
+              {copyTargetExists && (
+                <p className="text-xs" style={{ color: 'var(--status-warn)' }}>
+                  {t('notes.copyExistsWarning')}
+                </p>
+              )}
+            </div>
+            <label className="flex items-center gap-2 text-xs text-[var(--ink-secondary)] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={copyOpenAfter}
+                onChange={e => setCopyOpenAfter(e.target.checked)}
+              />
+              <span>{t('notes.copyOpenAfter')}</span>
+            </label>
+            {copyError && <p className="text-xs" style={{ color: 'var(--status-err)' }}>{copyError}</p>}
+            <div className="flex justify-end gap-2">
+              <Button type="button" variant="ghost" onClick={() => setCopySourcePath(null)}>
+                {t('common.cancel')}
+              </Button>
+              <Button type="submit" disabled={copyBusy || !copyTargetPath.trim() || copyTargetExists}>
+                <CopyPlus className="h-3.5 w-3.5" />
+                <span>{copyBusy ? t('notes.copying') : t('notes.copyConfirm')}</span>
+              </Button>
+            </div>
+          </form>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }
 
-/** Minimalist Notion-style Board Card */
+/** Ultra-minimalist Notion-style Board Card (no preset properties; quiet agent-linked badges only) */
 function NotionThoughtCard({
   block,
   runColorMap,
@@ -1200,7 +1710,9 @@ function NotionThoughtCard({
 }) {
   const { card } = block;
   const fm = card.frontmatter;
-  const hasFooter = card.runs.length > 0 || block.childIds.length > 0 || card.cross_project;
+  const relCardsCount = (card.related_cards?.length ?? 0) + block.childIds.length + (fm.parent ? 1 : 0);
+  const relNotesCount = card.related_notes?.length ?? 0;
+  const hasFooter = card.runs.length > 0 || relCardsCount > 0 || relNotesCount > 0 || card.cross_project;
 
   return (
     <button
@@ -1212,11 +1724,8 @@ function NotionThoughtCard({
       style={{ boxShadow: 'var(--shadow-card)' }}
     >
       <div className="text-sm font-medium leading-snug text-[var(--ink-primary)]">{fm.title}</div>
-      {fm.hypothesis && (
-        <p className="line-clamp-2 text-xs leading-relaxed text-[var(--ink-secondary)]">{fm.hypothesis}</p>
-      )}
       {hasFooter && (
-        <div className="flex items-center gap-2 pt-1">
+        <div className="flex flex-wrap items-center gap-2.5 pt-1 text-[11px] text-[var(--ink-muted)]">
           {card.runs.length > 0 && (
             <div className="flex items-center -space-x-1">
               {card.runs.slice(0, 4).map((r, i) => (
@@ -1228,12 +1737,107 @@ function NotionThoughtCard({
               ))}
             </div>
           )}
+          {relCardsCount > 0 && (
+            <span className="inline-flex items-center gap-1 font-mono-num">
+              <Link2 className="h-3 w-3 opacity-70" />
+              {relCardsCount}
+            </span>
+          )}
+          {relNotesCount > 0 && (
+            <span className="inline-flex items-center gap-1 font-mono-num">
+              <FileText className="h-3 w-3 opacity-70" />
+              {relNotesCount}
+            </span>
+          )}
           {card.cross_project && (
-            <span className="text-xs text-[var(--ink-muted)]">{card.source_project}</span>
+            <span>{card.source_project}</span>
           )}
         </div>
       )}
     </button>
+  );
+}
+
+function ProjectNotesGroupSection({
+  group,
+  collapsed,
+  selectedPath,
+  collapsedDirs,
+  renamingPath,
+  renameDraft,
+  renamingBusy,
+  onChangeRenameDraft,
+  onStartRename,
+  onConfirmRename,
+  onCancelRename,
+  onToggleGroup,
+  onToggleDir,
+  onSelectFile,
+  onCopyToCurrent,
+}: {
+  group: GlobalNoteProjectGroup;
+  collapsed: boolean;
+  selectedPath: string | null;
+  collapsedDirs: Set<string>;
+  renamingPath?: string | null;
+  renameDraft?: string;
+  renamingBusy?: boolean;
+  onChangeRenameDraft?: (next: string) => void;
+  onStartRename?: (path: string) => void;
+  onConfirmRename?: (path: string) => void;
+  onCancelRename?: () => void;
+  onToggleGroup: () => void;
+  onToggleDir: (path: string) => void;
+  onSelectFile: (path: string) => void;
+  onCopyToCurrent?: (path: string) => void;
+}) {
+  const { t } = useI18n();
+  return (
+    <div className="space-y-0.5">
+      <button
+        type="button"
+        onClick={onToggleGroup}
+        className="flex w-full items-center gap-1.5 rounded-lg px-1.5 py-1.5 text-left text-xs font-medium text-[var(--ink-primary)] transition-colors hover:bg-[var(--bg-hover)] cursor-pointer"
+      >
+        {collapsed
+          ? <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[var(--ink-muted)]" />
+          : <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[var(--ink-muted)]" />}
+        <span className="truncate">{group.projectId === null ? t('notes.globalShared') : group.label}</span>
+        {group.isCurrentProject ? (
+          <Badge variant="accent" className="ml-auto shrink-0">{t('notes.currentProjectBadge')}</Badge>
+        ) : (
+          <span className="ml-auto shrink-0 font-mono-num text-[11px] text-[var(--ink-muted)]">
+            {group.noteCount}
+          </span>
+        )}
+      </button>
+
+      {!collapsed && (
+        <div className="space-y-0.5 pl-1">
+          {group.tree.map(node => (
+            <NoteTreeBranch
+              key={node.path}
+              node={node}
+              depth={1}
+              selectedPath={selectedPath}
+              collapsedDirs={collapsedDirs}
+              allowCopy={!group.isCurrentProject}
+              allowRename={group.isCurrentProject}
+              renamingPath={renamingPath}
+              renameDraft={renameDraft}
+              renamingBusy={renamingBusy}
+              onChangeRenameDraft={onChangeRenameDraft}
+              onStartRename={onStartRename}
+              onConfirmRename={onConfirmRename}
+              onCancelRename={onCancelRename}
+              onToggleDir={onToggleDir}
+              onSelectFile={onSelectFile}
+              onCopyToCurrent={onCopyToCurrent}
+            />
+          ))}
+        </div>
+      )}
+    </div>
   );
 }
 
@@ -1242,15 +1846,35 @@ function NoteTreeBranch({
   depth,
   selectedPath,
   collapsedDirs,
+  allowCopy,
+  allowRename = false,
+  renamingPath,
+  renameDraft = '',
+  renamingBusy = false,
+  onChangeRenameDraft,
+  onStartRename,
+  onConfirmRename,
+  onCancelRename,
   onToggleDir,
   onSelectFile,
+  onCopyToCurrent,
 }: {
   node: NoteTreeNode;
   depth: number;
   selectedPath: string | null;
   collapsedDirs: Set<string>;
+  allowCopy: boolean;
+  allowRename?: boolean;
+  renamingPath?: string | null;
+  renameDraft?: string;
+  renamingBusy?: boolean;
+  onChangeRenameDraft?: (next: string) => void;
+  onStartRename?: (path: string) => void;
+  onConfirmRename?: (path: string) => void;
+  onCancelRename?: () => void;
   onToggleDir: (path: string) => void;
   onSelectFile: (path: string) => void;
+  onCopyToCurrent?: (path: string) => void;
 }) {
   const { t } = useI18n();
   if (node.kind === 'directory') {
@@ -1268,9 +1892,6 @@ function NoteTreeBranch({
             : <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[var(--ink-muted)]" />}
           <Folder className="h-3.5 w-3.5 shrink-0 text-[var(--ink-muted)]" />
           <span className="truncate">{node.name}</span>
-          {node.isCurrentProject && (
-            <Badge variant="accent" className="ml-auto shrink-0">{t('notes.currentProjectBadge')}</Badge>
-          )}
         </button>
         {!collapsed && node.children.map(child => (
           <NoteTreeBranch
@@ -1279,8 +1900,18 @@ function NoteTreeBranch({
             depth={depth + 1}
             selectedPath={selectedPath}
             collapsedDirs={collapsedDirs}
+            allowCopy={allowCopy}
+            allowRename={allowRename}
+            renamingPath={renamingPath}
+            renameDraft={renameDraft}
+            renamingBusy={renamingBusy}
+            onChangeRenameDraft={onChangeRenameDraft}
+            onStartRename={onStartRename}
+            onConfirmRename={onConfirmRename}
+            onCancelRename={onCancelRename}
             onToggleDir={onToggleDir}
             onSelectFile={onSelectFile}
+            onCopyToCurrent={onCopyToCurrent}
           />
         ))}
       </div>
@@ -1288,22 +1919,90 @@ function NoteTreeBranch({
   }
 
   const active = selectedPath === node.path;
+  const isRenaming = renamingPath === node.path;
+
+  if (isRenaming) {
+    return (
+      <form
+        onSubmit={e => {
+          e.preventDefault();
+          onConfirmRename?.(node.path);
+        }}
+        style={{ paddingLeft: 14 + depth * 12 }}
+        className="flex items-center gap-1 rounded-lg bg-[var(--bg-subtle)] py-1 pr-1"
+      >
+        <FileText className="h-3.5 w-3.5 shrink-0 opacity-60" strokeWidth={1.6} />
+        <input
+          type="text"
+          value={renameDraft}
+          onChange={e => onChangeRenameDraft?.(e.target.value)}
+          onBlur={() => onConfirmRename?.(node.path)}
+          onKeyDown={e => {
+            if (e.key === 'Escape') {
+              e.preventDefault();
+              onCancelRename?.();
+            }
+          }}
+          disabled={renamingBusy}
+          placeholder={t('notes.renamePlaceholder')}
+          className="min-w-0 flex-1 rounded bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono-num text-xs text-[var(--ink-primary)] ring-1 ring-[var(--accent)] focus:outline-none"
+          autoFocus
+        />
+      </form>
+    );
+  }
+
   return (
-    <button
-      type="button"
-      onClick={() => onSelectFile(node.path)}
-      style={{ paddingLeft: 18 + depth * 12 }}
+    <div
       className={cn(
-        'flex w-full items-center gap-2 rounded-lg py-1.5 pr-2 text-left text-xs transition-colors cursor-pointer',
+        'group flex items-center gap-1 rounded-lg pr-1 transition-colors',
         active
-          ? 'bg-[var(--bg-subtle)] font-medium text-[var(--ink-primary)]'
+          ? 'bg-[var(--bg-subtle)] text-[var(--ink-primary)]'
           : 'text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]',
       )}
-      title={node.path}
     >
-      <FileText className="h-3.5 w-3.5 shrink-0 opacity-60" strokeWidth={1.6} />
-      <span className="truncate">{node.name}</span>
-    </button>
+      <button
+        type="button"
+        onClick={() => onSelectFile(node.path)}
+        style={{ paddingLeft: 18 + depth * 12 }}
+        className={cn(
+          'flex min-w-0 flex-1 items-center gap-2 py-1.5 pr-1 text-left text-xs cursor-pointer',
+          active && 'font-medium',
+        )}
+        title={node.path}
+      >
+        <FileText className="h-3.5 w-3.5 shrink-0 opacity-60" strokeWidth={1.6} />
+        <span className="truncate">{node.name}</span>
+      </button>
+      {allowRename && onStartRename && (
+        <button
+          type="button"
+          onClick={e => {
+            e.stopPropagation();
+            onStartRename(node.path);
+          }}
+          title={t('notes.renameNote')}
+          aria-label={t('notes.renameNote')}
+          className="rounded p-1 text-[var(--ink-muted)] opacity-0 transition-opacity hover:bg-[var(--bg-surface)] hover:text-[var(--ink-primary)] group-hover:opacity-100 cursor-pointer"
+        >
+          <Pencil className="h-3 w-3" />
+        </button>
+      )}
+      {allowCopy && onCopyToCurrent && (
+        <button
+          type="button"
+          onClick={e => {
+            e.stopPropagation();
+            onCopyToCurrent(node.path);
+          }}
+          title={t('notes.copyToCurrentShort')}
+          aria-label={t('notes.copyToCurrentShort')}
+          className="rounded p-1 text-[var(--ink-muted)] opacity-0 transition-opacity hover:bg-[var(--bg-surface)] hover:text-[var(--accent)] group-hover:opacity-100 cursor-pointer"
+        >
+          <CopyPlus className="h-3.5 w-3.5" />
+        </button>
+      )}
+    </div>
   );
 }
 
@@ -1313,6 +2012,7 @@ function LineageBranch({
   runColorMap,
   depth,
   onSelect,
+  onOpenNote,
   onVisLink,
 }: {
   block: ThoughtBlock;
@@ -1320,10 +2020,15 @@ function LineageBranch({
   runColorMap?: Map<string, string>;
   depth: number;
   onSelect: (id: string) => void;
+  onOpenNote: (path: string) => void;
   onVisLink: (href: string) => void;
 }) {
   const children = allBlocks.filter(b => block.childIds.includes(b.card.id));
   const groupRefs = block.card.references.filter(r => r.kind === 'group');
+  const relatedCards = (block.card.related_cards ?? []).filter(c => c.status === 'resolved');
+  const relatedNotes = (block.card.related_notes ?? []).filter(n => n.status === 'resolved' && n.path);
+  const hasLinks = groupRefs.length > 0 || block.card.runs.length > 0 || relatedCards.length > 0 || relatedNotes.length > 0;
+
   return (
     <div style={{ paddingLeft: depth > 0 ? 22 : 0 }}>
       <button
@@ -1334,7 +2039,7 @@ function LineageBranch({
         <span className="truncate text-sm font-medium">{block.card.frontmatter.title}</span>
       </button>
 
-      {(groupRefs.length > 0 || block.card.runs.length > 0) && (
+      {hasLinks && (
         <div className="mb-1.5 ml-6 flex flex-wrap gap-1.5 border-l border-[var(--border-subtle)] py-1 pl-3">
           {groupRefs.map(ref => (
             <button
@@ -1357,13 +2062,50 @@ function LineageBranch({
               <span>{shortRunLabel(r.name, r.id)}</span>
             </button>
           ))}
+          {relatedCards.map(rel => (
+            <button
+              key={rel.path || rel.ref}
+              type="button"
+              onClick={() => {
+                if (rel.id && !rel.cross_project && allBlocks.some(b => b.card.id === rel.id)) {
+                  onSelect(rel.id);
+                } else if (rel.path) {
+                  onOpenNote(rel.path);
+                }
+              }}
+              className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] px-2 py-0.5 text-xs text-[var(--ink-secondary)] hover:border-[var(--accent)] cursor-pointer"
+            >
+              <Link2 className="h-3 w-3 opacity-60" />
+              <span>{rel.title}</span>
+            </button>
+          ))}
+          {relatedNotes.map(rel => (
+            <button
+              key={rel.path || rel.ref}
+              type="button"
+              onClick={() => { if (rel.path) onOpenNote(rel.path); }}
+              className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] px-2 py-0.5 text-xs text-[var(--ink-secondary)] hover:border-[var(--accent)] cursor-pointer"
+            >
+              <FileText className="h-3 w-3 opacity-60" />
+              <span>{rel.title}</span>
+            </button>
+          ))}
         </div>
       )}
 
       {children.length > 0 && (
         <div className="ml-4 border-l border-[var(--border-default)] pl-1">
           {children.map(child => (
-            <LineageBranch key={child.card.id} block={child} allBlocks={allBlocks} runColorMap={runColorMap} depth={depth + 1} onSelect={onSelect} onVisLink={onVisLink} />
+            <LineageBranch
+              key={child.card.id}
+              block={child}
+              allBlocks={allBlocks}
+              runColorMap={runColorMap}
+              depth={depth + 1}
+              onSelect={onSelect}
+              onOpenNote={onOpenNote}
+              onVisLink={onVisLink}
+            />
           ))}
         </div>
       )}

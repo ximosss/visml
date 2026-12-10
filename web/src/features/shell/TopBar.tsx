@@ -275,11 +275,11 @@ export function TopBar({
               />
             </button>
           </PopoverTrigger>
-          <PopoverContent className="w-72 space-y-3">
-            <div className="flex items-center justify-between">
+          <PopoverContent className="w-auto min-w-[200px] max-w-[260px] space-y-2 p-2.5">
+            <div className="flex items-center justify-between gap-3">
               <div className="flex items-center gap-2 text-sm font-medium">
-                <span className="h-2 w-2 rounded-full" style={{ background: dotColor }} />
-                <span>
+                <span className="h-2 w-2 shrink-0 rounded-full" style={{ background: dotColor }} />
+                <span className="whitespace-nowrap">
                   {connectionStatus === 'live'
                     ? (autoRefresh ? t('conn.live') : t('conn.paused'))
                     : connectionStatus === 'reconnecting'
@@ -287,7 +287,7 @@ export function TopBar({
                     : t('conn.connecting')}
                 </span>
               </div>
-              <div className="flex items-center gap-1">
+              <div className="flex shrink-0 items-center gap-0.5">
                 <Button
                   variant="ghost"
                   size="icon-sm"
@@ -303,7 +303,7 @@ export function TopBar({
             </div>
 
             {!autoRefresh && pendingUpdates && (
-              <div className="flex items-center justify-between rounded-lg px-2.5 py-1.5 text-xs" style={{ background: 'var(--status-warn-soft)', color: 'var(--status-warn)' }}>
+              <div className="flex items-center justify-between gap-2 rounded-lg px-2 py-1 text-xs" style={{ background: 'var(--status-warn-soft)', color: 'var(--status-warn)' }}>
                 <span>{t('conn.pendingUpdates')}</span>
                 <button type="button" onClick={onToggleAutoRefresh} className="font-medium underline cursor-pointer">
                   {t('conn.resumeAndUpdate')}
@@ -312,12 +312,12 @@ export function TopBar({
             )}
 
             {runningRuns.length > 0 && (
-              <div className="space-y-1.5 rounded-lg bg-[var(--bg-subtle)] p-2.5">
+              <div className="space-y-1 rounded-lg bg-[var(--bg-subtle)] p-2">
                 <div className="text-xs text-[var(--ink-muted)]">{t('conn.activeRuns')}</div>
                 {runningRuns.slice(0, 4).map(r => (
-                  <div key={r.id} className="flex items-center justify-between text-xs font-mono-num">
+                  <div key={r.id} className="flex items-center justify-between gap-2 text-xs font-mono-num">
                     <span className="truncate">{r.name || r.id}</span>
-                    <span className="text-[var(--ink-muted)]">step {r.last_step ?? 0}</span>
+                    <span className="shrink-0 text-[var(--ink-muted)]">step {r.last_step ?? 0}</span>
                   </div>
                 ))}
               </div>
@@ -326,12 +326,6 @@ export function TopBar({
             {connectionError && (
               <p role="alert" className="text-xs text-[var(--status-err)]">{connectionError}</p>
             )}
-
-            <div className="flex items-center justify-end border-t border-[var(--border-subtle)] pt-2">
-              <Button type="button" variant="ghost" size="sm" onClick={() => { setStatusOpen(false); onOpenSettings('general'); }}>
-                {t('conn.openSettings')}
-              </Button>
-            </div>
           </PopoverContent>
         </Popover>
 

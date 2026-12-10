@@ -1,9 +1,9 @@
 import { useEffect, useState } from 'react';
 import {
-  Activity, Check, Globe, Moon, Pause, Play, RefreshCw, Settings2, ShieldAlert, Sun, Type,
+  Activity, Check, Globe, Moon, RefreshCw, Settings2, ShieldAlert, Sun, Type,
 } from 'lucide-react';
 import type {
-  Api, ConnectionStatus, DiagnosticsReport, ImportJobRecord, Project, Run,
+  Api, DiagnosticsReport, ImportJobRecord, Project,
 } from '../../lib/api';
 import { cn } from '../../lib/cn';
 import {
@@ -22,17 +22,11 @@ interface SettingsDialogProps {
   onOpenChange: (open: boolean) => void;
   api: Api;
   project: Project | null;
-  runs: Run[];
-  connectionStatus: ConnectionStatus;
-  autoRefresh: boolean;
-  pendingUpdates: boolean;
   theme: 'light' | 'dark';
   fontScale: FontScaleId;
   onToggleTheme: (next?: 'light' | 'dark') => void;
   onChangeLocale: (locale: Locale) => void;
   onChangeFontScale: (scale: FontScaleId) => void;
-  onToggleAutoRefresh: () => void;
-  onRefresh: () => void;
 }
 
 export function SettingsDialog({
@@ -41,17 +35,11 @@ export function SettingsDialog({
   onOpenChange,
   api,
   project,
-  runs,
-  connectionStatus,
-  autoRefresh,
-  pendingUpdates,
   theme,
   fontScale,
   onToggleTheme,
   onChangeLocale,
   onChangeFontScale,
-  onToggleAutoRefresh,
-  onRefresh,
 }: SettingsDialogProps) {
   const { locale, t } = useI18n();
   const [tab, setTab] = useState<SettingsTabId>(initialTab);
@@ -102,14 +90,6 @@ export function SettingsDialog({
       setDiagError(err instanceof Error ? err.message : 'Failed to cancel import');
     }
   }
-
-  const runningRuns = runs.filter(r => r.status === 'running');
-  const dotColor =
-    connectionStatus === 'live'
-      ? (autoRefresh ? 'var(--status-ok)' : 'var(--status-warn)')
-      : connectionStatus === 'forbidden'
-      ? 'var(--status-err)'
-      : 'var(--status-warn)';
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -239,38 +219,6 @@ export function SettingsDialog({
                     </div>
                     {theme === 'dark' && <Check className="h-4 w-4 text-[var(--accent)]" />}
                   </button>
-                </div>
-              </div>
-
-              {/* Live Sync */}
-              <div className="space-y-2 border-t border-[var(--border-subtle)] pt-4">
-                <div className="text-xs font-medium text-[var(--ink-secondary)]">{t('settings.liveSync')}</div>
-                <div className="flex items-center justify-between rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-3">
-                  <div className="flex items-center gap-2.5 text-xs">
-                    <span className="h-2.5 w-2.5 rounded-full" style={{ background: dotColor }} />
-                    <div>
-                      <div className="text-sm font-medium text-[var(--ink-primary)]">
-                        {connectionStatus === 'live'
-                          ? (autoRefresh ? t('conn.live') : t('conn.paused'))
-                          : connectionStatus === 'reconnecting'
-                          ? t('conn.reconnecting')
-                          : t('conn.connecting')}
-                      </div>
-                      <div className="text-xs text-[var(--ink-muted)]">
-                        {runningRuns.length > 0 ? t('conn.runningRuns', { n: runningRuns.length }) : t('conn.noRunningRuns')}
-                        {pendingUpdates ? ` · ${t('conn.pendingUpdates')}` : ''}
-                      </div>
-                    </div>
-                  </div>
-                  <div className="flex items-center gap-1.5">
-                    <Button variant="outline" size="sm" onClick={onToggleAutoRefresh}>
-                      {autoRefresh ? <Pause className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
-                      <span>{autoRefresh ? t('conn.pauseAutoRefresh') : t('conn.resumeAutoRefresh')}</span>
-                    </Button>
-                    <Button variant="ghost" size="icon-sm" onClick={onRefresh} title={t('common.refresh')}>
-                      <RefreshCw className="h-3.5 w-3.5" />
-                    </Button>
-                  </div>
                 </div>
               </div>
             </TabsContent>

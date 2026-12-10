@@ -585,6 +585,7 @@ export function NotebookApp() {
                   <IdeaView
                     api={api}
                     projectId={activeProject.id}
+                    projects={projects}
                     initialNotePath={pendingIdeaNotePath}
                     onConsumedInitialNote={() => setPendingIdeaNotePath(null)}
                     snapshot={ideaSnapshot}
@@ -627,29 +628,11 @@ export function NotebookApp() {
             onOpenChange={setSettingsOpen}
             api={api}
             project={activeProject}
-            runs={runs}
-            connectionStatus={connectionStatus}
-            autoRefresh={autoRefresh}
-            pendingUpdates={pendingUpdates}
             theme={theme}
             fontScale={fontScale}
             onToggleTheme={next => setTheme(curr => next ?? (curr === 'light' ? 'dark' : 'light'))}
             onChangeLocale={setLocale}
             onChangeFontScale={setFontScale}
-            onToggleAutoRefresh={() => {
-              setAutoRefresh(prev => {
-                const next = !prev;
-                if (next && route.project && dirtyRef.current) {
-                  dirtyRef.current = false;
-                  void loadProjectData(route.project);
-                }
-                return next;
-              });
-            }}
-            onRefresh={() => {
-              void loadProjects();
-              if (route.project) void loadProjectData(route.project);
-            }}
           />
 
           {/* About Dialog */}

@@ -50,6 +50,29 @@ export interface IdeaReference {
   run_references?: IdeaReference[];
 }
 
+export interface IdeaRelatedCard {
+  ref: string;
+  id: string | null;
+  project: string | null;
+  path: string | null;
+  title: string;
+  status: 'resolved' | 'missing' | 'invalid';
+  cross_project: boolean;
+  address: string | null;
+  error?: string;
+}
+
+export interface IdeaRelatedNote {
+  ref: string;
+  path: string | null;
+  project: string | null;
+  title: string;
+  status: 'resolved' | 'missing' | 'invalid';
+  cross_project: boolean;
+  address: string | null;
+  error?: string;
+}
+
 export interface IdeaFrontmatter {
   id: string;
   project: string;
@@ -59,6 +82,8 @@ export interface IdeaFrontmatter {
   conclusion?: string;
   groups?: string[];
   runs?: string[];
+  related_cards?: string[];
+  related_notes?: string[];
   parent?: string | null;
   target_steps?: number | null;
   [key: string]: unknown;
@@ -73,6 +98,8 @@ export interface IdeaCard {
   cross_project: boolean;
   references: IdeaReference[];
   runs: (Run & { address: string })[];
+  related_cards?: IdeaRelatedCard[];
+  related_notes?: IdeaRelatedNote[];
   progress: IdeaProgress;
   issues: string[];
 }
@@ -93,8 +120,16 @@ export interface NoteTreeEntry {
 export interface NoteSearchHit {
   path: string;
   hash: string;
+  frontmatter?: JsonObject;
   parse_error: string | null;
-  matching_lines: { line: number; text: string }[];
+  matching_lines: (number | { line: number; text: string })[];
+}
+
+export interface NoteListItem {
+  path: string;
+  hash: string;
+  frontmatter: JsonObject;
+  parse_error: string | null;
 }
 
 export interface IdeaSnapshot {
@@ -124,6 +159,8 @@ export interface IdeaCreateRequest {
   hypothesis?: string;
   groups?: string[];
   runs?: string[];
+  related_cards?: string[];
+  related_notes?: string[];
   parent?: string | null;
   target_steps?: number | null;
 }
@@ -132,7 +169,7 @@ export interface IdeaUpdateRequest {
   path: string;
   expected_hash?: string | null;
   force?: boolean;
-  patch: Partial<Pick<IdeaFrontmatter, 'title' | 'hypothesis' | 'status' | 'conclusion' | 'groups' | 'runs' | 'parent' | 'target_steps'>>;
+  patch: Partial<Pick<IdeaFrontmatter, 'title' | 'hypothesis' | 'status' | 'conclusion' | 'groups' | 'runs' | 'related_cards' | 'related_notes' | 'parent' | 'target_steps'>>;
 }
 
 export interface ProjectPatchRequest {

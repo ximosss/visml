@@ -5,15 +5,24 @@ const { formatRelativeTime } = require('../.test-build/lib/colors.js');
 const { parseLiveRoute, liveHref } = require('../.test-build/lib/liveRoute.js');
 const {
   boardsNotePath,
+  buildGlobalNoteGroups,
   buildNoteTree,
+  buildRenamedNotePath,
   defaultProjectBoards,
+  extractNoteProject,
   isInternalBoardNote,
   parseBoardsNote,
+  prepareCopiedNoteContent,
   replaceNoteBody,
   resolveCardColumn,
   serializeBoardsNote,
   splitFrontmatter,
+  suggestCopyTargetPath,
 } = require('../.test-build/lib/boards.js');
+const {
+  extractMarkdownHeadings,
+  extractPreviewFrontmatter,
+} = require('../.test-build/lib/markdownOutline.js');
 const {
   filterAndSortRuns,
   groupExplorerRuns,
@@ -142,4 +151,73 @@ test('W&B Run Explorer filtering, regex search, pinning, middle-truncate, and se
     () => 'gen',
   );
   assert.deepEqual(savedPanels.map(p => [p.metric_keys[0], p.section]), [['train/loss', 'Key'], ['eval/avg@1', 'Key']]);
+});
+
+test('global notes grouping, cross-project copy path suggestion, frontmatter rewriting, and markdown outline', () => {
+  assert.equal(extractNoteProject('projects/alpha/notes/a.md', {}), 'alpha');
+  assert.equal(extractNoteProject('shared/guide.md', { project: 'beta' }), 'beta');
+  assert.equal(extractNoteProject('shared/guide.md', {}), null);
+
+  const groups = buildGlobalNoteGroups(
+    [
+      { path: 'projects/alpha/notes/prompt.md', frontmatter: { project: 'alpha' } },
+      { path: 'projects/bird-rl/notes/code-map.md', frontmatter: { project: 'bird-rl' } },
+      { path: 'projects/bird-rl/.visml-boards.md', frontmatter: {} },
+      { path: 'global-checklist.md', frontmatter: {} },
+    ],
+    'bird-rl',
+    [{ id: 'alpha', name: 'Alpha Study' }, { id: 'bird-rl', name: 'BIRD RL' }],
+  );
+  assert.deepEqual(groups.map(g => g.projectId), ['bird-rl', 'alpha', null]);
+  assert.equal(groups[0].isCurrentProject, true);
+  assert.equal(groups[0].noteCount, 1);
+  assert.equal(groups[1].label, 'Alpha Study');
+
+  const existing = new Set([
+    'projects/bird-rl/notes/prompt.md',
+    'projects/bird-rl/notes/prompt-copy.md',
+  ]);
+  assert.equal(
+    suggestCopyTargetPath('projects/alpha/notes/prompt.md', 'bird-rl', existing),
+    'projects/bird-rl/notes/prompt-copy-2.md',
+  );
+  assert.equal(
+    suggestCopyTargetPath('projects/alpha/cards/idea-123.md', 'bird-rl', existing),
+    'projects/bird-rl/notes/idea-123.md',
+  );
+
+  // Copying a card strips card id so target project never hits duplicate card IDs
+  const copiedCard = prepareCopiedNoteContent(
+    '---\nid: idea-123\nproject: alpha\ntitle: KL Trick\n---\n\n# Body\nKeep this.',
+    'projects/alpha/cards/idea-123.md',
+    'bird-rl',
+  );
+  assert.doesNotMatch(copiedCard, /^id:/m);
+  assert.match(copiedCard, /^project: bird-rl$/m);
+  assert.match(copiedCard, /^copied_from: projects\/alpha\/cards\/idea-123\.md$/m);
+  assert.match(copiedCard, /# Body\nKeep this\./);
+
+  // Markdown outline ignores fenced code blocks and deduplicates repeated headings
+  const md = '---\nproject: bird-rl\ncopied_from: projects/alpha/notes/a.md\n---\n# Intro\n```md\n# Not A Heading\n```\n## Findings\n## Findings\n';
+  const headings = extractMarkdownHeadings(md);
+  assert.deepEqual(headings.map(h => [h.level, h.text, h.id]), [
+    [1, 'Intro', 'md-h-intro'],
+    [2, 'Findings', 'md-h-findings'],
+    [2, 'Findings', 'md-h-findings-2'],
+  ]);
+  const meta = extractPreviewFrontmatter(md);
+  assert.deepEqual(meta, [
+    { key: 'copied_from', value: 'projects/alpha/notes/a.md' },
+  ]);
+
+  assert.equal(
+    buildRenamedNotePath('projects/bird-rl/notes/code-map.md', 'architecture'),
+    'projects/bird-rl/notes/architecture.md',
+  );
+  assert.equal(
+    buildRenamedNotePath('projects/bird-rl/notes/code-map.md', 'arch.md'),
+    'projects/bird-rl/notes/arch.md',
+  );
+  assert.equal(buildRenamedNotePath('projects/bird-rl/notes/code-map.md', '../escape'), null);
+  assert.equal(buildRenamedNotePath('projects/bird-rl/notes/code-map.md', '   '), null);
 });
