@@ -409,11 +409,15 @@ def run_import_job(project, job_id, *, batch_size=1000, max_batches=None):
                 raise ValueError("Input metadata conflict")
             identity = os.fstat(handle.fileno())
             batches = 0
-            while max_batches is None or batches < max_batches:
-                with db(project) as conn:
+            # Keep one SQLite connection open across batches so B-tree index pages stay
+            # warm in cache while still committing every batch atomically with BEGIN IMMEDIATE.
+            with db(project) as conn:
+                conn.execute("PRAGMA cache_size=-262144")
+                while max_batches is None or batches < max_batches:
                     conn.execute("BEGIN IMMEDIATE")
                     saved = _find(conn, job_id)
                     if saved["status"] in ("completed", "cancelled"):
+                        conn.rollback()
                         return _public(saved)
                     current = os.fstat(handle.fileno())
                     if (current.st_size, current.st_mtime_ns, current.st_ctime_ns) != (
@@ -490,9 +494,10 @@ def run_import_job(project, job_id, *, batch_size=1000, max_batches=None):
                             job_id,
                         ),
                     )
-                batches += 1
-                if complete:
-                    break
+                    conn.commit()
+                    batches += 1
+                    if complete:
+                        break
     except Exception as exc:
         # Do not leak local filesystem paths through HTTP-visible exception text.
         message = (
