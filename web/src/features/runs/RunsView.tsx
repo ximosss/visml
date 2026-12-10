@@ -204,6 +204,7 @@ export function RunsView({
 
   // Free section & panel organization state (drag-and-drop + custom sections + section renames + hidden logged metrics)
   const [collapsedSections, setCollapsedSections] = useState<Set<string>>(new Set());
+  const autoCollapseAppliedRef = useRef(false);
   const [sectionOrder, setSectionOrder] = useState<string[]>([]);
   const [pinnedSections, setPinnedSections] = useState<string[]>([]);
   const [customSectionNames, setCustomSectionNames] = useState<string[]>([]);
@@ -347,6 +348,7 @@ export function RunsView({
       if (record.payload.x_axis) setXAxis(record.payload.x_axis);
       setSearch(record.payload.filter_regex ?? '');
       setCollapsedSections(new Set(record.payload.collapsed_sections ?? []));
+      autoCollapseAppliedRef.current = record.payload.collapsed_sections !== undefined;
       setSectionOrder(record.payload.section_order ?? []);
       setPinnedSections(record.payload.pinned_sections ?? []);
       setLayoutLoaded(true);
@@ -743,6 +745,17 @@ export function RunsView({
 
   const allSectionNames = useMemo(() => sections.map(([n]) => n), [sections]);
 
+  // On large projects (>4 sections) without a saved collapsed_sections layout, keep only
+  // the top 3 sections expanded initially so opening the workspace doesn't flood hundreds of queries.
+  const needsAutoCollapse = layoutLoaded && !autoCollapseAppliedRef.current && allSectionNames.length > 4;
+  useEffect(() => {
+    if (!layoutLoaded || autoCollapseAppliedRef.current || allSectionNames.length === 0) return;
+    autoCollapseAppliedRef.current = true;
+    if (allSectionNames.length > 4) {
+      setCollapsedSections(new Set(allSectionNames.slice(3)));
+    }
+  }, [layoutLoaded, allSectionNames]);
+
   function panelQuery(panel: LayoutPanel | undefined, keys: string[]): PanelQuery {
     const effSmoothMethod = panel?.smooth_method ?? smoothMethod;
     const effSmooth = panel?.smooth ?? smoothing;
@@ -806,8 +819,25 @@ export function RunsView({
   const allMetricKeysNeeded = [...new Set(chartPanels.filter(panel => panel.axis === xAxis).flatMap(panel => panel.keys))];
   const aggregateKeys = JSON.stringify(allMetricKeysNeeded.slice(0, 30));
   const desiredMaxPoints = pointAggregation === 'full' ? 1200 : 500;
+  const anyPanelUsesGroupAgg = customPanels.some(p => p.group_agg && p.group_agg !== 'none')
+    || [...autoPanels.values()].some(p => p.group_agg && p.group_agg !== 'none');
+  const maxPanelRunsNeeded = Math.max(
+    maxRuns,
+    ...customPanels.map(p => p.max_runs ?? maxRuns),
+    ...[...autoPanels.values()].map(p => p.max_runs ?? maxRuns),
+  );
+  const metricQueryRuns = anyPanelUsesGroupAgg || aggregateEnabled
+    ? selectedRunList
+    : selectedRunList.slice(0, maxPanelRunsNeeded);
   const { scopes, loading: loadingMetrics, error: metricError, refresh: refreshMetrics } = useWorkspaceMetrics(
-    api, projectId, selectedRunList, viewMode === 'full-table' ? [] : chartPanels, xAxis, appliedRange, revision, desiredMaxPoints,
+    api,
+    projectId,
+    metricQueryRuns,
+    viewMode === 'full-table' || !layoutLoaded || needsAutoCollapse ? [] : chartPanels,
+    xAxis,
+    appliedRange,
+    revision,
+    desiredMaxPoints,
   );
   function metricScope(panel: PanelQuery) {
     const exact = scopes?.get(metricScopeKey(panel.axis, panel.smooth));

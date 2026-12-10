@@ -543,7 +543,7 @@ def metric_query(
         ).fetchone()
         if cached:
             return orjson.loads(cached[0])
-        points: dict[tuple[str, str], list[dict[str, Any]]] = {
+        points: dict[tuple[str, str], list[tuple[Any, ...]]] = {
             (rid, key): [] for rid in run_ids for key in metric_keys
         }
         from visml.sdk import compile_definitions, resolve_compiled_definition
@@ -587,6 +587,20 @@ def metric_query(
                     if axis_cache[(rid, key)]
                 }
             )
+            key_to_idx = {key: idx for idx, key in enumerate(fetch_keys)}
+            ts_idx = key_to_idx["_timestamp"]
+            key_specs = [
+                (
+                    key,
+                    key_to_idx[key],
+                    axis_cache[(rid, key)],
+                    key_to_idx[axis_cache[(rid, key)]]
+                    if axis_cache[(rid, key)]
+                    else None,
+                    points[(rid, key)],
+                )
+                for key in metric_keys
+            ]
             paths = ["$." + json.dumps(key, ensure_ascii=False) for key in fetch_keys]
             extract_paths = paths if len(paths) >= 2 else [paths[0], paths[0]]
             extract_expr = (
@@ -606,8 +620,8 @@ def metric_query(
             if has_producers:
                 query = (
                     "SELECT m.id,m.step,m.timestamp,p.producer_id,"
-                    "CASE WHEN instr(m.metrics,'null')>0 THEN m.metrics ELSE NULL END AS raw_metrics,"
-                    f"CASE WHEN instr(m.metrics,'null')>0 THEN NULL ELSE {extract_expr} END AS vals"
+                    "CASE WHEN instr(m.metrics,'null')>0 THEN m.metrics ELSE NULL END,"
+                    f"CASE WHEN instr(m.metrics,'null')>0 THEN NULL ELSE {extract_expr} END"
                     " FROM metrics AS m LEFT JOIN vis_metric_producers AS p"
                     " ON p.log_id=m.log_id AND p.run_id=m.run_id WHERE m.run_id=?"
                     + (
@@ -619,104 +633,162 @@ def metric_query(
                 )
             else:
                 query = (
-                    "SELECT m.id,m.step,m.timestamp,NULL AS producer_id,"
-                    "CASE WHEN instr(m.metrics,'null')>0 THEN m.metrics ELSE NULL END AS raw_metrics,"
-                    f"CASE WHEN instr(m.metrics,'null')>0 THEN NULL ELSE {extract_expr} END AS vals"
+                    "SELECT m.id,m.step,m.timestamp,NULL,"
+                    "CASE WHEN instr(m.metrics,'null')>0 THEN m.metrics ELSE NULL END,"
+                    f"CASE WHEN instr(m.metrics,'null')>0 THEN NULL ELSE {extract_expr} END"
                     " FROM metrics AS m WHERE m.run_id=? ORDER BY m.id"
                 )
             for row in conn.execute(
                 query,
                 (*extract_paths, rid, *([dumps(producer_ids)] if producer_ids else [])),
             ):
-                raw_metrics = row["raw_metrics"]
+                rec_id, rec_step, rec_ts, rec_prod, raw_metrics, vals_json = (
+                    row[0],
+                    row[1],
+                    row[2],
+                    row[3],
+                    row[4],
+                    row[5],
+                )
                 if raw_metrics is not None:
                     values = orjson.loads(raw_metrics)
+                    for key, _, axis_name, _, bucket in key_specs:
+                        if key not in values:
+                            continue
+                        if x_axis == "timestamp":
+                            x = values.get("_timestamp")
+                            if not isinstance(x, (int, float)):
+                                x = datetime.fromisoformat(rec_ts).timestamp()
+                        elif x_axis == "record":
+                            x = rec_id
+                        elif x_axis == "defined":
+                            x = values.get(axis_name) if axis_name else rec_step
+                            if x is None:
+                                continue
+                        else:
+                            x = rec_step
+                        if (
+                            not isinstance(x, (int, float))
+                            or isinstance(x, bool)
+                            or not math.isfinite(x)
+                        ):
+                            continue
+                        value = values[key]
+                        nonfinite = (
+                            value
+                            if isinstance(value, str)
+                            and value in ("NaN", "Infinity", "-Infinity")
+                            else None
+                        )
+                        if nonfinite:
+                            value = None
+                        if isinstance(value, bool) or not isinstance(
+                            value, (int, float)
+                        ):
+                            if value is not None:
+                                continue
+                        bucket.append(
+                            (x, value, rec_step, rec_id, rec_ts, nonfinite, rec_prod)
+                        )
                 else:
-                    extracted = orjson.loads(row["vals"])
-                    values = {
-                        key: val
-                        for key, val in zip(fetch_keys, extracted)
-                        if val is not None
-                    }
-                for key in metric_keys:
-                    if key not in values:
-                        continue
-                    if x_axis == "timestamp":
-                        x = values.get("_timestamp")
-                        if not isinstance(x, (int, float)):
-                            x = datetime.fromisoformat(row["timestamp"]).timestamp()
-                    elif x_axis == "record":
-                        x = row["id"]
-                    elif x_axis == "defined":
-                        axis = axis_cache[(rid, key)]
-                        x = values.get(axis) if axis else row["step"]
-                        if x is None:
+                    extracted = orjson.loads(vals_json)
+                    for _, k_idx, axis_name, axis_idx, bucket in key_specs:
+                        value = extracted[k_idx]
+                        if value is None:
                             continue
-                    else:
-                        x = row["step"]
-                    if (
-                        not isinstance(x, (int, float))
-                        or isinstance(x, bool)
-                        or not math.isfinite(x)
-                    ):
-                        continue
-                    value = values[key]
-                    nonfinite = (
-                        value
-                        if isinstance(value, str)
-                        and value in ("NaN", "Infinity", "-Infinity")
-                        else None
-                    )
-                    if nonfinite:
-                        value = None
-                    if isinstance(value, bool) or not isinstance(value, (int, float)):
-                        if value is not None:
+                        if x_axis == "timestamp":
+                            x = extracted[ts_idx]
+                            if not isinstance(x, (int, float)):
+                                x = datetime.fromisoformat(rec_ts).timestamp()
+                        elif x_axis == "record":
+                            x = rec_id
+                        elif x_axis == "defined":
+                            x = (
+                                extracted[axis_idx]
+                                if axis_idx is not None
+                                else rec_step
+                            )
+                            if x is None:
+                                continue
+                        else:
+                            x = rec_step
+                        if (
+                            not isinstance(x, (int, float))
+                            or isinstance(x, bool)
+                            or not math.isfinite(x)
+                        ):
                             continue
-                    point = {
-                        "x": x,
-                        "y": value,
-                        "step": row["step"],
-                        "record_id": row["id"],
-                        "timestamp": row["timestamp"],
-                    }
-                    if nonfinite:
-                        point["nonfinite"] = nonfinite
-                    if row["producer_id"]:
-                        point["producer_id"] = row["producer_id"]
-                    points[(rid, key)].append(point)
+                        nonfinite = (
+                            value
+                            if isinstance(value, str)
+                            and value in ("NaN", "Infinity", "-Infinity")
+                            else None
+                        )
+                        if nonfinite:
+                            value = None
+                        elif isinstance(value, bool) or not isinstance(
+                            value, (int, float)
+                        ):
+                            continue
+                        bucket.append(
+                            (x, value, rec_step, rec_id, rec_ts, nonfinite, rec_prod)
+                        )
+    range_lo = range[0] if range else None
+    range_hi = range[1] if range else None
     series = []
     for (rid, key), source in points.items():
         # Bias-corrected EMA over all prior raw observations; never smooth sparse downsampled data.
-        sm, last, n = [], 0.0, 0
-        for point in source:
-            current = dict(point)
-            y = current["y"]
-            if smooth and isinstance(y, (int, float)) and math.isfinite(y):
+        # Compute exact statistics and select/downsample over compact tuples before materializing dicts.
+        selected: list[tuple[Any, ...]] = []
+        last, n = 0.0, 0
+        stat_count = 0
+        stat_min: float | None = None
+        stat_max: float | None = None
+        stat_sum = 0.0
+        for x, y, step, rec_id, ts, nonfinite, prod in source:
+            in_range = (
+                range_lo is None or range_hi is None or (range_lo <= x <= range_hi)
+            )
+            y_is_finite = isinstance(y, (int, float)) and math.isfinite(y)
+            if y_is_finite and in_range:
+                stat_count += 1
+                stat_sum += y
+                if stat_min is None or y < stat_min:
+                    stat_min = y
+                if stat_max is None or y > stat_max:
+                    stat_max = y
+            raw_y = None
+            out_y = y
+            if smooth and y_is_finite:
                 n += 1
                 last = last * smooth + (1 - smooth) * y
-                current["raw_y"] = y
-                current["y"] = last / (1 - smooth**n)
-            sm.append(current)
-        selected = [
-            p
-            for p in sm
-            if (not range or range[0] <= p["x"] <= range[1])
-            and (not raw or p["record_id"] > after)
-        ]
-        original = [
-            p["y"]
-            for p in source
-            if isinstance(p["y"], (int, float))
-            and math.isfinite(p["y"])
-            and (not range or range[0] <= p["x"] <= range[1])
-        ]
+                raw_y = y
+                out_y = last / (1 - smooth**n)
+            if in_range and (not raw or rec_id > after):
+                selected.append((x, out_y, step, rec_id, ts, nonfinite, prod, raw_y))
         total = len(selected)
         if raw:
-            shown = selected[:max_points]
-            cursor = shown[-1]["record_id"] if len(shown) < total else None
+            shown_tuples = selected[:max_points]
+            cursor = shown_tuples[-1][3] if len(shown_tuples) < total else None
         else:
-            shown = minmax_sample(selected, max_points)
+            shown_tuples = _minmax_sample_tuples(selected, max_points)
             cursor = None
+        shown = []
+        for x, y, step, rec_id, ts, nonfinite, prod, raw_y in shown_tuples:
+            point: dict[str, Any] = {
+                "x": x,
+                "y": y,
+                "step": step,
+                "record_id": rec_id,
+                "timestamp": ts,
+            }
+            if nonfinite:
+                point["nonfinite"] = nonfinite
+            if prod:
+                point["producer_id"] = prod
+            if raw_y is not None:
+                point["raw_y"] = raw_y
+            shown.append(point)
         series.append(
             {
                 "run_id": rid,
@@ -728,10 +800,10 @@ def metric_query(
                 "algorithm": "minmax" if not raw and len(shown) < total else "none",
                 "next_cursor": cursor,
                 "statistics": {
-                    "count": len(original),
-                    "min": min(original) if original else None,
-                    "max": max(original) if original else None,
-                    "mean": sum(original) / len(original) if original else None,
+                    "count": stat_count,
+                    "min": stat_min,
+                    "max": stat_max,
+                    "mean": stat_sum / stat_count if stat_count else None,
                 },
             }
         )
@@ -756,6 +828,48 @@ def metric_query(
         conn.execute(
             "DELETE FROM vis_query_cache WHERE kind LIKE 'metrics:%' AND rowid NOT IN (SELECT rowid FROM vis_query_cache WHERE kind LIKE 'metrics:%' ORDER BY rowid DESC LIMIT 64)"
         )
+    return result
+
+
+def _minmax_sample_tuples(points, budget):
+    if len(points) <= budget:
+        return points
+    if budget < 4:
+        return [points[0], points[-1]]
+    buckets = (budget - 2) // 2
+    result = [points[0]]
+    interior = points[1:-1]
+    n_int = len(interior)
+    for i in range(buckets):
+        chunk = interior[i * n_int // buckets : (i + 1) * n_int // buckets]
+        lo_idx = -1
+        hi_idx = -1
+        lo_val = 0.0
+        hi_val = 0.0
+        for j, pt in enumerate(chunk):
+            y = pt[1]
+            if isinstance(y, (int, float)) and math.isfinite(y):
+                if lo_idx < 0:
+                    lo_idx = hi_idx = j
+                    lo_val = hi_val = y
+                else:
+                    if y < lo_val:
+                        lo_val = y
+                        lo_idx = j
+                    if y > hi_val:
+                        hi_val = y
+                        hi_idx = j
+        if lo_idx < 0:
+            result.append(chunk[0])
+        elif lo_idx == hi_idx:
+            result.append(chunk[lo_idx])
+        elif lo_idx < hi_idx:
+            result.append(chunk[lo_idx])
+            result.append(chunk[hi_idx])
+        else:
+            result.append(chunk[hi_idx])
+            result.append(chunk[lo_idx])
+    result.append(points[-1])
     return result
 
 
