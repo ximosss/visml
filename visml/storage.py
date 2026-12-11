@@ -254,10 +254,10 @@ def db(project: str, *, readonly: bool = False):
         with _MIGRATED_LOCK:
             already_migrated = st_ino != 0 and db_key in _MIGRATED_DBS
 
-        conn = sqlite3.connect(path, timeout=5)
+        conn = sqlite3.connect(path, timeout=15)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys=ON")
-        conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute("PRAGMA busy_timeout=15000")
         conn.execute("PRAGMA synchronous=NORMAL")
         conn.execute("PRAGMA temp_store=MEMORY")
         conn.execute("PRAGMA cache_size=-64000")
@@ -319,6 +319,9 @@ def delete_run_extensions(cursor, run_id: str):
         "vis_resources",
         "vis_series_cache",
         "vis_series_cache_runs",
+        "vis_run_catalog_meta",
+        "vis_run_catalog_keys",
+        "vis_run_table_catalog",
     ):
         if table in existing:
             cursor.execute(f"DELETE FROM {table} WHERE run_id=?", (run_id,))

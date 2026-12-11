@@ -584,8 +584,8 @@ def list_episodes(
     )
     clauses, args = [], []
     if run_ids is not None:
-        if not isinstance(run_ids, list) or not 1 <= len(run_ids) <= 500:
-            raise ValueError("run_ids must contain 1..500 run IDs")
+        if not isinstance(run_ids, list) or not 1 <= len(run_ids) <= 2000:
+            raise ValueError("run_ids must contain 1..2000 run IDs")
         for rid in run_ids:
             _text(rid, "run_id")
         clauses.append("run_id IN (" + ",".join("?" for _ in run_ids) + ")")
@@ -617,15 +617,68 @@ def list_episodes(
         raise ValueError("step_min exceeds step_max")
     if reward_min is not None and reward_max is not None and reward_min > reward_max:
         raise ValueError("reward_min exceeds reward_max")
-    where = " WHERE " + " AND ".join(clauses) if clauses else ""
+    # Push search and SQL-compatible column filters down to SQLite so large episode
+    # tables avoid loading all rows into Python memory.
+    sql_clauses = list(clauses)
+    sql_args = list(args)
+    remaining_filters: list[tuple[str, str, object]] = []
+    _sql_num_cols = frozenset(
+        {"step", "reward", "num_turns", "num_tokens", "sample_index"}
+    )
+    _sql_txt_cols = frozenset(
+        {"run_id", "sample_id", "split", "sampling_group", "status"}
+    )
+    for f_field, f_op, f_val in norm_filters:
+        col = "run_id" if f_field == "run" else f_field
+        target_str = "" if f_val is None else str(f_val).strip()
+        if not target_str:
+            continue
+        if col in _sql_num_cols:
+            num = _ep_float(f_val)
+            if num is not None and f_op in ("eq", "ne", "gt", "gte", "lt", "lte"):
+                op_sql = {
+                    "eq": "=",
+                    "ne": "!=",
+                    "gt": ">",
+                    "gte": ">=",
+                    "lt": "<",
+                    "lte": "<=",
+                }[f_op]
+                if f_op == "ne":
+                    sql_clauses.append(f"({col} IS NULL OR {col} != ?)")
+                else:
+                    sql_clauses.append(f"{col} {op_sql} ?")
+                sql_args.append(num)
+                continue
+        elif col in _sql_txt_cols:
+            if f_op == "contains":
+                sql_clauses.append(f"instr(lower(COALESCE({col}, '')), ?) > 0")
+                sql_args.append(target_str.lower())
+                continue
+            if f_op == "eq":
+                sql_clauses.append(f"lower(COALESCE({col}, '')) = ?")
+                sql_args.append(target_str.lower())
+                continue
+            if f_op == "ne":
+                sql_clauses.append(f"lower(COALESCE({col}, '')) != ?")
+                sql_args.append(target_str.lower())
+                continue
+        remaining_filters.append((f_field, f_op, f_val))
+
+    if needle is not None:
+        sql_clauses.append(
+            "instr(lower(sample_id || ' ' || run_id || ' ' || split || ' ' || "
+            "COALESCE(sampling_group, '') || ' ' || status || ' ' || CAST(step AS TEXT)), ?) > 0"
+        )
+        sql_args.append(needle)
+
+    sql_where = " WHERE " + " AND ".join(sql_clauses) if sql_clauses else ""
     select_cols = (
         "id,run_id,step,split,sample_id,sampling_group,sample_index,"
         "reward,reward_components,status,num_turns,num_tokens,created_at,"
         "json_extract(payload, '$.scores') AS scores_json"
     )
-    use_sql_fast_path = (
-        needle is None and not norm_filters and sort_by in _EPISODE_SQL_SORT_KEYS
-    )
+    use_sql_fast_path = not remaining_filters and sort_by in _EPISODE_SQL_SORT_KEYS
     with db(project) as conn:
         ensure_schema(conn)
         # Keep total and page in one read snapshot when concurrent writers append.
@@ -636,22 +689,24 @@ def list_episodes(
                 if sort_by == "reward":
                     order = "reward IS NULL ASC," + order
                 total = conn.execute(
-                    "SELECT COUNT(*) FROM vis_episodes" + where, args
+                    "SELECT COUNT(*) FROM vis_episodes" + sql_where, sql_args
                 ).fetchone()[0]
                 rows = conn.execute(
                     f"SELECT {select_cols} FROM vis_episodes"
-                    + where
+                    + sql_where
                     + " ORDER BY "
                     + order
                     + " LIMIT ? OFFSET ?",
-                    [*args, limit, offset],
+                    [*sql_args, limit, offset],
                 ).fetchall()
                 items = [_summary_from_row(row) for row in rows]
                 return dict(items=items, total=total, limit=limit, offset=offset)
 
             rows = conn.execute(
-                f"SELECT {select_cols} FROM vis_episodes" + where + " ORDER BY id ASC",
-                args,
+                f"SELECT {select_cols} FROM vis_episodes"
+                + sql_where
+                + " ORDER BY id ASC",
+                sql_args,
             ).fetchall()
         finally:
             conn.execute("RELEASE vis_episode_query")
@@ -659,23 +714,9 @@ def list_episodes(
     matched: list[dict] = []
     for row in rows:
         item = _summary_from_row(row)
-        if needle is not None:
-            hay = " ".join(
-                str(part)
-                for part in (
-                    item.get("sample_id", ""),
-                    item.get("run_id", ""),
-                    item.get("split", ""),
-                    item.get("sampling_group") or "",
-                    item.get("status", ""),
-                    str(item.get("step", "")),
-                )
-            ).lower()
-            if needle not in hay:
-                continue
-        if norm_filters and not all(
+        if remaining_filters and not all(
             _episode_matches_filter(item, field, op, value_target)
-            for field, op, value_target in norm_filters
+            for field, op, value_target in remaining_filters
         ):
             continue
         matched.append(item)

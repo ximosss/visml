@@ -100,8 +100,8 @@ def _request_timeout_for_api(
 
 def is_transient_remote_error(exc: BaseException) -> bool:
     if isinstance(exc, httpx2.HTTPStatusError):
-        return exc.response.status_code >= 500
-    return isinstance(exc, (httpx2.RequestError, ConnectionError))
+        return exc.response.status_code in (408, 429) or exc.response.status_code >= 500
+    return isinstance(exc, (httpx2.RequestError, ConnectionError, TimeoutError))
 
 
 class _TrackioHTTPClient:
@@ -114,7 +114,10 @@ class _TrackioHTTPClient:
     ) -> None:
         self.src = _resolve_src_url(src)
         self.httpx_kwargs = dict(httpx_kwargs or {})
-        self.httpx_kwargs.setdefault("timeout", 60)
+        self.httpx_kwargs.setdefault(
+            "timeout",
+            httpx2.Timeout(connect=10.0, read=30.0, write=30.0, pool=10.0),
+        )
         extra = self.httpx_kwargs.pop("headers", None)
         h = _merge_client_headers(hf_token, write_token)
         if isinstance(extra, dict):

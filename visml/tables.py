@@ -243,95 +243,96 @@ def _cell_search_text(value: Any) -> str:
     return str(value)
 
 
-def table_catalog(
-    project: str, run_ids: list[str] | None = None
-) -> list[dict[str, Any]]:
-    """Discover all logged Table and Media keys across a project's metrics rows."""
-    tracking.project_info(project)
-    clauses: list[str] = ["instr(metrics, '\"_type\"') > 0"]
-    args: list[Any] = []
-    if run_ids is not None:
-        if not isinstance(run_ids, list) or not 1 <= len(run_ids) <= 500:
-            raise ValueError("run_ids must contain 1..500 run IDs")
-        clauses.append("run_id IN (" + ",".join("?" for _ in run_ids) + ")")
-        args.extend(run_ids)
-    where = " WHERE " + " AND ".join(clauses)
-
-    entries: dict[str, dict[str, Any]] = {}
-    watermark: str | None = None
-    db_id = tracking._db_identity(project)
-    with db(project, readonly=True) as conn:
-        if run_ids is None:
-            conn.execute("BEGIN")
-            watermark = digest(
-                [
-                    (r[0], r[1])
-                    for r in conn.execute(
-                        "SELECT run_id,revision FROM vis_data_revisions ORDER BY run_id"
-                    )
-                ]
-            )
-            mem_hit = tracking._query_mem_get(("table_catalog", db_id, watermark))
-            if mem_hit is not None:
-                return mem_hit
-            cached = conn.execute(
-                "SELECT payload FROM vis_query_cache WHERE kind='table_catalog' AND watermark=?",
-                (watermark,),
-            ).fetchone()
-            if cached:
-                parsed = orjson.loads(cached[0])
-                tracking._query_mem_put(("table_catalog", db_id, watermark), parsed)
-                return parsed
-        cursor = conn.execute(
-            f"SELECT id, run_id, step, timestamp, metrics FROM metrics{where} ORDER BY id",
-            args,
-        )
-        while True:
-            read_guard.check_cancelled()
-            batch = cursor.fetchmany(1024)
-            if not batch:
-                break
-            for row in batch:
-                payload = orjson.loads(row["metrics"])
-                if not isinstance(payload, dict):
+def _scan_run_tables(conn, rid: str) -> dict[str, dict[str, Any]]:
+    """Scan a single run's metrics rows containing Trackio tables/media."""
+    per_key: dict[str, dict[str, Any]] = {}
+    cursor = conn.execute(
+        "SELECT id, step, timestamp, metrics FROM metrics "
+        "WHERE run_id=? AND instr(metrics, '\"_type\"') > 0 ORDER BY id",
+        (rid,),
+    )
+    while True:
+        read_guard.check_cancelled()
+        batch = cursor.fetchmany(1024)
+        if not batch:
+            break
+        for row in batch:
+            payload = orjson.loads(row["metrics"])
+            if not isinstance(payload, dict):
+                continue
+            step_val = int(row["step"])
+            rec_id = int(row["id"])
+            ts = row["timestamp"]
+            for key, value in payload.items():
+                kind, expanded = _expand_entry_rows(
+                    rid, rec_id, step_val, ts, key, value
+                )
+                if kind is None:
                     continue
-                rid = str(row["run_id"])
-                step_val = int(row["step"])
-                rec_id = int(row["id"])
-                ts = row["timestamp"]
-                for key, value in payload.items():
-                    kind, expanded = _expand_entry_rows(
-                        rid, rec_id, step_val, ts, key, value
-                    )
-                    if kind is None:
-                        continue
-                    info = entries.setdefault(
-                        key,
-                        {
-                            "key": key,
-                            "section": key.split("/")[0],
-                            "kind": kind,
-                            "media_kinds": set(),
-                            "runs": set(),
-                            "count": 0,
-                            "columns": [],
-                            "_col_set": set(),
-                            "steps_by_run": {},
-                        },
-                    )
-                    if kind == "table":
-                        info["kind"] = "table"
-                    info["runs"].add(rid)
-                    info["count"] += len(expanded)
-                    info["steps_by_run"].setdefault(rid, set()).add(step_val)
-                    for item in expanded:
-                        for col, cell in item["cells"].items():
-                            if col not in info["_col_set"]:
-                                info["_col_set"].add(col)
-                                info["columns"].append(col)
-                            _collect_media_kinds(cell, info["media_kinds"])
+                info = per_key.setdefault(
+                    key,
+                    {
+                        "kind": kind,
+                        "media_kinds": set(),
+                        "count": 0,
+                        "columns": [],
+                        "_col_set": set(),
+                        "steps": set(),
+                    },
+                )
+                if kind == "table":
+                    info["kind"] = "table"
+                info["count"] += len(expanded)
+                info["steps"].add(step_val)
+                for item in expanded:
+                    for col, cell in item["cells"].items():
+                        if col not in info["_col_set"]:
+                            info["_col_set"].add(col)
+                            info["columns"].append(col)
+                        _collect_media_kinds(cell, info["media_kinds"])
+    return {
+        key: {
+            "kind": info["kind"],
+            "media_kinds": sorted(info["media_kinds"]),
+            "count": info["count"],
+            "columns": info["columns"],
+            "steps": sorted(info["steps"]),
+        }
+        for key, info in per_key.items()
+    }
 
-    _result_cat = []
+
+def _merge_run_table_entries(
+    run_payloads: dict[str, dict[str, dict[str, Any]]],
+) -> list[dict[str, Any]]:
+    entries: dict[str, dict[str, Any]] = {}
+    for rid in sorted(run_payloads):
+        for key, info in run_payloads[rid].items():
+            agg = entries.setdefault(
+                key,
+                {
+                    "key": key,
+                    "section": key.split("/")[0],
+                    "kind": info["kind"],
+                    "media_kinds": set(),
+                    "runs": set(),
+                    "count": 0,
+                    "columns": [],
+                    "_col_set": set(),
+                    "steps_by_run": {},
+                },
+            )
+            if info["kind"] == "table":
+                agg["kind"] = "table"
+            agg["runs"].add(rid)
+            agg["count"] += int(info["count"])
+            agg["media_kinds"].update(info["media_kinds"])
+            agg["steps_by_run"][rid] = list(info["steps"])
+            for col in info["columns"]:
+                if col not in agg["_col_set"]:
+                    agg["_col_set"].add(col)
+                    agg["columns"].append(col)
+    result = []
     for _, info in sorted(entries.items()):
         is_sample = (
             info["kind"] == "media"
@@ -339,7 +340,7 @@ def table_catalog(
             or info["count"] > 50
             or any(c.lower() in _SAMPLE_COLUMN_HINTS for c in info["columns"])
         )
-        _result_cat.append(
+        result.append(
             {
                 "key": info["key"],
                 "section": info["section"],
@@ -355,15 +356,109 @@ def table_catalog(
                 },
             }
         )
-    if run_ids is None and watermark is not None:
-        read_guard.check_cancelled()
+    return result
+
+
+def table_catalog(
+    project: str, run_ids: list[str] | None = None
+) -> list[dict[str, Any]]:
+    """Discover all logged Table and Media keys across a project's metrics rows.
+
+    Uses per-run revision-indexed caching (`vis_run_table_catalog`) so live writes
+    to one run only scan that run instead of full-scanning the entire `metrics` table.
+    """
+    tracking.project_info(project)
+    if run_ids is not None:
+        if not isinstance(run_ids, list) or not 1 <= len(run_ids) <= 2000:
+            raise ValueError("run_ids must contain 1..2000 run IDs")
+        run_payloads: dict[str, dict[str, dict[str, Any]]] = {}
+        with db(project, readonly=True) as conn:
+            for rid in sorted(set(run_ids)):
+                run_payloads[rid] = _scan_run_tables(conn, rid)
+        return _merge_run_table_entries(run_payloads)
+
+    db_id = tracking._db_identity(project)
+    updated_runs: dict[str, tuple[int, dict[str, dict[str, Any]]]] = {}
+    deleted_runs: list[str] = []
+    with db(project, readonly=True) as conn:
+        conn.execute("BEGIN")
+        revisions = {
+            r[0]: int(r[1])
+            for r in conn.execute(
+                "SELECT run_id,revision FROM vis_data_revisions ORDER BY run_id"
+            )
+        }
+        # Include any legacy runs present in `metrics` that may predate revision triggers.
+        for (rid,) in conn.execute("SELECT DISTINCT run_id FROM metrics"):
+            revisions.setdefault(rid, 0)
+        watermark = digest(sorted(revisions.items()))
+        mem_hit = tracking._query_mem_get(("table_catalog", db_id, watermark))
+        if mem_hit is not None:
+            return mem_hit
+        cached = conn.execute(
+            "SELECT payload FROM vis_query_cache WHERE kind='table_catalog' AND watermark=?",
+            (watermark,),
+        ).fetchone()
+        if cached:
+            parsed = orjson.loads(cached[0])
+            tracking._query_mem_put(("table_catalog", db_id, watermark), parsed)
+            return parsed
+
+        has_run_cache = bool(
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='vis_run_table_catalog'"
+            ).fetchone()
+        )
+        cached_per_run: dict[str, tuple[int, dict[str, dict[str, Any]]]] = {}
+        if has_run_cache:
+            for row in conn.execute(
+                "SELECT run_id, revision, payload FROM vis_run_table_catalog"
+            ):
+                cached_per_run[row["run_id"]] = (
+                    int(row["revision"]),
+                    orjson.loads(row["payload"]),
+                )
+
+        run_payloads = {}
+        for rid, rev in revisions.items():
+            read_guard.check_cancelled()
+            hit = cached_per_run.get(rid)
+            if hit is not None and hit[0] == rev:
+                run_payloads[rid] = hit[1]
+            else:
+                scanned = _scan_run_tables(conn, rid)
+                run_payloads[rid] = scanned
+                updated_runs[rid] = (rev, scanned)
+        deleted_runs = [rid for rid in cached_per_run if rid not in revisions]
+
+    _result_cat = _merge_run_table_entries(run_payloads)
+    read_guard.check_cancelled()
+    try:
         with db(project) as conn:
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS vis_run_table_catalog("
+                "run_id TEXT PRIMARY KEY, revision INTEGER NOT NULL, payload TEXT NOT NULL) WITHOUT ROWID"
+            )
+            if deleted_runs:
+                conn.executemany(
+                    "DELETE FROM vis_run_table_catalog WHERE run_id=?",
+                    [(rid,) for rid in deleted_runs],
+                )
+            if updated_runs:
+                conn.executemany(
+                    "INSERT INTO vis_run_table_catalog VALUES(?,?,?) "
+                    "ON CONFLICT(run_id) DO UPDATE SET revision=excluded.revision,payload=excluded.payload",
+                    [(rid, rev, dumps(pl)) for rid, (rev, pl) in updated_runs.items()],
+                )
             conn.execute(
                 "INSERT INTO vis_query_cache VALUES('table_catalog',?,?) "
                 "ON CONFLICT(kind) DO UPDATE SET watermark=excluded.watermark,payload=excluded.payload",
                 (watermark, dumps(_result_cat)),
             )
-        tracking._query_mem_put(("table_catalog", db_id, watermark), _result_cat)
+    except Exception:
+        # Derived cache persistence is best-effort; never fail a read under write contention.
+        pass
+    tracking._query_mem_put(("table_catalog", db_id, watermark), _result_cat)
     return _result_cat
 
 
@@ -518,8 +613,8 @@ def query_tables(
     clauses: list[str] = ["instr(metrics, '\"_type\"') > 0"]
     args: list[Any] = []
     if run_ids is not None:
-        if not isinstance(run_ids, list) or not 1 <= len(run_ids) <= 500:
-            raise ValueError("run_ids must contain 1..500 run IDs")
+        if not isinstance(run_ids, list) or not 1 <= len(run_ids) <= 2000:
+            raise ValueError("run_ids must contain 1..2000 run IDs")
         clauses.append("run_id IN (" + ",".join("?" for _ in run_ids) + ")")
         args.extend(run_ids)
     if step is not None:

@@ -202,3 +202,155 @@ def test_subscriptions_state_cache_coherence(experiment):
     s3 = subscriptions.state("test-project")
     assert s3["sections"]["groups"] != s1["sections"]["groups"]
     assert s3["revision"] != s1["revision"]
+
+
+def test_incremental_catalog_and_series_cache_on_live_append(experiment, monkeypatch):
+    base_cat = {m["key"]: m["count"] for m in tracking.catalog("test-project")}
+    base_loss_count = base_cat.get("train/loss", 0)
+
+    r1 = _init(id="live-static")
+    for step in range(10):
+        r1.log({"train/loss": 2.0 - step * 0.1}, step=step)
+    r1.finish()
+
+    r2 = _init(id="live-active")
+    for step in range(5):
+        r2.log({"train/loss": 5.0 - step * 0.5, "eval/acc": 0.1 * step}, step=step)
+    r2.finish()
+
+    # Warm catalog and series cache
+    cat1 = tracking.catalog("test-project")
+    by_key1 = {m["key"]: m for m in cat1}
+    assert by_key1["train/loss"]["count"] == base_loss_count + 15
+    res1 = tracking.metric_query(
+        "test-project", ["live-active"], ["train/loss", "eval/acc"], max_points=100
+    )
+    assert res1["series"][0]["original_count"] == 5
+
+    # Append 2 live steps to live-active only
+    r2_live = _init(id="live-active", resume="allow")
+    r2_live.log({"train/loss": 0.25, "train/new_metric": 42.0}, step=5)
+    r2_live.log({"train/loss": 0.10, "train/new_metric": 43.0}, step=6)
+    r2_live.finish()
+
+    # Verify catalog() scans ONLY live-active with after_id > 0 (never rescanning live-static)
+    scanned: list[tuple[str, int]] = []
+    orig_scan = tracking._scan_run_catalog_rows
+
+    def spy_scan(conn, rid, *, after_id=0, **kwargs):
+        scanned.append((rid, after_id))
+        return orig_scan(conn, rid, after_id=after_id, **kwargs)
+
+    monkeypatch.setattr(tracking, "_scan_run_catalog_rows", spy_scan)
+    cat2 = tracking.catalog("test-project")
+    assert len(scanned) == 1
+    assert scanned[0][0] == "live-active"
+    assert scanned[0][1] > 0
+    by_key2 = {m["key"]: m for m in cat2}
+    assert by_key2["train/new_metric"]["runs"] == ["live-active"]
+    assert by_key2["train/new_metric"]["count"] == 2
+
+    # Verify runs() exposes positive total_bytes from the incremental catalog index
+    run_map = {r["id"]: r for r in tracking.runs("test-project")}
+    assert run_map["live-active"]["total_bytes"] > 0
+
+    # Verify metric_query updates vis_series_cache incrementally without full _extract_run_series_cache
+    full_extracts = 0
+    orig_extract = tracking._extract_run_series_cache
+
+    def spy_extract(*args, **kwargs):
+        nonlocal full_extracts
+        full_extracts += 1
+        return orig_extract(*args, **kwargs)
+
+    monkeypatch.setattr(tracking, "_extract_run_series_cache", spy_extract)
+    res2 = tracking.metric_query(
+        "test-project",
+        ["live-active"],
+        ["train/loss", "eval/acc", "train/new_metric"],
+        max_points=100,
+    )
+    assert full_extracts == 0
+    s2_by_key = {s["metric_key"]: s for s in res2["series"]}
+    assert s2_by_key["train/loss"]["original_count"] == 7
+    assert s2_by_key["train/loss"]["statistics"]["min"] == pytest.approx(0.10)
+    assert s2_by_key["eval/acc"]["original_count"] == 5
+    assert s2_by_key["train/new_metric"]["original_count"] == 2
+    assert s2_by_key["train/new_metric"]["points"][-1]["y"] == pytest.approx(43.0)
+
+
+def test_incremental_table_catalog_and_large_layout_and_ssh_tunnel_resilience(
+    experiment, monkeypatch
+):
+    from starlette.testclient import TestClient
+
+    from trackio.remote_client import is_transient_remote_error
+    from visml import episodes, layouts, tables
+    from visml.app import API, create_app
+
+    # 1. Incremental table_catalog only scans modified runs
+    r1 = _init(id="tbl-r1")
+    r1.log({"eval/tbl": trackio.Table(data=[{"q": "a", "score": 1.0}])}, step=0)
+    r1.finish()
+    tcat1 = tables.table_catalog("test-project")
+    assert any(t["key"] == "eval/tbl" for t in tcat1)
+
+    r2 = _init(id="tbl-r2")
+    r2.log({"train/loss": 0.5}, step=0)
+    r2.finish()
+
+    scanned_runs: list[str] = []
+    orig_tbl_scan = tables._scan_run_tables
+
+    def spy_tbl_scan(conn, rid):
+        scanned_runs.append(rid)
+        return orig_tbl_scan(conn, rid)
+
+    monkeypatch.setattr(tables, "_scan_run_tables", spy_tbl_scan)
+    tables.table_catalog("test-project")
+    assert scanned_runs == ["tbl-r2"]
+
+    # 2. Large layout (>500 collapsed sections) saves cleanly without 400
+    many_sections = [f"sec_{i}" for i in range(650)]
+    saved = layouts.save_layout(
+        "test-project", {"panels": [], "collapsed_sections": many_sections}, 0
+    )
+    assert len(saved["payload"]["collapsed_sections"]) == 650
+
+    # 3. Episodes SQL-pushed search & filters return exact results
+    episodes.record_episode(
+        "test-project",
+        "tbl-r1",
+        step=1,
+        sample_id="sql_target_42",
+        reward=0.9,
+        status="normal",
+        scores={"exact": True},
+    )
+    episodes.record_episode(
+        "test-project",
+        "tbl-r1",
+        step=2,
+        sample_id="other_sample",
+        reward=0.1,
+        status="error",
+        scores={"exact": False},
+    )
+    ep_res = episodes.list_episodes(
+        "test-project",
+        search="target_42",
+        filters=[{"field": "reward", "op": "gte", "value": "0.5"}],
+    )
+    assert ep_res["total"] == 1
+    assert ep_res["items"][0]["sample_id"] == "sql_target_42"
+
+    # 4. SSH reverse tunnel IPv6 loopback host header ([::1]:port) is permitted
+    app = create_app(lock=False)
+    client = TestClient(app)
+    ok_resp = client.get(f"{API}/health", headers={"host": "[::1]:7860"})
+    assert ok_resp.status_code == 200
+    bad_resp = client.get(f"{API}/health", headers={"host": "evil.example:7860"})
+    assert bad_resp.status_code == 403
+
+    # 5. Remote client classifies timeout / 408 / 429 as transient for tunnel spooling
+    assert is_transient_remote_error(TimeoutError("tunnel stalled")) is True

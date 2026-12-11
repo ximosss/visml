@@ -254,8 +254,8 @@ def test_unscored_summary_and_sft_stream(runs):
 
 def test_list_episodes_accepts_large_run_id_batches(runs):
     record(runs)
-    many_ids = ["r1"] + [f"extra-{i}" for i in range(249)]
+    many_ids = ["r1"] + [f"extra-{i}" for i in range(600)]
     res = episodes.list_episodes(runs, run_ids=many_ids)
     assert res["total"] == 1
     with pytest.raises(ValueError):
-        episodes.list_episodes(runs, run_ids=[f"r-{i}" for i in range(501)])
+        episodes.list_episodes(runs, run_ids=[f"r-{i}" for i in range(2001)])

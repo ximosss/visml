@@ -54,9 +54,12 @@ class Security:
         if scope["type"] not in ("http", "websocket"):
             return await self.app(scope, receive, send)
         headers = dict(scope["headers"])
-        host = headers.get(b"host", b"").decode().split(":")[0]
-        origin = headers.get(b"origin", b"").decode()
-        safe_origin = not origin or urlsplit(origin).hostname in self.allowed_hosts
+        raw_host = headers.get(b"host", b"").decode("latin1").strip()
+        host = (urlsplit(f"http://{raw_host}").hostname or "") if raw_host else ""
+        origin = headers.get(b"origin", b"").decode("latin1").strip()
+        safe_origin = (
+            not origin or (urlsplit(origin).hostname or "") in self.allowed_hosts
+        )
         safe_host = host in self.allowed_hosts
         if not safe_host or not safe_origin:
             if scope["type"] == "websocket":
@@ -166,8 +169,9 @@ def create_app(*, token=None, lock=True, allowed_hosts=None):
         finally:
             handle.close()
 
-    # Isolate heavy analytical scans from lightweight navigation/metadata endpoints.
-    heavy_read_slots = asyncio.Semaphore(3)
+    # Isolate interactive chart queries from slower table/overview/comparison scans.
+    metric_read_slots = asyncio.Semaphore(4)
+    heavy_read_slots = asyncio.Semaphore(2)
 
     def encode_response(result, request_id: str) -> Response:
         if isinstance(result, Response):
@@ -182,7 +186,13 @@ def create_app(*, token=None, lock=True, allowed_hosts=None):
         )
 
     async def endpoint(
-        request, fn, model=None, *, bounded_read=False, cancellable=False
+        request,
+        fn,
+        model=None,
+        *,
+        bounded_read=False,
+        metric_read=False,
+        cancellable=False,
     ):
         request_id = uid("req")
         try:
@@ -228,6 +238,10 @@ def create_app(*, token=None, lock=True, allowed_hosts=None):
                 read_guard.check_cancelled()
                 return encode_response(result, request_id)
 
+            if metric_read:
+                return await read_guard.run_cancellable(
+                    request, invoke, metric_read_slots
+                )
             if bounded_read:
                 return await read_guard.run_cancellable(
                     request, invoke, heavy_read_slots
@@ -282,13 +296,23 @@ def create_app(*, token=None, lock=True, allowed_hosts=None):
 
     routes: list[BaseRoute] = []
 
-    def route(path, method, fn, model=None, *, bounded_read=False, cancellable=False):
+    def route(
+        path,
+        method,
+        fn,
+        model=None,
+        *,
+        bounded_read=False,
+        metric_read=False,
+        cancellable=False,
+    ):
         async def handler(request):
             return await endpoint(
                 request,
                 fn,
                 model,
                 bounded_read=bounded_read,
+                metric_read=metric_read,
                 cancellable=cancellable,
             )
 
@@ -406,7 +430,7 @@ def create_app(*, token=None, lock=True, allowed_hosts=None):
         "POST",
         lambda req, p, **kw: tracking.metric_query(p, **kw),
         c.MetricQuery,
-        bounded_read=True,
+        metric_read=True,
     )
     route(
         "/projects/{p}/tables/catalog",
@@ -634,10 +658,14 @@ def create_app(*, token=None, lock=True, allowed_hosts=None):
                 return sig, revs
 
             async def poll():
+                import time
+
                 watermark = None
                 rev_sig = None
                 workspace_revision = None
+                last_sent = time.monotonic()
                 while True:
+                    sent_any = False
                     rev_sig, current = await asyncio.to_thread(
                         _poll_revisions, rev_sig, watermark
                     )
@@ -650,10 +678,19 @@ def create_app(*, token=None, lock=True, allowed_hosts=None):
                             }
                         )
                         watermark = current
+                        sent_any = True
                     workspace = await asyncio.to_thread(subscriptions.state, project)
                     if workspace_revision != workspace["revision"]:
                         await send({"type": "workspace.changed", **workspace})
                         workspace_revision = workspace["revision"]
+                        sent_any = True
+                    now = time.monotonic()
+                    if sent_any:
+                        last_sent = now
+                    elif now - last_sent >= 15.0:
+                        # Periodic heartbeat detects dead/half-open SSH tunnels promptly.
+                        await send({"type": "ping", "project": project})
+                        last_sent = now
                     await asyncio.sleep(1)
 
             tasks = [asyncio.create_task(poll()), asyncio.create_task(disconnected())]
@@ -691,6 +728,6 @@ def create_app(*, token=None, lock=True, allowed_hosts=None):
     )
     app.add_middleware(
         Security,
-        allowed_hosts=allowed_hosts or ["localhost", "127.0.0.1"],
+        allowed_hosts=allowed_hosts or ["localhost", "127.0.0.1", "::1"],
     )
     return app

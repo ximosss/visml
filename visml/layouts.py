@@ -58,8 +58,8 @@ def _validate(value):
     if not isinstance(value, dict) or "panels" not in value or set(value) - fields:
         raise ValueError("Invalid layout fields")
     panels = value.get("panels", [])
-    if not isinstance(panels, list) or len(panels) > 500:
-        raise ValueError("Layout supports at most 500 panels")
+    if not isinstance(panels, list) or len(panels) > 2000:
+        raise ValueError("Layout supports at most 2000 panels")
     ids = set()
     allowed_panel_fields = {
         "id",
@@ -276,7 +276,7 @@ def _validate(value):
         items = value.get(list_key, [])
         if (
             not isinstance(items, list)
-            or len(items) > 500
+            or len(items) > 5000
             or any(
                 not isinstance(section, str) or len(section) > 2000 for section in items
             )
@@ -317,7 +317,7 @@ def _validate(value):
         rc = value["run_colors"]
         if (
             not isinstance(rc, dict)
-            or len(rc) > 500
+            or len(rc) > 5000
             or any(
                 not isinstance(k, str)
                 or not k
@@ -332,7 +332,7 @@ def _validate(value):
         tso = value["table_section_overrides"]
         if (
             not isinstance(tso, dict)
-            or len(tso) > 500
+            or len(tso) > 5000
             or any(
                 not isinstance(k, str)
                 or not k
@@ -348,7 +348,7 @@ def _validate(value):
         sr = value["section_renames"]
         if (
             not isinstance(sr, dict)
-            or len(sr) > 500
+            or len(sr) > 5000
             or any(
                 not isinstance(k, str)
                 or not k
