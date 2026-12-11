@@ -574,11 +574,13 @@ def create_app(*, token=None, lock=True, allowed_hosts=None):
         "POST",
         lambda req, p, **kw: episodes.list_episodes(p, **kw),
         c.EpisodeQuery,
+        bounded_read=True,
     )
     route(
         "/projects/{p}/episodes/{identity}",
         "GET",
         lambda req, p, identity: episodes.get_episode(p, identity),
+        cancellable=True,
     )
     route(
         "/projects/{p}/runs/{r}/episodes",
@@ -590,6 +592,7 @@ def create_app(*, token=None, lock=True, allowed_hosts=None):
         "/projects/{p}/runs/{r}/episodes/{identity}",
         "GET",
         lambda req, p, r, identity: episodes.get_episode(p, identity, run_id=r),
+        cancellable=True,
     )
     route(
         "/projects/{p}/imports", "GET", lambda req, p: import_jobs.list_import_jobs(p)

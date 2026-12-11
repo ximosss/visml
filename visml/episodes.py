@@ -21,6 +21,7 @@ import math
 import sqlite3
 import time
 
+from visml import read_guard
 from visml.storage import db, digest, dumps
 
 MAX_BYTES = 2_000_000
@@ -387,8 +388,11 @@ def get_episode(project, episode_id, *, run_id=None):
     _text(episode_id, "episode_id")
     if run_id is not None:
         _text(run_id, "run_id")
-    with db(project) as conn:
-        ensure_schema(conn)
+    with db(project, readonly=True) as conn:
+        if not conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='vis_episodes'"
+        ).fetchone():
+            raise FileNotFoundError(f"Episode not found: {episode_id}")
         row = conn.execute(
             "SELECT * FROM vis_episodes WHERE id=?", (episode_id,)
         ).fetchone()
@@ -679,40 +683,41 @@ def list_episodes(
         "json_extract(payload, '$.scores') AS scores_json"
     )
     use_sql_fast_path = not remaining_filters and sort_by in _EPISODE_SQL_SORT_KEYS
-    with db(project) as conn:
-        ensure_schema(conn)
-        # Keep total and page in one read snapshot when concurrent writers append.
-        conn.execute("SAVEPOINT vis_episode_query")
-        try:
-            if use_sql_fast_path:
-                order = f"{sort_by} {'DESC' if descending else 'ASC'},id ASC"
-                if sort_by == "reward":
-                    order = "reward IS NULL ASC," + order
-                total = conn.execute(
-                    "SELECT COUNT(*) FROM vis_episodes" + sql_where, sql_args
-                ).fetchone()[0]
-                rows = conn.execute(
-                    f"SELECT {select_cols} FROM vis_episodes"
-                    + sql_where
-                    + " ORDER BY "
-                    + order
-                    + " LIMIT ? OFFSET ?",
-                    [*sql_args, limit, offset],
-                ).fetchall()
-                items = [_summary_from_row(row) for row in rows]
-                return dict(items=items, total=total, limit=limit, offset=offset)
-
+    with db(project, readonly=True) as conn:
+        # Read-only snapshot avoids write-lock contention under live training and
+        # installs read_guard cancellation so aborted queries stop SQLite mid-scan.
+        conn.execute("BEGIN")
+        if not conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='vis_episodes'"
+        ).fetchone():
+            return dict(items=[], total=0, limit=limit, offset=offset)
+        if use_sql_fast_path:
+            order = f"{sort_by} {'DESC' if descending else 'ASC'},id ASC"
+            if sort_by == "reward":
+                order = "reward IS NULL ASC," + order
+            total = conn.execute(
+                "SELECT COUNT(*) FROM vis_episodes" + sql_where, sql_args
+            ).fetchone()[0]
+            read_guard.check_cancelled()
             rows = conn.execute(
                 f"SELECT {select_cols} FROM vis_episodes"
                 + sql_where
-                + " ORDER BY id ASC",
-                sql_args,
+                + " ORDER BY "
+                + order
+                + " LIMIT ? OFFSET ?",
+                [*sql_args, limit, offset],
             ).fetchall()
-        finally:
-            conn.execute("RELEASE vis_episode_query")
+            items = [_summary_from_row(row) for row in rows]
+            return dict(items=items, total=total, limit=limit, offset=offset)
+
+        rows = conn.execute(
+            f"SELECT {select_cols} FROM vis_episodes" + sql_where + " ORDER BY id ASC",
+            sql_args,
+        ).fetchall()
 
     matched: list[dict] = []
     for row in rows:
+        read_guard.check_cancelled()
         item = _summary_from_row(row)
         if remaining_filters and not all(
             _episode_matches_filter(item, field, op, value_target)

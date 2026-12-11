@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import sqlite3
 import stat
 from pathlib import Path
 from typing import Any
@@ -586,6 +587,500 @@ def _sort_key_for_value(val: Any) -> tuple[int, float, str]:
     return (1, 0.0, _cell_search_text(val).lower())
 
 
+def _ensure_table_row_schema(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS vis_run_table_meta("
+        "run_id TEXT PRIMARY KEY, revision INTEGER NOT NULL, "
+        "last_metric_id INTEGER NOT NULL, row_count INTEGER NOT NULL) WITHOUT ROWID"
+    )
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS vis_table_key_columns("
+        "run_id TEXT NOT NULL, metric_key TEXT NOT NULL, columns_json TEXT NOT NULL, "
+        "PRIMARY KEY(run_id, metric_key)) WITHOUT ROWID"
+    )
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS vis_table_rows("
+        "row_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, metric_id INTEGER NOT NULL, "
+        "step INTEGER NOT NULL, timestamp TEXT, metric_key TEXT NOT NULL, "
+        "kind TEXT NOT NULL, row_index INTEGER NOT NULL, "
+        "cells_json TEXT NOT NULL, search_text TEXT NOT NULL)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_vis_table_rows_key_step "
+        "ON vis_table_rows(metric_key, step DESC, run_id ASC, metric_id ASC, row_index ASC)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_vis_table_rows_run_key "
+        "ON vis_table_rows(run_id, metric_key, step DESC)"
+    )
+
+
+def _table_row_search_text(item: dict[str, Any]) -> str:
+    return " ".join(
+        [
+            item["run_id"],
+            item["key"],
+            str(item["step"]),
+            *(_cell_search_text(v) for v in item["cells"].values()),
+        ]
+    ).lower()
+
+
+def _scan_run_table_rows(
+    conn: sqlite3.Connection, rid: str, *, after_id: int = 0
+) -> tuple[list[tuple[Any, ...]], dict[str, list[str]]]:
+    """Scan table/media rows for a single run (optionally only id > after_id)."""
+    rows_out: list[tuple[Any, ...]] = []
+    cols_by_key: dict[str, list[str]] = {}
+    col_sets: dict[str, set[str]] = {}
+    if after_id > 0:
+        cursor = conn.execute(
+            "SELECT id, step, timestamp, metrics FROM metrics "
+            "WHERE run_id=? AND id>? AND instr(metrics, '\"_type\"') > 0 ORDER BY id",
+            (rid, after_id),
+        )
+    else:
+        cursor = conn.execute(
+            "SELECT id, step, timestamp, metrics FROM metrics "
+            "WHERE run_id=? AND instr(metrics, '\"_type\"') > 0 ORDER BY id",
+            (rid,),
+        )
+    while True:
+        read_guard.check_cancelled()
+        batch = cursor.fetchmany(1024)
+        if not batch:
+            break
+        for row in batch:
+            payload = orjson.loads(row["metrics"])
+            if not isinstance(payload, dict):
+                continue
+            step_val = int(row["step"])
+            rec_id = int(row["id"])
+            ts = row["timestamp"]
+            for key, value in payload.items():
+                kind, expanded = _expand_entry_rows(
+                    rid, rec_id, step_val, ts, key, value
+                )
+                if kind is None:
+                    continue
+                c_list = cols_by_key.setdefault(key, [])
+                c_set = col_sets.setdefault(key, set())
+                for item in expanded:
+                    for col in item["cells"]:
+                        if col not in c_set:
+                            c_set.add(col)
+                            c_list.append(col)
+                    rows_out.append(
+                        (
+                            item["id"],
+                            rid,
+                            rec_id,
+                            step_val,
+                            ts,
+                            key,
+                            kind,
+                            int(item["row_index"]),
+                            dumps(item["cells"]),
+                            _table_row_search_text(item),
+                        )
+                    )
+    return rows_out, cols_by_key
+
+
+def _sync_table_rows(project: str, run_ids: list[str] | None) -> bool:
+    """Incrementally keep `vis_table_rows` synced per run so `query_tables` never scans scalar metrics."""
+    meta_updates: list[tuple[str, int, int, int]] = []
+    full_replace_runs: dict[
+        str, tuple[list[tuple[Any, ...]], dict[str, list[str]]]
+    ] = {}
+    append_runs: dict[str, tuple[list[tuple[Any, ...]], dict[str, list[str]]]] = {}
+    deleted_runs: list[str] = []
+
+    with db(project, readonly=True) as conn:
+        conn.execute("BEGIN")
+        revisions = {
+            r[0]: int(r[1])
+            for r in conn.execute(
+                "SELECT run_id,revision FROM vis_data_revisions ORDER BY run_id"
+            )
+        }
+        if not revisions and conn.execute("SELECT 1 FROM metrics LIMIT 1").fetchone():
+            for (rid,) in conn.execute("SELECT DISTINCT run_id FROM metrics"):
+                read_guard.check_cancelled()
+                revisions.setdefault(rid, 0)
+
+        existing_tables = {
+            r[0]
+            for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' "
+                "AND name IN ('vis_run_table_meta','vis_table_rows','vis_table_key_columns','vis_run_table_catalog')"
+            )
+        }
+        has_index = {
+            "vis_run_table_meta",
+            "vis_table_rows",
+            "vis_table_key_columns",
+        }.issubset(existing_tables)
+
+        meta_by_run: dict[str, tuple[int, int, int]] = {}
+        if has_index:
+            for row in conn.execute(
+                "SELECT run_id, revision, last_metric_id, row_count FROM vis_run_table_meta"
+            ):
+                meta_by_run[row["run_id"]] = (
+                    int(row["revision"]),
+                    int(row["last_metric_id"]),
+                    int(row["row_count"]),
+                )
+
+        empty_catalog_runs: dict[str, int] = {}
+        if "vis_run_table_catalog" in existing_tables:
+            for row in conn.execute(
+                "SELECT run_id, revision FROM vis_run_table_catalog WHERE payload='{}'"
+            ):
+                empty_catalog_runs[row["run_id"]] = int(row["revision"])
+
+        target_runs = (
+            sorted(set(run_ids)) if run_ids is not None else sorted(revisions.keys())
+        )
+        deleted_runs = [rid for rid in meta_by_run if rid not in revisions]
+
+        existing_cols_by_run: dict[str, dict[str, list[str]]] = {}
+        for rid in target_runs:
+            read_guard.check_cancelled()
+            rev = revisions.get(rid, 0)
+            meta = meta_by_run.get(rid)
+            if has_index and meta is not None and rev > 0 and meta[0] == rev:
+                continue
+            if rev == 0 and rid not in revisions:
+                continue
+            # If table_catalog already verified this run has 0 tables at `rev`, skip scanning metrics.
+            if rev > 0 and empty_catalog_runs.get(rid) == rev:
+                meta_updates.append((rid, rev, 0, 0))
+                full_replace_runs[rid] = ([], {})
+                continue
+
+            stat_row = conn.execute(
+                "SELECT COUNT(*) n, MAX(id) max_id FROM metrics WHERE run_id=?",
+                (rid,),
+            ).fetchone()
+            cur_n = int(stat_row["n"]) if stat_row else 0
+            cur_max_id = int(stat_row["max_id"] or 0) if stat_row else 0
+            if has_index and meta is not None and meta[0] == rev and meta[2] == cur_n:
+                continue
+            if cur_n == 0:
+                meta_updates.append((rid, rev, 0, 0))
+                full_replace_runs[rid] = ([], {})
+                continue
+
+            can_incremental = False
+            if has_index and meta is not None:
+                _, prev_last_id, prev_rows = meta
+                delta = cur_n - prev_rows
+                if delta > 0 and prev_rows > 0 and cur_max_id > prev_last_id:
+                    gt_count = int(
+                        conn.execute(
+                            "SELECT COUNT(*) FROM metrics WHERE run_id=? AND id>?",
+                            (rid, prev_last_id),
+                        ).fetchone()[0]
+                    )
+                    if gt_count == delta:
+                        can_incremental = True
+
+            if can_incremental and meta is not None:
+                _, prev_last_id, _ = meta
+                new_rows, new_cols = _scan_run_table_rows(
+                    conn, rid, after_id=prev_last_id
+                )
+                if rid not in existing_cols_by_run:
+                    cur_cols: dict[str, list[str]] = {}
+                    for crow in conn.execute(
+                        "SELECT metric_key, columns_json FROM vis_table_key_columns WHERE run_id=?",
+                        (rid,),
+                    ):
+                        cur_cols[crow["metric_key"]] = orjson.loads(
+                            crow["columns_json"]
+                        )
+                    existing_cols_by_run[rid] = cur_cols
+                merged_cols = dict(existing_cols_by_run[rid])
+                for mk, cols in new_cols.items():
+                    base = list(merged_cols.get(mk, []))
+                    seen = set(base)
+                    for col in cols:
+                        if col not in seen:
+                            seen.add(col)
+                            base.append(col)
+                    merged_cols[mk] = base
+                append_runs[rid] = (new_rows, merged_cols)
+            else:
+                all_r, cols_map = _scan_run_table_rows(conn, rid)
+                full_replace_runs[rid] = (all_r, cols_map)
+            meta_updates.append((rid, rev, cur_max_id, cur_n))
+
+        if has_index and not meta_updates and not deleted_runs:
+            return True
+
+    read_guard.check_cancelled()
+    try:
+        with db(project) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            _ensure_table_row_schema(conn)
+            for rid in deleted_runs:
+                conn.execute("DELETE FROM vis_table_rows WHERE run_id=?", (rid,))
+                conn.execute("DELETE FROM vis_table_key_columns WHERE run_id=?", (rid,))
+                conn.execute("DELETE FROM vis_run_table_meta WHERE run_id=?", (rid,))
+            for rid, (r_rows, r_cols) in full_replace_runs.items():
+                conn.execute("DELETE FROM vis_table_rows WHERE run_id=?", (rid,))
+                conn.execute("DELETE FROM vis_table_key_columns WHERE run_id=?", (rid,))
+                if r_rows:
+                    conn.executemany(
+                        "INSERT OR REPLACE INTO vis_table_rows VALUES(?,?,?,?,?,?,?,?,?,?)",
+                        r_rows,
+                    )
+                if r_cols:
+                    conn.executemany(
+                        "INSERT OR REPLACE INTO vis_table_key_columns VALUES(?,?,?)",
+                        [(rid, mk, dumps(cols)) for mk, cols in r_cols.items()],
+                    )
+            for rid, (r_rows, r_cols) in append_runs.items():
+                if r_rows:
+                    conn.executemany(
+                        "INSERT OR REPLACE INTO vis_table_rows VALUES(?,?,?,?,?,?,?,?,?,?)",
+                        r_rows,
+                    )
+                if r_cols:
+                    conn.executemany(
+                        "INSERT OR REPLACE INTO vis_table_key_columns VALUES(?,?,?)",
+                        [(rid, mk, dumps(cols)) for mk, cols in r_cols.items()],
+                    )
+            if meta_updates:
+                conn.executemany(
+                    "INSERT INTO vis_run_table_meta VALUES(?,?,?,?) "
+                    "ON CONFLICT(run_id) DO UPDATE SET "
+                    "revision=excluded.revision,last_metric_id=excluded.last_metric_id,"
+                    "row_count=excluded.row_count",
+                    meta_updates,
+                )
+        return True
+    except sqlite3.OperationalError:
+        return False
+
+
+def _query_tables_indexed(
+    project: str,
+    *,
+    run_ids: list[str] | None,
+    keys: list[str] | None,
+    step: int | None,
+    step_min: int | None,
+    step_max: int | None,
+    needle: str | None,
+    rules: list[tuple[str, str, Any]],
+    sort_field: str,
+    descending: bool,
+    limit: int,
+    offset: int,
+) -> dict[str, Any]:
+    base_clauses: list[str] = []
+    base_args: list[Any] = []
+    if run_ids is not None:
+        base_clauses.append("run_id IN (" + ",".join("?" for _ in run_ids) + ")")
+        base_args.extend(run_ids)
+    if keys is not None:
+        if not keys:
+            return {
+                "items": [],
+                "total": 0,
+                "columns": [],
+                "steps": [],
+                "limit": limit,
+                "offset": offset,
+            }
+        base_clauses.append("metric_key IN (" + ",".join("?" for _ in keys) + ")")
+        base_args.extend(keys)
+    if step is not None:
+        base_clauses.append("step=?")
+        base_args.append(step)
+    if step_min is not None:
+        base_clauses.append("step>=?")
+        base_args.append(step_min)
+    if step_max is not None:
+        base_clauses.append("step<=?")
+        base_args.append(step_max)
+
+    sql_clauses = list(base_clauses)
+    sql_args = list(base_args)
+    remaining_rules: list[tuple[str, str, Any]] = []
+    for field, op, target in rules:
+        target_str = "" if target is None else str(target).strip()
+        if not target_str:
+            continue
+        if field in ("step", "__step__", "row_index", "#row"):
+            col = "step" if field in ("step", "__step__") else "row_index"
+            num = _to_float(target)
+            if num is not None and op in ("eq", "ne", "gt", "gte", "lt", "lte"):
+                op_sql = {
+                    "eq": "=",
+                    "ne": "!=",
+                    "gt": ">",
+                    "gte": ">=",
+                    "lt": "<",
+                    "lte": "<=",
+                }[op]
+                sql_clauses.append(f"{col} {op_sql} ?")
+                sql_args.append(num)
+                continue
+        elif field in ("run", "run_id", "__run__", "key"):
+            col = "metric_key" if field == "key" else "run_id"
+            if op == "contains":
+                sql_clauses.append(f"instr(lower({col}), ?) > 0")
+                sql_args.append(target_str.lower())
+                continue
+            if op == "eq":
+                sql_clauses.append(f"lower({col}) = ?")
+                sql_args.append(target_str.lower())
+                continue
+            if op == "ne":
+                sql_clauses.append(f"lower({col}) != ?")
+                sql_args.append(target_str.lower())
+                continue
+        remaining_rules.append((field, op, target))
+
+    if needle is not None:
+        sql_clauses.append("instr(search_text, ?) > 0")
+        sql_args.append(needle)
+
+    base_where = " WHERE " + " AND ".join(base_clauses) if base_clauses else ""
+    full_where = " WHERE " + " AND ".join(sql_clauses) if sql_clauses else ""
+
+    sql_sort_map = {
+        "step": f"step {'DESC' if descending else 'ASC'}, run_id ASC, metric_id ASC, row_index ASC",
+        "__step__": f"step {'DESC' if descending else 'ASC'}, run_id ASC, metric_id ASC, row_index ASC",
+        "run": f"lower(run_id) {'DESC' if descending else 'ASC'}, step DESC, metric_id ASC, row_index ASC",
+        "run_id": f"lower(run_id) {'DESC' if descending else 'ASC'}, step DESC, metric_id ASC, row_index ASC",
+        "__run__": f"lower(run_id) {'DESC' if descending else 'ASC'}, step DESC, metric_id ASC, row_index ASC",
+        "key": f"lower(metric_key) {'DESC' if descending else 'ASC'}, step DESC, run_id ASC, metric_id ASC, row_index ASC",
+        "row_index": f"row_index {'DESC' if descending else 'ASC'}, step DESC, run_id ASC, metric_id ASC",
+        "#row": f"row_index {'DESC' if descending else 'ASC'}, step DESC, run_id ASC, metric_id ASC",
+    }
+    order_sql = sql_sort_map.get(sort_field)
+    use_sql_fast_path = not remaining_rules and order_sql is not None
+
+    def _row_to_item(r: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "id": str(r["row_id"]),
+            "run_id": str(r["run_id"]),
+            "step": int(r["step"]),
+            "key": str(r["metric_key"]),
+            "record_id": int(r["metric_id"]),
+            "timestamp": r["timestamp"],
+            "row_index": int(r["row_index"]),
+            "cells": orjson.loads(r["cells_json"]),
+        }
+
+    with db(project, readonly=True) as conn:
+        conn.execute("BEGIN")
+        steps = [
+            int(r[0])
+            for r in conn.execute(
+                f"SELECT DISTINCT step FROM vis_table_rows{base_where} ORDER BY step",
+                base_args,
+            )
+        ]
+        # Collect complete column list from vis_table_key_columns for matching runs/keys
+        col_clauses: list[str] = []
+        col_args: list[Any] = []
+        if run_ids is not None:
+            col_clauses.append("run_id IN (" + ",".join("?" for _ in run_ids) + ")")
+            col_args.extend(run_ids)
+        if keys is not None:
+            col_clauses.append("metric_key IN (" + ",".join("?" for _ in keys) + ")")
+            col_args.extend(keys)
+        col_where = " WHERE " + " AND ".join(col_clauses) if col_clauses else ""
+        columns: list[str] = []
+        col_set: set[str] = set()
+        for crow in conn.execute(
+            f"SELECT columns_json FROM vis_table_key_columns{col_where} ORDER BY run_id, metric_key",
+            col_args,
+        ):
+            for col in orjson.loads(crow[0]):
+                if col not in col_set:
+                    col_set.add(col)
+                    columns.append(col)
+
+        if use_sql_fast_path and order_sql is not None:
+            total = int(
+                conn.execute(
+                    f"SELECT COUNT(*) FROM vis_table_rows{full_where}",
+                    sql_args,
+                ).fetchone()[0]
+            )
+            read_guard.check_cancelled()
+            rows = conn.execute(
+                "SELECT row_id, run_id, metric_id, step, timestamp, metric_key, row_index, cells_json "
+                f"FROM vis_table_rows{full_where} ORDER BY {order_sql} LIMIT ? OFFSET ?",
+                [*sql_args, limit, offset],
+            ).fetchall()
+            page = [_row_to_item(r) for r in rows]
+            for item in page:
+                for col in item["cells"]:
+                    if col not in col_set:
+                        col_set.add(col)
+                        columns.append(col)
+            return {
+                "items": page,
+                "total": total,
+                "columns": columns,
+                "steps": steps,
+                "limit": limit,
+                "offset": offset,
+            }
+
+        cursor = conn.execute(
+            "SELECT row_id, run_id, metric_id, step, timestamp, metric_key, row_index, cells_json "
+            f"FROM vis_table_rows{full_where} ORDER BY step DESC, run_id ASC, metric_id ASC, row_index ASC",
+            sql_args,
+        )
+        matched: list[dict[str, Any]] = []
+        while True:
+            read_guard.check_cancelled()
+            batch = cursor.fetchmany(1024)
+            if not batch:
+                break
+            for r in batch:
+                item = _row_to_item(r)
+                if remaining_rules and not all(
+                    _matches_filter_value(_table_row_field(item, f), op, target)
+                    for f, op, target in remaining_rules
+                ):
+                    continue
+                matched.append(item)
+
+    non_null: list[dict[str, Any]] = []
+    null_rows: list[dict[str, Any]] = []
+    for item in matched:
+        val = _table_row_field(item, sort_field)
+        if val is None:
+            null_rows.append(item)
+        else:
+            non_null.append(item)
+    non_null.sort(
+        key=lambda item: _sort_key_for_value(_table_row_field(item, sort_field)),
+        reverse=descending,
+    )
+    ordered = non_null + null_rows
+    total = len(ordered)
+    page = ordered[offset : offset + limit]
+    return {
+        "items": page,
+        "total": total,
+        "columns": columns,
+        "steps": steps,
+        "limit": limit,
+        "offset": offset,
+    }
+
+
 def query_tables(
     project: str,
     *,
@@ -611,13 +1106,35 @@ def query_tables(
         raise ValueError("descending must be bool")
     if step_min is not None and step_max is not None and step_min > step_max:
         raise ValueError("step_min exceeds step_max")
+    if run_ids is not None and (
+        not isinstance(run_ids, list) or not 1 <= len(run_ids) <= 2000
+    ):
+        raise ValueError("run_ids must contain 1..2000 run IDs")
     rules = _normalize_filter_rules(filters)
+    needle = (
+        search.strip().lower() if isinstance(search, str) and search.strip() else None
+    )
+    sort_field = (sort_by or "step").strip()
+
+    if _sync_table_rows(project, run_ids):
+        return _query_tables_indexed(
+            project,
+            run_ids=run_ids,
+            keys=keys,
+            step=step,
+            step_min=step_min,
+            step_max=step_max,
+            needle=needle,
+            rules=rules,
+            sort_field=sort_field,
+            descending=descending,
+            limit=limit,
+            offset=offset,
+        )
 
     clauses: list[str] = ["instr(metrics, '\"_type\"') > 0"]
     args: list[Any] = []
     if run_ids is not None:
-        if not isinstance(run_ids, list) or not 1 <= len(run_ids) <= 2000:
-            raise ValueError("run_ids must contain 1..2000 run IDs")
         clauses.append("run_id IN (" + ",".join("?" for _ in run_ids) + ")")
         args.extend(run_ids)
     if step is not None:
@@ -632,9 +1149,6 @@ def query_tables(
 
     where = " WHERE " + " AND ".join(clauses) if clauses else ""
     key_set = set(keys) if keys is not None else None
-    needle = (
-        search.strip().lower() if isinstance(search, str) and search.strip() else None
-    )
 
     all_rows: list[dict[str, Any]] = []
     columns: list[str] = []

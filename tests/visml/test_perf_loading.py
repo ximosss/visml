@@ -397,3 +397,118 @@ def test_catalog_and_layout_cache_hits_never_scan_metrics_table(
     assert metric_scans == [], (
         f"Unexpected metrics table scan on cache hit: {metric_scans}"
     )
+
+
+def test_rollouts_indexed_tables_and_readonly_episodes(experiment, monkeypatch):
+    """Verify query_tables uses vis_table_rows without rescanning metrics, increments on append,
+    and episodes queries run strictly readonly without invalidating subscription caches."""
+    import contextlib
+
+    from visml import episodes, storage, tables
+
+    r1 = _init(id="roll-r1")
+    for step in range(5):
+        r1.log({"train/loss": 1.0 - step * 0.1}, step=step)
+    r1.log(
+        {
+            "eval/samples": trackio.Table(
+                columns=["sample_id", "prompt", "score"],
+                data=[
+                    ["q1", "explain SQL join", 0.91],
+                    ["q2", "parse json array", 0.42],
+                ],
+            )
+        },
+        step=5,
+    )
+    r1.finish()
+
+    # Warm vis_table_rows index
+    q1 = tables.query_tables("test-project", keys=["eval/samples"], limit=1, offset=0)
+    assert q1["total"] == 2
+    assert q1["columns"] == ["sample_id", "prompt", "score"]
+    assert q1["steps"] == [5]
+    assert len(q1["items"]) == 1
+
+    # Subsequent pagination/search/filter/sort must NEVER touch `metrics`
+    traced_sql: list[str] = []
+    orig_db = storage.db
+
+    @contextlib.contextmanager
+    def tracing_db(project: str, *, readonly: bool = False):
+        with orig_db(project, readonly=readonly) as conn:
+            conn.set_trace_callback(traced_sql.append)
+            try:
+                yield conn
+            finally:
+                conn.set_trace_callback(None)
+
+    monkeypatch.setattr(tables, "db", tracing_db)
+    q2 = tables.query_tables(
+        "test-project", keys=["eval/samples"], search="join", limit=10, offset=0
+    )
+    assert q2["total"] == 1
+    assert q2["items"][0]["cells"]["sample_id"] == "q1"
+    q3 = tables.query_tables(
+        "test-project",
+        keys=["eval/samples"],
+        filters=[{"field": "score", "op": "gte", "value": "0.5"}],
+        sort_by="score",
+        descending=True,
+    )
+    assert q3["total"] == 1
+    assert q3["items"][0]["cells"]["sample_id"] == "q1"
+    assert [s for s in traced_sql if "FROM metrics" in s] == []
+
+    # Incremental append to roll-r1 scans ONLY after_id > 0 for roll-r1
+    monkeypatch.setattr(tables, "db", orig_db)
+    r1_live = _init(id="roll-r1", resume="allow")
+    r1_live.log(
+        {
+            "eval/samples": trackio.Table(
+                columns=["sample_id", "prompt", "score"],
+                data=[["q3", "window function rank", 0.98]],
+            )
+        },
+        step=6,
+    )
+    r1_live.finish()
+
+    scanned_table_rows: list[tuple[str, int]] = []
+    orig_scan_rows = tables._scan_run_table_rows
+
+    def spy_scan_rows(conn, rid, *, after_id=0):
+        scanned_table_rows.append((rid, after_id))
+        return orig_scan_rows(conn, rid, after_id=after_id)
+
+    monkeypatch.setattr(tables, "_scan_run_table_rows", spy_scan_rows)
+    q4 = tables.query_tables("test-project", run_ids=["roll-r1"], keys=["eval/samples"])
+    assert q4["total"] == 3
+    assert q4["steps"] == [5, 6]
+    assert len(scanned_table_rows) == 1
+    assert scanned_table_rows[0][0] == "roll-r1"
+    assert scanned_table_rows[0][1] > 0
+
+    # Episodes list & get must open readonly=True
+    ep = episodes.record_episode(
+        "test-project",
+        "roll-r1",
+        step=5,
+        sample_id="ep-ro-1",
+        reward=0.85,
+        status="normal",
+    )
+    readonly_flags: list[bool] = []
+
+    @contextlib.contextmanager
+    def spy_ep_db(project: str, *, readonly: bool = False):
+        readonly_flags.append(readonly)
+        with orig_db(project, readonly=readonly) as conn:
+            yield conn
+
+    monkeypatch.setattr(episodes, "db", spy_ep_db)
+    listed = episodes.list_episodes("test-project", search="ep-ro-1")
+    assert listed["total"] == 1
+    fetched = episodes.get_episode("test-project", ep["id"])
+    assert fetched["sample_id"] == "ep-ro-1"
+    assert readonly_flags == [True, True]

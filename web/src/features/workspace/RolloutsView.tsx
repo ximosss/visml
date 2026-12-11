@@ -61,6 +61,27 @@ interface RolloutsViewProps {
 const PAGE_SIZE = 40;
 const MAX_COMPARE_TRACES = 6;
 const MAX_COMPARE_SAMPLES = 12;
+const MAX_CACHED_EPISODE_DETAILS = 40;
+
+function putDetailCacheLru(
+  prev: Record<string, EpisodeDetail>,
+  ep: EpisodeDetail,
+  keepIds: ReadonlySet<string>,
+): Record<string, EpisodeDetail> {
+  const next: Record<string, EpisodeDetail> = {};
+  const entries = Object.entries(prev).filter(([id]) => id !== ep.id);
+  const keepCount = entries.length + 1;
+  let dropBudget = Math.max(0, keepCount - MAX_CACHED_EPISODE_DETAILS);
+  for (const [id, detail] of entries) {
+    if (dropBudget > 0 && !keepIds.has(id)) {
+      dropBudget -= 1;
+      continue;
+    }
+    next[id] = detail;
+  }
+  next[ep.id] = ep;
+  return next;
+}
 
 export function RolloutsView({
   api,
@@ -123,6 +144,16 @@ export function RolloutsView({
 
   // Unified Toolbar State (shared Search, independent per-table sort overrides in Samples)
   const [search, setSearch] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
+  useEffect(() => {
+    const trimmed = search.trim();
+    if (!trimmed) {
+      setDebouncedSearch('');
+      return;
+    }
+    const timer = window.setTimeout(() => setDebouncedSearch(trimmed), 150);
+    return () => window.clearTimeout(timer);
+  }, [search]);
   const [traceFilters, setTraceFilters] = useState<StructuredFilterRule[]>(() =>
     initialStep !== null && initialStep !== undefined
       ? [{ id: 'init-step', field: 'step', op: 'eq', value: String(initialStep) }]
@@ -154,6 +185,9 @@ export function RolloutsView({
   const [openTraceId, setOpenTraceId] = useState<string | null>(initialEpisodeId);
   const [detailCache, setDetailCache] = useState<Record<string, EpisodeDetail>>({});
   const [detailLoadingId, setDetailLoadingId] = useState<string | null>(null);
+  useEffect(() => {
+    setDetailCache({});
+  }, [projectId]);
 
   // Samples collapsible sections, ordering & row snapshots
   const [expandedTables, setExpandedTables] = useState<Record<string, boolean>>({});
@@ -210,10 +244,10 @@ export function RolloutsView({
   const runMetaMap = useMemo(() => {
     const map = new Map<string, { label: string; color: string }>();
     runs.forEach(r => {
-      map.set(r.id, { label: shortRunLabel(r.name, r.id), color: runColorMap.get(r.id) ?? runColor(r.id) });
+      map.set(r.id, { label: shortRunLabel(r.name, r.id), color: runColorMap.get(r.id) ?? runColor(r.id, undefined, theme) });
     });
     return map;
-  }, [runs, runColorMap]);
+  }, [runs, runColorMap, theme]);
 
   const selectedRunList = useMemo(() => {
     if (sidebarMatchedRunIds !== null) {
@@ -299,11 +333,21 @@ export function RolloutsView({
     }
   }, [initialEpisodeId, loading, total, matchingTableEntries.length]);
 
-  // Query Traces (POST /episodes/query)
+  const cacheDetail = useCallback(
+    (ep: EpisodeDetail) => {
+      const keep = new Set<string>(compareTraceIds);
+      if (openTraceId) keep.add(openTraceId);
+      setDetailCache(prev => putDetailCacheLru(prev, ep, keep));
+    },
+    [compareTraceIds, openTraceId],
+  );
+
+  // Query Traces (POST /episodes/query) only while the Traces sub-tab is active
   const serializedTraceFilters = useMemo(() => serializeFilterRules(traceFilters), [traceFilters]);
   const traceFiltersKey = JSON.stringify(serializedTraceFilters);
 
   useEffect(() => {
+    if (rolloutTab !== 'traces') return;
     if (runs.length > 0 && selectedRunList.length === 0) {
       setItems([]);
       setTotal(0);
@@ -324,7 +368,7 @@ export function RolloutsView({
         projectId,
         {
           run_ids: episodeRunIds,
-          search: search.trim() || null,
+          search: debouncedSearch || null,
           filters: serializedTraceFilters,
           sort_by: traceSortBy,
           descending: traceDescending,
@@ -345,7 +389,7 @@ export function RolloutsView({
         if (!ctrl.signal.aborted) setLoading(false);
       });
     return () => ctrl.abort();
-  }, [api, projectId, runs.length, selectedRunList, search, traceFiltersKey, traceSortBy, traceDescending, offset, revision]);
+  }, [api, projectId, rolloutTab, runs.length, selectedRunList, debouncedSearch, traceFiltersKey, traceSortBy, traceDescending, offset, revision]);
 
   // Fetch opened trace detail on demand
   useEffect(() => {
@@ -356,7 +400,7 @@ export function RolloutsView({
     api
       .getEpisode(projectId, openTraceId, ctrl.signal)
       .then(ep => {
-        setDetailCache(prev => ({ ...prev, [ep.id]: ep }));
+        cacheDetail(ep);
       })
       .catch(err => {
         if (err instanceof Error && err.name === 'AbortError') return;
@@ -366,7 +410,7 @@ export function RolloutsView({
         if (!ctrl.signal.aborted) setDetailLoadingId(curr => (curr === openTraceId ? null : curr));
       });
     return () => ctrl.abort();
-  }, [api, projectId, openTraceId, detailCache]);
+  }, [api, projectId, openTraceId, detailCache, cacheDetail]);
 
   // Dynamic fields for Traces Filter / Sort / Columns
   const { dynamicTraceKeys, traceFilterFields, traceSortFields } = useMemo(() => {
@@ -969,7 +1013,7 @@ export function RolloutsView({
                           setExpandedTables(prev => ({ ...prev, [entry.key]: !(prev[entry.key] ?? false) }))
                         }
                         defaultGroupByRun={false}
-                        search={search}
+                        search={debouncedSearch}
                         filters={sampleFilters}
                         sortBy={localSort ? localSort.field : sampleGlobalSortBy}
                         descending={localSort ? localSort.descending : sampleGlobalDescending}
@@ -1243,7 +1287,7 @@ export function RolloutsView({
         onOpenChange={setTraceCompareOpen}
         episodes={compareTraceEpisodes}
         detailCache={detailCache}
-        onLoadedDetail={ep => setDetailCache(prev => ({ ...prev, [ep.id]: ep }))}
+        onLoadedDetail={cacheDetail}
         runMetaMap={runMetaMap}
         onRemoveEpisode={id => {
           setCompareTraceIds(prev => prev.filter(item => item !== id));

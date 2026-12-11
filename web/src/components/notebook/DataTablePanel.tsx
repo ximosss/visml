@@ -200,6 +200,30 @@ export function CollapsibleTableSection({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [inspectRow, setInspectRow] = useState<TableRowRecord | null>(null);
+  const sectionRef = useRef<HTMLElement | null>(null);
+  const [isNearViewport, setIsNearViewport] = useState(() => typeof IntersectionObserver === 'undefined');
+  const loadedQuerySigRef = useRef('');
+
+  useEffect(() => {
+    if (typeof IntersectionObserver === 'undefined') {
+      setIsNearViewport(true);
+      return;
+    }
+    const node = sectionRef.current;
+    if (!node) return;
+    const observer = new IntersectionObserver(
+      entries => {
+        for (const item of entries) {
+          if (item.target === node) {
+            setIsNearViewport(item.isIntersecting);
+          }
+        }
+      },
+      { rootMargin: '240px 0px', threshold: 0 },
+    );
+    observer.observe(node);
+    return () => observer.disconnect();
+  }, []);
 
   const effectiveSortBy = sortBy ?? localSortBy;
   const effectiveDescending = descending ?? localDescending;
@@ -224,15 +248,19 @@ export function CollapsibleTableSection({
     setOffset(0);
   }, [entry.key, search, filtersKey, availableRunsKey, querySortBy, effectiveDescending]);
 
+  const querySig = `${projectId}\0${entry.key}\0${availableRunsKey}\0${search.trim()}\0${filtersKey}\0${querySortBy}\0${effectiveDescending}\0${offset}\0${revision}`;
+
   useEffect(() => {
-    if (!expanded) return;
+    if (!expanded || !isNearViewport) return;
     if (runs.length > 0 && availableRunIds.length === 0) {
+      loadedQuerySigRef.current = querySig;
       setRows([]);
       setTotal(0);
       setLoading(false);
       onRowsSnapshotRef.current?.(entry.key, [], 0);
       return;
     }
+    if (loadedQuerySigRef.current === querySig) return;
     const ctrl = new AbortController();
     setLoading(true);
     setError(null);
@@ -258,6 +286,7 @@ export function CollapsibleTableSection({
       )
       .then(res => {
         if (ctrl.signal.aborted) return;
+        loadedQuerySigRef.current = querySig;
         setRows(res.items);
         setTotal(res.total);
         if (res.columns.length > 0) setColumns(res.columns);
@@ -272,7 +301,7 @@ export function CollapsibleTableSection({
       });
 
     return () => ctrl.abort();
-  }, [api, projectId, entry.key, expanded, availableRunsKey, runs.length, search, filtersKey, querySortBy, effectiveDescending, offset, revision]);
+  }, [api, projectId, entry.key, expanded, isNearViewport, querySig, availableRunsKey, runs.length, search, filtersKey, querySortBy, effectiveDescending, offset, revision]);
 
   const runMetaMap = useMemo(() => {
     const map = new Map<string, { label: string; color: string }>();
@@ -423,6 +452,7 @@ export function CollapsibleTableSection({
 
   return (
     <section
+      ref={sectionRef}
       onDragOver={onSectionDrop ? e => e.preventDefault() : undefined}
       onDrop={onSectionDrop ? e => { e.stopPropagation(); onSectionDrop(); } : undefined}
       className={cn(

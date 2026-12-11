@@ -322,6 +322,9 @@ def delete_run_extensions(cursor, run_id: str):
         "vis_run_catalog_meta",
         "vis_run_catalog_keys",
         "vis_run_table_catalog",
+        "vis_run_table_meta",
+        "vis_table_rows",
+        "vis_table_key_columns",
     ):
         if table in existing:
             cursor.execute(f"DELETE FROM {table} WHERE run_id=?", (run_id,))
