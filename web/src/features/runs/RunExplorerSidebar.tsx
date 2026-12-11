@@ -12,7 +12,7 @@ import {
   type ExplorerFilterOp, type ExplorerFilterRule, type ExplorerSortRule,
 } from '../../lib/runExplorer';
 import { extractRunColumns } from '../../lib/panelBank';
-import { SERIES_PALETTE, runColor } from '../../lib/colors';
+import { getSeriesPalette, runColor } from '../../lib/colors';
 import { cn } from '../../lib/cn';
 import { useI18n } from '../../lib/i18n';
 import { Button } from '../../components/ui/button';
@@ -438,6 +438,8 @@ export interface RunExplorerSidebarProps {
   onChangeSidebarWidth?: (width: number) => void;
   /** Real-time ordered run IDs after Layer 1 (Working Set) + Layer 2 (Search/Filter/Group/Sort) */
   onMatchedRunIdsChange?: (orderedMatchedIds: string[]) => void;
+  /** Active UI theme for palette swatch contrast */
+  theme?: 'light' | 'dark';
 }
 
 export const RunExplorerSidebar = memo(function RunExplorerSidebar({
@@ -470,6 +472,7 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
   sidebarWidth: controlledSidebarWidth,
   onChangeSidebarWidth,
   onMatchedRunIdsChange,
+  theme = 'light',
 }: RunExplorerSidebarProps) {
   const { t } = useI18n();
   const [internalSidebarWidth, setInternalSidebarWidth] = useState(DEFAULT_SIDEBAR_WIDTH);
@@ -1141,7 +1144,7 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
     const checked = checkedIds.has(run.id);
     const pinned = pinnedRunIds.has(run.id);
     const isEmpty = (run.row_count ?? 0) === 0;
-    const color = runColorMap.get(run.id) ?? runColor(run.id);
+    const color = runColorMap.get(run.id) ?? runColor(run.id, undefined, theme);
     const hasCustomColor = Boolean(customRunColors?.[run.id]);
     const fullName = run.name || run.id;
 
@@ -1179,7 +1182,7 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
                   />
                 </button>
               </PopoverTrigger>
-              <PopoverContent align="start" className="w-48 space-y-2 p-2.5 text-xs">
+              <PopoverContent align="start" className="w-52 space-y-2 p-2.5 text-xs">
                 <div className="flex items-center justify-between">
                   <span className="font-medium text-[var(--ink-secondary)]">{t('runs.pickColor')}</span>
                   {hasCustomColor && (
@@ -1194,8 +1197,8 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
                     </button>
                   )}
                 </div>
-                <div className="grid grid-cols-8 gap-1.5">
-                  {SERIES_PALETTE.map(hex => (
+                <div className="grid grid-cols-6 gap-1.5">
+                  {getSeriesPalette(theme).map(hex => (
                     <button
                       key={hex}
                       type="button"
@@ -1209,6 +1212,16 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
                     />
                   ))}
                 </div>
+                <label className="flex items-center justify-between border-t border-[var(--border-subtle)] pt-1.5 text-[11px] text-[var(--ink-muted)] cursor-pointer">
+                  <span className="font-mono-num uppercase">{color}</span>
+                  <input
+                    type="color"
+                    value={/^#[0-9a-fA-F]{6}$/.test(color) ? color : '#1d6fd6'}
+                    onChange={e => onChangeRunColor(run.id, e.target.value)}
+                    aria-label={t('runs.pickColor')}
+                    className="h-5 w-7 cursor-pointer rounded border border-[var(--border-subtle)] bg-transparent p-0"
+                  />
+                </label>
               </PopoverContent>
             </Popover>
           ) : (

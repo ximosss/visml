@@ -1,90 +1,306 @@
-export const SERIES_PALETTE = [
-  '#3b82f6',
-  '#f59e0b',
-  '#10b981',
-  '#ef4444',
-  '#8b5cf6',
-  '#06b6d4',
-  '#ec4899',
-  '#84cc16',
-  '#f97316',
-  '#6366f1',
-  '#14b8a6',
-  '#d946ef',
-  '#64748b',
-  '#eab308',
-  '#0ea5e9',
-  '#a855f7',
+/**
+ * Perceptually uniform, colorblind-safe categorical palettes tuned in OKLCH.
+ * Tier 1 (first 10) maximizes inter-hue distance with >= 3.2:1 non-text contrast
+ * against its respective surface background (light #ffffff / dark #1a1b1e).
+ * Tier 2 (11..24) interleaves distinct hue/lightness steps for dense comparisons.
+ */
+export const SERIES_PALETTE_LIGHT = [
+  // Tier 1: 10 primary high-contrast hues (Okabe-Ito / Tableau / Tol inspired)
+  '#1d6fd6', // Cobalt Blue
+  '#e06014', // Vermilion Orange
+  '#168a5b', // Forest Emerald
+  '#c92a49', // Crimson Rose
+  '#7c4dff', // Royal Violet
+  '#b37b00', // Ochre Gold (legible on white)
+  '#0c8599', // Deep Teal
+  '#c22585', // Berry Magenta
+  '#5c7c19', // Olive Moss
+  '#8c564b', // Terracotta Brown
+  // Tier 2: 14 extended hues
+  '#3b5bdb', // Deep Indigo
+  '#d9480f', // Burnt Sienna
+  '#2b8a3e', // Pine Green
+  '#9c36b5', // Plum Purple
+  '#0b7285', // Petrol Cyan
+  '#a61e4d', // Burgundy
+  '#d97706', // Marigold
+  '#495057', // Charcoal Slate
+  '#4c6ef5', // Periwinkle
+  '#099268', // Sea Green
+  '#e64980', // Coral Pink
+  '#7048e8', // Amethyst
+  '#6b705c', // Sage Umber
+  '#1864ab', // Navy
 ] as const;
 
-export function runColor(runId: string, index?: number): string {
-  if (!runId && index !== undefined) {
-    return SERIES_PALETTE[((index % SERIES_PALETTE.length) + SERIES_PALETTE.length) % SERIES_PALETTE.length];
-  }
+export const SERIES_PALETTE_DARK = [
+  // Tier 1: exact 1-to-1 hue match lifted to OKLCH L ~ 0.68-0.78 for dark surfaces
+  '#5ca4ff', // Cobalt Blue
+  '#ff924c', // Vermilion Orange
+  '#3cd094', // Forest Emerald
+  '#ff6b81', // Crimson Rose
+  '#b18cff', // Royal Violet
+  '#f2c14e', // Ochre Gold
+  '#3bc9db', // Deep Teal
+  '#f071b8', // Berry Magenta
+  '#a9d159', // Olive Moss
+  '#d49a89', // Terracotta Brown
+  // Tier 2: 14 extended hues
+  '#748ffc', // Deep Indigo
+  '#ff7a45', // Burnt Sienna
+  '#69db7c', // Pine Green
+  '#da77f2', // Plum Purple
+  '#4dd0e1', // Petrol Cyan
+  '#ff85a1', // Burgundy
+  '#ffc078', // Marigold
+  '#adb5bd', // Silver Slate
+  '#91a7ff', // Periwinkle
+  '#63e6be', // Sea Green
+  '#faa2c1', // Coral Pink
+  '#9775fa', // Amethyst
+  '#b7b7a4', // Sage Umber
+  '#4dabf7', // Sky Navy
+] as const;
+
+export const PRIMARY_PALETTE_COUNT = 10;
+
+/** Default light-mode palette exported for backward compatibility. */
+export const SERIES_PALETTE = SERIES_PALETTE_LIGHT;
+
+export type SeriesTheme = 'light' | 'dark';
+
+export function getSeriesPalette(theme: SeriesTheme = 'light'): readonly string[] {
+  return theme === 'dark' ? SERIES_PALETTE_DARK : SERIES_PALETTE_LIGHT;
+}
+
+function fnv1a(text: string): number {
   let hash = 2166136261;
-  for (let i = 0; i < runId.length; i++) {
-    hash ^= runId.charCodeAt(i);
+  for (let i = 0; i < text.length; i++) {
+    hash ^= text.charCodeAt(i);
     hash = Math.imul(hash, 16777619);
   }
-  return SERIES_PALETTE[(hash >>> 0) % SERIES_PALETTE.length];
+  return hash >>> 0;
+}
+
+export function runColor(runId: string, index?: number, theme: SeriesTheme = 'light'): string {
+  const palette = getSeriesPalette(theme);
+  if (!runId && index !== undefined) {
+    return palette[((index % palette.length) + palette.length) % palette.length];
+  }
+  return palette[fnv1a(runId) % palette.length];
+}
+
+export interface RunColorMapOptions {
+  theme?: SeriesTheme;
+  /**
+   * Currently visible/active run IDs (e.g. selected runs in sidebar order).
+   * Assigned first so up to 24 simultaneously plotted runs are guaranteed distinct
+   * (with the first 10 using Tier 1 maximum-contrast hues) without scrambling
+   * non-colliding runs.
+   */
+  priorityRunIds?: readonly string[];
 }
 
 /**
- * Builds a stable run color map that preserves hash-based color identity across
- * run additions/reordering while honoring user-picked custom hex overrides.
+ * Builds a run color map with:
+ * - Explicit custom hex overrides always respected.
+ * - Collision-free Tier 1 -> Tier 2 assignment for priority/visible runs (so large
+ *   projects with 50+ runs never show duplicate colors in the same chart).
+ * - Balanced least-used assignment when total runs exceed palette size (24).
+ * - Deterministic ID-order stability for non-priority runs.
  */
 export function buildRunColorMap(
   runs: ReadonlyArray<{ id: string }>,
   overrides?: Readonly<Record<string, string>>,
+  options?: RunColorMapOptions,
 ): Map<string, string> {
+  const palette = getSeriesPalette(options?.theme ?? 'light');
+  const primaryCount = Math.min(PRIMARY_PALETTE_COUNT, palette.length);
   const map = new Map<string, string>();
-  const used = new Set<string>();
-  // Apply explicit overrides first so auto-assigned colors try to avoid them
+  const slotByHex = new Map<string, number>();
+  palette.forEach((hex, idx) => slotByHex.set(hex.toLowerCase(), idx));
+  // Also recognize opposite-theme palette hexes so overrides count against their hue slot
+  const otherPalette = getSeriesPalette(options?.theme === 'dark' ? 'light' : 'dark');
+  otherPalette.forEach((hex, idx) => {
+    const k = hex.toLowerCase();
+    if (!slotByHex.has(k)) slotByHex.set(k, idx);
+  });
+
+  const useCounts = new Int32Array(palette.length);
+  const usedHexes = new Set<string>();
+
+  const claimSlot = (runId: string, slot: number) => {
+    const hex = palette[slot];
+    map.set(runId, hex);
+    useCounts[slot] += 1;
+    usedHexes.add(hex.toLowerCase());
+  };
+
+  // 1. Apply explicit user overrides first so auto-assigned colors avoid them.
   if (overrides) {
     for (const r of runs) {
       const custom = overrides[r.id];
       if (custom && /^#[0-9a-fA-F]{6}$/.test(custom)) {
         map.set(r.id, custom);
-        used.add(custom.toLowerCase());
+        const low = custom.toLowerCase();
+        usedHexes.add(low);
+        const slot = slotByHex.get(low);
+        if (slot !== undefined) useCounts[slot] += 1;
       }
     }
   }
-  // Assign remaining runs in deterministic ID order so adding a new run never shifts old run colors.
-  // Prefer the first 8 high-contrast primary hues before tapping secondary shades.
-  const primaryCount = Math.min(8, SERIES_PALETTE.length);
-  const sorted = [...runs].filter(r => !map.has(r.id)).sort((a, b) => a.id.localeCompare(b.id));
-  for (const r of sorted) {
-    let hash = 2166136261;
-    for (let i = 0; i < r.id.length; i++) {
-      hash ^= r.id.charCodeAt(i);
-      hash = Math.imul(hash, 16777619);
-    }
-    const primaryStart = (hash >>> 0) % primaryCount;
-    let chosen: string | null = null;
-    for (let offset = 0; offset < primaryCount; offset++) {
-      const candidate = SERIES_PALETTE[(primaryStart + offset) % primaryCount];
-      if (!used.has(candidate.toLowerCase())) {
-        chosen = candidate;
-        break;
+
+  const runSet = new Set(runs.map(r => r.id));
+
+  // Helper: assign a group of run IDs using two passes:
+  // Pass A lets non-colliding runs keep their natural hash slot (maximizing stability).
+  // Pass B assigns colliding runs to the nearest least-used Tier 1 -> Tier 2 slot.
+  const assignBatch = (ids: string[], allowTier1Preferred: boolean) => {
+    if (ids.length === 0) return;
+    const unassigned: string[] = [];
+    if (allowTier1Preferred) {
+      // Pass A: natural Tier 1 claim when unused
+      for (const id of ids) {
+        if (map.has(id)) continue;
+        const pref = fnv1a(id) % primaryCount;
+        if (useCounts[pref] === 0) {
+          claimSlot(id, pref);
+        } else {
+          unassigned.push(id);
+        }
+      }
+    } else {
+      for (const id of ids) {
+        if (!map.has(id)) unassigned.push(id);
       }
     }
-    if (!chosen) {
-      const fullStart = (hash >>> 0) % SERIES_PALETTE.length;
-      chosen = SERIES_PALETTE[fullStart];
-      if (used.size < SERIES_PALETTE.length && used.has(chosen.toLowerCase())) {
-        for (let offset = 1; offset < SERIES_PALETTE.length; offset++) {
-          const candidate = SERIES_PALETTE[(fullStart + offset) % SERIES_PALETTE.length];
-          if (!used.has(candidate.toLowerCase())) {
-            chosen = candidate;
+
+    // Pass B: pick least-used slot (preferring Tier 1 if any Tier 1 slot is unused,
+    // otherwise searching full palette from the run's hash start).
+    for (const id of unassigned) {
+      const h = fnv1a(id);
+      // First look for any unused Tier 1 slot
+      let chosen = -1;
+      const t1Start = h % primaryCount;
+      for (let off = 0; off < primaryCount; off++) {
+        const idx = (t1Start + off) % primaryCount;
+        if (useCounts[idx] === 0) {
+          chosen = idx;
+          break;
+        }
+      }
+      // Next look for any unused Tier 2 slot
+      if (chosen < 0) {
+        const fullStart = h % palette.length;
+        for (let off = 0; off < palette.length; off++) {
+          const idx = (fullStart + off) % palette.length;
+          if (useCounts[idx] === 0) {
+            chosen = idx;
             break;
           }
         }
       }
+      // If all 24 slots are used, balance evenly across all slots starting from hash
+      if (chosen < 0) {
+        let minCount = Infinity;
+        for (let i = 0; i < palette.length; i++) {
+          if (useCounts[i] < minCount) minCount = useCounts[i];
+        }
+        const fullStart = h % palette.length;
+        for (let off = 0; off < palette.length; off++) {
+          const idx = (fullStart + off) % palette.length;
+          if (useCounts[idx] === minCount) {
+            chosen = idx;
+            break;
+          }
+        }
+      }
+      claimSlot(id, chosen >= 0 ? chosen : h % palette.length);
     }
-    map.set(r.id, chosen);
-    used.add(chosen.toLowerCase());
+  };
+
+  // 2. Priority / currently visible runs get collision-free colors first.
+  if (options?.priorityRunIds && options.priorityRunIds.length > 0) {
+    const seen = new Set<string>();
+    const priorityList: string[] = [];
+    for (const id of options.priorityRunIds) {
+      if (!seen.has(id) && runSet.has(id) && !map.has(id)) {
+        seen.add(id);
+        priorityList.push(id);
+      }
+    }
+    // Assign the top visible window (up to full palette size) with natural-slot preservation
+    assignBatch(priorityList.slice(0, palette.length), true);
+    if (priorityList.length > palette.length) {
+      assignBatch(priorityList.slice(palette.length), false);
+    }
   }
+
+  // 3. Assign remaining runs in deterministic ID order so adding a new run never shifts old run colors.
+  const remaining = runs
+    .filter(r => !map.has(r.id))
+    .map(r => r.id)
+    .sort((a, b) => a.localeCompare(b));
+  for (const id of remaining) {
+    const h = fnv1a(id);
+    const t1Start = h % primaryCount;
+    let chosen = -1;
+    for (let off = 0; off < primaryCount; off++) {
+      const idx = (t1Start + off) % primaryCount;
+      if (useCounts[idx] === 0) {
+        chosen = idx;
+        break;
+      }
+    }
+    if (chosen < 0) {
+      const fullStart = h % palette.length;
+      for (let off = 0; off < palette.length; off++) {
+        const idx = (fullStart + off) % palette.length;
+        if (useCounts[idx] === 0) {
+          chosen = idx;
+          break;
+        }
+      }
+    }
+    if (chosen < 0) {
+      let minCount = Infinity;
+      for (let i = 0; i < palette.length; i++) {
+        if (useCounts[i] < minCount) minCount = useCounts[i];
+      }
+      const fullStart = h % palette.length;
+      for (let off = 0; off < palette.length; off++) {
+        const idx = (fullStart + off) % palette.length;
+        if (useCounts[idx] === minCount) {
+          chosen = idx;
+          break;
+        }
+      }
+    }
+    claimSlot(id, chosen >= 0 ? chosen : h % palette.length);
+  }
+
   return map;
+}
+
+/**
+ * Collision-free, theme-aware color map for run groups (e.g. Group By legend & bands).
+ */
+export function buildGroupColorMap(
+  labels: readonly string[],
+  theme: SeriesTheme = 'light',
+): Map<string, string> {
+  const unique = [...new Set(labels.filter(Boolean))];
+  const raw = buildRunColorMap(
+    unique.map(label => ({ id: `group:${label}` })),
+    undefined,
+    { theme, priorityRunIds: unique.map(label => `group:${label}`) },
+  );
+  const out = new Map<string, string>();
+  for (const label of unique) {
+    const color = raw.get(`group:${label}`);
+    if (color) out.set(label, color);
+  }
+  return out;
 }
 
 export function formatDuration(seconds: number | null | undefined): string {

@@ -133,11 +133,11 @@ function extractBaseRunId(item: NotebookSeries): string {
   return colon > 0 ? item.runId.slice(0, colon) : item.runId;
 }
 
-/** Adaptive stroke weight & opacity so multi-curve overlays stay light, crisp, and separable. */
+/** Adaptive stroke weight & opacity so multi-curve overlays stay crisp and perceptually distinct. */
 function curveVisualStyle(seriesCount: number): { width: number; opacity: number; rawOpacity: number } {
-  if (seriesCount <= 3) return { width: 1.65, opacity: 0.92, rawOpacity: 0.18 };
-  if (seriesCount <= 7) return { width: 1.35, opacity: 0.78, rawOpacity: 0.14 };
-  return { width: 1.15, opacity: 0.64, rawOpacity: 0.1 };
+  if (seriesCount <= 3) return { width: 1.8, opacity: 0.96, rawOpacity: 0.2 };
+  if (seriesCount <= 7) return { width: 1.5, opacity: 0.88, rawOpacity: 0.14 };
+  return { width: 1.3, opacity: 0.78, rawOpacity: 0.1 };
 }
 
 export function NotebookChart({
