@@ -249,3 +249,20 @@ test('WS 4403 is terminal and never schedules reconnect', t => {
   assert.deepEqual(env.delays, []);
   stop();
 });
+
+test('WS server ping heartbeat marks live and resets backoff without emitting onChange', t => {
+  const env = sockets(t);
+  const statuses = [];
+  let changes = 0;
+  const stop = new Api().subscribe('p', () => changes++, s => statuses.push(s));
+  env.instances[0].end();
+  env.tick();
+  env.instances[1].open();
+  assert.equal(changes, 1); // connected event only
+  env.instances[1].message({ type: 'ping', project: 'p' });
+  assert.equal(changes, 1); // ping must not emit redundant change events
+  assert.equal(statuses.at(-1), 'live');
+  env.instances[1].end();
+  assert.deepEqual(env.delays, [1000, 1000]); // backoff reset by ping
+  stop();
+});

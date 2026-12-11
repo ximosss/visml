@@ -5,7 +5,7 @@ import {
 } from 'lucide-react';
 import type { Api, LayoutRecord, Metric, Project, Run, RunGroup } from '../../lib/api';
 import type { ArtifactSubTab, ViewTarget, WorkspaceTab } from '../../lib/liveRoute';
-import { buildRunColorMap, runColor } from '../../lib/colors';
+import { buildGroupColorMap, buildRunColorMap } from '../../lib/colors';
 import { groupExplorerRuns } from '../../lib/runExplorer';
 import { cn } from '../../lib/cn';
 import { useI18n } from '../../lib/i18n';
@@ -27,6 +27,7 @@ interface WorkspaceViewProps {
   initialRunsLayout?: LayoutRecord | null;
   revision: number;
   metricsRevision?: number;
+  liveRunRevisions?: ReadonlyMap<string, number>;
   theme: 'light' | 'dark';
   activeTab: WorkspaceTab;
   artifactTab: ArtifactSubTab;
@@ -56,6 +57,7 @@ export function WorkspaceView({
   initialRunsLayout = null,
   revision,
   metricsRevision = 0,
+  liveRunRevisions,
   theme,
   activeTab,
   artifactTab,
@@ -227,19 +229,37 @@ export function WorkspaceView({
     }
   }, [groups.length, runGroupBy]);
 
+  const priorityVisibleRunIds = useMemo(() => {
+    const active = runs.filter(
+      r => (!workingSetIds || workingSetIds.has(r.id)) && selectedRunIds.has(r.id),
+    );
+    active.sort((a, b) => {
+      const aPin = pinnedRunIds.has(a.id) ? 1 : 0;
+      const bPin = pinnedRunIds.has(b.id) ? 1 : 0;
+      if (aPin !== bPin) return bPin - aPin;
+      const ta = a.last_timestamp ? Date.parse(a.last_timestamp) : 0;
+      const tb = b.last_timestamp ? Date.parse(b.last_timestamp) : 0;
+      if (ta !== tb) return tb - ta;
+      return (a.name || a.id).localeCompare(b.name || b.id);
+    });
+    return active.map(r => r.id);
+  }, [runs, workingSetIds, selectedRunIds, pinnedRunIds]);
+
   const effectiveRunColorMap = useMemo(
-    () => (runColorMap.size > 0 || runs.length === 0 ? runColorMap : buildRunColorMap(runs, customRunColors)),
-    [runColorMap, runs, customRunColors],
+    () =>
+      runs.length === 0
+        ? runColorMap
+        : buildRunColorMap(runs, customRunColors, { theme, priorityRunIds: priorityVisibleRunIds }),
+    [runColorMap, runs, customRunColors, theme, priorityVisibleRunIds],
   );
 
   const groupColorMap = useMemo(() => {
-    const map = new Map<string, string>();
-    if (!runGroupBy) return map;
-    for (const [label] of groupExplorerRuns(runs, runGroupBy, groupNameMap)) {
-      if (label !== null) map.set(label, runColor(`group:${label}`));
-    }
-    return map;
-  }, [runs, runGroupBy, groupNameMap]);
+    if (!runGroupBy) return new Map<string, string>();
+    const labels = groupExplorerRuns(runs, runGroupBy, groupNameMap)
+      .map(([label]) => label)
+      .filter((label): label is string => label !== null);
+    return buildGroupColorMap(labels, theme);
+  }, [runs, runGroupBy, groupNameMap, theme]);
 
   const persistSidebarPatch = useCallback(
     async (patch: { run_colors?: Record<string, string>; pinned_runs?: string[]; group_by?: string }) => {
@@ -470,6 +490,7 @@ export function WorkspaceView({
               initialLayout={initialRunsLayout}
               revision={revision}
               metricsRevision={metricsRevision}
+              liveRunRevisions={liveRunRevisions}
               theme={theme}
               activeGroupId={activeGroupId}
               workingSetIds={workingSetIds}

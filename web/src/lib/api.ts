@@ -63,6 +63,7 @@ export interface Run {
   last_step: number | null;
   last_timestamp: string | null;
   row_count: number;
+  total_bytes?: number;
   revision: number;
   summary: JsonObject;
   tags: string[];
@@ -469,15 +470,28 @@ export class Api {
     let stopped = false;
     let socket: WebSocket | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    let heartbeatTimer: ReturnType<typeof setInterval> | undefined;
     let failures = 0;
     let reconnecting = false;
+    let lastActivityAt = Date.now();
+    const STALE_AFTER_MS = 45_000;
+
+    const clearHeartbeat = () => {
+      if (heartbeatTimer !== undefined) {
+        clearInterval(heartbeatTimer);
+        heartbeatTimer = undefined;
+      }
+    };
+
     const connect = () => {
       if (stopped) return;
+      clearHeartbeat();
       onStatus(reconnecting ? 'reconnecting' : 'connecting');
       const url = new URL(`${base}/events`, window.location.href);
       url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
       const retry = () => {
         if (stopped) return;
+        clearHeartbeat();
         reconnecting = true;
         onStatus('reconnecting');
         timer = setTimeout(connect, Math.min(1000 * 2 ** Math.min(failures++, 5), 30000));
@@ -489,16 +503,39 @@ export class Api {
       const active = () => !stopped && socket === current;
       current.onopen = () => {
         if (!active()) return;
+        lastActivityAt = Date.now();
         current.send(JSON.stringify({ project }));
         onChange({ type: 'connected', project, reconnect: reconnecting });
+        if (typeof setInterval === 'function') {
+          heartbeatTimer = setInterval(() => {
+            if (!active()) return;
+            if (live && Date.now() - lastActivityAt > STALE_AFTER_MS) {
+              // Half-open TCP/SSH tunnel: force close to trigger immediate reconnect.
+              clearHeartbeat();
+              socket = undefined;
+              try { current.close(); } catch { /* ignore */ }
+              retry();
+            }
+          }, 15_000);
+        }
       };
       current.onmessage = event => {
         if (!active()) return;
         let message: unknown;
         try { message = JSON.parse(event.data); } catch { return; }
         if (!message || typeof message !== 'object' || !('type' in message)) return;
-        if (message.type !== 'metrics.changed' && message.type !== 'workspace.changed') return;
         if ('project' in message && message.project !== project) return;
+        if (message.type === 'ping') {
+          lastActivityAt = Date.now();
+          if (!live) {
+            live = true;
+            failures = 0;
+            onStatus('live');
+          }
+          return;
+        }
+        if (message.type !== 'metrics.changed' && message.type !== 'workspace.changed') return;
+        lastActivityAt = Date.now();
         if (!live) {
           live = true;
           failures = 0;
@@ -511,6 +548,7 @@ export class Api {
       };
       current.onclose = event => {
         if (!active()) return;
+        clearHeartbeat();
         socket = undefined;
         if (event.code === 4403) {
           stopped = true;
@@ -520,9 +558,32 @@ export class Api {
         retry();
       };
     };
+
+    const wakeReconnect = () => {
+      if (stopped || socket) return;
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+        failures = 0;
+        connect();
+      }
+    };
+    const onVisibilityChange = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'visible') {
+        wakeReconnect();
+      }
+    };
+    const hasWindowEvents = typeof window !== 'undefined' && typeof window.addEventListener === 'function';
+    const hasDocEvents = typeof document !== 'undefined' && typeof document.addEventListener === 'function';
+    if (hasWindowEvents) window.addEventListener('online', wakeReconnect);
+    if (hasDocEvents) document.addEventListener('visibilitychange', onVisibilityChange);
+
     connect();
     return () => {
       stopped = true;
+      clearHeartbeat();
+      if (hasWindowEvents) window.removeEventListener('online', wakeReconnect);
+      if (hasDocEvents) document.removeEventListener('visibilitychange', onVisibilityChange);
       if (timer !== undefined) clearTimeout(timer);
       if (socket) {
         socket.onopen = socket.onmessage = socket.onerror = socket.onclose = null;

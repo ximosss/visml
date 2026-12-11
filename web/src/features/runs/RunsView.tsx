@@ -20,7 +20,8 @@ import {
 import { groupExplorerRuns, orderMetricSections, reorderItems } from '../../lib/runExplorer';
 import { isSummaryTableEntry } from '../../lib/tables';
 import {
-  buildRunColorMap, formatCompactNumber, runColor, shortRunLabel, type XAxisFormatMode,
+  buildGroupColorMap, buildRunColorMap, formatCompactNumber, getSeriesPalette,
+  runColor, shortRunLabel, type XAxisFormatMode,
 } from '../../lib/colors';
 import { cn } from '../../lib/cn';
 import { useI18n } from '../../lib/i18n';
@@ -52,6 +53,7 @@ import { CollapsibleTableSection } from '../../components/notebook/DataTablePane
 import { SampleRowsCompareDialog } from '../../components/notebook/RowCompareDialog';
 import { OpenInTabButton } from '../../components/notebook/OpenInTabButton';
 import type { ViewTarget } from '../../lib/liveRoute';
+import { selectLookaheadSections } from '../../lib/metricScheduler';
 import { RunExplorerSidebar } from './RunExplorerSidebar';
 import { metricScopeKey, useWorkspaceMetrics, type PanelQuery } from './useWorkspaceMetrics';
 import { RunCompareDialog } from './RunCompareDialog';
@@ -65,6 +67,7 @@ interface RunsViewProps {
   initialLayout?: LayoutRecord | null;
   revision: number;
   metricsRevision?: number;
+  liveRunRevisions?: ReadonlyMap<string, number>;
   theme: 'light' | 'dark';
   activeGroupId: string | null;
   workingSetIds?: Set<string> | null;
@@ -98,9 +101,6 @@ const DEFAULT_SECTION_PAGE_SIZE = 6;
 const DEFAULT_MAX_RUNS = 10;
 const DEFAULT_CUSTOM_SECTION = 'Custom';
 const TABLE_CATALOG_CACHE = new Map<string, TableCatalogEntry[]>();
-const METRIC_SERIES_PALETTE = [
-  '#3b82f6', '#f59e0b', '#10b981', '#ef4444', '#8b5cf6', '#06b6d4', '#ec4899', '#84cc16',
-];
 const MULTI_METRIC_DASHES: LineDashKind[] = ['solid', 'dashed', 'dotted', 'dashdot'];
 
 function downloadCsvFile(filename: string, csvText: string) {
@@ -135,6 +135,7 @@ export function RunsView({
   initialLayout = null,
   revision,
   metricsRevision = 0,
+  liveRunRevisions,
   theme,
   activeGroupId,
   workingSetIds: controlledWorkingSetIds,
@@ -259,6 +260,8 @@ export function RunsView({
 
   const [sectionPages, setSectionPages] = useState<Record<string, number>>({});
   const [visibleSections, setVisibleSections] = useState<Set<string>>(() => new Set());
+  const [scrollDirection, setScrollDirection] = useState<'down' | 'up'>('down');
+  const lastScrollTopRef = useRef(0);
   const canvasScrollRef = useRef<HTMLDivElement | null>(null);
   const sectionNodesRef = useRef<Map<string, HTMLDivElement>>(new Map());
   const sectionObserverRef = useRef<IntersectionObserver | null>(null);
@@ -466,10 +469,7 @@ export function RunsView({
     setSaveSeq(v => v + 1);
   }
 
-  const runColorMap = useMemo(
-    () => controlledRunColorMap ?? buildRunColorMap(runs, customRunColors),
-    [controlledRunColorMap, runs, customRunColors],
-  );
+  const metricSeriesPalette = useMemo(() => getSeriesPalette(theme), [theme]);
 
   const runByIdMap = useMemo(() => {
     const map = new Map<string, Run>();
@@ -483,6 +483,28 @@ export function RunsView({
     return map;
   }, [runs]);
 
+  const runByteCountMap = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const r of runs) {
+      if (typeof r.total_bytes === 'number' && r.total_bytes > 0) {
+        map.set(r.id, r.total_bytes);
+      }
+    }
+    return map;
+  }, [runs]);
+
+  const effectiveRunRevisions = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const r of runs) map.set(r.id, r.revision || 0);
+    if (liveRunRevisions) {
+      for (const [rid, rev] of liveRunRevisions.entries()) {
+        const prev = map.get(rid) ?? 0;
+        if (rev > prev) map.set(rid, rev);
+      }
+    }
+    return map;
+  }, [runs, liveRunRevisions]);
+
   const groupNameMap = useMemo(() => {
     const map = new Map<string, string>();
     for (const g of groups) map.set(g.id, g.name);
@@ -491,13 +513,12 @@ export function RunsView({
 
   const groupColorMap = useMemo(() => {
     if (controlledGroupColorMap) return controlledGroupColorMap;
-    const map = new Map<string, string>();
-    if (!runGroupBy) return map;
-    for (const [label] of groupExplorerRuns(runs, runGroupBy, groupNameMap)) {
-      if (label !== null) map.set(label, runColor(`group:${label}`));
-    }
-    return map;
-  }, [controlledGroupColorMap, runs, runGroupBy, groupNameMap]);
+    if (!runGroupBy) return new Map<string, string>();
+    const labels = groupExplorerRuns(runs, runGroupBy, groupNameMap)
+      .map(([label]) => label)
+      .filter((label): label is string => label !== null);
+    return buildGroupColorMap(labels, theme);
+  }, [controlledGroupColorMap, runs, runGroupBy, groupNameMap, theme]);
 
   const runLabelMap = useMemo(() => {
     const map = new Map<string, string>();
@@ -672,6 +693,16 @@ export function RunsView({
   }, [runs, selectedRunIds, sidebarMatchedRunIds, workingSetIds, focus]);
 
   const effectiveRunIdSet = useMemo(() => new Set(selectedRunList), [selectedRunList]);
+
+  // Ensure the runs currently plotted in sidebar order never collide in color,
+  // while keeping sidebar dots and chart curves 100% consistent.
+  const runColorMap = useMemo(() => {
+    if (runs.length === 0) return controlledRunColorMap ?? new Map<string, string>();
+    if (selectedRunList.length > 0) {
+      return buildRunColorMap(runs, customRunColors, { theme, priorityRunIds: selectedRunList });
+    }
+    return controlledRunColorMap ?? buildRunColorMap(runs, customRunColors, { theme });
+  }, [controlledRunColorMap, runs, customRunColors, theme, selectedRunList]);
 
   const catalogRunSetByKey = useMemo(() => {
     const map = new Map<string, Set<string>>();
@@ -878,7 +909,7 @@ export function RunsView({
     }
   }, [layoutLoaded, allSectionNames]);
 
-  function panelQuery(panel: LayoutPanel | undefined, keys: string[]): PanelQuery {
+  function panelQuery(panel: LayoutPanel | undefined, keys: string[], priority: 0 | 1 = 0): PanelQuery {
     const queryKeys = panel?.x_metric ? [...new Set([...keys, panel.x_metric])] : keys;
     const axis: XAxis = panel?.x_metric ? 'step' : (panel?.x_axis ?? xAxis);
     const effMaxRuns = panel?.max_runs ?? maxRuns;
@@ -887,7 +918,7 @@ export function RunsView({
     const runIds = resolveRunsForPanel(queryKeys, effMaxRuns, needsAllRuns);
     // Always fetch unsmoothed series from the compact server series cache (smooth: 0)
     // and apply EMA / running average / Gaussian smoothing client-side at 60fps with 0 rescans.
-    return { keys: queryKeys, axis, smooth: 0, runIds };
+    return { keys: queryKeys, axis, smooth: 0, runIds, priority };
   }
   function panelRange(axis: XAxis) {
     return axis === xAxis ? appliedRange : null;
@@ -931,8 +962,8 @@ export function RunsView({
     };
   }, [expandedTarget, focusPanelTarget?.panel, focusPanelTarget?.id, autoPanels, customPanels, smoothMethod, smoothing, xAxis]);
 
-  // Track which expanded sections are currently in (or within 420px of) the scroll viewport so
-  // off-screen expanded sections never block metric queries or mount idle ECharts Canvas contexts.
+  // Track which expanded sections are currently in (or within 140px of) the scroll viewport so
+  // P0 fetches strictly target what the user sees, while adjacent sections/pages prefetch as P1.
   useEffect(() => {
     if (typeof IntersectionObserver === 'undefined') return;
     const rootEl = canvasScrollRef.current;
@@ -957,7 +988,7 @@ export function RunsView({
           return changed ? next : prev;
         });
       },
-      { root: rootEl, rootMargin: '420px 0px', threshold: 0 },
+      { root: rootEl, rootMargin: '140px 0px', threshold: 0 },
     );
     sectionObserverRef.current = observer;
     for (const node of sectionNodesRef.current.values()) {
@@ -1028,29 +1059,79 @@ export function RunsView({
     return map;
   }, [sections, vizPanelsBySection, sectionLinePanelsBySection, sectionPageSize, sectionPages]);
 
-  // Prioritize expanded modal/focus first, then viewport-visible expanded sections (at most 6/8 cards per section).
+  // Prioritize P0 (expanded modal/focus + viewport-visible expanded sections' current page),
+  // followed by P1 lookahead (next/prev page of visible sections + adjacent expanded section in scroll direction).
   const chartPanels: PanelQuery[] = [];
-  if (expandedMetric) chartPanels.push(expandedMetric.spec);
+  if (expandedMetric) chartPanels.push({ ...expandedMetric.spec, priority: 0 });
+  const pushSectionPage = (sectionName: string, pageIdx: number, priority: 0 | 1) => {
+    const metrics = sections.find(([n]) => n === sectionName)?.[1] ?? [];
+    const sViz = vizPanelsBySection.get(sectionName) ?? [];
+    const sCustom = sectionLinePanelsBySection.get(sectionName) ?? [];
+    const totalCards = sViz.length + sCustom.length + metrics.length;
+    if (totalCards === 0) return;
+    const totalPages = Math.max(1, Math.ceil(totalCards / sectionPageSize));
+    if (pageIdx < 0 || pageIdx >= totalPages) return;
+    const pageStart = pageIdx * sectionPageSize;
+    const pageEnd = Math.min(totalCards, pageStart + sectionPageSize);
+    const vizEnd = sViz.length;
+    const customEnd = vizEnd + sCustom.length;
+    const loCustom = Math.max(0, pageStart - vizEnd);
+    const hiCustom = Math.min(sCustom.length, pageEnd - vizEnd);
+    for (let i = loCustom; i < hiCustom; i++) {
+      const panel = sCustom[i];
+      chartPanels.push(panelQuery(panel, panel.metric_keys, priority));
+    }
+    const loMet = Math.max(0, pageStart - customEnd);
+    const hiMet = Math.min(metrics.length, pageEnd - customEnd);
+    for (let i = loMet; i < hiMet; i++) {
+      const metric = metrics[i];
+      const ap = autoPanels.get(metric.key);
+      const keys = ap?.metric_keys?.length ? ap.metric_keys : [metric.key];
+      chartPanels.push(panelQuery(ap, keys, priority));
+    }
+  };
   if (!focus) {
+    const expandedNames: string[] = [];
+    const activeVisible = new Set<string>();
     let fallbackExpandedBudget = visibleSections.size === 0 ? 3 : 0;
     for (const [section] of sections) {
       if (collapsedSections.has(section)) continue;
+      expandedNames.push(section);
       const isVisible = visibleSections.has(section) || fallbackExpandedBudget > 0;
       if (!isVisible) continue;
       if (!visibleSections.has(section)) fallbackExpandedBudget--;
+      activeVisible.add(section);
       const slice = sectionCardSlices.get(section);
       if (!slice) continue;
       for (const panel of slice.pageCustomLines) {
-        chartPanels.push(panelQuery(panel, panel.metric_keys));
+        chartPanels.push(panelQuery(panel, panel.metric_keys, 0));
       }
       for (const metric of slice.pageMetrics) {
         const ap = autoPanels.get(metric.key);
         const keys = ap?.metric_keys?.length ? ap.metric_keys : [metric.key];
-        chartPanels.push(panelQuery(ap, keys));
+        chartPanels.push(panelQuery(ap, keys, 0));
       }
     }
+    // P1 horizontal lookahead: next page (and previous page) of currently visible sections
+    for (const section of activeVisible) {
+      const slice = sectionCardSlices.get(section);
+      if (!slice || slice.totalPages <= 1) continue;
+      if (slice.safePage + 1 < slice.totalPages) {
+        pushSectionPage(section, slice.safePage + 1, 1);
+      }
+      if (slice.safePage > 0) {
+        pushSectionPage(section, slice.safePage - 1, 1);
+      }
+    }
+    // P1 vertical lookahead: adjacent expanded sections biased toward scroll direction
+    const lookaheadSections = selectLookaheadSections(expandedNames, activeVisible, scrollDirection, 1, 1);
+    for (const section of lookaheadSections) {
+      const slice = sectionCardSlices.get(section);
+      if (!slice) continue;
+      pushSectionPage(section, slice.safePage, 1);
+    }
   }
-  const allMetricKeysNeeded = [...new Set(chartPanels.filter(panel => panel.axis === xAxis).flatMap(panel => panel.keys))];
+  const allMetricKeysNeeded = [...new Set(chartPanels.filter(panel => panel.priority === 0 && panel.axis === xAxis).flatMap(panel => panel.keys))];
   const aggregateKeys = JSON.stringify(allMetricKeysNeeded.slice(0, 30));
   const desiredMaxPoints =
     focus || expandedMetric
@@ -1074,6 +1155,8 @@ export function RunsView({
     metricsRevision,
     desiredMaxPoints,
     runRowCountMap,
+    effectiveRunRevisions,
+    runByteCountMap,
   );
   function metricScope(panel: PanelQuery) {
     const exact = scopes?.get(metricScopeKey(panel.axis, panel.smooth));
@@ -1184,8 +1267,8 @@ export function RunsView({
                       : `${label} (n=${grpPts.length})`,
                   color:
                     effColorByMetric && keys.length > 1
-                      ? METRIC_SERIES_PALETTE[mIdx % METRIC_SERIES_PALETTE.length]
-                      : (groupColorMap.get(label) ?? runColor(`group:${label}`)),
+                      ? metricSeriesPalette[mIdx % metricSeriesPalette.length]
+                      : (groupColorMap.get(label) ?? runColor(`group:${label}`, undefined, theme)),
                   points: aggPts,
                 });
               }
@@ -1199,7 +1282,7 @@ export function RunsView({
             if (aggPts.length > 0) {
               bandSeries.push({
                 label: `${prettyMetricTitle(mk)} (${effGroupAgg}, n=${processed.length})`,
-                color: METRIC_SERIES_PALETTE[mIdx % METRIC_SERIES_PALETTE.length],
+                color: metricSeriesPalette[mIdx % metricSeriesPalette.length],
                 points: aggPts,
               });
             }
@@ -1208,8 +1291,8 @@ export function RunsView({
           for (const item of processed) {
             const color =
               effColorByMetric && keys.length > 1
-                ? METRIC_SERIES_PALETTE[mIdx % METRIC_SERIES_PALETTE.length]
-                : (runColorMap.get(item.runId) ?? runColor(item.runId));
+                ? metricSeriesPalette[mIdx % metricSeriesPalette.length]
+                : (runColorMap.get(item.runId) ?? runColor(item.runId, undefined, theme));
             chartSeries.push({
               runId: `${item.runId}:${mk}`,
               baseRunId: item.runId,
@@ -2413,6 +2496,7 @@ export function RunsView({
         onChangeWorkingSetIds={setWorkingSetIds}
         selectedRunIds={selectedRunIds}
         runColorMap={runColorMap}
+        theme={theme}
         viewMode={viewMode}
         onChangeViewMode={setViewMode}
         onSelectGroup={onSelectGroup}
@@ -2828,7 +2912,19 @@ export function RunsView({
           </div>
 
           {/* Chart Panel Bank Canvas (compact density) */}
-          <div ref={canvasScrollRef} className="flex-1 overflow-y-auto px-4 py-3">
+          <div
+            ref={canvasScrollRef}
+            onScroll={e => {
+              const top = e.currentTarget.scrollTop;
+              const delta = top - lastScrollTopRef.current;
+              if (Math.abs(delta) >= 24) {
+                const dir = delta > 0 ? 'down' : 'up';
+                lastScrollTopRef.current = top;
+                setScrollDirection(prev => (prev === dir ? prev : dir));
+              }
+            }}
+            className="flex-1 overflow-y-auto px-4 py-3"
+          >
             {layoutError && (
               <div role="alert" className="mb-3 flex flex-wrap items-center gap-2 text-xs text-[var(--status-err)]">
                 <span>{layoutError}</span>

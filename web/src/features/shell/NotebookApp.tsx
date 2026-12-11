@@ -75,8 +75,9 @@ export function NotebookApp() {
   projectScope.current = { projectId: route.project };
   const routePageRef = useRef(route.page);
   routePageRef.current = route.page;
-  const dirtyFlagsRef = useRef({ metrics: false, runs: false, groups: false, ideas: false });
+  const dirtyFlagsRef = useRef({ metrics: false, fullMetrics: false, runs: false, groups: false, ideas: false });
   const lastMetricsRevKeyRef = useRef<string | null>(null);
+  const lastMetricsRevsRef = useRef<Record<string, number>>({});
   const lastWsSectionsRef = useRef<Record<string, string> | null>(null);
   const projectCacheRef = useRef<Map<string, ProjectSnapshotCacheEntry>>(new Map());
 
@@ -104,6 +105,7 @@ export function NotebookApp() {
   const [customRunColors, setCustomRunColors] = useState<Record<string, string>>({});
   const [revision, setRevision] = useState(0);
   const [metricsRevision, setMetricsRevision] = useState(0);
+  const [liveRunRevisions, setLiveRunRevisions] = useState<Map<string, number>>(() => new Map());
 
   // Cross-view UI state
   const [activeGroupId, setActiveGroupId] = useState<string | null>(null);
@@ -239,6 +241,7 @@ export function NotebookApp() {
       setCustomRunColors({});
     }
     setPendingUpdates(false);
+    setLiveRunRevisions(new Map());
     setInspectRunId(null);
     // Tabs are per project; keep the ones of the project being opened (e.g. the tab restored from the URL).
     const projectPrefix = route.project ? `#/p/${encodeURIComponent(route.project)}/` : null;
@@ -377,20 +380,25 @@ export function NotebookApp() {
     setConnectionError(null);
     if (!route.project) return;
     const projectId = route.project;
-    dirtyFlagsRef.current = { metrics: false, runs: false, groups: false, ideas: false };
+    dirtyFlagsRef.current = { metrics: false, fullMetrics: false, runs: false, groups: false, ideas: false };
     lastMetricsRevKeyRef.current = null;
+    lastMetricsRevsRef.current = {};
     lastWsSectionsRef.current = null;
     const needsLayoutNow = routePageRef.current !== 'overview' && routePageRef.current !== 'idea';
     void loadProjectData(projectId, { includeLayout: needsLayoutNow });
 
     const flushDirty = () => {
       const flags = dirtyFlagsRef.current;
-      if (!flags.metrics && !flags.runs && !flags.groups && !flags.ideas) return;
+      if (!flags.metrics && !flags.fullMetrics && !flags.runs && !flags.groups && !flags.ideas) return;
       if (projectRequest.current) return;
       const snap = { ...flags };
-      dirtyFlagsRef.current = { metrics: false, runs: false, groups: false, ideas: false };
-      if (snap.metrics) {
+      dirtyFlagsRef.current = { metrics: false, fullMetrics: false, runs: false, groups: false, ideas: false };
+      if (snap.fullMetrics) {
+        // Full resync after WS/tunnel reconnect or explicit reset
         void loadProjectData(projectId, { bumpMetricsRevision: true });
+      } else if (snap.metrics) {
+        // Live incremental update: refresh runs/catalog metadata without wiping unrelated runs' chart caches
+        void loadProjectData(projectId, { bumpMetricsRevision: false });
       } else if (snap.runs || snap.groups) {
         void loadProjectData(projectId, { onlyGroupsAndRuns: true });
       }
@@ -401,26 +409,43 @@ export function NotebookApp() {
 
     const coalesceTimer = window.setInterval(() => {
       if (autoRefreshRef.current) flushDirty();
-    }, 900);
+    }, 2000);
 
     const handleWsEvent = (event: ProjectEvent) => {
       if (event.type === 'connected') {
         if (event.reconnect) {
           dirtyFlagsRef.current.runs = true;
           dirtyFlagsRef.current.groups = true;
+          dirtyFlagsRef.current.fullMetrics = true;
           if (!autoRefreshRef.current) setPendingUpdates(true);
         }
         return;
       }
       if (event.type === 'metrics.changed') {
-        const revKey = JSON.stringify(event.revisions ?? {});
+        const nextRevs = event.revisions ?? {};
+        const revKey = JSON.stringify(nextRevs);
         if (lastMetricsRevKeyRef.current === null) {
           // Establish baseline from initial WS handshake without triggering redundant reload
           lastMetricsRevKeyRef.current = revKey;
+          lastMetricsRevsRef.current = { ...nextRevs };
+          setLiveRunRevisions(new Map(Object.entries(nextRevs)));
           return;
         }
         if (revKey === lastMetricsRevKeyRef.current) return;
+        const prevRevs = lastMetricsRevsRef.current;
+        const changedIds: string[] = [];
+        for (const [rid, rev] of Object.entries(nextRevs)) {
+          if (prevRevs[rid] !== rev) changedIds.push(rid);
+        }
         lastMetricsRevKeyRef.current = revKey;
+        lastMetricsRevsRef.current = { ...nextRevs };
+        if (autoRefreshRef.current && changedIds.length > 0) {
+          setLiveRunRevisions(prev => {
+            const next = new Map(prev);
+            for (const rid of changedIds) next.set(rid, nextRevs[rid]);
+            return next;
+          });
+        }
         dirtyFlagsRef.current.metrics = true;
         if (!autoRefreshRef.current) setPendingUpdates(true);
         return;
@@ -623,15 +648,15 @@ export function NotebookApp() {
   }
 
   const runColorMap = useMemo(
-    () => buildRunColorMap(runs, customRunColors),
-    [runs, customRunColors],
+    () => buildRunColorMap(runs, customRunColors, { theme }),
+    [runs, customRunColors, theme],
   );
 
   const inspectRunColor = useMemo(() => {
     const targetId = inspectRunId ?? route.runId;
-    if (!targetId) return '#2563eb';
-    return runColorMap.get(targetId) ?? runColor(targetId);
-  }, [inspectRunId, route.runId, runColorMap]);
+    if (!targetId) return theme === 'dark' ? '#5ca4ff' : '#1d6fd6';
+    return runColorMap.get(targetId) ?? runColor(targetId, undefined, theme);
+  }, [inspectRunId, route.runId, runColorMap, theme]);
 
   const workspaceFocus = route.page === 'view' && isWorkspaceFocusView(route.view) ? route.view : null;
   const isWorkspaceRoute = route.page === 'workspace' || route.page === 'runs' || route.page === 'episodes' || workspaceFocus !== null;
@@ -657,10 +682,11 @@ export function NotebookApp() {
               setAutoRefresh(prev => {
                 const next = !prev;
                 const flags = dirtyFlagsRef.current;
-                if (next && route.project && (flags.metrics || flags.runs || flags.groups || flags.ideas)) {
-                  const hadMetrics = flags.metrics;
-                  dirtyFlagsRef.current = { metrics: false, runs: false, groups: false, ideas: false };
-                  void loadProjectData(route.project, { bumpMetricsRevision: hadMetrics });
+                if (next && route.project && (flags.metrics || flags.fullMetrics || flags.runs || flags.groups || flags.ideas)) {
+                  const needFull = flags.fullMetrics;
+                  dirtyFlagsRef.current = { metrics: false, fullMetrics: false, runs: false, groups: false, ideas: false };
+                  setLiveRunRevisions(new Map(Object.entries(lastMetricsRevsRef.current)));
+                  void loadProjectData(route.project, { bumpMetricsRevision: needFull });
                 }
                 return next;
               });
@@ -741,6 +767,7 @@ export function NotebookApp() {
                     initialRunsLayout={initialRunsLayout}
                     revision={revision}
                     metricsRevision={metricsRevision}
+                    liveRunRevisions={liveRunRevisions}
                     theme={theme}
                     activeTab={workspaceFocus ? 'metrics' : resolveWorkspaceTab(route)}
                     focus={workspaceFocus}

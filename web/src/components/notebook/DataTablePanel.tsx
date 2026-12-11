@@ -239,7 +239,7 @@ export function CollapsibleTableSection({
 
     const tableRunIds =
       availableRunIds.length > 0 && availableRunIds.length < entry.runs.length
-        ? availableRunIds.slice(0, 500)
+        ? availableRunIds.slice(0, 2000)
         : null;
     api
       .queryTables(

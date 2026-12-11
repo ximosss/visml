@@ -317,7 +317,7 @@ export function RolloutsView({
 
     const episodeRunIds =
       selectedRunList.length > 0 && selectedRunList.length < runs.length
-        ? selectedRunList.slice(0, 500)
+        ? selectedRunList.slice(0, 2000)
         : null;
     api
       .queryEpisodes(
@@ -615,6 +615,7 @@ export function RolloutsView({
         onChangeWorkingSetIds={onChangeWorkingSetIds}
         selectedRunIds={selectedRunIds}
         runColorMap={runColorMap}
+        theme={theme}
         viewMode={viewMode}
         onChangeViewMode={setViewMode}
         onSelectGroup={onSelectGroup}

@@ -25,6 +25,7 @@
     "src/lib/boards.ts",
     "src/lib/markdownOutline.ts",
     "src/lib/runExplorer.ts",
-    "src/lib/tables.ts"
+    "src/lib/tables.ts",
+    "src/lib/metricScheduler.ts"
   ]
 }
