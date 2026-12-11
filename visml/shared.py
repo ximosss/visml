@@ -268,8 +268,13 @@ def register(run):
         )
         if run.group:
             conn.execute(
-                "INSERT OR IGNORE INTO vis_groups(id,name,created_at) VALUES(?,?,?)",
-                ("group-" + digest(run.group)[:16], run.group, now),
+                "INSERT OR IGNORE INTO vis_groups(id,name,meta,created_at) VALUES(?,?,?,?)",
+                (
+                    "group-" + digest(run.group)[:16],
+                    run.group,
+                    dumps({"source": "recorded"}),
+                    now,
+                ),
             )
             gid = conn.execute(
                 "SELECT id FROM vis_groups WHERE name=?", (run.group,)

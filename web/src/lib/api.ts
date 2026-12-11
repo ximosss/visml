@@ -140,6 +140,24 @@ export interface MetricQueryResult {
 
 export type ConnectionStatus = 'connecting' | 'live' | 'reconnecting' | 'forbidden';
 
+export type ProjectEvent =
+  | {
+      type: 'connected';
+      project?: string;
+      reconnect?: boolean;
+    }
+  | {
+      type: 'metrics.changed';
+      project?: string;
+      revisions?: Record<string, number>;
+    }
+  | {
+      type: 'workspace.changed';
+      project?: string;
+      revision?: string;
+      sections?: Record<string, string>;
+    };
+
 export class ApiError extends Error {
   constructor(
     public readonly status: number,
@@ -343,6 +361,19 @@ export class Api {
     return this.request(`${projectPath(project)}/groups`, signal, body, 'POST');
   }
 
+  deleteGroup(project: string, groupId: string, signal?: AbortSignal): Promise<{ id: string; deleted: boolean }> {
+    return this.request(`${projectPath(project)}/groups/${encodeURIComponent(groupId)}`, signal, undefined, 'DELETE');
+  }
+
+  updateGroupRuns(
+    project: string,
+    groupId: string,
+    body: { add?: string[]; remove?: string[] },
+    signal?: AbortSignal,
+  ): Promise<RunGroup> {
+    return this.request(`${projectPath(project)}/groups/${encodeURIComponent(groupId)}/runs`, signal, body, 'POST');
+  }
+
   addGroupRun(project: string, groupId: string, runId: string, signal?: AbortSignal): Promise<RunGroup> {
     return this.request(`${projectPath(project)}/groups/${encodeURIComponent(groupId)}/runs/${encodeURIComponent(runId)}`, signal, undefined, 'PUT');
   }
@@ -430,7 +461,11 @@ export class Api {
     return this.request(`${projectPath(project)}/runs/${encodeURIComponent(runId)}/artifacts`, signal);
   }
 
-  subscribe(project: string, onChange: () => void, onStatus: (status: ConnectionStatus) => void): () => void {
+  subscribe(
+    project: string,
+    onChange: (event: ProjectEvent) => void,
+    onStatus: (status: ConnectionStatus) => void,
+  ): () => void {
     let stopped = false;
     let socket: WebSocket | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -455,7 +490,7 @@ export class Api {
       current.onopen = () => {
         if (!active()) return;
         current.send(JSON.stringify({ project }));
-        onChange();
+        onChange({ type: 'connected', project, reconnect: reconnecting });
       };
       current.onmessage = event => {
         if (!active()) return;
@@ -469,7 +504,7 @@ export class Api {
           failures = 0;
           onStatus('live');
         }
-        onChange();
+        onChange(message as ProjectEvent);
       };
       current.onerror = () => {
         // Browsers follow transport errors with close; retry there to avoid duplicate timers.

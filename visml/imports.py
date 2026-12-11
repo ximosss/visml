@@ -455,8 +455,13 @@ def import_export(project, value, *, dry_run=False):
         )
         if run.get("group"):
             conn.execute(
-                "INSERT OR IGNORE INTO vis_groups(id,name,created_at) VALUES(?,?,?)",
-                ("group-" + digest(run["group"])[:16], run["group"], time.time()),
+                "INSERT OR IGNORE INTO vis_groups(id,name,meta,created_at) VALUES(?,?,?,?)",
+                (
+                    "group-" + digest(run["group"])[:16],
+                    run["group"],
+                    dumps({"source": "recorded"}),
+                    time.time(),
+                ),
             )
             gid = conn.execute(
                 "SELECT id FROM vis_groups WHERE name=?", (run["group"],)

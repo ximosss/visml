@@ -3,7 +3,7 @@ import {
   ChevronsLeft, ChevronsRight, GitBranch, GitCompare, LineChart,
   MessageSquareText, Package, Plus, Sparkles,
 } from 'lucide-react';
-import type { Api, Metric, Project, Run, RunGroup } from '../../lib/api';
+import type { Api, LayoutRecord, Metric, Project, Run, RunGroup } from '../../lib/api';
 import type { ArtifactSubTab, ViewTarget, WorkspaceTab } from '../../lib/liveRoute';
 import { buildRunColorMap, runColor } from '../../lib/colors';
 import { groupExplorerRuns } from '../../lib/runExplorer';
@@ -24,7 +24,9 @@ interface WorkspaceViewProps {
   onSyncCustomRunColors: (next: Record<string, string>) => void;
   groups: RunGroup[];
   catalog: Metric[];
+  initialRunsLayout?: LayoutRecord | null;
   revision: number;
+  metricsRevision?: number;
   theme: 'light' | 'dark';
   activeTab: WorkspaceTab;
   artifactTab: ArtifactSubTab;
@@ -51,7 +53,9 @@ export function WorkspaceView({
   onSyncCustomRunColors,
   groups,
   catalog,
+  initialRunsLayout = null,
   revision,
+  metricsRevision = 0,
   theme,
   activeTab,
   artifactTab,
@@ -79,6 +83,7 @@ export function WorkspaceView({
   const selectionInitialized = useRef(runs.length > 0);
   const previousProject = useRef(project.id);
   const previousGroup = useRef<string | null>(null);
+  const preGroupSelectionRef = useRef<Set<string> | null>(null);
   const [pinnedRunIds, setPinnedRunIds] = useState<Set<string>>(() => new Set());
   const [runGroupBy, setRunGroupBy] = useState('');
   const [sidebarWidth, setSidebarWidth] = useState(276);
@@ -88,10 +93,18 @@ export function WorkspaceView({
     [activeGroupId, groups],
   );
 
+  const groupNameMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const g of groups) map.set(g.id, g.name);
+    return map;
+  }, [groups]);
+
   // Reset shared selection when switching projects
   useEffect(() => {
     if (previousProject.current !== project.id) {
       previousProject.current = project.id;
+      previousGroup.current = null;
+      preGroupSelectionRef.current = null;
       selectionInitialized.current = runs.length > 0;
       setSelectedRunIds(new Set(runs.slice(0, 200).map(r => r.id)));
       setPinnedRunIds(new Set());
@@ -101,14 +114,46 @@ export function WorkspaceView({
 
   // Keep shared selection synced with runs & activeGroup
   useEffect(() => {
-    const changed = (activeGroup?.id ?? null) !== previousGroup.current;
-    previousGroup.current = activeGroup?.id ?? null;
-    if (activeGroup && changed) {
-      selectionInitialized.current = true;
-      setSelectedRunIds(new Set(activeGroup.runs.slice(0, 200)));
-      return;
+    const prevGid = previousGroup.current;
+    const nextGid = activeGroup?.id ?? null;
+    const changed = nextGid !== prevGid;
+    previousGroup.current = nextGid;
+    if (changed) {
+      if (activeGroup) {
+        if (!prevGid) {
+          preGroupSelectionRef.current = new Set(selectedRunIds);
+        }
+        selectionInitialized.current = true;
+        setSelectedRunIds(new Set(activeGroup.runs.slice(0, 200)));
+        return;
+      }
+      // Exiting a group: restore pre-group selection (or default runs)
+      if (runs.length > 0) {
+        const valid = new Set(runs.map(run => run.id));
+        const restored = preGroupSelectionRef.current
+          ? [...preGroupSelectionRef.current].filter(id => valid.has(id))
+          : [];
+        preGroupSelectionRef.current = null;
+        selectionInitialized.current = true;
+        setSelectedRunIds(
+          restored.length > 0 ? new Set(restored) : new Set(runs.slice(0, 200).map(run => run.id)),
+        );
+        return;
+      }
     }
     if (!runs.length) return;
+    if (activeGroup) {
+      // If active group membership changed (e.g. user added/removed runs in this group), keep valid group runs
+      const validGroupRuns = new Set(activeGroup.runs);
+      setSelectedRunIds(ids => {
+        const kept = [...ids].filter(id => validGroupRuns.has(id));
+        if (kept.length === 0 && activeGroup.runs.length > 0) {
+          return new Set(activeGroup.runs.slice(0, 200));
+        }
+        return kept.length === ids.size ? ids : new Set(kept);
+      });
+      return;
+    }
     const valid = new Set(runs.map(run => run.id));
     const chooseDefaults = !selectionInitialized.current;
     selectionInitialized.current = true;
@@ -119,8 +164,16 @@ export function WorkspaceView({
     });
   }, [activeGroup, runs]);
 
-  // Load shared sidebar preferences (pinned runs, group_by, run_colors) from runs layout
+  // Hydrate shared sidebar preferences from preloaded initialRunsLayout (no duplicate GET!)
   useEffect(() => {
+    if (initialRunsLayout) {
+      setPinnedRunIds(new Set(initialRunsLayout.payload.pinned_runs ?? []));
+      setRunGroupBy(initialRunsLayout.payload.group_by ?? '');
+      if (initialRunsLayout.payload.run_colors) {
+        onSyncCustomRunColors(initialRunsLayout.payload.run_colors);
+      }
+      return;
+    }
     const ctrl = new AbortController();
     api
       .getLayout(project.id, 'runs', ctrl.signal)
@@ -136,7 +189,7 @@ export function WorkspaceView({
         // Non-blocking fallback
       });
     return () => ctrl.abort();
-  }, [api, project.id, onSyncCustomRunColors]);
+  }, [api, project.id, initialRunsLayout, onSyncCustomRunColors]);
 
   const effectiveRunColorMap = useMemo(
     () => (runColorMap.size > 0 || runs.length === 0 ? runColorMap : buildRunColorMap(runs, customRunColors)),
@@ -146,11 +199,11 @@ export function WorkspaceView({
   const groupColorMap = useMemo(() => {
     const map = new Map<string, string>();
     if (!runGroupBy) return map;
-    for (const [label] of groupExplorerRuns(runs, runGroupBy)) {
+    for (const [label] of groupExplorerRuns(runs, runGroupBy, groupNameMap)) {
       if (label !== null) map.set(label, runColor(`group:${label}`));
     }
     return map;
-  }, [runs, runGroupBy]);
+  }, [runs, runGroupBy, groupNameMap]);
 
   const persistSidebarPatch = useCallback(
     async (patch: { run_colors?: Record<string, string>; pinned_runs?: string[]; group_by?: string }) => {
@@ -167,18 +220,15 @@ export function WorkspaceView({
     [api, project.id],
   );
 
-  const handleToggleRun = useCallback(
-    (id: string) => {
-      onSelectGroup(null);
-      setSelectedRunIds(prev => {
-        const next = new Set(prev);
-        if (next.has(id)) next.delete(id);
-        else if (next.size < 200) next.add(id);
-        return next;
-      });
-    },
-    [onSelectGroup],
-  );
+  // Toggling an individual run stays inside the active group filter!
+  const handleToggleRun = useCallback((id: string) => {
+    setSelectedRunIds(prev => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else if (next.size < 200) next.add(id);
+      return next;
+    });
+  }, []);
 
   const handleChangeRunColorFromRollouts = useCallback(
     (runId: string, color: string | null) => {
@@ -353,7 +403,9 @@ export function WorkspaceView({
               runs={runs}
               groups={groups}
               catalog={catalog}
+              initialLayout={initialRunsLayout}
               revision={revision}
+              metricsRevision={metricsRevision}
               theme={theme}
               activeGroupId={activeGroupId}
               selectedRunIds={selectedRunIds}

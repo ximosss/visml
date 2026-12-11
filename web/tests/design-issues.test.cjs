@@ -133,6 +133,35 @@ test('W&B Run Explorer filtering, regex search, pinning, middle-truncate, and se
   const grouped = groupExplorerRuns(runs, 'config.kl');
   assert.deepEqual(grouped.map(([k, list]) => [k, list.length]), [['0.02', 2], ['0.04', 1]]);
 
+  // Active group scoping hides non-member runs and resolves group IDs to display names
+  const runsWithGroups = [
+    { ...runs[0], groups: ['grp-uuid-1'] },
+    { ...runs[1], groups: ['grp-uuid-2'] },
+    { ...runs[2], groups: ['grp-uuid-1'] },
+  ];
+  const groupNameMap = new Map([
+    ['grp-uuid-1', 'simclr_finetune'],
+    ['grp-uuid-2', 'byol_finetune'],
+  ]);
+  const scoped = filterAndSortRuns(runsWithGroups, {
+    search: '',
+    regex: false,
+    filters: [],
+    sortBy: 'name',
+    sortDir: 'asc',
+    groupBy: '',
+    pinnedIds: new Set(),
+    activeGroupRunIds: new Set(['r1', 'r3']),
+    groupNameMap,
+  });
+  assert.deepEqual(scoped.map(r => r.id), ['r3', 'r1']);
+
+  const groupedByName = groupExplorerRuns(runsWithGroups, 'groups', groupNameMap);
+  assert.deepEqual(
+    groupedByName.map(([label, list]) => [label, list.length]),
+    [['byol_finetune', 1], ['simclr_finetune', 2]],
+  );
+
   const orderedSections = orderMetricSections(['train', 'eval', 'custom', 'perf'], ['perf'], ['custom', 'eval', 'train']);
   assert.deepEqual(orderedSections, ['perf', 'custom', 'eval', 'train']);
   assert.deepEqual(reorderItems(['a', 'b', 'c'], 'c', 'a'), ['c', 'a', 'b']);

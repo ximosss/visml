@@ -353,6 +353,17 @@ def create_app(*, token=None, lock=True, allowed_hosts=None):
         c.GroupSave,
     )
     route(
+        "/projects/{p}/groups/{g}",
+        "DELETE",
+        lambda req, p, g: tracking.delete_group(p, g),
+    )
+    route(
+        "/projects/{p}/groups/{g}/runs",
+        "POST",
+        lambda req, p, g, **kw: tracking.update_group_runs(p, g, **kw),
+        c.GroupRunsUpdate,
+    )
+    route(
         "/projects/{p}/groups/{g}/runs/{r}",
         "PUT",
         lambda req, p, g, r: tracking.group_member(p, g, r),

@@ -59,6 +59,11 @@ class GroupSave(RequestModel):
     meta: dict = Field(default_factory=dict)
 
 
+class GroupRunsUpdate(RequestModel):
+    add: list[str] = Field(default_factory=list, max_length=500)
+    remove: list[str] = Field(default_factory=list, max_length=500)
+
+
 class Resolve(RequestModel):
     address: str = Field(max_length=4096)
     run_ids: list[str] | None = None

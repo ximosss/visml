@@ -169,21 +169,37 @@ export function extractRunColumns(runs: Run[]): {
     const list: RunColumnDescriptor[] = [];
     for (const key of [...keys].sort()) {
       const path = `${group}.${key}`;
-      const distinct = new Set<string>();
+      let firstToken: string | number | boolean | null | undefined;
+      let hasFirst = false;
+      let differs = false;
       let hasNum = false;
       let hasOther = false;
       for (const run of runs) {
         const val = resolveRunField(run, path);
-        distinct.add(val === undefined ? '__MISSING__' : JSON.stringify(val));
         if (typeof val === 'number' && Number.isFinite(val)) hasNum = true;
         else if (val !== undefined && val !== null) hasOther = true;
+        if (!differs) {
+          const token =
+            val === undefined
+              ? '__MISSING__'
+              : val === null || typeof val === 'string' || typeof val === 'number' || typeof val === 'boolean'
+              ? val
+              : JSON.stringify(val);
+          if (!hasFirst) {
+            firstToken = token;
+            hasFirst = true;
+          } else if (!Object.is(firstToken, token)) {
+            differs = true;
+          }
+        }
+        if (differs && hasOther) break;
       }
       list.push({
         key,
         path,
         group,
         numeric: hasNum && !hasOther,
-        differs: distinct.size > 1,
+        differs,
       });
     }
     return list;

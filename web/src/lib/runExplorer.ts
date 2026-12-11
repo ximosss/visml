@@ -16,8 +16,12 @@ export interface ExplorerQuery {
   filters: ExplorerFilterRule[];
   sortBy: string; // 'last_timestamp' | 'name' | 'last_step' | 'status' | 'config.*' | 'summary.*'
   sortDir: 'asc' | 'desc';
-  groupBy: string; // '' | 'status' | 'config.*'
+  groupBy: string; // '' | 'status' | 'groups' | 'config.*'
   pinnedIds: ReadonlySet<string>;
+  /** Optional active group run IDs; when provided, only runs belonging to this group are shown. */
+  activeGroupRunIds?: ReadonlySet<string> | null;
+  /** Optional group ID -> display name map so filtering/grouping by `groups` uses readable names. */
+  groupNameMap?: ReadonlyMap<string, string>;
 }
 
 /** W&B-style middle ellipsis so both prefix and suffix (seed/date/hash) stay readable. */
@@ -29,18 +33,30 @@ export function middleTruncate(text: string, maxLen = 24): string {
   return `${text.slice(0, head)}...${text.slice(text.length - tail)}`;
 }
 
-function readField(run: Run, field: string): unknown {
+function readField(
+  run: Run,
+  field: string,
+  groupNameMap?: ReadonlyMap<string, string>,
+): unknown {
   if (field === 'name') return run.name || run.id;
   if (field === 'status') return run.status;
-  if (field === 'groups') return run.groups.join(', ');
-  if (field === 'tags') return run.tags.join(' ');
+  if (field === 'groups') {
+    const gids = run.groups ?? [];
+    if (!gids.length) return '';
+    return gids.map(gid => groupNameMap?.get(gid) ?? gid).join(', ');
+  }
+  if (field === 'tags') return (run.tags ?? []).join(' ');
   if (field === 'last_step') return run.last_step ?? 0;
   if (field === 'last_timestamp') return run.last_timestamp ? Date.parse(run.last_timestamp) : 0;
   return resolveRunField(run, field);
 }
 
-function matchesRule(run: Run, rule: ExplorerFilterRule): boolean {
-  const raw = readField(run, rule.field);
+function matchesRule(
+  run: Run,
+  rule: ExplorerFilterRule,
+  groupNameMap?: ReadonlyMap<string, string>,
+): boolean {
+  const raw = readField(run, rule.field, groupNameMap);
   const target = rule.value.trim();
   if (!target) return true;
 
@@ -82,18 +98,22 @@ function buildSearchMatcher(search: string, regex: boolean): ((haystack: string)
 
 export function filterAndSortRuns(runs: Run[], query: ExplorerQuery): Run[] {
   const matchSearch = buildSearchMatcher(query.search, query.regex);
+  const groupScope = query.activeGroupRunIds;
+  const groupNameMap = query.groupNameMap;
 
   const filtered = runs.filter(run => {
+    if (groupScope && !groupScope.has(run.id)) return false;
     if (matchSearch) {
       const matched =
         matchSearch(run.name || '') ||
         matchSearch(run.id) ||
         matchSearch(run.status) ||
-        run.tags.some(tag => matchSearch(tag));
+        (run.tags ?? []).some(tag => matchSearch(tag)) ||
+        (run.groups ?? []).some(gid => matchSearch(groupNameMap?.get(gid) ?? gid));
       if (!matched) return false;
     }
     for (const rule of query.filters) {
-      if (!matchesRule(run, rule)) return false;
+      if (!matchesRule(run, rule, groupNameMap)) return false;
     }
     return true;
   });
@@ -104,8 +124,8 @@ export function filterAndSortRuns(runs: Run[], query: ExplorerQuery): Run[] {
     const bPin = query.pinnedIds.has(b.id) ? 1 : 0;
     if (aPin !== bPin) return bPin - aPin;
 
-    const va = readField(a, query.sortBy);
-    const vb = readField(b, query.sortBy);
+    const va = readField(a, query.sortBy, groupNameMap);
+    const vb = readField(b, query.sortBy, groupNameMap);
     if (typeof va === 'number' && typeof vb === 'number') {
       if (va !== vb) return (va - vb) * dir;
     } else {
@@ -118,11 +138,15 @@ export function filterAndSortRuns(runs: Run[], query: ExplorerQuery): Run[] {
   });
 }
 
-export function groupExplorerRuns(runs: Run[], groupBy: string): Array<[string | null, Run[]]> {
+export function groupExplorerRuns(
+  runs: Run[],
+  groupBy: string,
+  groupNameMap?: ReadonlyMap<string, string>,
+): Array<[string | null, Run[]]> {
   if (!groupBy) return [[null, runs]];
   const map = new Map<string, Run[]>();
   for (const run of runs) {
-    const val = readField(run, groupBy);
+    const val = readField(run, groupBy, groupNameMap);
     const key = val === null || val === undefined || val === '' ? '—' : String(val);
     const list = map.get(key) ?? [];
     list.push(run);

@@ -1,7 +1,7 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle, ArrowDown, ArrowUp, ArrowUpRight,
-  ChevronDown, ChevronRight, Download, EyeOff, FolderPlus, GalleryThumbnails,
+  ChevronDown, ChevronLeft, ChevronRight, Download, EyeOff, FolderPlus, GalleryThumbnails,
   GripVertical, Layers, LayoutGrid, Maximize2,
   MoreHorizontal, Pencil, Pin, Plus, RotateCcw,
   Search, Settings2, Trash2, X,
@@ -62,7 +62,9 @@ interface RunsViewProps {
   runs: Run[];
   groups: RunGroup[];
   catalog: Metric[];
+  initialLayout?: LayoutRecord | null;
   revision: number;
+  metricsRevision?: number;
   theme: 'light' | 'dark';
   activeGroupId: string | null;
   selectedRunIds?: Set<string>;
@@ -90,10 +92,11 @@ interface RunsViewProps {
   focus?: Extract<ViewTarget, { kind: 'panel' | 'table' }> | null;
 }
 
-const DEFAULT_SECTION_LIMIT = 9;
+const DEFAULT_SECTION_PAGE_SIZE = 6;
+const DEFAULT_MAX_RUNS = 10;
 const DEFAULT_CUSTOM_SECTION = 'Custom';
 const METRIC_SERIES_PALETTE = [
-  '#2563eb', '#d97706', '#0d9488', '#7c3aed', '#dc2626', '#0284c7', '#16a34a', '#db2777',
+  '#3b82f6', '#f59e0b', '#10b981', '#ef4444', '#8b5cf6', '#06b6d4', '#ec4899', '#84cc16',
 ];
 const MULTI_METRIC_DASHES: LineDashKind[] = ['solid', 'dashed', 'dotted', 'dashdot'];
 
@@ -126,7 +129,9 @@ export function RunsView({
   runs,
   groups,
   catalog,
+  initialLayout = null,
   revision,
+  metricsRevision = 0,
   theme,
   activeGroupId,
   selectedRunIds: controlledSelectedRunIds,
@@ -176,7 +181,8 @@ export function RunsView({
   const [logY, setLogY] = useState(false);
   const [ignoreOutliers, setIgnoreOutliers] = useState(false);
   const [pointAggregation, setPointAggregation] = useState<PointAggregationMethod>('full');
-  const [maxRuns, setMaxRuns] = useState(20);
+  const [maxRuns, setMaxRuns] = useState(DEFAULT_MAX_RUNS);
+  const [sectionPageSize, setSectionPageSize] = useState<6 | 8>(DEFAULT_SECTION_PAGE_SIZE);
   const [useGrouping, setUseGrouping] = useState(false);
   const [internalRunGroupBy, setInternalRunGroupBy] = useState('');
   const runGroupBy = controlledRunGroupBy !== undefined ? controlledRunGroupBy : internalRunGroupBy;
@@ -235,7 +241,11 @@ export function RunsView({
     | null
   >(null);
 
-  const [sectionLimits, setSectionLimits] = useState<Record<string, number>>({});
+  const [sectionPages, setSectionPages] = useState<Record<string, number>>({});
+  const [visibleSections, setVisibleSections] = useState<Set<string>>(() => new Set());
+  const canvasScrollRef = useRef<HTMLDivElement | null>(null);
+  const sectionNodesRef = useRef<Map<string, HTMLDivElement>>(new Map());
+  const sectionObserverRef = useRef<IntersectionObserver | null>(null);
   const [queryError, setQueryError] = useState<string | null>(null);
 
   // Fullscreen expand & unified W&B-style Panel Editor Modal
@@ -295,68 +305,82 @@ export function RunsView({
     [activeGroupId, groups],
   );
 
-  // Load saved layout
+  // Hydrate saved layout from preloaded initialLayout when available (avoids redundant GET /layouts/runs)
+  const applyLayoutRecord = useCallback((record: LayoutRecord) => {
+    const { automatic, pinned } = splitNotebookPanels(record.payload.panels);
+    setLayoutRecord(record);
+    layoutRevisionRef.current = record.revision;
+    editRevision.current = 0;
+    savedEditRevision.current = 0;
+    setSaveSeq(0);
+    setAutoPanels(automatic);
+    setMetricOrder([...automatic.keys()]);
+    setCustomPanels(
+      pinned
+        .filter(p => p.custom || p.metric_keys.length !== 1)
+        .map(p => ({ ...p, custom: true, pinned: false })),
+    );
+    setVizPanels(parseSavedVizPanels(record.payload.viz_panels));
+    setCustomSectionNames(record.payload.custom_sections ?? []);
+    setSectionRenames(record.payload.section_renames ?? {});
+    setHiddenMetrics(record.payload.hidden_metrics ?? []);
+    setSmoothing(record.payload.global_smooth ?? 0);
+    setSmoothMethod(record.payload.global_smooth_method ?? 'ema');
+    setLogY(record.payload.global_log_y ?? false);
+    setIgnoreOutliers(record.payload.ignore_outliers ?? false);
+    setPointAggregation('full');
+    setMaxRuns(record.payload.max_runs ?? DEFAULT_MAX_RUNS);
+    setUseGrouping(false);
+    const loadedGroupBy = record.payload.group_by ?? '';
+    setInternalRunGroupBy(loadedGroupBy);
+    onSyncRunGroupBy?.(loadedGroupBy);
+    setGroupAgg(record.payload.group_agg ?? 'mean');
+    setGroupShading(record.payload.group_shading ?? 'minmax');
+    setShowLegend(record.payload.show_legend ?? true);
+    setSyncCrosshair(record.payload.sync_crosshair ?? false);
+    setTooltipMode(record.payload.tooltip_mode ?? 'all');
+    setRelativeTime(record.payload.relative_time ?? true);
+    const loadedCols = record.payload.grid_cols ?? 3;
+    setGridCols(loadedCols);
+    setSectionPageSize(loadedCols === 4 ? 8 : 6);
+    const loadedColors = record.payload.run_colors ?? {};
+    setInternalCustomRunColors(loadedColors);
+    onSyncCustomRunColors?.(loadedColors);
+    const loadedPinned = new Set(record.payload.pinned_runs ?? []);
+    setInternalPinnedRunIds(loadedPinned);
+    onSyncPinnedRunIds?.(loadedPinned);
+    setTableSectionOverrides(record.payload.table_section_overrides ?? {});
+    setSummaryTableOrder(record.payload.summary_table_order ?? []);
+    if (record.payload.x_axis) setXAxis(record.payload.x_axis);
+    setSearch(record.payload.filter_regex ?? '');
+    setCollapsedSections(new Set(record.payload.collapsed_sections ?? []));
+    autoCollapseAppliedRef.current = !record.generated && record.revision > 0;
+    setSectionOrder(record.payload.section_order ?? []);
+    setPinnedSections(record.payload.pinned_sections ?? []);
+    setLayoutLoaded(true);
+  }, [onSyncRunGroupBy, onSyncCustomRunColors, onSyncPinnedRunIds]);
+
+  const hydratedProjectRef = useRef<string>('');
   useEffect(() => {
+    if (reloadLayout === 0 && initialLayout && hydratedProjectRef.current !== projectId) {
+      hydratedProjectRef.current = projectId;
+      setLayoutError(null);
+      applyLayoutRecord(initialLayout);
+      return;
+    }
+    if (reloadLayout === 0 && hydratedProjectRef.current === projectId) return;
     const ctrl = new AbortController();
     setLayoutError(null);
     setLayoutLoaded(false);
     api.getLayout(projectId, 'runs', ctrl.signal).then(record => {
       if (ctrl.signal.aborted) return;
-      const { automatic, pinned } = splitNotebookPanels(record.payload.panels);
-      setLayoutRecord(record);
-      layoutRevisionRef.current = record.revision;
-      editRevision.current = 0;
-      savedEditRevision.current = 0;
-      setSaveSeq(0);
-      setAutoPanels(automatic);
-      setMetricOrder([...automatic.keys()]);
-      // Migrate any legacy multi-metric/custom panels cleanly into sections (no separate Pinned strip)
-      setCustomPanels(
-        pinned
-          .filter(p => p.custom || p.metric_keys.length !== 1)
-          .map(p => ({ ...p, custom: true, pinned: false })),
-      );
-      setVizPanels(parseSavedVizPanels(record.payload.viz_panels));
-      setCustomSectionNames(record.payload.custom_sections ?? []);
-      setSectionRenames(record.payload.section_renames ?? {});
-      setHiddenMetrics(record.payload.hidden_metrics ?? []);
-      setSmoothing(record.payload.global_smooth ?? 0);
-      setSmoothMethod(record.payload.global_smooth_method ?? 'ema');
-      setLogY(record.payload.global_log_y ?? false);
-      setIgnoreOutliers(record.payload.ignore_outliers ?? false);
-      setPointAggregation('full');
-      setMaxRuns(record.payload.max_runs ?? 20);
-      setUseGrouping(false);
-      const loadedGroupBy = record.payload.group_by ?? '';
-      setInternalRunGroupBy(loadedGroupBy);
-      onSyncRunGroupBy?.(loadedGroupBy);
-      setGroupAgg(record.payload.group_agg ?? 'mean');
-      setGroupShading(record.payload.group_shading ?? 'minmax');
-      setShowLegend(record.payload.show_legend ?? true);
-      setSyncCrosshair(record.payload.sync_crosshair ?? false);
-      setTooltipMode(record.payload.tooltip_mode ?? 'all');
-      setRelativeTime(record.payload.relative_time ?? true);
-      setGridCols(record.payload.grid_cols ?? 3);
-      const loadedColors = record.payload.run_colors ?? {};
-      setInternalCustomRunColors(loadedColors);
-      onSyncCustomRunColors?.(loadedColors);
-      const loadedPinned = new Set(record.payload.pinned_runs ?? []);
-      setInternalPinnedRunIds(loadedPinned);
-      onSyncPinnedRunIds?.(loadedPinned);
-      setTableSectionOverrides(record.payload.table_section_overrides ?? {});
-      setSummaryTableOrder(record.payload.summary_table_order ?? []);
-      if (record.payload.x_axis) setXAxis(record.payload.x_axis);
-      setSearch(record.payload.filter_regex ?? '');
-      setCollapsedSections(new Set(record.payload.collapsed_sections ?? []));
-      autoCollapseAppliedRef.current = !record.generated && record.revision > 0;
-      setSectionOrder(record.payload.section_order ?? []);
-      setPinnedSections(record.payload.pinned_sections ?? []);
-      setLayoutLoaded(true);
+      hydratedProjectRef.current = projectId;
+      applyLayoutRecord(record);
     }).catch(error => {
       if (!ctrl.signal.aborted) setLayoutError(error instanceof Error ? error.message : 'Failed to load layout');
     });
     return () => ctrl.abort();
-  }, [api, projectId, reloadLayout]);
+  }, [api, projectId, reloadLayout, initialLayout, applyLayoutRecord]);
 
   useEffect(() => {
     if (controlledSelectedRunIds) return;
@@ -397,7 +421,7 @@ export function RunsView({
         if (!ctrl.signal.aborted) setTableCatalog([]);
       });
     return () => ctrl.abort();
-  }, [api, projectId, revision]);
+  }, [api, projectId, metricsRevision]);
 
   function markLayoutDirty(delayMs = 1000) {
     editRevision.current++;
@@ -416,15 +440,21 @@ export function RunsView({
     return map;
   }, [runs]);
 
+  const groupNameMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const g of groups) map.set(g.id, g.name);
+    return map;
+  }, [groups]);
+
   const groupColorMap = useMemo(() => {
     if (controlledGroupColorMap) return controlledGroupColorMap;
     const map = new Map<string, string>();
     if (!runGroupBy) return map;
-    for (const [label] of groupExplorerRuns(runs, runGroupBy)) {
+    for (const [label] of groupExplorerRuns(runs, runGroupBy, groupNameMap)) {
       if (label !== null) map.set(label, runColor(`group:${label}`));
     }
     return map;
-  }, [controlledGroupColorMap, runs, runGroupBy]);
+  }, [controlledGroupColorMap, runs, runGroupBy, groupNameMap]);
 
   const runLabelMap = useMemo(() => {
     const map = new Map<string, string>();
@@ -806,19 +836,133 @@ export function RunsView({
     };
   }, [expandedTarget, focusPanelTarget?.panel, focusPanelTarget?.id, autoPanels, customPanels, smoothMethod, smoothing, xAxis]);
 
-  const chartPanels = focus ? [] : customPanels.map(panel => panelQuery(panel, panel.metric_keys));
-  for (const [section, metrics] of focus ? [] : sections) {
-    if (collapsedSections.has(section)) continue;
-    for (const metric of metrics.slice(0, sectionLimits[section] ?? DEFAULT_SECTION_LIMIT)) {
-      const ap = autoPanels.get(metric.key);
-      const keys = ap?.metric_keys?.length ? ap.metric_keys : [metric.key];
-      chartPanels.push(panelQuery(ap, keys));
+  // Track which expanded sections are currently in (or within 420px of) the scroll viewport so
+  // off-screen expanded sections never block metric queries or mount idle ECharts Canvas contexts.
+  useEffect(() => {
+    if (typeof IntersectionObserver === 'undefined') return;
+    const rootEl = canvasScrollRef.current;
+    const observer = new IntersectionObserver(
+      entries => {
+        setVisibleSections(prev => {
+          let changed = false;
+          const next = new Set(prev);
+          for (const entry of entries) {
+            const name = (entry.target as HTMLElement).dataset.sectionName;
+            if (!name) continue;
+            if (entry.isIntersecting) {
+              if (!next.has(name)) {
+                next.add(name);
+                changed = true;
+              }
+            } else if (next.has(name)) {
+              next.delete(name);
+              changed = true;
+            }
+          }
+          return changed ? next : prev;
+        });
+      },
+      { root: rootEl, rootMargin: '420px 0px', threshold: 0 },
+    );
+    sectionObserverRef.current = observer;
+    for (const node of sectionNodesRef.current.values()) {
+      observer.observe(node);
+    }
+    return () => {
+      observer.disconnect();
+      if (sectionObserverRef.current === observer) sectionObserverRef.current = null;
+    };
+  }, [viewMode, focus]);
+
+  const registerSectionNode = useCallback((sectionName: string, el: HTMLDivElement | null) => {
+    const prev = sectionNodesRef.current.get(sectionName);
+    if (prev && prev !== el) {
+      sectionObserverRef.current?.unobserve(prev);
+      sectionNodesRef.current.delete(sectionName);
+    }
+    if (el) {
+      el.dataset.sectionName = sectionName;
+      sectionNodesRef.current.set(sectionName, el);
+      sectionObserverRef.current?.observe(el);
+    }
+  }, []);
+
+  // Build section pagination slices once so both metric queries and DOM render use the exact same 6/8 cards.
+  const sectionCardSlices = useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        totalCards: number;
+        totalPages: number;
+        safePage: number;
+        pageStart: number;
+        pageEnd: number;
+        pageViz: CustomVizPanel[];
+        pageCustomLines: LayoutPanel[];
+        pageMetrics: Metric[];
+      }
+    >();
+    for (const [sectionName, metrics] of sections) {
+      const sViz = vizPanelsBySection.get(sectionName) ?? [];
+      const sCustom = sectionLinePanelsBySection.get(sectionName) ?? [];
+      const totalCards = sViz.length + sCustom.length + metrics.length;
+      const totalPages = Math.max(1, Math.ceil(totalCards / sectionPageSize));
+      const safePage = Math.min(sectionPages[sectionName] ?? 0, totalPages - 1);
+      const pageStart = safePage * sectionPageSize;
+      const pageEnd = Math.min(totalCards, pageStart + sectionPageSize);
+
+      const vizEnd = sViz.length;
+      const customEnd = vizEnd + sCustom.length;
+      const sliceRange = <T,>(arr: T[], offset: number): T[] => {
+        const lo = Math.max(0, pageStart - offset);
+        const hi = Math.min(arr.length, pageEnd - offset);
+        return hi > lo ? arr.slice(lo, hi) : [];
+      };
+
+      map.set(sectionName, {
+        totalCards,
+        totalPages,
+        safePage,
+        pageStart,
+        pageEnd,
+        pageViz: sliceRange(sViz, 0),
+        pageCustomLines: sliceRange(sCustom, vizEnd),
+        pageMetrics: sliceRange(metrics, customEnd),
+      });
+    }
+    return map;
+  }, [sections, vizPanelsBySection, sectionLinePanelsBySection, sectionPageSize, sectionPages]);
+
+  // Prioritize expanded modal/focus first, then viewport-visible expanded sections (at most 6/8 cards per section).
+  const chartPanels: PanelQuery[] = [];
+  if (expandedMetric) chartPanels.push(expandedMetric.spec);
+  if (!focus) {
+    let fallbackExpandedBudget = visibleSections.size === 0 ? 3 : 0;
+    for (const [section] of sections) {
+      if (collapsedSections.has(section)) continue;
+      const isVisible = visibleSections.has(section) || fallbackExpandedBudget > 0;
+      if (!isVisible) continue;
+      if (!visibleSections.has(section)) fallbackExpandedBudget--;
+      const slice = sectionCardSlices.get(section);
+      if (!slice) continue;
+      for (const panel of slice.pageCustomLines) {
+        chartPanels.push(panelQuery(panel, panel.metric_keys));
+      }
+      for (const metric of slice.pageMetrics) {
+        const ap = autoPanels.get(metric.key);
+        const keys = ap?.metric_keys?.length ? ap.metric_keys : [metric.key];
+        chartPanels.push(panelQuery(ap, keys));
+      }
     }
   }
-  if (expandedMetric) chartPanels.push(expandedMetric.spec);
   const allMetricKeysNeeded = [...new Set(chartPanels.filter(panel => panel.axis === xAxis).flatMap(panel => panel.keys))];
   const aggregateKeys = JSON.stringify(allMetricKeysNeeded.slice(0, 30));
-  const desiredMaxPoints = pointAggregation === 'full' ? 1200 : 500;
+  const desiredMaxPoints =
+    focus || expandedMetric
+      ? 1000
+      : pointAggregation === 'full'
+      ? 450
+      : 250;
   const anyPanelUsesGroupAgg = customPanels.some(p => p.group_agg && p.group_agg !== 'none')
     || [...autoPanels.values()].some(p => p.group_agg && p.group_agg !== 'none');
   const maxPanelRunsNeeded = Math.max(
@@ -836,7 +980,7 @@ export function RunsView({
     viewMode === 'full-table' || !layoutLoaded || needsAutoCollapse ? [] : chartPanels,
     xAxis,
     appliedRange,
-    revision,
+    metricsRevision,
     desiredMaxPoints,
   );
   function metricScope(panel: PanelQuery) {
@@ -934,7 +1078,7 @@ export function RunsView({
             const matchedRuns = processed
               .map(p => runByIdMap.get(p.runId))
               .filter((r): r is Run => Boolean(r));
-            const grouped = groupExplorerRuns(matchedRuns, runGroupBy);
+            const grouped = groupExplorerRuns(matchedRuns, runGroupBy, groupNameMap);
             const ptsByRun = new Map(processed.map(p => [p.runId, p.points]));
             grouped.forEach(([grpLabel, grpRuns]) => {
               const label = grpLabel ?? 'All';
@@ -1113,7 +1257,6 @@ export function RunsView({
       controlledToggleRun(id);
       return;
     }
-    onSelectGroup(null);
     setSelectedRunIds(prev => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
@@ -1125,9 +1268,9 @@ export function RunsView({
   function handleLegendClick(runId: string, event: React.MouseEvent) {
     hoverBus.emit(null);
     if (event.altKey || event.shiftKey) {
-      onSelectGroup(null);
+      const scopeIds = activeGroup ? activeGroup.runs.slice(0, 200) : runs.slice(0, 200).map(r => r.id);
       if (selectedRunIds.size === 1 && selectedRunIds.has(runId)) {
-        setSelectedRunIds(new Set(runs.slice(0, 200).map(r => r.id)));
+        setSelectedRunIds(new Set(scopeIds));
       } else {
         setSelectedRunIds(new Set([runId]));
       }
@@ -1150,12 +1293,22 @@ export function RunsView({
   }
 
   function toggleSection(sec: string) {
+    const wasCollapsed = collapsedSections.has(sec);
     setCollapsedSections(prev => {
       const next = new Set(prev);
       if (next.has(sec)) next.delete(sec);
       else next.add(sec);
       return next;
     });
+    if (wasCollapsed) {
+      // Immediately prioritize newly expanded section without waiting for next observer tick
+      setVisibleSections(prev => {
+        if (prev.has(sec)) return prev;
+        const next = new Set(prev);
+        next.add(sec);
+        return next;
+      });
+    }
     markLayoutDirty();
   }
 
@@ -2484,13 +2637,39 @@ export function RunsView({
                           <button
                             key={n}
                             type="button"
-                            onClick={() => { setGridCols(n); markLayoutDirty(1000); }}
+                            onClick={() => {
+                              setGridCols(n);
+                              if (n === 4) setSectionPageSize(8);
+                              else if (n === 3) setSectionPageSize(6);
+                              markLayoutDirty(1000);
+                            }}
                             className={cn(
                               'h-6 w-6 rounded font-mono-num text-xs cursor-pointer',
                               gridCols === n ? 'bg-[var(--accent-soft)] font-semibold text-[var(--accent)]' : 'hover:bg-[var(--bg-hover)] text-[var(--ink-muted)]',
                             )}
                           >
                             {n}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="flex items-center justify-between text-[var(--ink-secondary)]">
+                      <span>{t('metrics.cardsPerPage')}</span>
+                      <div className="flex gap-1">
+                        {([6, 8] as const).map(sz => (
+                          <button
+                            key={sz}
+                            type="button"
+                            onClick={() => setSectionPageSize(sz)}
+                            className={cn(
+                              'h-6 w-7 rounded font-mono-num text-xs cursor-pointer',
+                              sectionPageSize === sz
+                                ? 'bg-[var(--accent-soft)] font-semibold text-[var(--accent)]'
+                                : 'hover:bg-[var(--bg-hover)] text-[var(--ink-muted)]',
+                            )}
+                          >
+                            {sz}
                           </button>
                         ))}
                       </div>
@@ -2556,7 +2735,7 @@ export function RunsView({
           </div>
 
           {/* Chart Panel Bank Canvas (compact density) */}
-          <div className="flex-1 overflow-y-auto px-4 py-3">
+          <div ref={canvasScrollRef} className="flex-1 overflow-y-auto px-4 py-3">
             {layoutError && (
               <div role="alert" className="mb-3 flex flex-wrap items-center gap-2 text-xs text-[var(--status-err)]">
                 <span>{layoutError}</span>
@@ -2674,18 +2853,26 @@ export function RunsView({
                   </div>
                 )}
 
-                {/* Freely Reorderable, Pinnable, Cross-Section Drag-and-Drop Sections (curves + custom panels + summary tables together) */}
+                {/* Freely Reorderable, Pinnable, Cross-Section Drag-and-Drop Sections (paginated 6/8 per page + viewport-lazy) */}
                 {sections.map(([sectionName, metrics], sectionIdx) => {
                   const collapsed = collapsedSections.has(sectionName);
                   const isSectionPinned = pinnedSections.includes(sectionName);
-                  const limit = sectionLimits[sectionName] ?? DEFAULT_SECTION_LIMIT;
-                  const shown = metrics.slice(0, limit);
-                  const remaining = metrics.length - shown.length;
                   const sectionTables = summaryTablesBySection.get(sectionName) ?? [];
                   const sectionCustomLines = sectionLinePanelsBySection.get(sectionName) ?? [];
                   const sectionViz = vizPanelsBySection.get(sectionName) ?? [];
-                  const totalSectionItems =
-                    metrics.length + sectionCustomLines.length + sectionViz.length + sectionTables.length;
+                  const slice = sectionCardSlices.get(sectionName) ?? {
+                    totalCards: metrics.length + sectionCustomLines.length + sectionViz.length,
+                    totalPages: 1,
+                    safePage: 0,
+                    pageStart: 0,
+                    pageEnd: metrics.length + sectionCustomLines.length + sectionViz.length,
+                    pageViz: sectionViz,
+                    pageCustomLines: sectionCustomLines,
+                    pageMetrics: metrics,
+                  };
+                  const totalSectionItems = slice.totalCards + sectionTables.length;
+                  const isSectionInViewport =
+                    visibleSections.has(sectionName) || (visibleSections.size === 0 && sectionIdx < 3);
                   const isCustomSec =
                     customSectionNames.includes(sectionName) || !naturalSectionNames.has(sectionName);
                   const isStandaloneTableSection =
@@ -2822,6 +3009,7 @@ export function RunsView({
                   return (
                     <div
                       key={sectionName}
+                      ref={el => registerSectionNode(sectionName, el)}
                       onDragOver={e => {
                         e.preventDefault();
                         if (dragOverSection !== sectionName) setDragOverSection(sectionName);
@@ -2855,7 +3043,7 @@ export function RunsView({
                             {collapsed ? <ChevronRight className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
                             <span>{sectionName}</span>
                             <span className="font-mono-num text-xs opacity-70">
-                              {!collapsed && remaining > 0 ? `${shown.length}/${totalSectionItems}` : totalSectionItems}
+                              {totalSectionItems}
                             </span>
                           </button>
                           <GripVertical className="h-3.5 w-3.5 cursor-grab text-[var(--ink-muted)] opacity-0 transition-opacity group-hover:opacity-75" />
@@ -2864,74 +3052,131 @@ export function RunsView({
                           )}
                         </div>
 
-                        <div className="flex items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100">
-                          <button
-                            type="button"
-                            onClick={() => openAddPanelDialog(sectionName)}
-                            title={t('metrics.addPanelInSection')}
-                            className="inline-flex h-6 w-6 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
-                          >
-                            <Plus className="h-3.5 w-3.5" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setRenameSectionState({ from: sectionName, draft: sectionName })}
-                            title={t('metrics.renameSection')}
-                            className="inline-flex h-6 w-6 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
-                          >
-                            <Pencil className="h-3 w-3" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => togglePinSection(sectionName)}
-                            title={isSectionPinned ? t('metrics.unpinSection') : t('metrics.pinSection')}
-                            className={cn(
-                              'inline-flex h-6 w-6 items-center justify-center rounded-md hover:bg-[var(--bg-hover)] cursor-pointer',
-                              isSectionPinned ? 'text-[var(--accent)]' : 'text-[var(--ink-muted)] hover:text-[var(--ink-primary)]',
-                            )}
-                          >
-                            <Pin className="h-3.5 w-3.5" strokeWidth={1.65} />
-                          </button>
-                          <button
-                            type="button"
-                            disabled={sectionIdx === 0}
-                            onClick={() => moveSectionBy(sectionName, -1)}
-                            title={t('metrics.moveSectionUp')}
-                            className="inline-flex h-6 w-6 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] disabled:opacity-30 cursor-pointer"
-                          >
-                            <ArrowUp className="h-3.5 w-3.5" />
-                          </button>
-                          <button
-                            type="button"
-                            disabled={sectionIdx === sections.length - 1}
-                            onClick={() => moveSectionBy(sectionName, 1)}
-                            title={t('metrics.moveSectionDown')}
-                            className="inline-flex h-6 w-6 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] disabled:opacity-30 cursor-pointer"
-                          >
-                            <ArrowDown className="h-3.5 w-3.5" />
-                          </button>
-                          {isCustomSec && (
+                        <div className="flex items-center gap-2">
+                          <div className="flex items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100">
                             <button
                               type="button"
-                              onClick={() => setPendingDelete({ kind: 'section', name: sectionName })}
-                              title={t('metrics.deleteSection')}
-                              className="inline-flex h-6 w-6 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--status-error)] cursor-pointer"
+                              onClick={() => openAddPanelDialog(sectionName)}
+                              title={t('metrics.addPanelInSection')}
+                              className="inline-flex h-6 w-6 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
                             >
-                              <Trash2 className="h-3.5 w-3.5" />
+                              <Plus className="h-3.5 w-3.5" />
                             </button>
+                            <button
+                              type="button"
+                              onClick={() => setRenameSectionState({ from: sectionName, draft: sectionName })}
+                              title={t('metrics.renameSection')}
+                              className="inline-flex h-6 w-6 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
+                            >
+                              <Pencil className="h-3 w-3" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => togglePinSection(sectionName)}
+                              title={isSectionPinned ? t('metrics.unpinSection') : t('metrics.pinSection')}
+                              className={cn(
+                                'inline-flex h-6 w-6 items-center justify-center rounded-md hover:bg-[var(--bg-hover)] cursor-pointer',
+                                isSectionPinned ? 'text-[var(--accent)]' : 'text-[var(--ink-muted)] hover:text-[var(--ink-primary)]',
+                              )}
+                            >
+                              <Pin className="h-3.5 w-3.5" strokeWidth={1.65} />
+                            </button>
+                            <button
+                              type="button"
+                              disabled={sectionIdx === 0}
+                              onClick={() => moveSectionBy(sectionName, -1)}
+                              title={t('metrics.moveSectionUp')}
+                              className="inline-flex h-6 w-6 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] disabled:opacity-30 cursor-pointer"
+                            >
+                              <ArrowUp className="h-3.5 w-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              disabled={sectionIdx === sections.length - 1}
+                              onClick={() => moveSectionBy(sectionName, 1)}
+                              title={t('metrics.moveSectionDown')}
+                              className="inline-flex h-6 w-6 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] disabled:opacity-30 cursor-pointer"
+                            >
+                              <ArrowDown className="h-3.5 w-3.5" />
+                            </button>
+                            {isCustomSec && (
+                              <button
+                                type="button"
+                                onClick={() => setPendingDelete({ kind: 'section', name: sectionName })}
+                                title={t('metrics.deleteSection')}
+                                className="inline-flex h-6 w-6 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--status-error)] cursor-pointer"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
+                            )}
+                          </div>
+
+                          {/* Always-visible Left/Right Pagination for sections with > 6/8 charts */}
+                          {!collapsed && slice.totalPages > 1 && (
+                            <div className="flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-xs text-[var(--ink-secondary)]">
+                              <span className="px-1 font-mono-num text-[11px] text-[var(--ink-muted)]">
+                                {t('metrics.sectionPageRange', {
+                                  from: slice.pageStart + 1,
+                                  to: slice.pageEnd,
+                                  total: slice.totalCards,
+                                })}
+                              </span>
+                              <button
+                                type="button"
+                                disabled={slice.safePage === 0}
+                                onClick={() =>
+                                  setSectionPages(prev => ({
+                                    ...prev,
+                                    [sectionName]: Math.max(0, slice.safePage - 1),
+                                  }))
+                                }
+                                title={t('metrics.prevPage')}
+                                aria-label={t('metrics.prevPage')}
+                                className="inline-flex h-5 w-5 items-center justify-center rounded hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] disabled:opacity-30 cursor-pointer"
+                              >
+                                <ChevronLeft className="h-3.5 w-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                disabled={slice.safePage >= slice.totalPages - 1}
+                                onClick={() =>
+                                  setSectionPages(prev => ({
+                                    ...prev,
+                                    [sectionName]: Math.min(slice.totalPages - 1, slice.safePage + 1),
+                                  }))
+                                }
+                                title={t('metrics.nextPage')}
+                                aria-label={t('metrics.nextPage')}
+                                className="inline-flex h-5 w-5 items-center justify-center rounded hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] disabled:opacity-30 cursor-pointer"
+                              >
+                                <ChevronRight className="h-3.5 w-3.5" />
+                              </button>
+                            </div>
                           )}
                         </div>
                       </div>
 
                       {!collapsed && (
                         <>
-                          {shown.length === 0 && sectionCustomLines.length === 0 && sectionViz.length === 0 && sectionTables.length === 0 ? (
+                          {slice.totalCards === 0 && sectionTables.length === 0 ? (
                             <div className="rounded-xl border border-dashed border-[var(--border-subtle)] px-4 py-8 text-center text-xs text-[var(--ink-muted)]">
                               {t('idea.dropHere')}
                             </div>
-                          ) : (shown.length > 0 || sectionCustomLines.length > 0 || sectionViz.length > 0) ? (
+                          ) : slice.totalCards > 0 && !isSectionInViewport ? (
+                            <div
+                              className={cn('grid gap-3', gridClass)}
+                              aria-hidden="true"
+                            >
+                              {Array.from({ length: Math.min(sectionPageSize, slice.pageEnd - slice.pageStart) }).map((_, i) => (
+                                <div
+                                  key={i}
+                                  className="h-[252px] rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/70"
+                                />
+                              ))}
+                            </div>
+                          ) : slice.totalCards > 0 ? (
                             <div className={cn('grid gap-3', gridClass)}>
-                              {sectionViz.map(vp => (
+                              {slice.pageViz.map(vp => (
                                 <div
                                   key={vp.id}
                                   onDragOver={e => e.preventDefault()}
@@ -3013,7 +3258,7 @@ export function RunsView({
 
                               {/* Unified Line Panel Card Renderer shared by BOTH New/Custom Line Panels AND Code-Logged Metric Panels */}
                               {[
-                                ...sectionCustomLines.map(panel => ({
+                                ...slice.pageCustomLines.map(panel => ({
                                   kind: 'custom-line' as const,
                                   cardKey: `custom:${panel.id}`,
                                   id: panel.id,
@@ -3023,7 +3268,7 @@ export function RunsView({
                                   tooltipTitle: panel.title || panel.metric_keys.join(', '),
                                   allowSeedBand: false,
                                 })),
-                                ...shown.map(metric => {
+                                ...slice.pageMetrics.map(metric => {
                                   const panel = autoPanels.get(metric.key);
                                   const keys = panel?.metric_keys?.length ? panel.metric_keys : [metric.key];
                                   return {
@@ -3202,29 +3447,46 @@ export function RunsView({
                             </div>
                           ) : null}
 
-                          {remaining > 0 && (
-                            <div className="mt-3 flex items-center justify-center gap-2">
+                          {slice.totalPages > 1 && (
+                            <div className="mt-2.5 flex items-center justify-end gap-1.5 text-xs text-[var(--ink-muted)]">
                               <Button
                                 variant="outline"
                                 size="sm"
-                                onClick={() => setSectionLimits(prev => ({ ...prev, [sectionName]: limit + 12 }))}
+                                className="h-7 px-2"
+                                disabled={slice.safePage === 0}
+                                onClick={() =>
+                                  setSectionPages(prev => ({
+                                    ...prev,
+                                    [sectionName]: Math.max(0, slice.safePage - 1),
+                                  }))
+                                }
                               >
-                                {t('metrics.loadMore', { n: Math.min(12, remaining), rem: remaining })}
+                                <ChevronLeft className="h-3.5 w-3.5" />
+                                <span>{t('metrics.prevPage')}</span>
                               </Button>
-                              {remaining <= 48 && (
-                                <Button
-                                  variant="ghost"
-                                  size="sm"
-                                  onClick={() => setSectionLimits(prev => ({ ...prev, [sectionName]: metrics.length }))}
-                                >
-                                  {t('metrics.showAllSection')}
-                                </Button>
-                              )}
+                              <span className="px-2 font-mono-num text-xs text-[var(--ink-secondary)]">
+                                {t('metrics.pageOf', { page: slice.safePage + 1, total: slice.totalPages })}
+                              </span>
+                              <Button
+                                variant="outline"
+                                size="sm"
+                                className="h-7 px-2"
+                                disabled={slice.safePage >= slice.totalPages - 1}
+                                onClick={() =>
+                                  setSectionPages(prev => ({
+                                    ...prev,
+                                    [sectionName]: Math.min(slice.totalPages - 1, slice.safePage + 1),
+                                  }))
+                                }
+                              >
+                                <span>{t('metrics.nextPage')}</span>
+                                <ChevronRight className="h-3.5 w-3.5" />
+                              </Button>
                             </div>
                           )}
 
                           {sectionTables.length > 0 && (
-                            <div className={cn('space-y-3', (shown.length > 0 || sectionCustomLines.length > 0 || sectionViz.length > 0) && 'mt-3')}>
+                            <div className={cn('space-y-3', slice.totalCards > 0 && 'mt-3')}>
                               {sectionTables.map((entry, tIdx) => (
                                 <CollapsibleTableSection
                                   key={entry.key}

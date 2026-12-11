@@ -133,6 +133,13 @@ function extractBaseRunId(item: NotebookSeries): string {
   return colon > 0 ? item.runId.slice(0, colon) : item.runId;
 }
 
+/** Adaptive stroke weight & opacity so multi-curve overlays stay light, crisp, and separable. */
+function curveVisualStyle(seriesCount: number): { width: number; opacity: number; rawOpacity: number } {
+  if (seriesCount <= 3) return { width: 1.65, opacity: 0.92, rawOpacity: 0.18 };
+  if (seriesCount <= 7) return { width: 1.35, opacity: 0.78, rawOpacity: 0.14 };
+  return { width: 1.15, opacity: 0.64, rawOpacity: 0.1 };
+}
+
 export function NotebookChart({
   series,
   bandSeries = [],
@@ -222,19 +229,23 @@ export function NotebookChart({
     const chart = chartRef.current;
     if (!chart || chart.isDisposed() || seriesMetaRef.current.length === 0) return;
     const style = chartStyleRef.current;
+    const lineCount = seriesMetaRef.current.filter(m => !m.isRaw).length;
+    const vis = curveVisualStyle(lineCount);
     const patch: echarts.SeriesOption[] = seriesMetaRef.current.map(meta => {
       const dimmed = meta.baseDimmed || (targetRunId !== null && targetRunId !== meta.baseRunId);
+      const focused = targetRunId !== null && targetRunId === meta.baseRunId;
       if (meta.isRaw) {
-        return { id: meta.id, lineStyle: { opacity: dimmed ? 0.04 : 0.22 } };
+        return { id: meta.id, lineStyle: { opacity: dimmed ? 0.03 : focused ? 0.24 : vis.rawOpacity } };
       }
       return {
         id: meta.id,
+        z: focused ? 10 : dimmed ? 1 : 3,
         lineStyle: {
-          width: dimmed ? 1.2 : targetRunId === meta.baseRunId ? 2.6 : 2,
-          opacity: dimmed ? 0.18 : 1,
+          width: dimmed ? 1.0 : focused ? 2.2 : vis.width,
+          opacity: dimmed ? 0.14 : focused ? 1 : vis.opacity,
         },
         ...(style === 'area' || style === 'stacked_area'
-          ? { areaStyle: { opacity: dimmed ? 0.04 : 0.18 } }
+          ? { areaStyle: { opacity: dimmed ? 0.03 : focused ? 0.2 : 0.12 } }
           : {}),
       };
     });
@@ -640,10 +651,12 @@ export function NotebookChart({
     const bandLookup = new Map<string, Map<number, NotebookBandSeries['points'][number]>>();
     const axisFontPx = fontSize === 'small' ? 10 : fontSize === 'medium' ? 11.5 : fontSize === 'large' ? 13 : 11;
     const currentHover = hoverIdRef.current;
+    const vis = curveVisualStyle(series.length);
 
     series.forEach((item, idx) => {
       const baseRunId = extractBaseRunId(item);
       const isDimmed = Boolean(item.dimmed) || (currentHover !== null && currentHover !== baseRunId);
+      const isFocused = currentHover !== null && currentHover === baseRunId;
 
       // Preserve NaN / invalid-for-log positions as [x, null] so lines show genuine gaps
       const plotData: Array<[number, number | null]> = [];
@@ -685,9 +698,9 @@ export function NotebookChart({
           silent: true,
           animation: false,
           lineStyle: {
-            width: 1,
+            width: 0.9,
             color: item.color,
-            opacity: isDimmed ? 0.04 : 0.22,
+            opacity: isDimmed ? 0.03 : isFocused ? 0.24 : vis.rawOpacity,
           },
           data: rawData,
         });
@@ -708,27 +721,28 @@ export function NotebookChart({
         id: lineId,
         name: item.label,
         type: 'line',
+        z: isFocused ? 10 : isDimmed ? 1 : 3,
         connectNulls: false,
         ...(chartStyle === 'stacked_area' ? { stack: 'stacked-area' } : {}),
         ...(chartStyle === 'area' || chartStyle === 'stacked_area'
-          ? { areaStyle: { color: item.color, opacity: isDimmed ? 0.04 : 0.18 } }
+          ? { areaStyle: { color: item.color, opacity: isDimmed ? 0.03 : isFocused ? 0.2 : 0.12 } }
           : {}),
         showSymbol: finiteCount <= 2,
-        symbolSize: 5,
+        symbolSize: 4.5,
         smooth: false,
         animation: false,
         itemStyle: { color: item.color },
         lineStyle: {
-          width: isDimmed ? 1.2 : currentHover === baseRunId ? 2.6 : 2,
+          width: isDimmed ? 1.0 : isFocused ? 2.2 : vis.width,
           color: item.color,
           type: echartsLineType,
-          opacity: isDimmed ? 0.18 : 1,
+          opacity: isDimmed ? 0.14 : isFocused ? 1 : vis.opacity,
           cap: 'round',
           join: 'round',
         },
         emphasis: {
           focus: 'none',
-          lineStyle: { width: 2.5 },
+          lineStyle: { width: 2.2, opacity: 1 },
         },
         data: plotData,
         ...(idx === 0 && markAreas.length > 0
@@ -820,7 +834,7 @@ export function NotebookChart({
             return {
               type: 'polygon',
               shape: { points: [...upper, ...lower.reverse()] },
-              style: { fill: band.color, opacity: 0.16 },
+              style: { fill: band.color, opacity: 0.13 },
             };
           },
           data: [0],
@@ -839,7 +853,7 @@ export function NotebookChart({
         showSymbol: valid.length <= 2,
         symbolSize: 5,
         itemStyle: { color: band.color },
-        lineStyle: { width: 2.2, color: band.color },
+        lineStyle: { width: 1.75, color: band.color },
         data: valid.map(p => [p.x, p.mean]),
         ...(series.length === 0 && bIdx === 0 && markAreas.length > 0
           ? { markArea: { silent: true, label: { show: false }, data: markAreas } }

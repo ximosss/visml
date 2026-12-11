@@ -308,4 +308,49 @@ def test_catalog_nulls_metric_query_null_vs_missing_and_compiled_defs():
 
     # table_catalog cache populates cleanly and invalidates on new writes
     assert tables.table_catalog("test-project") == []
-    assert tables.table_catalog("test-project") == []
+
+
+def test_per_run_bundle_cache_and_recorded_vs_manual_groups():
+    r1 = init(id="g-r1", group="logged-exp")
+    for step in range(5):
+        r1.log({"loss": 1.0 - step * 0.1, "acc": 0.5 + step * 0.05}, step=step)
+    r1.finish()
+
+    r2 = init(id="g-r2", group="logged-exp")
+    for step in range(5):
+        r2.log({"loss": 2.0 - step * 0.2, "acc": 0.3 + step * 0.1}, step=step)
+    r2.finish()
+
+    # Querying one metric populates per-run bundles so querying another metric or subset hits cache
+    res1 = tracking.metric_query(
+        "test-project", ["g-r1", "g-r2"], ["loss"], max_points=50
+    )
+    assert len(res1["series"]) == 2
+    assert res1["series"][0]["points"][-1]["y"] == pytest.approx(0.6)
+
+    res2 = tracking.metric_query("test-project", ["g-r1"], ["acc"], max_points=50)
+    assert len(res2["series"]) == 1
+    assert res2["series"][0]["points"][-1]["y"] == pytest.approx(0.7)
+
+    # Recorded group from SDK init(group=...) has source='recorded'
+    all_groups = tracking.groups("test-project")
+    recorded = next(g for g in all_groups if g["name"] == "logged-exp")
+    assert recorded["source"] == "recorded"
+    assert set(recorded["runs"]) == {"g-r1", "g-r2"}
+
+    # Manual group created via save_group has source='manual', supports batch update & delete
+    manual = tracking.save_group("test-project", name="manual-shortlist")
+    assert manual["source"] == "manual"
+    assert manual["runs"] == []
+
+    updated = tracking.update_group_runs(
+        "test-project", manual["id"], add=["g-r1", "g-r2"]
+    )
+    assert set(updated["runs"]) == {"g-r1", "g-r2"}
+
+    trimmed = tracking.update_group_runs("test-project", manual["id"], remove=["g-r2"])
+    assert trimmed["runs"] == ["g-r1"]
+
+    deleted = tracking.delete_group("test-project", manual["id"])
+    assert deleted == {"id": manual["id"], "deleted": True}
+    assert all(g["id"] != manual["id"] for g in tracking.groups("test-project"))

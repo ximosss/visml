@@ -1,8 +1,8 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Api, type ConnectionStatus,
-  type IdeaSnapshot, type Metric,
-  type Project, type ProjectPatchRequest, type Run, type RunGroup,
+  type IdeaSnapshot, type LayoutRecord, type Metric,
+  type Project, type ProjectEvent, type ProjectPatchRequest, type Run, type RunGroup,
 } from '../../lib/api';
 import {
   isWorkspaceFocusView, liveHref, parseLiveRoute, resolveWorkspaceTab, viewHref, viewTabKey,
@@ -62,7 +62,11 @@ export function NotebookApp() {
   const projectRequest = useRef<AbortController | null>(null);
   const projectScope = useRef({ projectId: '' });
   projectScope.current = { projectId: route.project };
-  const dirtyRef = useRef(false);
+  const routePageRef = useRef(route.page);
+  routePageRef.current = route.page;
+  const dirtyFlagsRef = useRef({ metrics: false, runs: false, groups: false, ideas: false });
+  const lastMetricsRevKeyRef = useRef<string | null>(null);
+  const lastWsSectionsRef = useRef<Record<string, string> | null>(null);
 
   const t = useCallback(
     (key: Parameters<typeof translate>[1], params?: Record<string, string | number>) =>
@@ -83,9 +87,11 @@ export function NotebookApp() {
   const [runs, setRuns] = useState<Run[]>([]);
   const [groups, setGroups] = useState<RunGroup[]>([]);
   const [catalog, setCatalog] = useState<Metric[]>([]);
+  const [initialRunsLayout, setInitialRunsLayout] = useState<LayoutRecord | null>(null);
   const [ideaSnapshot, setIdeaSnapshot] = useState<IdeaSnapshot | null>(null);
   const [customRunColors, setCustomRunColors] = useState<Record<string, string>>({});
   const [revision, setRevision] = useState(0);
+  const [metricsRevision, setMetricsRevision] = useState(0);
 
   // Cross-view UI state
   const [activeGroupId, setActiveGroupId] = useState<string | null>(null);
@@ -184,6 +190,7 @@ export function NotebookApp() {
     setRuns([]);
     setGroups([]);
     setCatalog([]);
+    setInitialRunsLayout(null);
     setIdeaSnapshot(null);
     setCustomRunColors({});
     setPendingUpdates(false);
@@ -193,34 +200,76 @@ export function NotebookApp() {
     setOpenTabs(prev => (projectPrefix ? prev.filter(tab => tab.key.startsWith(projectPrefix)) : []));
   }
 
-  const loadProjectData = useCallback(async (projectId: string) => {
+  const loadIdeasData = useCallback(async (projectId: string, signal?: AbortSignal) => {
     if (projectScope.current.projectId !== projectId) return;
+    const ideaData = await api.ideas(projectId, signal).catch(() => null);
+    if (!signal?.aborted && projectScope.current.projectId === projectId) {
+      setIdeaSnapshot(ideaData);
+    }
+  }, [api]);
+
+  const loadProjectData = useCallback(async (
+    projectId: string,
+    opts?: {
+      includeLayout?: boolean;
+      bumpMetricsRevision?: boolean;
+      onlyGroupsAndRuns?: boolean;
+      onlyIdeas?: boolean;
+    },
+  ) => {
+    if (projectScope.current.projectId !== projectId) return;
+    if (opts?.onlyIdeas) {
+      await loadIdeasData(projectId);
+      return;
+    }
+    if (opts?.onlyGroupsAndRuns) {
+      try {
+        const [runList, groupList] = await Promise.all([
+          api.runs(projectId),
+          api.groups(projectId).catch(() => [] as RunGroup[]),
+        ]);
+        if (projectScope.current.projectId !== projectId) return;
+        setRuns(runList);
+        setGroups(groupList);
+        setRevision(value => value + 1);
+      } catch {
+        // Non-blocking partial refresh
+      }
+      return;
+    }
     projectRequest.current?.abort();
     const ctrl = new AbortController();
     projectRequest.current = ctrl;
     const { signal } = ctrl;
     const current = () => !signal.aborted && projectScope.current.projectId === projectId;
+    const includeLayout = opts?.includeLayout ?? false;
     try {
       const [runList, groupList, metricCatalog, runsLayout] = await Promise.all([
         api.runs(projectId, signal),
         api.groups(projectId, signal).catch(() => [] as RunGroup[]),
         api.catalog(projectId, signal),
-        api.getLayout(projectId, 'runs', signal).catch(() => null),
+        includeLayout ? api.getLayout(projectId, 'runs', signal).catch(() => null) : Promise.resolve(null),
       ]);
       if (!current()) return;
       setRuns(runList);
       setGroups(groupList);
       setCatalog(metricCatalog);
-      if (runsLayout?.payload.run_colors) {
-        setCustomRunColors(runsLayout.payload.run_colors);
+      if (includeLayout) {
+        setInitialRunsLayout(runsLayout);
+        if (runsLayout?.payload.run_colors) {
+          setCustomRunColors(runsLayout.payload.run_colors);
+        }
       }
       setRevision(value => value + 1);
+      if (opts?.bumpMetricsRevision) {
+        setMetricsRevision(value => value + 1);
+      }
       setPendingUpdates(false);
       setConnectionError(null);
 
-      const ideaData = await api.ideas(projectId, signal).catch(() => null);
-      if (current()) {
-        setIdeaSnapshot(ideaData);
+      // Defer ideas snapshot unless the user is viewing Overview or Idea tabs
+      if (routePageRef.current === 'overview' || routePageRef.current === 'idea') {
+        void loadIdeasData(projectId, signal);
       }
     } catch (err) {
       if (!current()) return;
@@ -228,34 +277,106 @@ export function NotebookApp() {
     } finally {
       if (projectRequest.current === ctrl) projectRequest.current = null;
     }
-  }, [api]);
+  }, [api, loadIdeasData]);
+
+  // Lazy-load ideas snapshot only when navigating to Overview or Idea tabs
+  useEffect(() => {
+    if (!route.project) return;
+    if ((route.page === 'overview' || route.page === 'idea') && ideaSnapshot === null) {
+      const ctrl = new AbortController();
+      void loadIdeasData(route.project, ctrl.signal);
+      return () => ctrl.abort();
+    }
+  }, [route.project, route.page, ideaSnapshot, loadIdeasData]);
 
   useEffect(() => {
     clearProjectData();
     setConnectionError(null);
     if (!route.project) return;
     const projectId = route.project;
-    dirtyRef.current = false;
-    void loadProjectData(projectId);
+    dirtyFlagsRef.current = { metrics: false, runs: false, groups: false, ideas: false };
+    lastMetricsRevKeyRef.current = null;
+    lastWsSectionsRef.current = null;
+    void loadProjectData(projectId, { includeLayout: true });
+
+    const flushDirty = () => {
+      const flags = dirtyFlagsRef.current;
+      if (!flags.metrics && !flags.runs && !flags.groups && !flags.ideas) return;
+      if (projectRequest.current) return;
+      const snap = { ...flags };
+      dirtyFlagsRef.current = { metrics: false, runs: false, groups: false, ideas: false };
+      if (snap.metrics) {
+        void loadProjectData(projectId, { bumpMetricsRevision: true });
+      } else if (snap.runs || snap.groups) {
+        void loadProjectData(projectId, { onlyGroupsAndRuns: true });
+      }
+      if (snap.ideas && (routePageRef.current === 'overview' || routePageRef.current === 'idea')) {
+        void loadProjectData(projectId, { onlyIdeas: true });
+      }
+    };
 
     const coalesceTimer = window.setInterval(() => {
-      if (dirtyRef.current && autoRefreshRef.current && !projectRequest.current) {
-        dirtyRef.current = false;
-        void loadProjectData(projectId);
+      if (autoRefreshRef.current) flushDirty();
+    }, 900);
+
+    const handleWsEvent = (event: ProjectEvent) => {
+      if (event.type === 'connected') {
+        if (event.reconnect) {
+          dirtyFlagsRef.current.runs = true;
+          dirtyFlagsRef.current.groups = true;
+          if (!autoRefreshRef.current) setPendingUpdates(true);
+        }
+        return;
       }
-    }, 700);
+      if (event.type === 'metrics.changed') {
+        const revKey = JSON.stringify(event.revisions ?? {});
+        if (lastMetricsRevKeyRef.current === null) {
+          // Establish baseline from initial WS handshake without triggering redundant reload
+          lastMetricsRevKeyRef.current = revKey;
+          return;
+        }
+        if (revKey === lastMetricsRevKeyRef.current) return;
+        lastMetricsRevKeyRef.current = revKey;
+        dirtyFlagsRef.current.metrics = true;
+        if (!autoRefreshRef.current) setPendingUpdates(true);
+        return;
+      }
+      if (event.type === 'workspace.changed') {
+        const nextSections = event.sections ?? {};
+        const prevSections = lastWsSectionsRef.current;
+        lastWsSectionsRef.current = nextSections;
+        if (prevSections === null) {
+          // Establish baseline without triggering redundant reload right after initial loadProjectData
+          return;
+        }
+        // Ignore pure layout saves (section collapse/expand, color pick, pin) so they NEVER
+        // reload runs or invalidate metric caches!
+        let hasRelevantChange = false;
+        if (nextSections.runs !== prevSections.runs) {
+          dirtyFlagsRef.current.runs = true;
+          hasRelevantChange = true;
+        }
+        if (nextSections.groups !== prevSections.groups) {
+          dirtyFlagsRef.current.groups = true;
+          hasRelevantChange = true;
+        }
+        if (nextSections.ideas !== prevSections.ideas || nextSections.notes !== prevSections.notes) {
+          dirtyFlagsRef.current.ideas = true;
+          hasRelevantChange = true;
+        }
+        if (hasRelevantChange && !autoRefreshRef.current) {
+          setPendingUpdates(true);
+        }
+      }
+    };
 
     const unsub = api.subscribe(
       projectId,
-      () => {
-        dirtyRef.current = true;
-        if (!autoRefreshRef.current) setPendingUpdates(true);
-      },
+      handleWsEvent,
       status => {
         setConnectionStatus(status);
         if (status === 'live') {
           setConnectionError(null);
-          dirtyRef.current = true;
         }
       },
     );
@@ -440,9 +561,11 @@ export function NotebookApp() {
             onToggleAutoRefresh={() => {
               setAutoRefresh(prev => {
                 const next = !prev;
-                if (next && route.project && dirtyRef.current) {
-                  dirtyRef.current = false;
-                  void loadProjectData(route.project);
+                const flags = dirtyFlagsRef.current;
+                if (next && route.project && (flags.metrics || flags.runs || flags.groups || flags.ideas)) {
+                  const hadMetrics = flags.metrics;
+                  dirtyFlagsRef.current = { metrics: false, runs: false, groups: false, ideas: false };
+                  void loadProjectData(route.project, { bumpMetricsRevision: hadMetrics });
                 }
                 return next;
               });
@@ -460,7 +583,7 @@ export function NotebookApp() {
             }}
             onRefresh={() => {
               void loadProjects();
-              if (route.project) void loadProjectData(route.project);
+              if (route.project) void loadProjectData(route.project, { includeLayout: true, bumpMetricsRevision: true });
             }}
           />
 
@@ -520,7 +643,9 @@ export function NotebookApp() {
                     onSyncCustomRunColors={setCustomRunColors}
                     groups={groups}
                     catalog={catalog}
+                    initialRunsLayout={initialRunsLayout}
                     revision={revision}
+                    metricsRevision={metricsRevision}
                     theme={theme}
                     activeTab={workspaceFocus ? 'metrics' : resolveWorkspaceTab(route)}
                     focus={workspaceFocus}
@@ -549,7 +674,7 @@ export function NotebookApp() {
                       });
                       navigateHash(activeProject.id, 'workspace', { workspaceTab: 'rollouts' });
                     }}
-                    onGroupsChanged={() => void loadProjectData(activeProject.id)}
+                    onGroupsChanged={() => void loadProjectData(activeProject.id, { onlyGroupsAndRuns: true })}
                     onVisLink={href => void handleVisLink(href)}
                   />
                 ) : route.page === 'view' && route.view ? (

@@ -6,6 +6,7 @@ export interface RunGroup {
   id: string;
   name: string;
   kind?: string | null;
+  source?: 'recorded' | 'manual';
   objective_metric?: string | null;
   goal?: 'min' | 'max' | null;
   objective_goal?: 'min' | 'max' | null;
