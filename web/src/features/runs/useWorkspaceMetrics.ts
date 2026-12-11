@@ -6,6 +6,8 @@ export interface PanelQuery {
   keys: string[];
   axis: XAxis;
   smooth: number;
+  /** Optional per-panel run IDs (e.g. selected runs that actually logged these keys). */
+  runIds?: string[];
 }
 
 export interface MetricScope {
@@ -15,12 +17,17 @@ export interface MetricScope {
 
 export const metricScopeKey = (axis: XAxis, smooth: number) => JSON.stringify([axis, smooth]);
 
+interface NormalizedKeyNeed {
+  key: string;
+  runIds: string[];
+}
+
 interface NormalizedScopeRequest {
   scope: string;
   axis: XAxis;
   smooth: number;
-  /** Keys ordered by caller priority (expanded/viewport-visible sections first). */
-  keys: string[];
+  /** Keys ordered by caller priority (expanded/viewport-visible sections first), each with its target runs. */
+  items: NormalizedKeyNeed[];
 }
 
 interface MetricCacheEntry {
@@ -37,7 +44,6 @@ const PROJECT_METRIC_CACHE = new Map<string, MetricCacheEntry>();
 function getProjectMetricCache(projectId: string, envKey: string): MetricCacheEntry | null {
   const hit = PROJECT_METRIC_CACHE.get(projectId);
   if (!hit || hit.envKey !== envKey) return null;
-  // Refresh LRU recency
   PROJECT_METRIC_CACHE.delete(projectId);
   PROJECT_METRIC_CACHE.set(projectId, hit);
   return hit;
@@ -54,27 +60,51 @@ function setProjectMetricCache(entry: MetricCacheEntry): void {
   }
 }
 
-function normalizePriorityPanels(panels: PanelQuery[]): NormalizedScopeRequest[] {
-  const byScope = new Map<string, { axis: XAxis; smooth: number; keys: string[]; seen: Set<string> }>();
+function normalizePriorityPanels(panels: PanelQuery[], defaultRuns: string[]): NormalizedScopeRequest[] {
+  const byScope = new Map<
+    string,
+    {
+      axis: XAxis;
+      smooth: number;
+      keyOrder: string[];
+      runsByKey: Map<string, { list: string[]; seen: Set<string> }>;
+    }
+  >();
+
   for (const panel of panels) {
+    const panelRuns = panel.runIds ?? defaultRuns;
+    if (panelRuns.length === 0) continue;
     const scope = metricScopeKey(panel.axis, panel.smooth);
     let entry = byScope.get(scope);
     if (!entry) {
-      entry = { axis: panel.axis, smooth: panel.smooth, keys: [], seen: new Set() };
+      entry = { axis: panel.axis, smooth: panel.smooth, keyOrder: [], runsByKey: new Map() };
       byScope.set(scope, entry);
     }
     for (const k of panel.keys) {
-      if (k && !entry.seen.has(k)) {
-        entry.seen.add(k);
-        entry.keys.push(k);
+      if (!k) continue;
+      let bucket = entry.runsByKey.get(k);
+      if (!bucket) {
+        bucket = { list: [], seen: new Set() };
+        entry.runsByKey.set(k, bucket);
+        entry.keyOrder.push(k);
+      }
+      for (const rid of panelRuns) {
+        if (!bucket.seen.has(rid)) {
+          bucket.seen.add(rid);
+          bucket.list.push(rid);
+        }
       }
     }
   }
+
   return [...byScope.entries()].map(([scope, v]) => ({
     scope,
     axis: v.axis,
     smooth: v.smooth,
-    keys: v.keys,
+    items: v.keyOrder.map(key => ({
+      key,
+      runIds: v.runsByKey.get(key)?.list ?? [],
+    })),
   }));
 }
 
@@ -110,12 +140,9 @@ function partitionRunChunksBySize(
   }
   const chunks: string[][] = [];
   if (fast.length > 0) {
-    // Fast/medium runs paint together first so charts appear in <150ms.
     chunks.push(...chunkRunIds(fast, 10));
   }
   if (heavy.length > 0) {
-    // Heavy runs (e.g. 100k–2.5M rows) stream 1-per-request, smallest first,
-    // so one giant run never blocks fast runs or other heavy runs.
     heavy.sort((a, b) => a.rows - b.rows);
     for (const item of heavy) {
       chunks.push([item.id]);
@@ -125,14 +152,13 @@ function partitionRunChunksBySize(
 }
 
 /**
- * Viewport-prioritized, size-aware, non-destructive metric query hook:
+ * Viewport-prioritized, per-panel run-scoped, size-aware, non-destructive metric query hook:
+ * - Each panel can specify the exact selected runs that actually logged its metrics, avoiding
+ *   wasted queries and preventing blank charts when a metric only belongs to a subset of runs.
  * - Fast runs (<= 20k rows) batch first so charts render immediately; heavy runs stream
  *   1-per-request afterwards so one multi-million-row run never blocks fast runs.
  * - Keeps an in-memory LRU cache across tab & project switches so returning to a project
  *   paints cached curves in 0ms without re-fetching.
- * - Never aborts in-flight batches when scrolling/paging/expanding new sections;
- *   only resets/aborts when fundamental scope parameters (project, axis, range,
- *   metricsRevision, desiredMaxPoints) change.
  */
 export function useWorkspaceMetrics(
   api: Api,
@@ -145,15 +171,17 @@ export function useWorkspaceMetrics(
   desiredMaxPoints = 450,
   runRowCounts?: ReadonlyMap<string, number>,
 ) {
-  const scopesRequested = useMemo(() => normalizePriorityPanels(panels), [panels]);
-  const runsKey = useMemo(() => JSON.stringify(runs), [runs]);
+  const scopesRequested = useMemo(() => normalizePriorityPanels(panels, runs), [panels, runs]);
   const rangeKey = useMemo(() => JSON.stringify(range), [range]);
   const envKey = useMemo(
     () => JSON.stringify({ projectId, axis, rangeKey, revision, desiredMaxPoints }),
     [projectId, axis, rangeKey, revision, desiredMaxPoints],
   );
   const panelsSignature = useMemo(
-    () => scopesRequested.map(s => `${s.scope}:${s.keys.join(',')}`).join('|'),
+    () =>
+      scopesRequested
+        .map(s => `${s.scope}:${s.items.map(it => `${it.key}=${it.runIds.join(',')}`).join(';')}`)
+        .join('|'),
     [scopesRequested],
   );
 
@@ -174,10 +202,8 @@ export function useWorkspaceMetrics(
     loadedRunsByScopeKey: new Map(),
   });
 
-  // Live desired request state read by the non-destructive drain loop on every wave.
   const desiredRef = useRef<{
     projectId: string;
-    runs: string[];
     axis: XAxis;
     range: [number, number] | null;
     desiredMaxPoints: number;
@@ -186,7 +212,6 @@ export function useWorkspaceMetrics(
     runRowCounts?: ReadonlyMap<string, number>;
   }>({
     projectId,
-    runs,
     axis,
     range,
     desiredMaxPoints,
@@ -196,7 +221,6 @@ export function useWorkspaceMetrics(
   });
   desiredRef.current = {
     projectId,
-    runs,
     axis,
     range,
     desiredMaxPoints,
@@ -209,7 +233,6 @@ export function useWorkspaceMetrics(
   const drainingRef = useRef(false);
   const kickDrainRef = useRef<((force?: boolean) => void) | null>(null);
 
-  // Reset controller & hydrate or invalidate cache ONLY when envKey changes
   useEffect(() => {
     controllerRef.current?.abort();
     const ctrl = new AbortController();
@@ -232,7 +255,6 @@ export function useWorkspaceMetrics(
         cacheRef.current = nextEntry;
         setState(null);
       } else if (cacheRef.current.envKey !== envKey) {
-        // Keep stale scopes visually intact until new data arrives so charts never flash blank
         cacheRef.current = {
           projectId,
           envKey,
@@ -244,26 +266,27 @@ export function useWorkspaceMetrics(
 
     const pickNextWave = (): { scope: string; body: MetricQuery }[] => {
       const target = desiredRef.current;
-      if (!target.runs.length || !target.scopesRequested.length) return [];
+      if (!target.scopesRequested.length) return [];
 
       const batches: { scope: string; body: MetricQuery }[] = [];
       for (const spec of target.scopesRequested) {
         if (batches.length >= 2) break;
         const missingByRunSig = new Map<string, { missingRuns: string[]; keys: string[] }>();
-        for (const mk of spec.keys) {
-          const sk = `${spec.scope}\u0000${mk}`;
+        for (const item of spec.items) {
+          if (item.runIds.length === 0) continue;
+          const sk = `${spec.scope}\u0000${item.key}`;
           const loadedRuns = cacheRef.current.loadedRunsByScopeKey.get(sk);
           const missingRuns = loadedRuns
-            ? target.runs.filter(rid => !loadedRuns.has(rid))
-            : target.runs;
+            ? item.runIds.filter(rid => !loadedRuns.has(rid))
+            : item.runIds;
           if (missingRuns.length === 0) continue;
-          const sig = missingRuns.length === target.runs.length ? '__ALL__' : missingRuns.join('\u0001');
+          const sig = missingRuns.join('\u0001');
           let group = missingByRunSig.get(sig);
           if (!group) {
             group = { missingRuns, keys: [] };
             missingByRunSig.set(sig, group);
           }
-          group.keys.push(mk);
+          group.keys.push(item.key);
         }
 
         for (const { missingRuns, keys } of missingByRunSig.values()) {
@@ -271,7 +294,6 @@ export function useWorkspaceMetrics(
           const runChunks = partitionRunChunksBySize(missingRuns, target.runRowCounts);
           for (const runChunk of runChunks) {
             if (batches.length >= 2) break;
-            // Batch size 8 matches one full section page (6 or 8 panels) in a single HTTP round-trip!
             const planned = planMetricBatches(runChunk.length, keys, target.desiredMaxPoints, 8);
             for (const batch of planned) {
               batches.push({
@@ -349,8 +371,6 @@ export function useWorkspaceMetrics(
 
           setInFlight(true);
           const activeProject = desiredRef.current.projectId;
-          // Commit each request in the wave as soon as it returns so fast requests
-          // paint immediately without waiting for a slower sibling request.
           await Promise.all(
             wave.map(async ({ scope, body }) => {
               const data = await api.query(activeProject, body, signal);
@@ -392,26 +412,44 @@ export function useWorkspaceMetrics(
     };
   }, [api, projectId, envKey]);
 
-  // Whenever visible panels or selected runs change, nudge the existing worker WITHOUT aborting!
   useEffect(() => {
-    if (!runs.length || !scopesRequested.length) {
+    if (!scopesRequested.length) {
       return;
     }
     kickDrainRef.current?.(false);
-  }, [runsKey, panelsSignature, runs.length, scopesRequested.length]);
+  }, [panelsSignature, scopesRequested.length]);
 
   const refresh = useCallback(() => {
     kickDrainRef.current?.(true);
   }, []);
 
+  const isKeyPending = useCallback(
+    (scope: string, keys: readonly string[], targetRunIds: readonly string[]): boolean => {
+      if (!targetRunIds.length || !keys.length) return false;
+      if (!state || state.projectId !== projectId || cacheRef.current.envKey !== envKey) {
+        return true;
+      }
+      for (const mk of keys) {
+        const loaded = cacheRef.current.loadedRunsByScopeKey.get(`${scope}\u0000${mk}`);
+        if (!loaded) return true;
+        for (const rid of targetRunIds) {
+          if (!loaded.has(rid)) return true;
+        }
+      }
+      return false;
+    },
+    [projectId, envKey, state],
+  );
+
   const scopes = state && state.projectId === projectId ? state.scopes : undefined;
   const error = failure?.envKey === envKey ? failure.message : null;
-  const hasWork = runs.length > 0 && scopesRequested.length > 0;
+  const hasWork = scopesRequested.some(s => s.items.some(it => it.runIds.length > 0));
 
   return {
     scopes,
     error,
     refresh,
     loading: hasWork && (inFlight || (!scopes && !error)),
+    isKeyPending,
   };
 }

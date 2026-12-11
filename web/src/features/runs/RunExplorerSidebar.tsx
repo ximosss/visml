@@ -1,13 +1,14 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDown, ArrowUp, ArrowUpDown, Check, ChevronDown, ChevronLeft, ChevronRight,
-  Database, Eye, EyeOff, Filter, Focus, FolderPlus, GitCompare, Info, Layers, List,
-  Pencil, Pin, Plus, RotateCcw, Search, Table2, Trash2, Users, X,
+  Database, Eye, EyeOff, Filter, Focus, FolderPlus, GitCompare, GripVertical, Info,
+  Layers, List, MoreHorizontal, Pencil, Pin, Plus, RotateCcw, Search, Table2, Trash2, Users, X,
 } from 'lucide-react';
 import type { Api, Run, RunGroup } from '../../lib/api';
 import {
-  filterAndSortRuns, groupExplorerRuns,
-  type ExplorerFilterOp, type ExplorerFilterRule,
+  filterAndSortRuns, groupExplorerRuns, middleTruncate,
+  parseGroupByFields, reorderItems, serializeGroupByFields,
+  type ExplorerFilterOp, type ExplorerFilterRule, type ExplorerSortRule,
 } from '../../lib/runExplorer';
 import { extractRunColumns } from '../../lib/panelBank';
 import { SERIES_PALETTE, runColor } from '../../lib/colors';
@@ -20,16 +21,138 @@ import { Popover, PopoverContent, PopoverTrigger } from '../../components/ui/pop
 import { Select } from '../../components/ui/select';
 import { RunTable } from './RunTable';
 
-const RUNS_PAGE_SIZE = 20;
-const DEFAULT_SIDEBAR_WIDTH = 276;
-const MIN_SIDEBAR_WIDTH = 220;
+const INNER_GROUP_PAGE_SIZE = 10;
+const PAGE_SIZE_OPTIONS = [10, 20, 50, 100] as const;
+const MAX_FIELD_DROPDOWN_ITEMS = 50;
+const DEFAULT_SIDEBAR_WIDTH = 284;
+const MIN_SIDEBAR_WIDTH = 228;
 const MAX_SIDEBAR_WIDTH = 480;
+const DEFAULT_SORT_RULES: ExplorerSortRule[] = [{ field: 'last_timestamp', dir: 'desc' }];
 
 function groupSourceOf(group: RunGroup): 'recorded' | 'manual' {
   if (group.source === 'recorded' || group.source === 'manual') return group.source;
   const metaSrc = group.meta?.source;
   if (metaSrc === 'recorded' || metaSrc === 'manual') return metaSrc;
   return 'manual';
+}
+
+function pad2(n: number): string {
+  return n < 10 ? `0${n}` : String(n);
+}
+
+interface FieldChoice {
+  value: string;
+  label: string;
+  category?: 'builtin' | 'config' | 'summary';
+}
+
+function SearchableFieldDropdown({
+  value,
+  options,
+  onChange,
+  searchPlaceholder,
+  moreHint,
+}: {
+  value: string;
+  options: FieldChoice[];
+  onChange: (next: string) => void;
+  searchPlaceholder: string;
+  moreHint: (n: number) => string;
+}) {
+  const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState('');
+
+  const currentLabel = useMemo(
+    () => options.find(o => o.value === value)?.label ?? value,
+    [options, value],
+  );
+
+  const { visible, truncated } = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    const matched = q
+      ? options.filter(
+          o => o.label.toLowerCase().includes(q) || o.value.toLowerCase().includes(q),
+        )
+      : options;
+    return {
+      visible: matched.slice(0, MAX_FIELD_DROPDOWN_ITEMS),
+      truncated: matched.length > MAX_FIELD_DROPDOWN_ITEMS,
+    };
+  }, [options, query]);
+
+  return (
+    <Popover
+      open={open}
+      onOpenChange={next => {
+        setOpen(next);
+        if (!next) setQuery('');
+      }}
+    >
+      <PopoverTrigger asChild>
+        <button
+          type="button"
+          className="flex h-7 min-w-0 flex-1 items-center justify-between gap-1.5 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 text-left text-xs text-[var(--ink-primary)] hover:border-[var(--border-strong)] cursor-pointer"
+          title={currentLabel}
+        >
+          <span className="truncate font-mono-num">{currentLabel}</span>
+          <ChevronDown className="h-3 w-3 shrink-0 text-[var(--ink-muted)]" />
+        </button>
+      </PopoverTrigger>
+      <PopoverContent align="start" className="w-64 p-1.5 text-xs">
+        <div className="mb-1.5 flex items-center gap-1.5 rounded-md border border-[var(--border-default)] bg-[var(--bg-canvas)] px-2 py-1">
+          <Search className="h-3 w-3 shrink-0 text-[var(--ink-muted)]" />
+          <input
+            type="text"
+            autoFocus
+            value={query}
+            onChange={e => setQuery(e.target.value)}
+            placeholder={searchPlaceholder}
+            className="min-w-0 flex-1 bg-transparent text-xs text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:outline-none"
+          />
+          {query && (
+            <button
+              type="button"
+              onClick={() => setQuery('')}
+              className="text-[var(--ink-muted)] hover:text-[var(--ink-primary)] cursor-pointer"
+            >
+              <X className="h-3 w-3" />
+            </button>
+          )}
+        </div>
+        <div className="max-h-56 space-y-0.5 overflow-y-auto pr-0.5">
+          {visible.map(opt => (
+            <button
+              key={opt.value}
+              type="button"
+              onClick={() => {
+                onChange(opt.value);
+                setOpen(false);
+                setQuery('');
+              }}
+              className={cn(
+                'flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left transition-colors cursor-pointer',
+                opt.value === value
+                  ? 'bg-[var(--accent-soft)] font-medium text-[var(--accent)]'
+                  : 'text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]',
+              )}
+              title={opt.label}
+            >
+              <span className="truncate font-mono-num">{opt.label}</span>
+              {opt.value === value && <Check className="h-3 w-3 shrink-0" />}
+            </button>
+          ))}
+          {visible.length === 0 && (
+            <div className="px-2 py-3 text-center text-[11px] text-[var(--ink-muted)]">—</div>
+          )}
+          {truncated && (
+            <div className="border-t border-[var(--border-subtle)] px-2 py-1.5 text-[10.5px] text-[var(--ink-muted)]">
+              {moreHint(MAX_FIELD_DROPDOWN_ITEMS)}
+            </div>
+          )}
+        </div>
+      </PopoverContent>
+    </Popover>
+  );
 }
 
 export interface RunExplorerSidebarProps {
@@ -50,7 +173,7 @@ export interface RunExplorerSidebarProps {
   onHoverRun?: (runId: string | null) => void;
   onOpenCompare: (initialPair: [string, string]) => void;
   onGroupsChanged?: () => void;
-  /** Optional controlled Group By field (syncs with workspace chart grouping) */
+  /** Optional controlled Group By field (single field or JSON array for multi-level grouping) */
   runGroupBy?: string;
   onChangeRunGroupBy?: (field: string) => void;
   /** Optional controlled pinned runs (persisted in workspace layout) */
@@ -64,6 +187,8 @@ export interface RunExplorerSidebarProps {
   /** Optional controlled sidebar width shared across Workspace tabs */
   sidebarWidth?: number;
   onChangeSidebarWidth?: (width: number) => void;
+  /** Reports the sidebar's active ordered run IDs so chart maxRuns matches sidebar order */
+  onOrderedRunIdsChange?: (orderedIds: string[]) => void;
 }
 
 export const RunExplorerSidebar = memo(function RunExplorerSidebar({
@@ -93,6 +218,7 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
   groupColorMap,
   sidebarWidth: controlledSidebarWidth,
   onChangeSidebarWidth,
+  onOrderedRunIdsChange,
 }: RunExplorerSidebarProps) {
   const { t } = useI18n();
   const [internalSidebarWidth, setInternalSidebarWidth] = useState(DEFAULT_SIDEBAR_WIDTH);
@@ -105,12 +231,6 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
   setSidebarWidthRef.current = setSidebarWidth;
   const resizingRef = useRef<{ startX: number; startW: number } | null>(null);
 
-  const [runsSectionOpen, setRunsSectionOpen] = useState(true);
-  const [groupsSectionOpen, setGroupsSectionOpen] = useState(true);
-  const [groupSourceFilter, setGroupSourceFilter] = useState<'all' | 'recorded' | 'manual'>('all');
-  const [groupSearch, setGroupSearch] = useState('');
-  const [collapsedGroupHeaders, setCollapsedGroupHeaders] = useState<Set<string>>(() => new Set());
-
   const [runSearch, setRunSearch] = useState('');
   const [runRegex, setRunRegex] = useState(false);
   const [runFilters, setRunFilters] = useState<ExplorerFilterRule[]>([]);
@@ -118,10 +238,18 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
   const [filterOpDraft, setFilterOpDraft] = useState<ExplorerFilterOp>('eq');
   const [filterValDraft, setFilterValDraft] = useState('');
   const [internalGroupBy, setInternalGroupBy] = useState('');
-  const [runSortBy, setRunSortBy] = useState('last_timestamp');
-  const [runSortDir, setRunSortDir] = useState<'asc' | 'desc'>('desc');
+  const [groupFieldSearch, setGroupFieldSearch] = useState('');
+  const [dragGroupField, setDragGroupField] = useState<string | null>(null);
+  const [sortRules, setSortRules] = useState<ExplorerSortRule[]>(DEFAULT_SORT_RULES);
   const [internalPinnedRunIds, setInternalPinnedRunIds] = useState<Set<string>>(() => new Set());
-  const [runPage, setRunPage] = useState(0);
+  const [hideManuallyHidden, setHideManuallyHidden] = useState(false);
+  const [hideEmptyRuns, setHideEmptyRuns] = useState(false);
+
+  // Two-tier W&B pagination: outer page (groups when grouped, unpinned runs when ungrouped) + inner group pages
+  const [outerPage, setOuterPage] = useState(0);
+  const [outerPageSize, setOuterPageSize] = useState<number>(20);
+  const [expandedGroups, setExpandedGroups] = useState<Set<string>>(() => new Set());
+  const [innerGroupPages, setInnerGroupPages] = useState<Record<string, number>>({});
   const preSoloSelectionRef = useRef<Set<string> | null>(null);
 
   // Manual Group Create / Edit Dialog state
@@ -141,17 +269,24 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
   const [quickGroupNameByRun, setQuickGroupNameByRun] = useState<Record<string, string>>({});
 
   const runGroupBy = controlledGroupBy !== undefined ? controlledGroupBy : internalGroupBy;
-  const setRunGroupBy = (next: string) => {
-    if (onChangeRunGroupBy) onChangeRunGroupBy(next);
-    else setInternalGroupBy(next);
+  const groupByFields = useMemo(() => parseGroupByFields(runGroupBy), [runGroupBy]);
+  const isGrouped = groupByFields.length > 0;
+
+  const setGroupByFields = (nextFields: string[]) => {
+    const serialized = serializeGroupByFields(nextFields);
+    if (onChangeRunGroupBy) onChangeRunGroupBy(serialized);
+    else setInternalGroupBy(serialized);
+    setOuterPage(0);
+    setInnerGroupPages({});
   };
 
   const pinnedRunIds = controlledPinnedRunIds ?? internalPinnedRunIds;
 
-  // Reset pagination whenever active group switches so member runs are immediately visible on page 1
+  // Reset pagination & expand state cleanly when switching project or active group scope
   useEffect(() => {
-    setRunPage(0);
-  }, [activeGroupId]);
+    setOuterPage(0);
+    setInnerGroupPages({});
+  }, [projectId, activeGroupId, runGroupBy]);
 
   useEffect(() => {
     const onMove = (e: MouseEvent) => {
@@ -190,24 +325,16 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
     return map;
   }, [groups]);
 
+  const groupByNameMap = useMemo(() => {
+    const map = new Map<string, RunGroup>();
+    for (const g of groups) map.set(g.name, g);
+    return map;
+  }, [groups]);
+
   const manualGroups = useMemo(
     () => groups.filter(g => groupSourceOf(g) === 'manual'),
     [groups],
   );
-  const recordedGroups = useMemo(
-    () => groups.filter(g => groupSourceOf(g) === 'recorded'),
-    [groups],
-  );
-
-  const visibleGroups = useMemo(() => {
-    const q = groupSearch.trim().toLowerCase();
-    return groups.filter(g => {
-      const src = groupSourceOf(g);
-      if (groupSourceFilter !== 'all' && src !== groupSourceFilter) return false;
-      if (q && !g.name.toLowerCase().includes(q)) return false;
-      return true;
-    });
-  }, [groups, groupSourceFilter, groupSearch]);
 
   const { configCols, summaryCols } = useMemo(() => extractRunColumns(runs), [runs]);
 
@@ -216,55 +343,128 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
     [runs, activeGroupRunIdSet],
   );
 
+  const emptyRunCount = useMemo(
+    () => scopedRuns.reduce((acc, r) => acc + ((r.row_count ?? 0) === 0 ? 1 : 0), 0),
+    [scopedRuns],
+  );
+
   const filteredRuns = useMemo(
     () =>
       filterAndSortRuns(runs, {
         search: runSearch,
         regex: runRegex,
         filters: runFilters,
-        sortBy: runSortBy,
-        sortDir: runSortDir,
+        sortBy: sortRules[0]?.field ?? 'last_timestamp',
+        sortDir: sortRules[0]?.dir ?? 'desc',
+        sortRules,
         groupBy: runGroupBy,
         pinnedIds: pinnedRunIds,
         activeGroupRunIds: activeGroupRunIdSet,
         groupNameMap,
+        hideEmptyRuns,
+        hideManuallyHidden,
+        selectedRunIds,
       }),
-    [runs, runSearch, runRegex, runFilters, runSortBy, runSortDir, runGroupBy, pinnedRunIds, activeGroupRunIdSet, groupNameMap],
+    [
+      runs,
+      runSearch,
+      runRegex,
+      runFilters,
+      sortRules,
+      runGroupBy,
+      pinnedRunIds,
+      activeGroupRunIdSet,
+      groupNameMap,
+      hideEmptyRuns,
+      hideManuallyHidden,
+      selectedRunIds,
+    ],
   );
 
   const allGroupedRuns = useMemo(
-    () => groupExplorerRuns(filteredRuns, runGroupBy, groupNameMap),
-    [filteredRuns, runGroupBy, groupNameMap],
+    () => groupExplorerRuns(filteredRuns, groupByFields, groupNameMap, sortRules),
+    [filteredRuns, groupByFields, groupNameMap, sortRules],
   );
 
   const allGroupedRunsMap = useMemo(() => {
     const map = new Map<string, Run[]>();
-    if (!runGroupBy) return map;
+    if (!isGrouped) return map;
     for (const [label, list] of allGroupedRuns) {
       if (label !== null) map.set(label, list);
     }
     return map;
-  }, [allGroupedRuns, runGroupBy]);
+  }, [allGroupedRuns, isGrouped]);
 
-  // When grouped, keep runs ordered by group header so groups stay cohesive across pages
-  const orderedDisplayRuns = useMemo(() => {
-    if (!runGroupBy) return filteredRuns;
-    const flat: Run[] = [];
-    for (const [, list] of allGroupedRuns) {
-      flat.push(...list);
+  // Default group expansion: if <= 5 groups, expand all; if > 5 groups (like cm-ssl 52 groups), collapse all just like W&B
+  const groupInitSigRef = useRef<string>('');
+  useEffect(() => {
+    if (!isGrouped) {
+      groupInitSigRef.current = '';
+      return;
     }
-    return flat;
-  }, [filteredRuns, runGroupBy, allGroupedRuns]);
+    const sig = `${projectId}\u0000${runGroupBy}\u0000${activeGroupId ?? ''}`;
+    if (groupInitSigRef.current === sig) return;
+    groupInitSigRef.current = sig;
+    if (allGroupedRuns.length <= 5) {
+      setExpandedGroups(new Set(allGroupedRuns.map(([lbl]) => lbl ?? '')));
+    } else {
+      setExpandedGroups(new Set());
+    }
+    // Match W&B: default outer page size to 50 when many groups exist so all groups are scannable
+    if (allGroupedRuns.length > 20) {
+      setOuterPageSize(prev => (prev < 50 ? 50 : prev));
+    }
+  }, [isGrouped, projectId, runGroupBy, activeGroupId, allGroupedRuns]);
 
-  const totalRunPages = Math.max(1, Math.ceil(orderedDisplayRuns.length / RUNS_PAGE_SIZE));
-  const safeRunPage = Math.min(runPage, totalRunPages - 1);
-  const pagedRuns = useMemo(
-    () => orderedDisplayRuns.slice(safeRunPage * RUNS_PAGE_SIZE, (safeRunPage + 1) * RUNS_PAGE_SIZE),
-    [orderedDisplayRuns, safeRunPage],
+  // Ordered display run IDs (reported up to RunsView so chart maxRuns matches sidebar order!)
+  const orderedRunIds = useMemo(() => {
+    if (!isGrouped) return filteredRuns.map(r => r.id);
+    const out: string[] = [];
+    for (const [, list] of allGroupedRuns) {
+      for (const r of list) out.push(r.id);
+    }
+    return out;
+  }, [isGrouped, filteredRuns, allGroupedRuns]);
+
+  const orderedRunIdsKey = useMemo(() => orderedRunIds.join('\u0001'), [orderedRunIds]);
+  const lastReportedOrderRef = useRef<string>('');
+  useEffect(() => {
+    if (!onOrderedRunIdsChange) return;
+    if (lastReportedOrderRef.current === orderedRunIdsKey) return;
+    lastReportedOrderRef.current = orderedRunIdsKey;
+    onOrderedRunIdsChange(orderedRunIds);
+  }, [onOrderedRunIdsChange, orderedRunIds, orderedRunIdsKey]);
+
+  // Ungrouped mode splits pinned runs above the paginated unpinned list (W&B pattern)
+  const { pinnedUngroupedRuns, unpinnedUngroupedRuns } = useMemo(() => {
+    if (isGrouped) return { pinnedUngroupedRuns: [] as Run[], unpinnedUngroupedRuns: [] as Run[] };
+    const pinned: Run[] = [];
+    const rest: Run[] = [];
+    for (const r of filteredRuns) {
+      if (pinnedRunIds.has(r.id)) pinned.push(r);
+      else rest.push(r);
+    }
+    return { pinnedUngroupedRuns: pinned, unpinnedUngroupedRuns: rest };
+  }, [isGrouped, filteredRuns, pinnedRunIds]);
+
+  const outerTotal = isGrouped ? allGroupedRuns.length : unpinnedUngroupedRuns.length;
+  const totalOuterPages = Math.max(1, Math.ceil(outerTotal / outerPageSize));
+  const safeOuterPage = Math.min(outerPage, totalOuterPages - 1);
+
+  const pagedGroups = useMemo(
+    () =>
+      isGrouped
+        ? allGroupedRuns.slice(safeOuterPage * outerPageSize, (safeOuterPage + 1) * outerPageSize)
+        : [],
+    [isGrouped, allGroupedRuns, safeOuterPage, outerPageSize],
   );
-  const groupedPagedRuns = useMemo(
-    () => groupExplorerRuns(pagedRuns, runGroupBy, groupNameMap),
-    [pagedRuns, runGroupBy, groupNameMap],
+
+  const pagedUnpinnedRuns = useMemo(
+    () =>
+      !isGrouped
+        ? unpinnedUngroupedRuns.slice(safeOuterPage * outerPageSize, (safeOuterPage + 1) * outerPageSize)
+        : [],
+    [isGrouped, unpinnedUngroupedRuns, safeOuterPage, outerPageSize],
   );
 
   const selectedInScopeCount = useMemo(
@@ -277,30 +477,81 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
     [scopedRuns, selectedRunIds],
   );
 
-  const allShownSelected = filteredRuns.length > 0 && filteredRuns.every(r => selectedRunIds.has(r.id));
+  const shownVisibleCount = useMemo(
+    () => filteredRuns.reduce((acc, r) => acc + (selectedRunIds.has(r.id) ? 1 : 0), 0),
+    [filteredRuns, selectedRunIds],
+  );
+  const allShownSelected = filteredRuns.length > 0 && shownVisibleCount === filteredRuns.length;
+  const someShownSelected = shownVisibleCount > 0;
 
-  const filterFields = useMemo(
+  const isCustomSort = useMemo(() => {
+    if (sortRules.length !== 1) return true;
+    return sortRules[0].field !== 'last_timestamp' || sortRules[0].dir !== 'desc';
+  }, [sortRules]);
+
+  const fieldLabelFor = (field: string): string => {
+    if (field === 'groups') return t('runs.fieldGroup');
+    if (field === 'last_timestamp') return t('runs.fieldRecent');
+    if (field === 'name') return t('runs.fieldName');
+    if (field === 'last_step') return t('runs.fieldStep');
+    if (field === 'row_count') return t('runs.fieldRowCount');
+    if (field === 'status') return t('runs.fieldStatus');
+    if (field === 'tags') return t('runs.fieldTags');
+    return field.replace(/^config\./, '');
+  };
+
+  const filterFields = useMemo<FieldChoice[]>(
     () => [
-      { value: 'status', label: 'status' },
-      { value: 'name', label: 'name' },
-      { value: 'groups', label: 'groups' },
-      { value: 'tags', label: 'tags' },
-      ...configCols.map(c => ({ value: c.path, label: c.path })),
-      ...summaryCols.map(c => ({ value: c.path, label: c.path })),
+      { value: 'status', label: t('runs.fieldStatus'), category: 'builtin' },
+      { value: 'name', label: t('runs.fieldName'), category: 'builtin' },
+      { value: 'groups', label: t('runs.fieldGroup'), category: 'builtin' },
+      { value: 'tags', label: t('runs.fieldTags'), category: 'builtin' },
+      { value: 'row_count', label: t('runs.fieldRowCount'), category: 'builtin' },
+      { value: 'last_step', label: t('runs.fieldStep'), category: 'builtin' },
+      ...configCols.map(c => ({ value: c.path, label: c.path, category: 'config' as const })),
+      ...summaryCols.map(c => ({ value: c.path, label: c.path, category: 'summary' as const })),
     ],
-    [configCols, summaryCols],
+    [configCols, summaryCols, t],
   );
 
-  const sortFields = useMemo(
+  const groupFields = useMemo<FieldChoice[]>(
     () => [
-      { value: 'last_timestamp', label: 'Recent' },
-      { value: 'name', label: 'Name' },
-      { value: 'last_step', label: 'Step' },
-      { value: 'status', label: 'Status' },
-      ...summaryCols.slice(0, 20).map(c => ({ value: c.path, label: c.path })),
-      ...configCols.slice(0, 20).map(c => ({ value: c.path, label: c.path })),
+      { value: 'groups', label: t('runs.fieldGroup'), category: 'builtin' },
+      { value: 'status', label: t('runs.fieldStatus'), category: 'builtin' },
+      { value: 'tags', label: t('runs.fieldTags'), category: 'builtin' },
+      { value: 'name', label: t('runs.fieldName'), category: 'builtin' },
+      { value: 'last_step', label: t('runs.fieldStep'), category: 'builtin' },
+      ...configCols.map(c => ({ value: c.path, label: c.key, category: 'config' as const })),
+      ...summaryCols.map(c => ({ value: c.path, label: c.path, category: 'summary' as const })),
     ],
-    [configCols, summaryCols],
+    [configCols, summaryCols, t],
+  );
+
+  const filteredGroupFields = useMemo(() => {
+    const q = groupFieldSearch.trim().toLowerCase();
+    const matched = q
+      ? groupFields.filter(
+          f => f.label.toLowerCase().includes(q) || f.value.toLowerCase().includes(q),
+        )
+      : groupFields;
+    return {
+      items: matched.slice(0, MAX_FIELD_DROPDOWN_ITEMS),
+      truncated: matched.length > MAX_FIELD_DROPDOWN_ITEMS,
+    };
+  }, [groupFields, groupFieldSearch]);
+
+  const sortFields = useMemo<FieldChoice[]>(
+    () => [
+      { value: 'last_timestamp', label: t('runs.fieldRecent'), category: 'builtin' },
+      { value: 'name', label: t('runs.fieldName'), category: 'builtin' },
+      { value: 'last_step', label: t('runs.fieldStep'), category: 'builtin' },
+      { value: 'row_count', label: t('runs.fieldRowCount'), category: 'builtin' },
+      { value: 'status', label: t('runs.fieldStatus'), category: 'builtin' },
+      { value: 'groups', label: t('runs.fieldGroup'), category: 'builtin' },
+      ...summaryCols.map(c => ({ value: c.path, label: c.path, category: 'summary' as const })),
+      ...configCols.map(c => ({ value: c.path, label: c.path, category: 'config' as const })),
+    ],
+    [configCols, summaryCols, t],
   );
 
   function togglePinRun(id: string) {
@@ -328,7 +579,7 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
       if (saved.length > 1) {
         onSetSelectedRunIds(new Set(saved));
       } else {
-        onSetSelectedRunIds(new Set(scopeList.slice(0, 200).map(r => r.id)));
+        onSetSelectedRunIds(new Set(scopeList.map(r => r.id)));
       }
       return;
     }
@@ -338,33 +589,49 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
     onSetSelectedRunIds(new Set([runId]));
   }
 
+  // Header eye: if ANY shown run is visible, hide all shown runs; if NONE are visible, show all shown runs.
   function toggleAllFilteredRuns() {
     const next = new Set(selectedRunIds);
-    if (allShownSelected) {
+    if (someShownSelected) {
       for (const r of filteredRuns) next.delete(r.id);
     } else {
-      for (const r of filteredRuns) {
-        if (next.size >= 200) break;
-        next.add(r.id);
-      }
+      for (const r of filteredRuns) next.add(r.id);
     }
+    onSetSelectedRunIds(next);
+  }
+
+  function makeAllShownVisible() {
+    const next = new Set(selectedRunIds);
+    for (const r of scopedRuns) next.add(r.id);
+    onSetSelectedRunIds(next);
+  }
+
+  function makeAllShownHidden() {
+    const next = new Set(selectedRunIds);
+    for (const r of scopedRuns) next.delete(r.id);
     onSetSelectedRunIds(next);
   }
 
   function toggleGroupRuns(grpLabel: string) {
     const members = allGroupedRunsMap.get(grpLabel) ?? [];
     if (members.length === 0) return;
-    const allVis = members.every(r => selectedRunIds.has(r.id));
+    const anyVis = members.some(r => selectedRunIds.has(r.id));
     const next = new Set(selectedRunIds);
-    if (allVis) {
+    if (anyVis) {
       for (const r of members) next.delete(r.id);
     } else {
-      for (const r of members) {
-        if (next.size >= 200) break;
-        next.add(r.id);
-      }
+      for (const r of members) next.add(r.id);
     }
     onSetSelectedRunIds(next);
+  }
+
+  function toggleGroupExpanded(grpLabel: string) {
+    setExpandedGroups(prev => {
+      const next = new Set(prev);
+      if (next.has(grpLabel)) next.delete(grpLabel);
+      else next.add(grpLabel);
+      return next;
+    });
   }
 
   function handleAddFilterRule() {
@@ -379,7 +646,32 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
       },
     ]);
     setFilterValDraft('');
-    setRunPage(0);
+    setOuterPage(0);
+  }
+
+  function handleToggleGroupField(field: string) {
+    if (groupByFields.includes(field)) {
+      setGroupByFields(groupByFields.filter(f => f !== field));
+    } else {
+      setGroupByFields([...groupByFields, field]);
+    }
+  }
+
+  function handleUpdateSortRule(index: number, patch: Partial<ExplorerSortRule>) {
+    setSortRules(prev => prev.map((rule, i) => (i === index ? { ...rule, ...patch } : rule)));
+    setOuterPage(0);
+  }
+
+  function handleAddSortRule() {
+    const used = new Set(sortRules.map(r => r.field));
+    const nextField = sortFields.find(f => !used.has(f.value))?.value ?? 'name';
+    setSortRules(prev => [...prev, { field: nextField, dir: nextField === 'name' ? 'asc' : 'desc' }]);
+    setOuterPage(0);
+  }
+
+  function handleRemoveSortRule(index: number) {
+    setSortRules(prev => (prev.length <= 1 ? DEFAULT_SORT_RULES : prev.filter((_, i) => i !== index)));
+    setOuterPage(0);
   }
 
   function openCreateManualGroup(initialRunIds?: Iterable<string>) {
@@ -428,10 +720,9 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
         await api.updateGroupRuns(projectId, saved.id, { add: toAdd, remove: toRemove });
       }
       setGroupEditor(null);
-      setGroupsSectionOpen(true);
       onGroupsChanged?.();
-      if (groupEditor.mode === 'create') {
-        onSelectGroup(saved.id);
+      if (groupEditor.mode === 'create' && !groupByFields.includes('groups')) {
+        setGroupByFields(['groups']);
       }
     } catch (err) {
       setGroupEditor(prev =>
@@ -502,6 +793,246 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
     );
   }, [groupEditor, runs, groupNameMap]);
 
+  function renderRunRow(run: Run, opts?: { indented?: boolean; hideColorDot?: boolean }) {
+    const visible = selectedRunIds.has(run.id);
+    const pinned = pinnedRunIds.has(run.id);
+    const soloed = scopedRuns.length > 1 && selectedRunIds.size === 1 && visible;
+    const isEmpty = (run.row_count ?? 0) === 0;
+    const color = runColorMap.get(run.id) ?? runColor(run.id);
+    const hasCustomColor = Boolean(customRunColors?.[run.id]);
+    const fullName = run.name || run.id;
+
+    return (
+      <div
+        key={run.id}
+        onMouseEnter={() => onHoverRun?.(run.id)}
+        onMouseLeave={() => onHoverRun?.(null)}
+        className={cn(
+          'group relative flex items-center gap-1.5 rounded-lg py-1 pr-1.5 transition-colors hover:bg-[var(--bg-hover)]',
+          opts?.indented ? 'pl-6' : 'pl-1.5',
+        )}
+      >
+        <button
+          type="button"
+          onClick={() => onToggleRun(run.id)}
+          aria-label={fullName}
+          title={visible ? t('runs.hideAll') : t('runs.showAll')}
+          className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-[var(--ink-muted)] hover:text-[var(--ink-primary)] cursor-pointer"
+        >
+          {visible
+            ? <Eye className="h-3.5 w-3.5 text-[var(--ink-secondary)]" strokeWidth={1.65} />
+            : <EyeOff className="h-3.5 w-3.5 opacity-40" strokeWidth={1.65} />}
+        </button>
+
+        {!opts?.hideColorDot && (
+          onChangeRunColor ? (
+            <Popover>
+              <PopoverTrigger asChild>
+                <button
+                  type="button"
+                  title={t('runs.pickColor')}
+                  aria-label={t('runs.pickColor')}
+                  className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full hover:ring-2 hover:ring-[var(--border-strong)] cursor-pointer"
+                >
+                  <span
+                    className="h-2.5 w-2.5 rounded-full transition-opacity"
+                    style={{ background: color, opacity: visible ? 1 : 0.35 }}
+                  />
+                </button>
+              </PopoverTrigger>
+              <PopoverContent align="start" className="w-48 space-y-2 p-2.5 text-xs">
+                <div className="flex items-center justify-between">
+                  <span className="font-medium text-[var(--ink-secondary)]">{t('runs.pickColor')}</span>
+                  {hasCustomColor && (
+                    <button
+                      type="button"
+                      onClick={() => onChangeRunColor(run.id, null)}
+                      title={t('runs.resetColor')}
+                      className="inline-flex items-center gap-1 text-[11px] text-[var(--accent)] hover:underline cursor-pointer"
+                    >
+                      <RotateCcw className="h-2.5 w-2.5" />
+                      <span>{t('runs.resetColor')}</span>
+                    </button>
+                  )}
+                </div>
+                <div className="grid grid-cols-8 gap-1.5">
+                  {SERIES_PALETTE.map(hex => (
+                    <button
+                      key={hex}
+                      type="button"
+                      onClick={() => onChangeRunColor(run.id, hex)}
+                      aria-label={hex}
+                      className={cn(
+                        'h-4 w-4 rounded-full transition-transform hover:scale-115 cursor-pointer',
+                        color.toLowerCase() === hex.toLowerCase() && 'ring-2 ring-[var(--ink-primary)] ring-offset-1 ring-offset-[var(--bg-surface)]',
+                      )}
+                      style={{ background: hex }}
+                    />
+                  ))}
+                </div>
+              </PopoverContent>
+            </Popover>
+          ) : (
+            <span
+              className="h-2.5 w-2.5 shrink-0 rounded-full transition-opacity"
+              style={{ background: color, opacity: visible ? 1 : 0.3 }}
+            />
+          )
+        )}
+
+        <button
+          type="button"
+          onClick={() => onInspectRun(run.id)}
+          title={isEmpty ? `${fullName} · ${t('runs.emptyRunHint')}` : fullName}
+          className={cn(
+            'min-w-0 flex-1 truncate text-left text-xs transition-colors cursor-pointer',
+            visible ? 'text-[var(--ink-primary)] font-medium' : 'text-[var(--ink-muted)]',
+          )}
+        >
+          {fullName}
+        </button>
+
+        {isEmpty && (
+          <span
+            title={t('runs.emptyRunHint')}
+            className="shrink-0 rounded bg-[var(--bg-subtle)] px-1 py-px font-mono-num text-[10px] text-[var(--ink-muted)] transition-opacity group-hover:opacity-0"
+          >
+            {t('runs.emptyRunBadge')}
+          </span>
+        )}
+
+        {run.status === 'running' && (
+          <span
+            title="running"
+            className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-emerald-500 transition-opacity group-hover:opacity-0"
+          />
+        )}
+        {run.status === 'failed' && (
+          <span
+            title="failed"
+            className="h-1.5 w-1.5 shrink-0 rounded-full bg-red-500 transition-opacity group-hover:opacity-0"
+          />
+        )}
+
+        {soloed && (
+          <Focus className="h-3 w-3 shrink-0 text-[var(--accent)] transition-opacity group-hover:opacity-0" strokeWidth={1.75} />
+        )}
+        {pinned && (
+          <Pin className="h-3 w-3 shrink-0 text-[var(--accent)] transition-opacity group-hover:opacity-0" strokeWidth={1.7} />
+        )}
+
+        <div className="pointer-events-none absolute right-1 top-1/2 flex -translate-y-1/2 items-center gap-0.5 rounded-md bg-[var(--bg-hover)] py-0.5 pl-2 opacity-0 shadow-[-10px_0_12px_var(--bg-hover)] transition-opacity group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100">
+          {scopedRuns.length > 1 && (
+            <button
+              type="button"
+              onClick={() => handleToggleSoloRun(run.id)}
+              className={cn(
+                'inline-flex h-5 w-5 items-center justify-center rounded hover:bg-[var(--bg-active)] cursor-pointer',
+                soloed
+                  ? 'text-[var(--accent)]'
+                  : 'text-[var(--ink-muted)] hover:text-[var(--ink-primary)]',
+              )}
+              title={soloed ? t('runs.showAll') : t('runs.soloRun')}
+              aria-label={soloed ? t('runs.showAll') : t('runs.soloRun')}
+            >
+              <Focus className="h-3 w-3" strokeWidth={1.7} />
+            </button>
+          )}
+          <Popover>
+            <PopoverTrigger asChild>
+              <button
+                type="button"
+                className="inline-flex h-5 w-5 items-center justify-center rounded text-[var(--ink-muted)] hover:bg-[var(--bg-active)] hover:text-[var(--ink-primary)] cursor-pointer"
+                title={t('runs.addToGroup')}
+                aria-label={t('runs.addToGroup')}
+              >
+                <FolderPlus className="h-3 w-3" strokeWidth={1.65} />
+              </button>
+            </PopoverTrigger>
+            <PopoverContent align="end" className="w-56 space-y-2 p-2.5 text-xs">
+              <div className="font-medium text-[var(--ink-secondary)]">
+                {t('runs.addToGroup')}
+              </div>
+              {manualGroups.length === 0 ? (
+                <div className="py-1 text-[11px] text-[var(--ink-muted)]">
+                  {t('runs.noManualGroups')}
+                </div>
+              ) : (
+                <div className="max-h-36 space-y-0.5 overflow-y-auto">
+                  {manualGroups.map(g => {
+                    const member = g.runs.includes(run.id);
+                    return (
+                      <button
+                        key={g.id}
+                        type="button"
+                        onClick={() => void handleToggleRunManualGroup(run.id, g)}
+                        className="flex w-full items-center justify-between gap-2 rounded-md px-2 py-1 text-left hover:bg-[var(--bg-hover)] cursor-pointer"
+                      >
+                        <span className="truncate">{g.name}</span>
+                        {member && <Check className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+              <div className="flex gap-1 border-t border-[var(--border-subtle)] pt-2">
+                <Input
+                  value={quickGroupNameByRun[run.id] ?? ''}
+                  onChange={e =>
+                    setQuickGroupNameByRun(prev => ({
+                      ...prev,
+                      [run.id]: e.target.value,
+                    }))
+                  }
+                  onKeyDown={e => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      void handleQuickCreateGroupForRun(run.id);
+                    }
+                  }}
+                  placeholder={t('runs.groupNamePlaceholder')}
+                  className="h-7 text-xs"
+                />
+                <Button
+                  type="button"
+                  size="sm"
+                  className="h-7 px-2"
+                  disabled={!(quickGroupNameByRun[run.id] ?? '').trim()}
+                  onClick={() => void handleQuickCreateGroupForRun(run.id)}
+                >
+                  <Plus className="h-3 w-3" />
+                </Button>
+              </div>
+            </PopoverContent>
+          </Popover>
+          <button
+            type="button"
+            onClick={() => onInspectRun(run.id)}
+            className="inline-flex h-5 w-5 items-center justify-center rounded text-[var(--ink-muted)] hover:bg-[var(--bg-active)] hover:text-[var(--ink-primary)] cursor-pointer"
+            title={t('runs.inspectRun')}
+            aria-label={t('runs.inspectRun')}
+          >
+            <Info className="h-3 w-3" strokeWidth={1.6} />
+          </button>
+          <button
+            type="button"
+            onClick={() => togglePinRun(run.id)}
+            title={pinned ? t('runs.unpinRun') : t('runs.pinRun')}
+            aria-label={pinned ? t('runs.unpinRun') : t('runs.pinRun')}
+            className={cn(
+              'inline-flex h-5 w-5 items-center justify-center rounded hover:bg-[var(--bg-active)] cursor-pointer',
+              pinned
+                ? 'text-[var(--accent)]'
+                : 'text-[var(--ink-muted)] hover:text-[var(--ink-primary)]',
+            )}
+          >
+            <Pin className="h-3 w-3" strokeWidth={1.7} />
+          </button>
+        </div>
+      </div>
+    );
+  }
+
   return (
     <aside
       className={cn(
@@ -518,7 +1049,7 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
             className="rounded-md bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono-num text-xs text-[var(--ink-secondary)]"
             title={t('runs.visualized', { n: selectedInScopeCount })}
           >
-            {selectedInScopeCount}/{scopedRuns.length}
+            {scopedRuns.length}
           </span>
         </div>
         <div className="flex items-center gap-0.5">
@@ -564,7 +1095,7 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
             fullWidth
             selectedIds={selectedRunIds}
             onToggleRun={onToggleRun}
-            onSetSelectedIds={ids => onSetSelectedRunIds(new Set([...ids].slice(0, 200)))}
+            onSetSelectedIds={ids => onSetSelectedRunIds(new Set(ids))}
             onInspectRun={onInspectRun}
             onHoverRun={onHoverRun ?? (() => {})}
             onCompareSelected={(l, r) => onOpenCompare([l, r])}
@@ -572,9 +1103,9 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
           />
         </div>
       ) : (
-        /* VS Code Accordion Explorer: RUNS (collapsible) + GROUPS (collapsible) */
+        /* Unified W&B-Style Runs Explorer (Groups fully integrated into Runs!) */
         <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-          {/* W&B-style Search + Filter / Group / Sort Toolbar */}
+          {/* Search + Filter / Group / Sort Toolbar */}
           <div className="shrink-0 space-y-2 border-b border-[var(--border-subtle)] px-2.5 py-2.5">
             {/* Search input with inline regex toggle (.*) */}
             <div className="flex items-center gap-1.5 rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 py-1 focus-within:border-[var(--border-strong)]">
@@ -582,14 +1113,14 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
               <input
                 type="text"
                 value={runSearch}
-                onChange={e => { setRunSearch(e.target.value); setRunPage(0); }}
-                placeholder={t('runs.searchPlaceholder')}
+                onChange={e => { setRunSearch(e.target.value); setOuterPage(0); }}
+                placeholder={isGrouped ? t('runs.searchGroups') : t('runs.searchPlaceholder')}
                 className="min-w-0 flex-1 bg-transparent text-xs text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:outline-none"
               />
               {runSearch && (
                 <button
                   type="button"
-                  onClick={() => { setRunSearch(''); setRunPage(0); }}
+                  onClick={() => { setRunSearch(''); setOuterPage(0); }}
                   className="text-[var(--ink-muted)] hover:text-[var(--ink-primary)] cursor-pointer"
                 >
                   <X className="h-3 w-3" />
@@ -597,7 +1128,7 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
               )}
               <button
                 type="button"
-                onClick={() => { setRunRegex(v => !v); setRunPage(0); }}
+                onClick={() => { setRunRegex(v => !v); setOuterPage(0); }}
                 title={t('runs.regexToggle')}
                 aria-label={t('runs.regexToggle')}
                 className={cn(
@@ -611,7 +1142,7 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
               </button>
             </div>
 
-            {/* W&B Compact Action Bar: Filter | Group By | Sort */}
+            {/* W&B Action Bar: Filter | Group | Sort | Save as Group */}
             <div className="flex items-center justify-between gap-1">
               <div className="flex items-center gap-1">
                 {/* Filter Popover */}
@@ -623,7 +1154,7 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
                       aria-label={t('runs.filter')}
                       className={cn(
                         'inline-flex h-7 items-center gap-1 rounded-lg border px-2 text-xs transition-colors cursor-pointer',
-                        runFilters.length > 0
+                        runFilters.length > 0 || hideEmptyRuns || hideManuallyHidden
                           ? 'border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent)]'
                           : 'border-[var(--border-subtle)] bg-[var(--bg-subtle)]/70 text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]',
                       )}
@@ -635,10 +1166,15 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
                   <PopoverContent align="start" className="w-80 space-y-3 text-xs">
                     <div className="flex items-center justify-between">
                       <span className="font-medium text-[var(--ink-secondary)]">{t('runs.filter')}</span>
-                      {runFilters.length > 0 && (
+                      {(runFilters.length > 0 || hideEmptyRuns || hideManuallyHidden) && (
                         <button
                           type="button"
-                          onClick={() => { setRunFilters([]); setRunPage(0); }}
+                          onClick={() => {
+                            setRunFilters([]);
+                            setHideEmptyRuns(false);
+                            setHideManuallyHidden(false);
+                            setOuterPage(0);
+                          }}
                           className="text-xs text-[var(--accent)] hover:underline cursor-pointer"
                         >
                           {t('runs.clearFilters')}
@@ -662,14 +1198,13 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
                       </div>
                     )}
                     <div className="space-y-2 border-t border-[var(--border-subtle)] pt-2">
-                      <div className="grid grid-cols-[minmax(0,1fr)_76px] gap-1.5">
-                        <Select
-                          size="sm"
-                          mono
+                      <div className="flex items-center gap-1.5">
+                        <SearchableFieldDropdown
                           value={filterFieldDraft}
-                          onValueChange={setFilterFieldDraft}
-                          options={filterFields.map(f => ({ value: f.value, label: f.label }))}
-                          className="w-full"
+                          options={filterFields}
+                          onChange={setFilterFieldDraft}
+                          searchPlaceholder={t('runs.searchFields')}
+                          moreHint={n => t('runs.moreFieldsHint', { n })}
                         />
                         <Select
                           size="sm"
@@ -685,7 +1220,7 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
                             { value: 'lt', label: '<' },
                             { value: 'lte', label: '<=' },
                           ]}
-                          className="w-full"
+                          className="w-[72px] shrink-0"
                         />
                       </div>
                       <div className="flex gap-1.5">
@@ -701,11 +1236,22 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
                         </Button>
                       </div>
                     </div>
+                    {emptyRunCount > 0 && (
+                      <label className="flex items-center justify-between border-t border-[var(--border-subtle)] pt-2 text-[var(--ink-secondary)] cursor-pointer">
+                        <span>{t('runs.hideEmptyRuns')} ({emptyRunCount})</span>
+                        <input
+                          type="checkbox"
+                          checked={hideEmptyRuns}
+                          onChange={e => { setHideEmptyRuns(e.target.checked); setOuterPage(0); }}
+                          className="h-3.5 w-3.5 accent-[var(--accent)]"
+                        />
+                      </label>
+                    )}
                   </PopoverContent>
                 </Popover>
 
-                {/* Group By Popover */}
-                <Popover>
+                {/* W&B-Style Multi-Field Group Popover */}
+                <Popover onOpenChange={open => { if (!open) setGroupFieldSearch(''); }}>
                   <PopoverTrigger asChild>
                     <button
                       type="button"
@@ -713,114 +1259,265 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
                       aria-label={t('runs.groupBy')}
                       className={cn(
                         'inline-flex h-7 items-center gap-1 rounded-lg border px-2 text-xs transition-colors cursor-pointer',
-                        runGroupBy
+                        isGrouped
                           ? 'border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent)]'
                           : 'border-[var(--border-subtle)] bg-[var(--bg-subtle)]/70 text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]',
                       )}
                     >
                       <Layers className="h-3.5 w-3.5" strokeWidth={1.65} />
-                      {runGroupBy && (
-                        <span className="max-w-[74px] truncate font-mono-num text-[11px]">
-                          {runGroupBy.replace(/^config\./, '')}
+                      {groupByFields.length === 1 && (
+                        <span className="max-w-[72px] truncate font-mono-num text-[11px]">
+                          {fieldLabelFor(groupByFields[0])}
+                        </span>
+                      )}
+                      {groupByFields.length > 1 && (
+                        <span className="font-mono-num text-[11px] font-semibold">
+                          {groupByFields.length}
                         </span>
                       )}
                     </button>
                   </PopoverTrigger>
-                  <PopoverContent align="start" className="w-56 overflow-hidden p-1 text-xs">
-                    <div className="max-h-60 space-y-0.5 overflow-y-auto pr-1">
-                      <div className="px-2 py-1 font-medium text-[var(--ink-muted)]">{t('runs.groupBy')}</div>
-                      <button
-                        type="button"
-                        onClick={() => { setRunGroupBy(''); setRunPage(0); }}
-                        className={cn('w-full rounded-lg px-2.5 py-1.5 text-left cursor-pointer', !runGroupBy ? 'bg-[var(--bg-subtle)] font-medium' : 'hover:bg-[var(--bg-hover)]')}
-                      >
-                        {t('runs.ungrouped')}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => { setRunGroupBy('groups'); setRunPage(0); }}
-                        className={cn('w-full rounded-lg px-2.5 py-1.5 text-left cursor-pointer', runGroupBy === 'groups' ? 'bg-[var(--bg-subtle)] font-medium' : 'hover:bg-[var(--bg-hover)]')}
-                      >
-                        {t('runs.groupsTitle')}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => { setRunGroupBy('status'); setRunPage(0); }}
-                        className={cn('w-full rounded-lg px-2.5 py-1.5 text-left cursor-pointer', runGroupBy === 'status' ? 'bg-[var(--bg-subtle)] font-medium' : 'hover:bg-[var(--bg-hover)]')}
-                      >
-                        status
-                      </button>
-                      {configCols.slice(0, 20).map(c => (
+                  <PopoverContent align="start" className="w-72 space-y-2.5 p-2.5 text-xs">
+                    <div className="flex items-center justify-between">
+                      <span className="font-medium text-[var(--ink-primary)]">{t('runs.groupRunsBy')}</span>
+                      {isGrouped && (
                         <button
-                          key={c.path}
                           type="button"
-                          onClick={() => { setRunGroupBy(c.path); setRunPage(0); }}
-                          className={cn('w-full truncate rounded-lg px-2.5 py-1.5 text-left font-mono-num cursor-pointer', runGroupBy === c.path ? 'bg-[var(--bg-subtle)] font-medium' : 'hover:bg-[var(--bg-hover)]')}
+                          onClick={() => setGroupByFields([])}
+                          className="text-[11px] text-[var(--accent)] hover:underline cursor-pointer"
                         >
-                          {c.key}
+                          {t('runs.ungrouped')}
                         </button>
-                      ))}
+                      )}
+                    </div>
+
+                    {/* Active draggable group field pills */}
+                    {groupByFields.length > 0 && (
+                      <div className="flex flex-wrap gap-1.5 rounded-lg border border-[var(--border-default)] bg-[var(--bg-canvas)] p-1.5">
+                        {groupByFields.map(field => (
+                          <span
+                            key={field}
+                            draggable
+                            onDragStart={() => setDragGroupField(field)}
+                            onDragOver={e => e.preventDefault()}
+                            onDrop={() => {
+                              if (dragGroupField && dragGroupField !== field) {
+                                setGroupByFields(reorderItems(groupByFields, dragGroupField, field));
+                              }
+                              setDragGroupField(null);
+                            }}
+                            onDragEnd={() => setDragGroupField(null)}
+                            className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[11px] font-medium text-[var(--ink-primary)] cursor-grab active:cursor-grabbing"
+                          >
+                            <GripVertical className="h-3 w-3 text-[var(--ink-muted)]" />
+                            <span className="max-w-[140px] truncate font-mono-num">{fieldLabelFor(field)}</span>
+                            <button
+                              type="button"
+                              onClick={() => setGroupByFields(groupByFields.filter(f => f !== field))}
+                              className="rounded text-[var(--ink-muted)] hover:text-[var(--ink-primary)] cursor-pointer"
+                              aria-label={`Remove ${field}`}
+                            >
+                              <X className="h-3 w-3" />
+                            </button>
+                          </span>
+                        ))}
+                      </div>
+                    )}
+
+                    {/* Searchable field list */}
+                    <div className="flex items-center gap-1.5 rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 py-1">
+                      <Search className="h-3 w-3 shrink-0 text-[var(--ink-muted)]" />
+                      <input
+                        type="text"
+                        value={groupFieldSearch}
+                        onChange={e => setGroupFieldSearch(e.target.value)}
+                        placeholder={t('runs.searchFields')}
+                        className="min-w-0 flex-1 bg-transparent text-xs text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:outline-none"
+                      />
+                      {groupFieldSearch && (
+                        <button
+                          type="button"
+                          onClick={() => setGroupFieldSearch('')}
+                          className="text-[var(--ink-muted)] hover:text-[var(--ink-primary)] cursor-pointer"
+                        >
+                          <X className="h-3 w-3" />
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="max-h-52 space-y-0.5 overflow-y-auto pr-0.5">
+                      {filteredGroupFields.items.map(opt => {
+                        const active = groupByFields.includes(opt.value);
+                        return (
+                          <button
+                            key={opt.value}
+                            type="button"
+                            onClick={() => handleToggleGroupField(opt.value)}
+                            className={cn(
+                              'flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left transition-colors cursor-pointer',
+                              active
+                                ? 'bg-[var(--accent-soft)] font-medium text-[var(--accent)]'
+                                : 'text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]',
+                            )}
+                          >
+                            <span className="truncate font-mono-num">{opt.label}</span>
+                            {active && <Check className="h-3.5 w-3.5 shrink-0" />}
+                          </button>
+                        );
+                      })}
+                      {filteredGroupFields.truncated && (
+                        <div className="border-t border-[var(--border-subtle)] px-2 py-1.5 text-[10.5px] text-[var(--ink-muted)]">
+                          {t('runs.moreFieldsHint', { n: MAX_FIELD_DROPDOWN_ITEMS })}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Manual groups management footer */}
+                    <div className="space-y-1.5 border-t border-[var(--border-subtle)] pt-2">
+                      <div className="flex items-center justify-between">
+                        <span className="text-[11px] font-medium text-[var(--ink-muted)]">
+                          {t('runs.manualGroupsManage')} ({manualGroups.length})
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => openCreateManualGroup()}
+                          className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--accent)] hover:underline cursor-pointer"
+                        >
+                          <Plus className="h-3 w-3" />
+                          <span>{t('runs.newGroup')}</span>
+                        </button>
+                      </div>
+                      {manualGroups.length > 0 && (
+                        <div className="max-h-28 space-y-0.5 overflow-y-auto">
+                          {manualGroups.map(g => (
+                            <div
+                              key={g.id}
+                              className="flex items-center justify-between gap-1 rounded-md px-1.5 py-1 hover:bg-[var(--bg-hover)]"
+                            >
+                              <button
+                                type="button"
+                                onClick={() => onSelectGroup(activeGroupId === g.id ? null : g.id)}
+                                className="flex min-w-0 flex-1 items-center gap-1.5 text-left text-[11.5px] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] cursor-pointer"
+                              >
+                                <Users className="h-3 w-3 shrink-0 opacity-70" />
+                                <span className="truncate">{g.name}</span>
+                                <span className="font-mono-num text-[10px] text-[var(--ink-muted)]">({g.runs.length})</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => openEditManualGroup(g)}
+                                title={t('runs.editGroup')}
+                                className="inline-flex h-5 w-5 items-center justify-center rounded text-[var(--ink-muted)] hover:bg-[var(--bg-active)] hover:text-[var(--ink-primary)] cursor-pointer"
+                              >
+                                <Pencil className="h-3 w-3" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setDeleteConfirmGroup(g)}
+                                title={t('runs.deleteGroup')}
+                                className="inline-flex h-5 w-5 items-center justify-center rounded text-[var(--ink-muted)] hover:bg-[var(--bg-active)] hover:text-[var(--status-err)] cursor-pointer"
+                              >
+                                <Trash2 className="h-3 w-3" />
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      )}
                     </div>
                   </PopoverContent>
                 </Popover>
 
-                {/* Sort Popover */}
+                {/* W&B-Style Multi-Level Sort Popover */}
                 <Popover>
                   <PopoverTrigger asChild>
                     <button
                       type="button"
                       title={t('runs.sort')}
                       aria-label={t('runs.sort')}
-                      className="inline-flex h-7 items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)]/70 px-2 text-xs text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-hover)] cursor-pointer"
+                      className={cn(
+                        'inline-flex h-7 items-center gap-1 rounded-lg border px-2 text-xs transition-colors cursor-pointer',
+                        isCustomSort
+                          ? 'border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent)]'
+                          : 'border-[var(--border-subtle)] bg-[var(--bg-subtle)]/70 text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]',
+                      )}
                     >
                       <ArrowUpDown className="h-3.5 w-3.5" strokeWidth={1.65} />
+                      {sortRules.length > 1 && (
+                        <span className="font-mono-num text-[11px] font-semibold">{sortRules.length}</span>
+                      )}
                     </button>
                   </PopoverTrigger>
-                  <PopoverContent align="start" className="w-60 space-y-2 text-xs">
-                    <div className="flex items-center justify-between">
-                      <span className="font-medium text-[var(--ink-muted)]">{t('runs.sortBy')}</span>
+                  <PopoverContent align="start" className="w-80 space-y-2.5 p-3 text-xs">
+                    <div className="font-medium text-[var(--ink-primary)]">{t('runs.sortRunsBy')}</div>
+                    <div className="space-y-1.5">
+                      {sortRules.map((rule, idx) => (
+                        <div key={`${idx}-${rule.field}`} className="flex items-center gap-1.5">
+                          <SearchableFieldDropdown
+                            value={rule.field}
+                            options={sortFields}
+                            onChange={field => handleUpdateSortRule(idx, { field })}
+                            searchPlaceholder={t('runs.searchFields')}
+                            moreHint={n => t('runs.moreFieldsHint', { n })}
+                          />
+                          <button
+                            type="button"
+                            onClick={() =>
+                              handleUpdateSortRule(idx, { dir: rule.dir === 'desc' ? 'asc' : 'desc' })
+                            }
+                            title={rule.dir === 'desc' ? t('runs.sortDesc') : t('runs.sortAsc')}
+                            aria-label={rule.dir === 'desc' ? t('runs.sortDesc') : t('runs.sortAsc')}
+                            className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-[var(--border-default)] bg-[var(--bg-subtle)]/70 text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
+                          >
+                            {rule.dir === 'desc' ? <ArrowDown className="h-3.5 w-3.5" /> : <ArrowUp className="h-3.5 w-3.5" />}
+                          </button>
+                          {sortRules.length > 1 && (
+                            <button
+                              type="button"
+                              onClick={() => handleRemoveSortRule(idx)}
+                              className="inline-flex h-7 w-6 shrink-0 items-center justify-center rounded-lg text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
+                              aria-label="Remove sort criterion"
+                            >
+                              <X className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                    <div className="flex items-center justify-between border-t border-[var(--border-subtle)] pt-2">
                       <button
                         type="button"
-                        onClick={() => setRunSortDir(d => (d === 'desc' ? 'asc' : 'desc'))}
-                        className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-xs text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] cursor-pointer"
+                        onClick={handleAddSortRule}
+                        className="inline-flex items-center gap-1 text-xs font-medium text-[var(--accent)] hover:underline cursor-pointer"
                       >
-                        {runSortDir === 'desc' ? <ArrowDown className="h-3 w-3" /> : <ArrowUp className="h-3 w-3" />}
-                        <span>{runSortDir === 'desc' ? t('runs.sortDesc') : t('runs.sortAsc')}</span>
+                        <Plus className="h-3.5 w-3.5" />
+                        <span>{t('runs.addSortField')}</span>
                       </button>
-                    </div>
-                    <div className="max-h-56 space-y-0.5 overflow-y-auto pr-1.5">
-                      {sortFields.map(f => (
+                      {isCustomSort && (
                         <button
-                          key={f.value}
                           type="button"
-                          onClick={() => setRunSortBy(f.value)}
-                          className={cn(
-                            'w-full truncate rounded-lg px-2.5 py-1.5 text-left cursor-pointer',
-                            runSortBy === f.value ? 'bg-[var(--bg-subtle)] font-medium text-[var(--ink-primary)]' : 'hover:bg-[var(--bg-hover)] text-[var(--ink-secondary)]',
-                          )}
+                          onClick={() => { setSortRules(DEFAULT_SORT_RULES); setOuterPage(0); }}
+                          className="text-xs text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:underline cursor-pointer"
                         >
-                          {f.label}
+                          {t('runs.resetSort')}
                         </button>
-                      ))}
+                      )}
                     </div>
                   </PopoverContent>
                 </Popover>
               </div>
 
-              {selectedRunList.length > 0 && (
-                <button
-                  type="button"
-                  onClick={() => openCreateManualGroup(selectedRunList)}
-                  title={t('runs.saveAsGroup')}
-                  aria-label={t('runs.saveAsGroup')}
-                  className="inline-flex h-7 items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)]/70 px-2 text-xs text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
-                >
-                  <FolderPlus className="h-3.5 w-3.5" strokeWidth={1.65} />
-                </button>
-              )}
+              <button
+                type="button"
+                onClick={() => openCreateManualGroup(selectedRunList)}
+                title={t('runs.saveAsGroup')}
+                aria-label={t('runs.saveAsGroup')}
+                className="inline-flex h-7 items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)]/70 px-2 text-xs text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
+              >
+                <FolderPlus className="h-3.5 w-3.5" strokeWidth={1.65} />
+              </button>
             </div>
 
-            {/* Active Group Scope Banner — makes it unmistakable that Runs list is filtered to this group */}
+            {/* Active Group Scope Banner (when focused into a single group) */}
             {activeGroup && (
               <div className="flex items-center justify-between gap-1.5 rounded-lg border border-[var(--accent-border)] bg-[var(--accent-soft)] px-2 py-1.5 text-xs">
                 <div className="flex min-w-0 items-center gap-1.5">
@@ -861,516 +1558,352 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
             )}
           </div>
 
-          {/* VS Code Collapsible Section 1: RUNS */}
-          <div className={cn('flex min-h-0 flex-col', runsSectionOpen ? 'flex-1' : 'shrink-0')}>
-            <button
-              type="button"
-              onClick={() => setRunsSectionOpen(v => !v)}
-              className="flex h-8 shrink-0 items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-subtle)]/45 px-2.5 text-xs font-semibold uppercase tracking-wider text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] cursor-pointer"
-            >
-              <span className="flex items-center gap-1">
-                {runsSectionOpen ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
-                <span>{t('runs.title')}</span>
-              </span>
-              <span className="font-mono-num text-xs font-normal text-[var(--ink-muted)]">
-                {filteredRuns.length !== scopedRuns.length
-                  ? `${filteredRuns.length}/${scopedRuns.length}`
-                  : scopedRuns.length}
-              </span>
-            </button>
-
-            {runsSectionOpen && (
-              <>
-                {/* W&B Sub-Header: [Eye toggle all] NAME */}
-                <div className="flex h-8 shrink-0 items-center justify-between border-b border-[var(--border-subtle)] px-2.5 text-xs text-[var(--ink-muted)]">
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={toggleAllFilteredRuns}
-                      title={allShownSelected ? t('runs.hideAll') : t('runs.showAll')}
-                      aria-label={t('runs.toggleAllVisible')}
-                      className="inline-flex h-5 w-5 items-center justify-center rounded hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
-                    >
-                      {allShownSelected
-                        ? <Eye className="h-3.5 w-3.5 text-[var(--ink-primary)]" strokeWidth={1.7} />
-                        : <EyeOff className="h-3.5 w-3.5" strokeWidth={1.7} />}
-                    </button>
-                    <span className="font-semibold tracking-wider">{t('runs.nameCol')}</span>
-                  </div>
-                  {activeGroup && (
-                    <button
-                      type="button"
-                      onClick={() => onSelectGroup(null)}
-                      className="text-[11px] font-medium text-[var(--accent)] hover:underline cursor-pointer"
-                    >
-                      {t('runs.allRuns')}
-                    </button>
-                  )}
-                </div>
-
-                {/* Runs Scroll List */}
-                <div className="min-h-0 flex-1 overflow-y-auto py-1 pr-1">
-                  {runs.length === 0 ? (
-                    <div className="px-4 py-8 text-center text-xs text-[var(--ink-muted)]">{t('runs.noRuns')}</div>
-                  ) : filteredRuns.length === 0 ? (
-                    <div className="px-4 py-8 text-center text-xs text-[var(--ink-muted)]">{t('runs.noMatchingRuns')}</div>
-                  ) : (
-                    <div className="space-y-0.5 px-1.5">
-                      {groupedPagedRuns.map(([grpLabel, grpRuns]) => {
-                        const allGroupMembers = grpLabel !== null ? (allGroupedRunsMap.get(grpLabel) ?? grpRuns) : grpRuns;
-                        const allGroupVisible = allGroupMembers.length > 0 && allGroupMembers.every(r => selectedRunIds.has(r.id));
-                        const someGroupVisible = allGroupMembers.some(r => selectedRunIds.has(r.id));
-                        const grpColor = grpLabel !== null ? (groupColorMap?.get(grpLabel) ?? runColor(`group:${grpLabel}`)) : undefined;
-                        const grpCollapsed = grpLabel !== null && collapsedGroupHeaders.has(grpLabel);
-                        return (
-                          <div key={grpLabel ?? '__all'}>
-                            {grpLabel !== null && (
-                              <div className="mt-1.5 flex items-center gap-1 rounded-md bg-[var(--bg-subtle)]/55 px-1.5 py-1 font-mono-num text-[11px] font-medium text-[var(--ink-secondary)]">
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    setCollapsedGroupHeaders(prev => {
-                                      const next = new Set(prev);
-                                      if (next.has(grpLabel)) next.delete(grpLabel);
-                                      else next.add(grpLabel);
-                                      return next;
-                                    })
-                                  }
-                                  className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded text-[var(--ink-muted)] hover:text-[var(--ink-primary)] cursor-pointer"
-                                >
-                                  {grpCollapsed ? <ChevronRight className="h-3 w-3" /> : <ChevronDown className="h-3 w-3" />}
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => toggleGroupRuns(grpLabel)}
-                                  title={t('runs.toggleGroupVisible')}
-                                  className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded text-[var(--ink-muted)] hover:text-[var(--ink-primary)] cursor-pointer"
-                                >
-                                  {allGroupVisible ? (
-                                    <Eye className="h-3 w-3 text-[var(--ink-primary)]" strokeWidth={1.75} />
-                                  ) : someGroupVisible ? (
-                                    <Eye className="h-3 w-3 opacity-60" strokeWidth={1.75} />
-                                  ) : (
-                                    <EyeOff className="h-3 w-3 opacity-45" strokeWidth={1.75} />
-                                  )}
-                                </button>
-                                <span
-                                  className="h-2 w-2 shrink-0 rounded-xs"
-                                  style={{ background: grpColor }}
-                                />
-                                <span className="min-w-0 flex-1 truncate" title={grpLabel}>{grpLabel}</span>
-                                <span className="shrink-0 text-[10px] text-[var(--ink-muted)]">({allGroupMembers.length})</span>
-                              </div>
-                            )}
-                            {!grpCollapsed && grpRuns.map(run => {
-                              const visible = selectedRunIds.has(run.id);
-                              const pinned = pinnedRunIds.has(run.id);
-                              const soloed = scopedRuns.length > 1 && selectedRunIds.size === 1 && visible;
-                              const color = runColorMap.get(run.id) ?? runColor(run.id);
-                              const hasCustomColor = Boolean(customRunColors?.[run.id]);
-                              const fullName = run.name || run.id;
-                              return (
-                                <div
-                                  key={run.id}
-                                  onMouseEnter={() => onHoverRun?.(run.id)}
-                                  onMouseLeave={() => onHoverRun?.(null)}
-                                  className="group relative flex items-center gap-1.5 rounded-lg px-1.5 py-1.5 transition-colors hover:bg-[var(--bg-hover)]"
-                                >
-                                  <button
-                                    type="button"
-                                    onClick={() => onToggleRun(run.id)}
-                                    aria-label={fullName}
-                                    className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-[var(--ink-muted)] hover:text-[var(--ink-primary)] cursor-pointer"
-                                  >
-                                    {visible
-                                      ? <Eye className="h-3.5 w-3.5 text-[var(--ink-secondary)]" strokeWidth={1.65} />
-                                      : <EyeOff className="h-3.5 w-3.5 opacity-45" strokeWidth={1.65} />}
-                                  </button>
-
-                                  {onChangeRunColor ? (
-                                    <Popover>
-                                      <PopoverTrigger asChild>
-                                        <button
-                                          type="button"
-                                          title={t('runs.pickColor')}
-                                          aria-label={t('runs.pickColor')}
-                                          className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full hover:ring-2 hover:ring-[var(--border-strong)] cursor-pointer"
-                                        >
-                                          <span
-                                            className="h-2.5 w-2.5 rounded-full transition-opacity"
-                                            style={{ background: color, opacity: visible ? 1 : 0.35 }}
-                                          />
-                                        </button>
-                                      </PopoverTrigger>
-                                      <PopoverContent align="start" className="w-48 space-y-2 p-2.5 text-xs">
-                                        <div className="flex items-center justify-between">
-                                          <span className="font-medium text-[var(--ink-secondary)]">{t('runs.pickColor')}</span>
-                                          {hasCustomColor && (
-                                            <button
-                                              type="button"
-                                              onClick={() => onChangeRunColor(run.id, null)}
-                                              title={t('runs.resetColor')}
-                                              className="inline-flex items-center gap-1 text-[11px] text-[var(--accent)] hover:underline cursor-pointer"
-                                            >
-                                              <RotateCcw className="h-2.5 w-2.5" />
-                                              <span>{t('runs.resetColor')}</span>
-                                            </button>
-                                          )}
-                                        </div>
-                                        <div className="grid grid-cols-8 gap-1.5">
-                                          {SERIES_PALETTE.map(hex => (
-                                            <button
-                                              key={hex}
-                                              type="button"
-                                              onClick={() => onChangeRunColor(run.id, hex)}
-                                              aria-label={hex}
-                                              className={cn(
-                                                'h-4 w-4 rounded-full transition-transform hover:scale-115 cursor-pointer',
-                                                color.toLowerCase() === hex.toLowerCase() && 'ring-2 ring-[var(--ink-primary)] ring-offset-1 ring-offset-[var(--bg-surface)]',
-                                              )}
-                                              style={{ background: hex }}
-                                            />
-                                          ))}
-                                        </div>
-                                      </PopoverContent>
-                                    </Popover>
-                                  ) : (
-                                    <span
-                                      className="h-2.5 w-2.5 shrink-0 rounded-full transition-opacity"
-                                      style={{ background: color, opacity: visible ? 1 : 0.3 }}
-                                    />
-                                  )}
-
-                                  <button
-                                    type="button"
-                                    onClick={() => onInspectRun(run.id)}
-                                    title={fullName}
-                                    className={cn(
-                                      'min-w-0 flex-1 truncate text-left text-xs transition-colors cursor-pointer',
-                                      visible ? 'text-[var(--ink-primary)] font-medium' : 'text-[var(--ink-muted)]',
-                                    )}
-                                  >
-                                    {fullName}
-                                  </button>
-
-                                  {run.status === 'running' && (
-                                    <span
-                                      title="running"
-                                      className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-emerald-500 transition-opacity group-hover:opacity-0"
-                                    />
-                                  )}
-                                  {run.status === 'failed' && (
-                                    <span
-                                      title="failed"
-                                      className="h-1.5 w-1.5 shrink-0 rounded-full bg-red-500 transition-opacity group-hover:opacity-0"
-                                    />
-                                  )}
-
-                                  {soloed && (
-                                    <Focus className="h-3 w-3 shrink-0 text-[var(--accent)] transition-opacity group-hover:opacity-0" strokeWidth={1.75} />
-                                  )}
-                                  {pinned && (
-                                    <Pin className="h-3 w-3 shrink-0 text-[var(--accent)] transition-opacity group-hover:opacity-0" strokeWidth={1.7} />
-                                  )}
-
-                                  <div className="pointer-events-none absolute right-1 top-1/2 flex -translate-y-1/2 items-center gap-0.5 rounded-md bg-[var(--bg-hover)] py-0.5 pl-2 opacity-0 shadow-[-10px_0_12px_var(--bg-hover)] transition-opacity group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100">
-                                    {scopedRuns.length > 1 && (
-                                      <button
-                                        type="button"
-                                        onClick={() => handleToggleSoloRun(run.id)}
-                                        className={cn(
-                                          'inline-flex h-5 w-5 items-center justify-center rounded hover:bg-[var(--bg-active)] cursor-pointer',
-                                          soloed
-                                            ? 'text-[var(--accent)]'
-                                            : 'text-[var(--ink-muted)] hover:text-[var(--ink-primary)]',
-                                        )}
-                                        title={soloed ? t('runs.showAll') : t('runs.soloRun')}
-                                        aria-label={soloed ? t('runs.showAll') : t('runs.soloRun')}
-                                      >
-                                        <Focus className="h-3 w-3" strokeWidth={1.7} />
-                                      </button>
-                                    )}
-                                    <Popover>
-                                      <PopoverTrigger asChild>
-                                        <button
-                                          type="button"
-                                          className="inline-flex h-5 w-5 items-center justify-center rounded text-[var(--ink-muted)] hover:bg-[var(--bg-active)] hover:text-[var(--ink-primary)] cursor-pointer"
-                                          title={t('runs.addToGroup')}
-                                          aria-label={t('runs.addToGroup')}
-                                        >
-                                          <FolderPlus className="h-3 w-3" strokeWidth={1.65} />
-                                        </button>
-                                      </PopoverTrigger>
-                                      <PopoverContent align="end" className="w-56 space-y-2 p-2.5 text-xs">
-                                        <div className="font-medium text-[var(--ink-secondary)]">
-                                          {t('runs.addToGroup')}
-                                        </div>
-                                        {manualGroups.length === 0 ? (
-                                          <div className="py-1 text-[11px] text-[var(--ink-muted)]">
-                                            {t('runs.noManualGroups')}
-                                          </div>
-                                        ) : (
-                                          <div className="max-h-36 space-y-0.5 overflow-y-auto">
-                                            {manualGroups.map(g => {
-                                              const member = g.runs.includes(run.id);
-                                              return (
-                                                <button
-                                                  key={g.id}
-                                                  type="button"
-                                                  onClick={() => void handleToggleRunManualGroup(run.id, g)}
-                                                  className="flex w-full items-center justify-between gap-2 rounded-md px-2 py-1 text-left hover:bg-[var(--bg-hover)] cursor-pointer"
-                                                >
-                                                  <span className="truncate">{g.name}</span>
-                                                  {member && <Check className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />}
-                                                </button>
-                                              );
-                                            })}
-                                          </div>
-                                        )}
-                                        <div className="flex gap-1 border-t border-[var(--border-subtle)] pt-2">
-                                          <Input
-                                            value={quickGroupNameByRun[run.id] ?? ''}
-                                            onChange={e =>
-                                              setQuickGroupNameByRun(prev => ({
-                                                ...prev,
-                                                [run.id]: e.target.value,
-                                              }))
-                                            }
-                                            onKeyDown={e => {
-                                              if (e.key === 'Enter') {
-                                                e.preventDefault();
-                                                void handleQuickCreateGroupForRun(run.id);
-                                              }
-                                            }}
-                                            placeholder={t('runs.groupNamePlaceholder')}
-                                            className="h-7 text-xs"
-                                          />
-                                          <Button
-                                            type="button"
-                                            size="sm"
-                                            className="h-7 px-2"
-                                            disabled={!(quickGroupNameByRun[run.id] ?? '').trim()}
-                                            onClick={() => void handleQuickCreateGroupForRun(run.id)}
-                                          >
-                                            <Plus className="h-3 w-3" />
-                                          </Button>
-                                        </div>
-                                      </PopoverContent>
-                                    </Popover>
-                                    <button
-                                      type="button"
-                                      onClick={() => onInspectRun(run.id)}
-                                      className="inline-flex h-5 w-5 items-center justify-center rounded text-[var(--ink-muted)] hover:bg-[var(--bg-active)] hover:text-[var(--ink-primary)] cursor-pointer"
-                                      title={t('runs.inspectRun')}
-                                      aria-label={t('runs.inspectRun')}
-                                    >
-                                      <Info className="h-3 w-3" strokeWidth={1.6} />
-                                    </button>
-                                    <button
-                                      type="button"
-                                      onClick={() => togglePinRun(run.id)}
-                                      title={pinned ? t('runs.unpinRun') : t('runs.pinRun')}
-                                      aria-label={pinned ? t('runs.unpinRun') : t('runs.pinRun')}
-                                      className={cn(
-                                        'inline-flex h-5 w-5 items-center justify-center rounded hover:bg-[var(--bg-active)] cursor-pointer',
-                                        pinned
-                                          ? 'text-[var(--accent)]'
-                                          : 'text-[var(--ink-muted)] hover:text-[var(--ink-primary)]',
-                                      )}
-                                    >
-                                      <Pin className="h-3 w-3" strokeWidth={1.7} />
-                                    </button>
-                                  </div>
-                                </div>
-                              );
-                            })}
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
-                </div>
-
-                {/* Clean W&B Pagination Bar */}
-                {orderedDisplayRuns.length > RUNS_PAGE_SIZE && (
-                  <div className="flex h-9 shrink-0 items-center justify-between border-t border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 text-xs text-[var(--ink-muted)]">
-                    <span className="font-mono-num">
-                      {t('runs.pageRange', {
-                        from: safeRunPage * RUNS_PAGE_SIZE + 1,
-                        to: Math.min((safeRunPage + 1) * RUNS_PAGE_SIZE, orderedDisplayRuns.length),
-                        total: orderedDisplayRuns.length,
-                      })}
-                    </span>
-                    <div className="flex items-center gap-0.5">
-                      <button
-                        type="button"
-                        disabled={safeRunPage === 0}
-                        onClick={() => setRunPage(p => Math.max(0, p - 1))}
-                        className="inline-flex h-6 w-6 items-center justify-center rounded hover:bg-[var(--bg-hover)] disabled:opacity-35 cursor-pointer"
-                      >
-                        <ChevronLeft className="h-3.5 w-3.5" />
-                      </button>
-                      <button
-                        type="button"
-                        disabled={safeRunPage >= totalRunPages - 1}
-                        onClick={() => setRunPage(p => Math.min(totalRunPages - 1, p + 1))}
-                        className="inline-flex h-6 w-6 items-center justify-center rounded hover:bg-[var(--bg-hover)] disabled:opacity-35 cursor-pointer"
-                      >
-                        <ChevronRight className="h-3.5 w-3.5" />
-                      </button>
-                    </div>
-                  </div>
+          {/* W&B Column Header Strip: [Master Eye] NAME [N visualized] [Visibility & Name Menu ...] */}
+          <div className="flex h-8 shrink-0 items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-subtle)]/35 px-2.5 text-xs text-[var(--ink-muted)]">
+            <div className="flex min-w-0 items-center gap-1.5">
+              <button
+                type="button"
+                onClick={toggleAllFilteredRuns}
+                title={someShownSelected ? t('runs.makeAllHidden') : t('runs.makeAllVisible')}
+                aria-label={t('runs.toggleAllVisible')}
+                className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
+              >
+                {allShownSelected ? (
+                  <Eye className="h-3.5 w-3.5 text-[var(--ink-primary)]" strokeWidth={1.75} />
+                ) : someShownSelected ? (
+                  <Eye className="h-3.5 w-3.5 opacity-60" strokeWidth={1.75} />
+                ) : (
+                  <EyeOff className="h-3.5 w-3.5 opacity-55" strokeWidth={1.75} />
                 )}
-              </>
-            )}
-          </div>
-
-          {/* VS Code Collapsible Section 2: GROUPS (Recorded + Manual with search & full CRUD) */}
-          <div className="flex shrink-0 flex-col border-t border-[var(--border-subtle)]">
-            <div className="flex h-8 shrink-0 items-center justify-between bg-[var(--bg-subtle)]/45 px-2.5 text-xs font-semibold uppercase tracking-wider text-[var(--ink-secondary)]">
-              <button
-                type="button"
-                onClick={() => setGroupsSectionOpen(v => !v)}
-                className="flex flex-1 items-center gap-1 text-left hover:text-[var(--ink-primary)] cursor-pointer"
-              >
-                {groupsSectionOpen ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
-                <span>{t('runs.groupsTitle')}</span>
-                <span className="ml-1 font-mono-num text-xs font-normal text-[var(--ink-muted)]">{groups.length}</span>
               </button>
-              <button
-                type="button"
-                onClick={() => openCreateManualGroup()}
-                title={t('runs.newGroup')}
-                aria-label={t('runs.newGroup')}
-                className="inline-flex h-5 w-5 items-center justify-center rounded text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
-              >
-                <Plus className="h-3.5 w-3.5" strokeWidth={1.8} />
-              </button>
+              <span className="font-semibold tracking-wider text-[11px]">{t('runs.nameCol')}</span>
+              <span className="truncate rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono-num text-[10.5px] text-[var(--ink-secondary)]">
+                {t('runs.visualized', { n: selectedInScopeCount })}
+              </span>
             </div>
 
-            {groupsSectionOpen && (
-              <div className="flex flex-col gap-1.5 border-t border-[var(--border-subtle)] px-2 py-2">
-                {/* Recorded vs Manual filter tabs */}
-                {groups.length > 0 && (
-                  <div className="grid grid-cols-3 gap-0.5 rounded-lg bg-[var(--bg-subtle)] p-0.5 text-[11px]">
-                    {(
-                      [
-                        { id: 'all', label: t('runs.allGroups'), count: groups.length },
-                        { id: 'recorded', label: t('runs.recordedGroups'), count: recordedGroups.length },
-                        { id: 'manual', label: t('runs.manualGroups'), count: manualGroups.length },
-                      ] as const
-                    ).map(tab => (
-                      <button
-                        key={tab.id}
-                        type="button"
-                        onClick={() => setGroupSourceFilter(tab.id)}
-                        className={cn(
-                          'truncate rounded-md px-1.5 py-0.5 text-center transition-colors cursor-pointer',
-                          groupSourceFilter === tab.id
-                            ? 'bg-[var(--bg-surface)] font-medium text-[var(--ink-primary)] shadow-2xs'
-                            : 'text-[var(--ink-muted)] hover:text-[var(--ink-secondary)]',
-                        )}
-                      >
-                        {tab.label} ({tab.count})
-                      </button>
-                    ))}
-                  </div>
-                )}
-
-                {/* Group Search when there are many groups */}
-                {groups.length > 5 && (
-                  <div className="flex items-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 focus-within:border-[var(--border-default)]">
-                    <Search className="h-3 w-3 shrink-0 text-[var(--ink-muted)]" />
+            <Popover>
+              <PopoverTrigger asChild>
+                <button
+                  type="button"
+                  title={t('runs.visibilityOptions')}
+                  aria-label={t('runs.visibilityOptions')}
+                  className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
+                >
+                  <MoreHorizontal className="h-3.5 w-3.5" />
+                </button>
+              </PopoverTrigger>
+              <PopoverContent align="end" className="w-60 space-y-1 p-1.5 text-xs">
+                <button
+                  type="button"
+                  onClick={makeAllShownVisible}
+                  className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] cursor-pointer"
+                >
+                  <Eye className="h-3.5 w-3.5 text-[var(--ink-secondary)]" />
+                  <span>{t('runs.makeAllVisible')}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={makeAllShownHidden}
+                  className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] cursor-pointer"
+                >
+                  <EyeOff className="h-3.5 w-3.5 text-[var(--ink-secondary)]" />
+                  <span>{t('runs.makeAllHidden')}</span>
+                </button>
+                <div className="my-1 border-t border-[var(--border-subtle)]" />
+                <label className="flex items-center justify-between gap-2 rounded-md px-2 py-1.5 text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] cursor-pointer">
+                  <span>{t('runs.hideHiddenRuns')}</span>
+                  <input
+                    type="checkbox"
+                    checked={hideManuallyHidden}
+                    onChange={e => { setHideManuallyHidden(e.target.checked); setOuterPage(0); }}
+                    className="h-3.5 w-3.5 accent-[var(--accent)]"
+                  />
+                </label>
+                {emptyRunCount > 0 && (
+                  <label className="flex items-center justify-between gap-2 rounded-md px-2 py-1.5 text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] cursor-pointer">
+                    <span>{t('runs.hideEmptyRuns')} ({emptyRunCount})</span>
                     <input
-                      type="text"
-                      value={groupSearch}
-                      onChange={e => setGroupSearch(e.target.value)}
-                      placeholder={t('runs.searchGroups')}
-                      className="min-w-0 flex-1 bg-transparent text-xs text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:outline-none"
+                      type="checkbox"
+                      checked={hideEmptyRuns}
+                      onChange={e => { setHideEmptyRuns(e.target.checked); setOuterPage(0); }}
+                      className="h-3.5 w-3.5 accent-[var(--accent)]"
                     />
-                    {groupSearch && (
-                      <button
-                        type="button"
-                        onClick={() => setGroupSearch('')}
-                        className="text-[var(--ink-muted)] hover:text-[var(--ink-primary)] cursor-pointer"
-                      >
-                        <X className="h-3 w-3" />
-                      </button>
-                    )}
-                  </div>
+                  </label>
                 )}
+                {isGrouped && allGroupedRuns.length > 0 && (
+                  <>
+                    <div className="my-1 border-t border-[var(--border-subtle)]" />
+                    <button
+                      type="button"
+                      onClick={() => setExpandedGroups(new Set(allGroupedRuns.map(([lbl]) => lbl ?? '')))}
+                      className="flex w-full items-center justify-between rounded-md px-2 py-1.5 text-left text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
+                    >
+                      <span>{t('runs.expandAllGroups')}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setExpandedGroups(new Set())}
+                      className="flex w-full items-center justify-between rounded-md px-2 py-1.5 text-left text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
+                    >
+                      <span>{t('runs.collapseAllGroups')}</span>
+                    </button>
+                  </>
+                )}
+                <div className="my-1 border-t border-[var(--border-subtle)]" />
+                <button
+                  type="button"
+                  onClick={() => { setSortRules([{ field: 'name', dir: 'asc' }]); setOuterPage(0); }}
+                  className="flex w-full items-center justify-between rounded-md px-2 py-1.5 text-left text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
+                >
+                  <span>{t('runs.fieldName')} ({t('runs.sortAsc')})</span>
+                  <ArrowUp className="h-3 w-3" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => { setSortRules([{ field: 'name', dir: 'desc' }]); setOuterPage(0); }}
+                  className="flex w-full items-center justify-between rounded-md px-2 py-1.5 text-left text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
+                >
+                  <span>{t('runs.fieldName')} ({t('runs.sortDesc')})</span>
+                  <ArrowDown className="h-3 w-3" />
+                </button>
+              </PopoverContent>
+            </Popover>
+          </div>
 
-                <div className="max-h-56 overflow-y-auto pr-0.5">
-                  {visibleGroups.length === 0 ? (
-                    <div className="px-2 py-3 text-center text-xs text-[var(--ink-muted)]">
-                      {groupSourceFilter === 'manual' ? t('runs.noManualGroups') : t('runs.noGroups')}
-                    </div>
-                  ) : (
-                    <div className="space-y-0.5">
-                      {visibleGroups.map(group => {
-                        const isManual = groupSourceOf(group) === 'manual';
-                        const isActive = activeGroupId === group.id;
-                        return (
-                          <div
-                            key={group.id}
+          {/* Unified Runs / Grouped Runs Scroll List */}
+          <div className="min-h-0 flex-1 overflow-y-auto py-1 pr-1">
+            {runs.length === 0 ? (
+              <div className="px-4 py-8 text-center text-xs text-[var(--ink-muted)]">{t('runs.noRuns')}</div>
+            ) : filteredRuns.length === 0 ? (
+              <div className="px-4 py-8 text-center text-xs text-[var(--ink-muted)]">{t('runs.noMatchingRuns')}</div>
+            ) : isGrouped ? (
+              <div className="space-y-0.5 px-1.5">
+                {pagedGroups.map(([grpLabel, grpRuns]) => {
+                  const key = grpLabel ?? '—';
+                  const allVisible = grpRuns.length > 0 && grpRuns.every(r => selectedRunIds.has(r.id));
+                  const someVisible = grpRuns.some(r => selectedRunIds.has(r.id));
+                  const grpColor = groupColorMap?.get(key) ?? runColor(`group:${key}`);
+                  const isExpanded = expandedGroups.has(key);
+                  const matchedGroup = groupByFields.length === 1 && groupByFields[0] === 'groups'
+                    ? groupByNameMap.get(key) ?? null
+                    : null;
+                  const isManualMatched = matchedGroup ? groupSourceOf(matchedGroup) === 'manual' : false;
+                  const nonEmptyCount = grpRuns.reduce((acc, r) => acc + ((r.row_count ?? 0) > 0 ? 1 : 0), 0);
+
+                  const innerTotalPages = Math.max(1, Math.ceil(grpRuns.length / INNER_GROUP_PAGE_SIZE));
+                  const innerPage = Math.min(innerGroupPages[key] ?? 0, innerTotalPages - 1);
+                  const innerStart = innerPage * INNER_GROUP_PAGE_SIZE;
+                  const innerEnd = Math.min(grpRuns.length, innerStart + INNER_GROUP_PAGE_SIZE);
+                  const visibleMembers = isExpanded ? grpRuns.slice(innerStart, innerEnd) : [];
+
+                  return (
+                    <div key={key}>
+                      {/* W&B Group Row: [Eye] [Color dot] [Chevron] [Group label] [Count] */}
+                      <div className="group/grprow relative flex items-center gap-1.5 rounded-lg px-1.5 py-1.5 text-xs transition-colors hover:bg-[var(--bg-hover)]">
+                        <button
+                          type="button"
+                          onClick={() => toggleGroupRuns(key)}
+                          title={t('runs.toggleGroupVisible')}
+                          aria-label={t('runs.toggleGroupVisible')}
+                          className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-[var(--ink-muted)] hover:text-[var(--ink-primary)] cursor-pointer"
+                        >
+                          {allVisible ? (
+                            <Eye className="h-3.5 w-3.5 text-[var(--ink-secondary)]" strokeWidth={1.7} />
+                          ) : someVisible ? (
+                            <Eye className="h-3.5 w-3.5 opacity-55" strokeWidth={1.7} />
+                          ) : (
+                            <EyeOff className="h-3.5 w-3.5 opacity-40" strokeWidth={1.7} />
+                          )}
+                        </button>
+
+                        <span
+                          className="h-2.5 w-2.5 shrink-0 rounded-full transition-opacity"
+                          style={{ background: grpColor, opacity: someVisible ? 1 : 0.35 }}
+                        />
+
+                        <button
+                          type="button"
+                          onClick={() => toggleGroupExpanded(key)}
+                          aria-expanded={isExpanded}
+                          title={key}
+                          className="flex min-w-0 flex-1 items-center gap-1 text-left cursor-pointer"
+                        >
+                          {isExpanded ? (
+                            <ChevronDown className="h-3 w-3 shrink-0 text-[var(--ink-muted)]" />
+                          ) : (
+                            <ChevronRight className="h-3 w-3 shrink-0 text-[var(--ink-muted)]" />
+                          )}
+                          <span
                             className={cn(
-                              'group/grp relative flex items-center gap-1 rounded-lg px-2 py-1.5 text-xs transition-colors',
-                              isActive
-                                ? 'bg-[var(--accent-soft)] font-medium text-[var(--accent)]'
-                                : 'text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]',
+                              'truncate',
+                              someVisible ? 'font-medium text-[var(--ink-primary)]' : 'text-[var(--ink-muted)]',
                             )}
                           >
+                            {middleTruncate(key, 26)}
+                          </span>
+                        </button>
+
+                        {nonEmptyCount === 0 && (
+                          <span
+                            title={t('runs.emptyRunHint')}
+                            className="shrink-0 rounded bg-[var(--bg-subtle)] px-1 py-px font-mono-num text-[10px] text-[var(--ink-muted)] transition-opacity group-hover/grprow:opacity-0"
+                          >
+                            {t('runs.emptyRunBadge')}
+                          </span>
+                        )}
+
+                        <span className="shrink-0 rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono-num text-[10.5px] text-[var(--ink-muted)] transition-opacity group-hover/grprow:opacity-0">
+                          {grpRuns.length}
+                        </span>
+
+                        {/* Group hover quick actions */}
+                        {matchedGroup && (
+                          <div className="pointer-events-none absolute right-1 top-1/2 flex -translate-y-1/2 items-center gap-0.5 rounded-md bg-[var(--bg-hover)] py-0.5 pl-2 opacity-0 shadow-[-10px_0_12px_var(--bg-hover)] transition-opacity group-hover/grprow:pointer-events-auto group-hover/grprow:opacity-100">
                             <button
                               type="button"
-                              onClick={() => onSelectGroup(isActive ? null : group.id)}
-                              className="flex min-w-0 flex-1 items-center gap-1.5 text-left cursor-pointer"
-                              title={isManual ? t('runs.manualGroupHint') : t('runs.recordedGroupHint')}
+                              onClick={() => onSelectGroup(activeGroupId === matchedGroup.id ? null : matchedGroup.id)}
+                              title={t('runs.focusGroup')}
+                              aria-label={t('runs.focusGroup')}
+                              className="inline-flex h-5 w-5 items-center justify-center rounded text-[var(--ink-muted)] hover:bg-[var(--bg-active)] hover:text-[var(--ink-primary)] cursor-pointer"
                             >
-                              {isManual ? (
-                                <Users className="h-3 w-3 shrink-0 opacity-70" strokeWidth={1.65} />
-                              ) : (
-                                <Database className="h-3 w-3 shrink-0 opacity-65" strokeWidth={1.65} />
-                              )}
-                              <span className="min-w-0 flex-1 truncate">{group.name}</span>
-                              <span className="shrink-0 font-mono-num text-[11px] opacity-70">
-                                {group.runs.length}
-                              </span>
+                              <Focus className="h-3 w-3" strokeWidth={1.7} />
                             </button>
-                            {isManual && (
-                              <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity group-hover/grp:opacity-100">
+                            {isManualMatched && (
+                              <>
                                 <button
                                   type="button"
-                                  onClick={e => {
-                                    e.stopPropagation();
-                                    openEditManualGroup(group);
-                                  }}
+                                  onClick={() => openEditManualGroup(matchedGroup)}
                                   title={t('runs.editGroup')}
-                                  className="inline-flex h-5 w-5 items-center justify-center rounded hover:bg-[var(--bg-active)] cursor-pointer"
+                                  className="inline-flex h-5 w-5 items-center justify-center rounded text-[var(--ink-muted)] hover:bg-[var(--bg-active)] hover:text-[var(--ink-primary)] cursor-pointer"
                                 >
                                   <Pencil className="h-3 w-3" />
                                 </button>
                                 <button
                                   type="button"
-                                  onClick={e => {
-                                    e.stopPropagation();
-                                    setDeleteConfirmGroup(group);
-                                  }}
+                                  onClick={() => setDeleteConfirmGroup(matchedGroup)}
                                   title={t('runs.deleteGroup')}
-                                  className="inline-flex h-5 w-5 items-center justify-center rounded hover:bg-[var(--bg-active)] hover:text-[var(--status-err)] cursor-pointer"
+                                  className="inline-flex h-5 w-5 items-center justify-center rounded text-[var(--ink-muted)] hover:bg-[var(--bg-active)] hover:text-[var(--status-err)] cursor-pointer"
                                 >
                                   <Trash2 className="h-3 w-3" />
                                 </button>
-                              </div>
+                              </>
                             )}
                           </div>
-                        );
-                      })}
+                        )}
+                      </div>
+
+                      {/* Expanded child runs + W&B inner pagination (< 01-10 of 50 >) */}
+                      {isExpanded && (
+                        <div className="mb-1 space-y-0.5">
+                          {visibleMembers.map(run => renderRunRow(run, { indented: true, hideColorDot: true }))}
+                          {grpRuns.length > INNER_GROUP_PAGE_SIZE && (
+                            <div className="my-1 ml-6 flex items-center justify-center gap-1.5 text-[11px] text-[var(--ink-muted)]">
+                              <button
+                                type="button"
+                                disabled={innerPage === 0}
+                                onClick={() =>
+                                  setInnerGroupPages(prev => ({ ...prev, [key]: Math.max(0, innerPage - 1) }))
+                                }
+                                className="inline-flex h-5 w-5 items-center justify-center rounded hover:bg-[var(--bg-hover)] disabled:opacity-30 cursor-pointer"
+                              >
+                                <ChevronLeft className="h-3 w-3" />
+                              </button>
+                              <span className="rounded border border-[var(--border-subtle)] bg-[var(--bg-subtle)]/60 px-2 py-0.5 font-mono-num text-[10.5px]">
+                                {pad2(innerStart + 1)}–{pad2(innerEnd)} of {grpRuns.length}
+                              </span>
+                              <button
+                                type="button"
+                                disabled={innerPage >= innerTotalPages - 1}
+                                onClick={() =>
+                                  setInnerGroupPages(prev => ({ ...prev, [key]: Math.min(innerTotalPages - 1, innerPage + 1) }))
+                                }
+                                className="inline-flex h-5 w-5 items-center justify-center rounded hover:bg-[var(--bg-hover)] disabled:opacity-30 cursor-pointer"
+                              >
+                                <ChevronRight className="h-3 w-3" />
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      )}
                     </div>
-                  )}
-                </div>
+                  );
+                })}
+              </div>
+            ) : (
+              <div className="space-y-0.5 px-1.5">
+                {pinnedUngroupedRuns.length > 0 && (
+                  <div className="mb-1.5 border-b border-[var(--border-subtle)] pb-1.5">
+                    <div className="px-2 pb-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--ink-muted)]">
+                      {t('runs.pinnedSection')} ({pinnedUngroupedRuns.length})
+                    </div>
+                    {pinnedUngroupedRuns.map(run => renderRunRow(run))}
+                  </div>
+                )}
+                {pagedUnpinnedRuns.map(run => renderRunRow(run))}
               </div>
             )}
           </div>
+
+          {/* W&B Footer Pagination Bar with Page Size Selector (10 / 20 / 50 / 100) */}
+          {outerTotal > 0 && (
+            <div className="flex h-9 shrink-0 items-center justify-between border-t border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 text-xs text-[var(--ink-muted)]">
+              <div className="flex items-center gap-1">
+                <Popover>
+                  <PopoverTrigger asChild>
+                    <button
+                      type="button"
+                      title={t('runs.pageSize')}
+                      className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 font-mono-num text-xs text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] cursor-pointer"
+                    >
+                      <span>
+                        {safeOuterPage * outerPageSize + 1}–{Math.min((safeOuterPage + 1) * outerPageSize, outerTotal)}
+                      </span>
+                      <ChevronDown className="h-3 w-3 opacity-65" />
+                    </button>
+                  </PopoverTrigger>
+                  <PopoverContent align="start" side="top" className="w-24 p-1 text-xs">
+                    {PAGE_SIZE_OPTIONS.map(sz => (
+                      <button
+                        key={sz}
+                        type="button"
+                        onClick={() => { setOuterPageSize(sz); setOuterPage(0); }}
+                        className={cn(
+                          'flex w-full items-center justify-between rounded px-2 py-1 font-mono-num cursor-pointer',
+                          outerPageSize === sz
+                            ? 'bg-[var(--accent-soft)] font-medium text-[var(--accent)]'
+                            : 'text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]',
+                        )}
+                      >
+                        <span>{sz}</span>
+                        {outerPageSize === sz && <Check className="h-3 w-3" />}
+                      </button>
+                    ))}
+                  </PopoverContent>
+                </Popover>
+                <span className="font-mono-num text-[11.5px]">of {outerTotal}</span>
+              </div>
+
+              <div className="flex items-center gap-0.5">
+                <button
+                  type="button"
+                  disabled={safeOuterPage === 0}
+                  onClick={() => setOuterPage(p => Math.max(0, p - 1))}
+                  className="inline-flex h-6 w-6 items-center justify-center rounded hover:bg-[var(--bg-hover)] disabled:opacity-35 cursor-pointer"
+                >
+                  <ChevronLeft className="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  disabled={safeOuterPage >= totalOuterPages - 1}
+                  onClick={() => setOuterPage(p => Math.min(totalOuterPages - 1, p + 1))}
+                  className="inline-flex h-6 w-6 items-center justify-center rounded hover:bg-[var(--bg-hover)] disabled:opacity-35 cursor-pointer"
+                >
+                  <ChevronRight className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+          )}
 
           {/* Right-edge resize handle */}
           <div
@@ -1507,17 +2040,17 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
             </DialogDescription>
           </DialogHeader>
           <div className="flex justify-end gap-2 px-6 pb-5 pt-2">
-            <Button type="button" variant="ghost" size="sm" onClick={() => setDeleteConfirmGroup(null)}>
+            <Button type="button" variant="ghost" size="sm" onClick={() => setDeleteConfirmGroup(null)} disabled={groupActionBusy}>
               {t('common.cancel')}
             </Button>
             <Button
               type="button"
-              size="sm"
               variant="destructive"
-              disabled={groupActionBusy}
+              size="sm"
               onClick={() => void handleConfirmDeleteGroup()}
+              disabled={groupActionBusy}
             >
-              {t('common.delete')}
+              {t('runs.deleteGroup')}
             </Button>
           </div>
         </DialogContent>

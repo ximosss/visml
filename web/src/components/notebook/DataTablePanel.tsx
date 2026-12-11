@@ -237,11 +237,15 @@ export function CollapsibleTableSection({
     setLoading(true);
     setError(null);
 
+    const tableRunIds =
+      availableRunIds.length > 0 && availableRunIds.length < entry.runs.length
+        ? availableRunIds.slice(0, 500)
+        : null;
     api
       .queryTables(
         projectId,
         {
-          run_ids: availableRunIds.length > 0 ? availableRunIds : null,
+          run_ids: tableRunIds,
           keys: [entry.key],
           search: search.trim() || null,
           filters: applicableFilters,

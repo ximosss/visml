@@ -79,7 +79,7 @@ export function WorkspaceView({
   const [compareSignal, setCompareSignal] = useState(0);
 
   // Shared Run Explorer state across Metrics & Rollouts (single consistent runs sidebar!)
-  const [selectedRunIds, setSelectedRunIds] = useState<Set<string>>(() => new Set(runs.slice(0, 200).map(r => r.id)));
+  const [selectedRunIds, setSelectedRunIds] = useState<Set<string>>(() => new Set(runs.map(r => r.id)));
   const selectionInitialized = useRef(runs.length > 0);
   const previousProject = useRef(project.id);
   const previousGroup = useRef<string | null>(null);
@@ -92,6 +92,11 @@ export function WorkspaceView({
     () => (activeGroupId ? groups.find(g => g.id === activeGroupId) ?? null : null),
     [activeGroupId, groups],
   );
+  const groupsCountRef = useRef(groups.length);
+  groupsCountRef.current = groups.length;
+  const userTouchedGroupByRef = useRef(false);
+  const loadedLayoutGeneratedRef = useRef(false);
+  const loadedLayoutHasGroupByRef = useRef(false);
 
   const groupNameMap = useMemo(() => {
     const map = new Map<string, string>();
@@ -106,9 +111,12 @@ export function WorkspaceView({
       previousGroup.current = null;
       preGroupSelectionRef.current = null;
       selectionInitialized.current = runs.length > 0;
-      setSelectedRunIds(new Set(runs.slice(0, 200).map(r => r.id)));
+      setSelectedRunIds(new Set(runs.map(r => r.id)));
       setPinnedRunIds(new Set());
       setRunGroupBy('');
+      userTouchedGroupByRef.current = false;
+      loadedLayoutGeneratedRef.current = false;
+      loadedLayoutHasGroupByRef.current = false;
     }
   }, [project.id, runs]);
 
@@ -124,7 +132,7 @@ export function WorkspaceView({
           preGroupSelectionRef.current = new Set(selectedRunIds);
         }
         selectionInitialized.current = true;
-        setSelectedRunIds(new Set(activeGroup.runs.slice(0, 200)));
+        setSelectedRunIds(new Set(activeGroup.runs));
         return;
       }
       // Exiting a group: restore pre-group selection (or default runs)
@@ -136,7 +144,7 @@ export function WorkspaceView({
         preGroupSelectionRef.current = null;
         selectionInitialized.current = true;
         setSelectedRunIds(
-          restored.length > 0 ? new Set(restored) : new Set(runs.slice(0, 200).map(run => run.id)),
+          restored.length > 0 ? new Set(restored) : new Set(runs.map(run => run.id)),
         );
         return;
       }
@@ -148,7 +156,7 @@ export function WorkspaceView({
       setSelectedRunIds(ids => {
         const kept = [...ids].filter(id => validGroupRuns.has(id));
         if (kept.length === 0 && activeGroup.runs.length > 0) {
-          return new Set(activeGroup.runs.slice(0, 200));
+          return new Set(activeGroup.runs);
         }
         return kept.length === ids.size ? ids : new Set(kept);
       });
@@ -158,7 +166,7 @@ export function WorkspaceView({
     const chooseDefaults = !selectionInitialized.current;
     selectionInitialized.current = true;
     setSelectedRunIds(ids => {
-      if (chooseDefaults) return new Set(runs.slice(0, 200).map(run => run.id));
+      if (chooseDefaults) return new Set(runs.map(run => run.id));
       const kept = [...ids].filter(id => valid.has(id));
       return kept.length === ids.size ? ids : new Set(kept);
     });
@@ -168,7 +176,12 @@ export function WorkspaceView({
   useEffect(() => {
     if (initialRunsLayout) {
       setPinnedRunIds(new Set(initialRunsLayout.payload.pinned_runs ?? []));
-      setRunGroupBy(initialRunsLayout.payload.group_by ?? '');
+      loadedLayoutGeneratedRef.current = Boolean(initialRunsLayout.generated);
+      loadedLayoutHasGroupByRef.current = initialRunsLayout.payload.group_by !== undefined;
+      const defaultGrp = initialRunsLayout.generated && initialRunsLayout.payload.group_by === undefined && groupsCountRef.current > 0
+        ? 'groups'
+        : (initialRunsLayout.payload.group_by ?? '');
+      setRunGroupBy(defaultGrp);
       if (initialRunsLayout.payload.run_colors) {
         onSyncCustomRunColors(initialRunsLayout.payload.run_colors);
       }
@@ -180,7 +193,12 @@ export function WorkspaceView({
       .then(record => {
         if (ctrl.signal.aborted) return;
         setPinnedRunIds(new Set(record.payload.pinned_runs ?? []));
-        setRunGroupBy(record.payload.group_by ?? '');
+        loadedLayoutGeneratedRef.current = Boolean(record.generated);
+        loadedLayoutHasGroupByRef.current = record.payload.group_by !== undefined;
+        const defaultGrp = record.generated && record.payload.group_by === undefined && groupsCountRef.current > 0
+          ? 'groups'
+          : (record.payload.group_by ?? '');
+        setRunGroupBy(defaultGrp);
         if (record.payload.run_colors) {
           onSyncCustomRunColors(record.payload.run_colors);
         }
@@ -190,6 +208,19 @@ export function WorkspaceView({
       });
     return () => ctrl.abort();
   }, [api, project.id, initialRunsLayout, onSyncCustomRunColors]);
+
+  // If groups arrive after an auto-generated layout with no saved group_by, default to grouping by Group (W&B UX)
+  useEffect(() => {
+    if (
+      groups.length > 0
+      && loadedLayoutGeneratedRef.current
+      && !loadedLayoutHasGroupByRef.current
+      && !userTouchedGroupByRef.current
+      && !runGroupBy
+    ) {
+      setRunGroupBy('groups');
+    }
+  }, [groups.length, runGroupBy]);
 
   const effectiveRunColorMap = useMemo(
     () => (runColorMap.size > 0 || runs.length === 0 ? runColorMap : buildRunColorMap(runs, customRunColors)),
@@ -225,7 +256,7 @@ export function WorkspaceView({
     setSelectedRunIds(prev => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
-      else if (next.size < 200) next.add(id);
+      else next.add(id);
       return next;
     });
   }, []);
@@ -256,6 +287,7 @@ export function WorkspaceView({
 
   const handleChangeRunGroupByFromRollouts = useCallback(
     (field: string) => {
+      userTouchedGroupByRef.current = true;
       setRunGroupBy(field);
       void persistSidebarPatch({ group_by: field });
     },
@@ -418,7 +450,10 @@ export function WorkspaceView({
               pinnedRunIds={pinnedRunIds}
               onSyncPinnedRunIds={setPinnedRunIds}
               runGroupBy={runGroupBy}
-              onSyncRunGroupBy={setRunGroupBy}
+              onSyncRunGroupBy={field => {
+                userTouchedGroupByRef.current = true;
+                setRunGroupBy(field);
+              }}
               sidebarWidth={sidebarWidth}
               onChangeSidebarWidth={setSidebarWidth}
               onSelectGroup={onSelectGroup}

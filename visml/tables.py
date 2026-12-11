@@ -251,8 +251,8 @@ def table_catalog(
     clauses: list[str] = ["instr(metrics, '\"_type\"') > 0"]
     args: list[Any] = []
     if run_ids is not None:
-        if not isinstance(run_ids, list) or not 1 <= len(run_ids) <= 200:
-            raise ValueError("run_ids must contain 1..200 run IDs")
+        if not isinstance(run_ids, list) or not 1 <= len(run_ids) <= 500:
+            raise ValueError("run_ids must contain 1..500 run IDs")
         clauses.append("run_id IN (" + ",".join("?" for _ in run_ids) + ")")
         args.extend(run_ids)
     where = " WHERE " + " AND ".join(clauses)
@@ -518,8 +518,8 @@ def query_tables(
     clauses: list[str] = ["instr(metrics, '\"_type\"') > 0"]
     args: list[Any] = []
     if run_ids is not None:
-        if not isinstance(run_ids, list) or not 1 <= len(run_ids) <= 200:
-            raise ValueError("run_ids must contain 1..200 run IDs")
+        if not isinstance(run_ids, list) or not 1 <= len(run_ids) <= 500:
+            raise ValueError("run_ids must contain 1..500 run IDs")
         clauses.append("run_id IN (" + ",".join("?" for _ in run_ids) + ")")
         args.extend(run_ids)
     if step is not None:

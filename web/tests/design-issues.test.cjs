@@ -29,7 +29,9 @@ const {
   groupExplorerRuns,
   middleTruncate,
   orderMetricSections,
+  parseGroupByFields,
   reorderItems,
+  serializeGroupByFields,
 } = require('../.test-build/lib/runExplorer.js');
 const { notebookPanelsForSave } = require('../.test-build/lib/notebookLayout.js');
 
@@ -263,5 +265,60 @@ test('global notes grouping, cross-project copy path suggestion, frontmatter rew
   assert.deepEqual(
     orderMetricSections(['_step', '_runtime', 'vital', 'eval', 'run_1'], [], []),
     ['eval', 'run_1', 'vital', '_runtime', '_step'],
+  );
+});
+
+test('multi-field grouping, multi-level sort, missing-value sinking, and empty/hidden run filters', () => {
+  assert.deepEqual(parseGroupByFields(''), []);
+  assert.deepEqual(parseGroupByFields('groups'), ['groups']);
+  assert.equal(serializeGroupByFields(['groups']), 'groups');
+  const multi = serializeGroupByFields(['groups', 'config.lr', 'groups']);
+  assert.deepEqual(parseGroupByFields(multi), ['groups', 'config.lr']);
+
+  const runs = [
+    { id: 'r1', name: 'a', status: 'finished', row_count: 100, last_step: 50, last_timestamp: '2026-12-01T10:00:00Z', groups: ['g1'], config: { lr: 1e-4 }, summary: { score: 0.7 } },
+    { id: 'r2', name: 'b', status: 'finished', row_count: 0, last_step: null, last_timestamp: null, groups: ['g2'], config: { lr: 1e-4 }, summary: {} },
+    { id: 'r3', name: 'c', status: 'finished', row_count: 200, last_step: 80, last_timestamp: '2026-12-03T10:00:00Z', groups: ['g2'], config: { lr: 1e-4 }, summary: { score: 0.9 } },
+    { id: 'r4', name: 'd', status: 'finished', row_count: 50, last_step: 80, last_timestamp: '2026-12-02T10:00:00Z', groups: ['g1'], config: { lr: 2e-4 }, summary: { score: 0.9 } },
+  ];
+  const gmap = new Map([['g1', 'alpha'], ['g2', 'beta']]);
+
+  // Multi-level sort: score desc (missing sinks to bottom), tie-break by row_count desc
+  const sorted = filterAndSortRuns(runs, {
+    search: '',
+    regex: false,
+    filters: [],
+    sortBy: 'summary.score',
+    sortDir: 'desc',
+    sortRules: [
+      { field: 'summary.score', dir: 'desc' },
+      { field: 'row_count', dir: 'desc' },
+    ],
+    groupBy: '',
+    pinnedIds: new Set(),
+    groupNameMap: gmap,
+  });
+  assert.deepEqual(sorted.map(r => r.id), ['r3', 'r4', 'r1', 'r2']);
+
+  // Hide empty runs (row_count === 0) and manually hidden runs
+  const nonEmpty = filterAndSortRuns(runs, {
+    search: '',
+    regex: false,
+    filters: [],
+    sortBy: 'name',
+    sortDir: 'asc',
+    groupBy: '',
+    pinnedIds: new Set(),
+    hideEmptyRuns: true,
+    hideManuallyHidden: true,
+    selectedRunIds: new Set(['r1', 'r2', 'r3']),
+  });
+  assert.deepEqual(nonEmpty.map(r => r.id), ['r1', 'r3']);
+
+  // Multi-field grouping + sorting groups by last_timestamp desc (beta has latest timestamp 12-03)
+  const grouped = groupExplorerRuns(runs, multi, gmap, [{ field: 'last_timestamp', dir: 'desc' }]);
+  assert.deepEqual(
+    grouped.map(([k, list]) => [k, list.length]),
+    [['beta · 0.0001', 2], ['alpha · 0.0002', 1], ['alpha · 0.0001', 1]],
   );
 });

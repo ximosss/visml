@@ -250,3 +250,12 @@ def test_unscored_summary_and_sft_stream(runs):
     assert episodes.list_episodes(runs, reward_min=0)["total"] == 0
     with db(runs) as conn:
         assert conn.execute("SELECT COUNT(*) FROM vis_episodes").fetchone()[0] == 2
+
+
+def test_list_episodes_accepts_large_run_id_batches(runs):
+    record(runs)
+    many_ids = ["r1"] + [f"extra-{i}" for i in range(249)]
+    res = episodes.list_episodes(runs, run_ids=many_ids)
+    assert res["total"] == 1
+    with pytest.raises(ValueError):
+        episodes.list_episodes(runs, run_ids=[f"r-{i}" for i in range(501)])

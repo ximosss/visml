@@ -5,23 +5,76 @@ export type ExplorerFilterOp = 'contains' | 'eq' | 'ne' | 'gt' | 'gte' | 'lt' | 
 
 export interface ExplorerFilterRule {
   id: string;
-  field: string; // 'name' | 'status' | 'tags' | 'config.*' | 'summary.*'
+  field: string; // 'name' | 'status' | 'tags' | 'groups' | 'row_count' | 'config.*' | 'summary.*'
   op: ExplorerFilterOp;
   value: string;
+}
+
+export interface ExplorerSortRule {
+  field: string; // 'last_timestamp' | 'name' | 'last_step' | 'row_count' | 'status' | 'groups' | 'config.*' | 'summary.*'
+  dir: 'asc' | 'desc';
 }
 
 export interface ExplorerQuery {
   search: string;
   regex: boolean;
   filters: ExplorerFilterRule[];
-  sortBy: string; // 'last_timestamp' | 'name' | 'last_step' | 'status' | 'config.*' | 'summary.*'
+  sortBy: string;
   sortDir: 'asc' | 'desc';
-  groupBy: string; // '' | 'status' | 'groups' | 'config.*'
+  /** Optional multi-level sort rules (takes precedence over sortBy/sortDir when non-empty). */
+  sortRules?: readonly ExplorerSortRule[];
+  groupBy: string; // '' | 'status' | 'groups' | 'config.*' | JSON array for multi-level grouping
   pinnedIds: ReadonlySet<string>;
   /** Optional active group run IDs; when provided, only runs belonging to this group are shown. */
   activeGroupRunIds?: ReadonlySet<string> | null;
   /** Optional group ID -> display name map so filtering/grouping by `groups` uses readable names. */
   groupNameMap?: ReadonlyMap<string, string>;
+  /** Hide runs with 0 logged metric rows. */
+  hideEmptyRuns?: boolean;
+  /** Hide runs that are currently toggled hidden (not in selectedRunIds). */
+  hideManuallyHidden?: boolean;
+  selectedRunIds?: ReadonlySet<string>;
+}
+
+export function parseGroupByFields(raw: string | readonly string[] | undefined | null): string[] {
+  if (!raw) return [];
+  if (Array.isArray(raw)) {
+    const out: string[] = [];
+    for (const item of raw) {
+      const s = String(item ?? '').trim();
+      if (s && !out.includes(s)) out.push(s);
+    }
+    return out;
+  }
+  const text = String(raw).trim();
+  if (!text) return [];
+  if (text.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(text);
+      if (Array.isArray(parsed)) {
+        const out: string[] = [];
+        for (const item of parsed) {
+          const s = String(item ?? '').trim();
+          if (s && !out.includes(s)) out.push(s);
+        }
+        return out;
+      }
+    } catch {
+      // Fallback to single field name
+    }
+  }
+  return [text];
+}
+
+export function serializeGroupByFields(fields: readonly string[]): string {
+  const unique: string[] = [];
+  for (const raw of fields) {
+    const s = raw.trim();
+    if (s && !unique.includes(s)) unique.push(s);
+  }
+  if (unique.length === 0) return '';
+  if (unique.length === 1) return unique[0];
+  return JSON.stringify(unique);
 }
 
 /** W&B-style middle ellipsis so both prefix and suffix (seed/date/hash) stay readable. */
@@ -33,7 +86,7 @@ export function middleTruncate(text: string, maxLen = 24): string {
   return `${text.slice(0, head)}...${text.slice(text.length - tail)}`;
 }
 
-function readField(
+export function readExplorerField(
   run: Run,
   field: string,
   groupNameMap?: ReadonlyMap<string, string>,
@@ -46,9 +99,41 @@ function readField(
     return gids.map(gid => groupNameMap?.get(gid) ?? gid).join(', ');
   }
   if (field === 'tags') return (run.tags ?? []).join(' ');
-  if (field === 'last_step') return run.last_step ?? 0;
-  if (field === 'last_timestamp') return run.last_timestamp ? Date.parse(run.last_timestamp) : 0;
+  if (field === 'last_step') return run.last_step ?? null;
+  if (field === 'row_count') return run.row_count ?? 0;
+  if (field === 'last_timestamp') return run.last_timestamp ? Date.parse(run.last_timestamp) : null;
   return resolveRunField(run, field);
+}
+
+function isMissingSortVal(v: unknown): boolean {
+  return v === null || v === undefined || v === '' || (typeof v === 'number' && !Number.isFinite(v));
+}
+
+function compareFieldValues(va: unknown, vb: unknown, dir: 1 | -1): number {
+  const aMissing = isMissingSortVal(va);
+  const bMissing = isMissingSortVal(vb);
+  if (aMissing && bMissing) return 0;
+  // Missing values always sink to the bottom regardless of asc/desc
+  if (aMissing) return 1;
+  if (bMissing) return -1;
+
+  if (typeof va === 'number' && typeof vb === 'number') {
+    if (va !== vb) return (va - vb) * dir;
+    return 0;
+  }
+  const na = typeof va === 'boolean' ? (va ? 1 : 0) : Number(va);
+  const nb = typeof vb === 'boolean' ? (vb ? 1 : 0) : Number(vb);
+  if (
+    typeof va !== 'string'
+    && typeof vb !== 'string'
+    && Number.isFinite(na)
+    && Number.isFinite(nb)
+  ) {
+    if (na !== nb) return (na - nb) * dir;
+    return 0;
+  }
+  const cmp = String(va).localeCompare(String(vb));
+  return cmp !== 0 ? cmp * dir : 0;
 }
 
 function matchesRule(
@@ -56,7 +141,7 @@ function matchesRule(
   rule: ExplorerFilterRule,
   groupNameMap?: ReadonlyMap<string, string>,
 ): boolean {
-  const raw = readField(run, rule.field, groupNameMap);
+  const raw = readExplorerField(run, rule.field, groupNameMap);
   const target = rule.value.trim();
   if (!target) return true;
 
@@ -100,9 +185,14 @@ export function filterAndSortRuns(runs: Run[], query: ExplorerQuery): Run[] {
   const matchSearch = buildSearchMatcher(query.search, query.regex);
   const groupScope = query.activeGroupRunIds;
   const groupNameMap = query.groupNameMap;
+  const hideEmpty = Boolean(query.hideEmptyRuns);
+  const hideHidden = Boolean(query.hideManuallyHidden && query.selectedRunIds);
+  const selectedIds = query.selectedRunIds;
 
   const filtered = runs.filter(run => {
     if (groupScope && !groupScope.has(run.id)) return false;
+    if (hideEmpty && (run.row_count ?? 0) === 0) return false;
+    if (hideHidden && selectedIds && !selectedIds.has(run.id)) return false;
     if (matchSearch) {
       const matched =
         matchSearch(run.name || '') ||
@@ -118,41 +208,96 @@ export function filterAndSortRuns(runs: Run[], query: ExplorerQuery): Run[] {
     return true;
   });
 
-  const dir = query.sortDir === 'asc' ? 1 : -1;
+  const activeRules: readonly ExplorerSortRule[] =
+    query.sortRules && query.sortRules.length > 0
+      ? query.sortRules
+      : [{ field: query.sortBy, dir: query.sortDir }];
+
   return [...filtered].sort((a, b) => {
     const aPin = query.pinnedIds.has(a.id) ? 1 : 0;
     const bPin = query.pinnedIds.has(b.id) ? 1 : 0;
     if (aPin !== bPin) return bPin - aPin;
 
-    const va = readField(a, query.sortBy, groupNameMap);
-    const vb = readField(b, query.sortBy, groupNameMap);
-    if (typeof va === 'number' && typeof vb === 'number') {
-      if (va !== vb) return (va - vb) * dir;
-    } else {
-      const sa = String(va ?? '');
-      const sb = String(vb ?? '');
-      const cmp = sa.localeCompare(sb);
-      if (cmp !== 0) return cmp * dir;
+    for (const rule of activeRules) {
+      const dir: 1 | -1 = rule.dir === 'asc' ? 1 : -1;
+      const va = readExplorerField(a, rule.field, groupNameMap);
+      const vb = readExplorerField(b, rule.field, groupNameMap);
+      const cmp = compareFieldValues(va, vb, dir);
+      if (cmp !== 0) return cmp;
     }
     return (a.name || a.id).localeCompare(b.name || b.id);
   });
 }
 
+function groupRepresentativeValue(
+  runs: Run[],
+  field: string,
+  dir: 'asc' | 'desc',
+  groupNameMap?: ReadonlyMap<string, string>,
+): unknown {
+  let best: unknown = null;
+  const stepDir: 1 | -1 = dir === 'asc' ? 1 : -1;
+  for (const run of runs) {
+    const v = readExplorerField(run, field, groupNameMap);
+    if (isMissingSortVal(v)) continue;
+    if (best === null || compareFieldValues(v, best, stepDir) < 0) {
+      best = v;
+    }
+  }
+  return best;
+}
+
 export function groupExplorerRuns(
   runs: Run[],
-  groupBy: string,
+  groupBy: string | readonly string[],
   groupNameMap?: ReadonlyMap<string, string>,
+  sortRules?: readonly ExplorerSortRule[],
 ): Array<[string | null, Run[]]> {
-  if (!groupBy) return [[null, runs]];
+  const fields = parseGroupByFields(groupBy);
+  if (fields.length === 0) return [[null, runs]];
+
   const map = new Map<string, Run[]>();
   for (const run of runs) {
-    const val = readField(run, groupBy, groupNameMap);
-    const key = val === null || val === undefined || val === '' ? '—' : String(val);
+    let key: string;
+    if (fields.length === 1) {
+      const val = readExplorerField(run, fields[0], groupNameMap);
+      key = val === null || val === undefined || val === '' ? '—' : String(val);
+    } else {
+      key = fields
+        .map(f => {
+          const val = readExplorerField(run, f, groupNameMap);
+          return val === null || val === undefined || val === '' ? '—' : String(val);
+        })
+        .join(' · ');
+    }
     const list = map.get(key) ?? [];
     list.push(run);
     map.set(key, list);
   }
-  return [...map.entries()].sort(([a], [b]) => a.localeCompare(b));
+
+  const entries = [...map.entries()];
+  if (!sortRules || sortRules.length === 0) {
+    return entries.sort(([a], [b]) => a.localeCompare(b));
+  }
+
+  return entries.sort(([labelA, listA], [labelB, listB]) => {
+    for (const rule of sortRules) {
+      const dir: 1 | -1 = rule.dir === 'asc' ? 1 : -1;
+      if (rule.field === 'name' || rule.field === 'groups') {
+        // Put ungrouped placeholder '—' at the end
+        if (labelA === '—' && labelB !== '—') return 1;
+        if (labelB === '—' && labelA !== '—') return -1;
+        const cmp = labelA.localeCompare(labelB);
+        if (cmp !== 0) return cmp * dir;
+        continue;
+      }
+      const va = groupRepresentativeValue(listA, rule.field, rule.dir, groupNameMap);
+      const vb = groupRepresentativeValue(listB, rule.field, rule.dir, groupNameMap);
+      const cmp = compareFieldValues(va, vb, dir);
+      if (cmp !== 0) return cmp;
+    }
+    return labelA.localeCompare(labelB);
+  });
 }
 
 const DEFAULT_SECTION_PRIORITY: Record<string, number> = {

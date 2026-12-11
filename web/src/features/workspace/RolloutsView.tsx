@@ -302,11 +302,15 @@ export function RolloutsView({
     setLoading(true);
     setError(null);
 
+    const episodeRunIds =
+      selectedRunList.length > 0 && selectedRunList.length < runs.length
+        ? selectedRunList.slice(0, 500)
+        : null;
     api
       .queryEpisodes(
         projectId,
         {
-          run_ids: selectedRunList.length > 0 && selectedRunList.length < runs.length ? selectedRunList : null,
+          run_ids: episodeRunIds,
           search: search.trim() || null,
           filters: serializedTraceFilters,
           sort_by: traceSortBy,

@@ -148,7 +148,7 @@ class EpisodeWrite(RequestModel):
 
 class EpisodeQuery(RequestModel):
     run_id: str | None = None
-    run_ids: list[str] | None = Field(default=None, min_length=1, max_length=100)
+    run_ids: list[str] | None = Field(default=None, min_length=1, max_length=500)
     step: int | None = Field(default=None, ge=0, strict=True)
     step_min: int | None = Field(default=None, ge=0, strict=True)
     step_max: int | None = Field(default=None, ge=0, strict=True)
@@ -167,7 +167,7 @@ class EpisodeQuery(RequestModel):
 
 
 class TableQuery(RequestModel):
-    run_ids: list[str] | None = Field(default=None, min_length=1, max_length=200)
+    run_ids: list[str] | None = Field(default=None, min_length=1, max_length=500)
     keys: list[str] | None = Field(default=None, min_length=1, max_length=100)
     step: int | None = Field(default=None, ge=0, strict=True)
     step_min: int | None = Field(default=None, ge=0, strict=True)

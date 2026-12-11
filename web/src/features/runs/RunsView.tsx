@@ -160,7 +160,8 @@ export function RunsView({
   const { t } = useI18n();
   // Only Explorer + Charts (default) or Full-Width Table (no split-table mode!)
   const [viewMode, setViewMode] = useState<'explorer' | 'full-table'>('explorer');
-  const [internalSelectedRunIds, setInternalSelectedRunIds] = useState<Set<string>>(() => new Set(runs.slice(0, 200).map(r => r.id)));
+  const [internalSelectedRunIds, setInternalSelectedRunIds] = useState<Set<string>>(() => new Set(runs.map(r => r.id)));
+  const [sidebarOrderedRunIds, setSidebarOrderedRunIds] = useState<string[] | null>(null);
   const selectedRunIds = controlledSelectedRunIds ?? internalSelectedRunIds;
   const setSelectedRunIds = (next: Set<string> | ((prev: Set<string>) => Set<string>)) => {
     if (controlledSetSelectedRunIds) {
@@ -305,6 +306,8 @@ export function RunsView({
     () => (activeGroupId ? groups.find(g => g.id === activeGroupId) ?? null : null),
     [activeGroupId, groups],
   );
+  const groupsCountRef = useRef(groups.length);
+  groupsCountRef.current = groups.length;
 
   // Hydrate saved layout from preloaded initialLayout when available (avoids redundant GET /layouts/runs)
   const applyLayoutRecord = useCallback((record: LayoutRecord) => {
@@ -332,9 +335,13 @@ export function RunsView({
     setPointAggregation('full');
     setMaxRuns(record.payload.max_runs ?? DEFAULT_MAX_RUNS);
     setUseGrouping(false);
-    const loadedGroupBy = record.payload.group_by ?? '';
+    const loadedGroupBy = record.generated && record.payload.group_by === undefined && groupsCountRef.current > 0
+      ? 'groups'
+      : (record.payload.group_by ?? '');
     setInternalRunGroupBy(loadedGroupBy);
-    onSyncRunGroupBy?.(loadedGroupBy);
+    if (record.payload.group_by !== undefined || !record.generated) {
+      onSyncRunGroupBy?.(loadedGroupBy);
+    }
     setGroupAgg(record.payload.group_agg ?? 'mean');
     setGroupShading(record.payload.group_shading ?? 'minmax');
     setShowLegend(record.payload.show_legend ?? true);
@@ -389,7 +396,7 @@ export function RunsView({
     previousGroup.current = activeGroup?.id ?? null;
     if (activeGroup && changed) {
       selectionInitialized.current = true;
-      setInternalSelectedRunIds(new Set(activeGroup.runs.slice(0, 200)));
+      setInternalSelectedRunIds(new Set(activeGroup.runs));
       return;
     }
     if (!runs.length) return;
@@ -397,7 +404,7 @@ export function RunsView({
     const chooseDefaults = !selectionInitialized.current;
     selectionInitialized.current = true;
     setInternalSelectedRunIds(ids => {
-      if (chooseDefaults) return new Set(runs.slice(0, 200).map(run => run.id));
+      if (chooseDefaults) return new Set(runs.map(run => run.id));
       const kept = [...ids].filter(id => valid.has(id));
       return kept.length === ids.size ? ids : new Set(kept);
     });
@@ -634,9 +641,60 @@ export function RunsView({
     }
   }
 
-  const selectedRunList = useMemo(
-    () => runs.filter(r => selectedRunIds.has(r.id)).map(r => r.id),
-    [runs, selectedRunIds],
+  // Order selected runs by the sidebar's active sort/pin order so chart maxRuns always matches what the user sees at the top
+  const selectedRunList = useMemo(() => {
+    if (sidebarOrderedRunIds && sidebarOrderedRunIds.length > 0) {
+      const seen = new Set<string>();
+      const ordered: string[] = [];
+      for (const id of sidebarOrderedRunIds) {
+        if (selectedRunIds.has(id) && !seen.has(id)) {
+          seen.add(id);
+          ordered.push(id);
+        }
+      }
+      for (const r of runs) {
+        if (selectedRunIds.has(r.id) && !seen.has(r.id)) {
+          seen.add(r.id);
+          ordered.push(r.id);
+        }
+      }
+      return ordered;
+    }
+    return runs.filter(r => selectedRunIds.has(r.id)).map(r => r.id);
+  }, [runs, selectedRunIds, sidebarOrderedRunIds]);
+
+  const catalogRunSetByKey = useMemo(() => {
+    const map = new Map<string, Set<string>>();
+    for (const metric of catalog) {
+      if (metric.runs.length > 0) {
+        map.set(metric.key, new Set(metric.runs));
+      }
+    }
+    return map;
+  }, [catalog]);
+
+  // Resolve the exact selected runs that actually logged a panel's metrics before applying maxRuns.
+  // Prevents blank charts when a metric section (e.g. run_16) is owned by runs outside the first 10 runs.
+  const resolveRunsForPanel = useCallback(
+    (keys: readonly string[], effMaxRuns: number, needsAllRuns: boolean): string[] => {
+      if (selectedRunList.length === 0) return [];
+      let union: Set<string> | null = null;
+      let allKnown = keys.length > 0;
+      for (const k of keys) {
+        const set = catalogRunSetByKey.get(k);
+        if (!set) {
+          allKnown = false;
+          break;
+        }
+        if (!union) union = new Set(set);
+        else for (const rid of set) union.add(rid);
+      }
+      const candidates = allKnown && union
+        ? selectedRunList.filter(rid => union.has(rid))
+        : selectedRunList;
+      return needsAllRuns ? candidates : candidates.slice(0, effMaxRuns);
+    },
+    [selectedRunList, catalogRunSetByKey],
   );
   const selectedRunsObj = useMemo(
     () => runs.filter(r => selectedRunIds.has(r.id)),
@@ -811,9 +869,13 @@ export function RunsView({
   function panelQuery(panel: LayoutPanel | undefined, keys: string[]): PanelQuery {
     const queryKeys = panel?.x_metric ? [...new Set([...keys, panel.x_metric])] : keys;
     const axis: XAxis = panel?.x_metric ? 'step' : (panel?.x_axis ?? xAxis);
+    const effMaxRuns = panel?.max_runs ?? maxRuns;
+    const effGroupAgg: PanelGroupAggMode = panel?.group_agg ?? 'none';
+    const needsAllRuns = effGroupAgg !== 'none' || aggregateEnabled;
+    const runIds = resolveRunsForPanel(queryKeys, effMaxRuns, needsAllRuns);
     // Always fetch unsmoothed series from the compact server series cache (smooth: 0)
     // and apply EMA / running average / Gaussian smoothing client-side at 60fps with 0 rescans.
-    return { keys: queryKeys, axis, smooth: 0 };
+    return { keys: queryKeys, axis, smooth: 0, runIds };
   }
   function panelRange(axis: XAxis) {
     return axis === xAxis ? appliedRange : null;
@@ -984,20 +1046,16 @@ export function RunsView({
       : pointAggregation === 'full'
       ? 450
       : 250;
-  const anyPanelUsesGroupAgg = customPanels.some(p => p.group_agg && p.group_agg !== 'none')
-    || [...autoPanels.values()].some(p => p.group_agg && p.group_agg !== 'none');
-  const maxPanelRunsNeeded = Math.max(
-    maxRuns,
-    ...customPanels.map(p => p.max_runs ?? maxRuns),
-    ...[...autoPanels.values()].map(p => p.max_runs ?? maxRuns),
-  );
-  const metricQueryRuns = anyPanelUsesGroupAgg || aggregateEnabled
-    ? selectedRunList
-    : selectedRunList.slice(0, maxPanelRunsNeeded);
-  const { scopes, loading: loadingMetrics, error: metricError, refresh: refreshMetrics } = useWorkspaceMetrics(
+  const {
+    scopes,
+    loading: loadingMetrics,
+    error: metricError,
+    refresh: refreshMetrics,
+    isKeyPending,
+  } = useWorkspaceMetrics(
     api,
     projectId,
-    metricQueryRuns,
+    selectedRunList,
     viewMode === 'full-table' || !layoutLoaded || needsAutoCollapse ? [] : chartPanels,
     xAxis,
     appliedRange,
@@ -1022,8 +1080,10 @@ export function RunsView({
     const effSmoothMethod = panel?.smooth_method ?? smoothMethod;
     const clientSmooth = effSmooth > 0;
     const effMaxRuns = panel?.max_runs ?? maxRuns;
-    const allowedRunIds = new Set(selectedRunList.slice(0, effMaxRuns));
     const effGroupAgg: PanelGroupAggMode = panel?.group_agg ?? 'none';
+    const panelTargetRuns = spec.runIds ?? resolveRunsForPanel(keys, effMaxRuns, effGroupAgg !== 'none' || aggregateEnabled);
+    const allowedRunIds = new Set(panelTargetRuns);
+    const pending = isKeyPending(metricScopeKey(spec.axis, spec.smooth), spec.keys, panelTargetRuns);
     const effGroupShading: GroupShadingMode = panel?.group_shading ?? groupShading;
     const effColorByMetric = panel?.color_by_metric ?? false;
     const effChartType = panel?.chart_type ?? 'auto';
@@ -1202,6 +1262,7 @@ export function RunsView({
     return {
       chartSeries,
       bandSeries,
+      pending,
       isBar,
       barItems,
       hasNaN,
@@ -1277,7 +1338,7 @@ export function RunsView({
     setSelectedRunIds(prev => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
-      else if (next.size < 200) next.add(id);
+      else next.add(id);
       return next;
     });
   }
@@ -1285,7 +1346,7 @@ export function RunsView({
   function handleLegendClick(runId: string, event: React.MouseEvent) {
     hoverBus.emit(null);
     if (event.altKey || event.shiftKey) {
-      const scopeIds = activeGroup ? activeGroup.runs.slice(0, 200) : runs.slice(0, 200).map(r => r.id);
+      const scopeIds = activeGroup ? activeGroup.runs : runs.map(r => r.id);
       if (selectedRunIds.size === 1 && selectedRunIds.has(runId)) {
         setSelectedRunIds(new Set(scopeIds));
       } else {
@@ -2362,6 +2423,7 @@ export function RunsView({
         groupColorMap={groupColorMap}
         sidebarWidth={sidebarWidth}
         onChangeSidebarWidth={onChangeSidebarWidth}
+        onOrderedRunIdsChange={setSidebarOrderedRunIds}
       />
 
       {/* Main Chart Panel Bank Canvas */}
@@ -3410,8 +3472,12 @@ export function RunsView({
                                       </button>
                                     </div>
 
-                                    {loadingMetrics && view.chartSeries.length === 0 && view.bandSeries.length === 0 ? (
+                                    {view.pending && view.chartSeries.length === 0 && view.bandSeries.length === 0 ? (
                                       <div className="h-[208px] animate-pulse rounded-lg bg-[var(--bg-subtle)]" />
+                                    ) : view.chartSeries.length === 0 && view.bandSeries.length === 0 ? (
+                                      <div className="flex h-[184px] items-center justify-center rounded-lg border border-dashed border-[var(--border-subtle)] bg-[var(--bg-canvas)]/40 px-3 text-center text-xs text-[var(--ink-muted)]">
+                                        {t('metrics.noPointsInSelection')}
+                                      </div>
                                     ) : view.isBar ? (
                                       <ScalarBarChart
                                         items={view.barItems}
@@ -3463,44 +3529,6 @@ export function RunsView({
                               })}
                             </div>
                           ) : null}
-
-                          {slice.totalPages > 1 && (
-                            <div className="mt-2.5 flex items-center justify-end gap-1.5 text-xs text-[var(--ink-muted)]">
-                              <Button
-                                variant="outline"
-                                size="sm"
-                                className="h-7 px-2"
-                                disabled={slice.safePage === 0}
-                                onClick={() =>
-                                  setSectionPages(prev => ({
-                                    ...prev,
-                                    [sectionName]: Math.max(0, slice.safePage - 1),
-                                  }))
-                                }
-                              >
-                                <ChevronLeft className="h-3.5 w-3.5" />
-                                <span>{t('metrics.prevPage')}</span>
-                              </Button>
-                              <span className="px-2 font-mono-num text-xs text-[var(--ink-secondary)]">
-                                {t('metrics.pageOf', { page: slice.safePage + 1, total: slice.totalPages })}
-                              </span>
-                              <Button
-                                variant="outline"
-                                size="sm"
-                                className="h-7 px-2"
-                                disabled={slice.safePage >= slice.totalPages - 1}
-                                onClick={() =>
-                                  setSectionPages(prev => ({
-                                    ...prev,
-                                    [sectionName]: Math.min(slice.totalPages - 1, slice.safePage + 1),
-                                  }))
-                                }
-                              >
-                                <span>{t('metrics.nextPage')}</span>
-                                <ChevronRight className="h-3.5 w-3.5" />
-                              </Button>
-                            </div>
-                          )}
 
                           {sectionTables.length > 0 && (
                             <div className={cn('space-y-3', slice.totalCards > 0 && 'mt-3')}>

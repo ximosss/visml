@@ -584,8 +584,8 @@ def list_episodes(
     )
     clauses, args = [], []
     if run_ids is not None:
-        if not isinstance(run_ids, list) or not 1 <= len(run_ids) <= 100:
-            raise ValueError("run_ids must contain 1..100 run IDs")
+        if not isinstance(run_ids, list) or not 1 <= len(run_ids) <= 500:
+            raise ValueError("run_ids must contain 1..500 run IDs")
         for rid in run_ids:
             _text(rid, "run_id")
         clauses.append("run_id IN (" + ",".join("?" for _ in run_ids) + ")")
