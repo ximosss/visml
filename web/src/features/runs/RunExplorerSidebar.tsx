@@ -1197,7 +1197,7 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
                     </button>
                   )}
                 </div>
-                <div className="grid grid-cols-6 gap-1.5">
+                <div className="grid grid-cols-8 gap-1.5">
                   {getSeriesPalette(theme).map(hex => (
                     <button
                       key={hex}
@@ -1216,7 +1216,7 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
                   <span className="font-mono-num uppercase">{color}</span>
                   <input
                     type="color"
-                    value={/^#[0-9a-fA-F]{6}$/.test(color) ? color : '#1d6fd6'}
+                    value={/^#[0-9a-fA-F]{6}$/.test(color) ? color : '#587ad2'}
                     onChange={e => onChangeRunColor(run.id, e.target.value)}
                     aria-label={t('runs.pickColor')}
                     className="h-5 w-7 cursor-pointer rounded border border-[var(--border-subtle)] bg-transparent p-0"

@@ -22,12 +22,12 @@ const {
   selectLookaheadSections,
 } = require('../.test-build/lib/metricScheduler.js');
 
-test('perceptual light and dark palettes have 24 distinct swatches and 10 Tier-1 hues', () => {
+test('SwanLab light and dark palettes have 16 distinct matte swatches and 10 Tier-1 hues', () => {
   assert.equal(PRIMARY_PALETTE_COUNT, 10);
-  assert.equal(SERIES_PALETTE_LIGHT.length, 24);
-  assert.equal(SERIES_PALETTE_DARK.length, 24);
-  assert.equal(new Set(SERIES_PALETTE_LIGHT).size, 24);
-  assert.equal(new Set(SERIES_PALETTE_DARK).size, 24);
+  assert.equal(SERIES_PALETTE_LIGHT.length, 16);
+  assert.equal(SERIES_PALETTE_DARK.length, 16);
+  assert.equal(new Set(SERIES_PALETTE_LIGHT).size, 16);
+  assert.equal(new Set(SERIES_PALETTE_DARK).size, 16);
 });
 
 test('visible-set priority prevents collisions on large 68-run projects', () => {
@@ -45,12 +45,12 @@ test('visible-set priority prevents collisions on large 68-run projects', () => 
     assert.ok(tier1.has(hex), `expected Tier-1 color, got ${hex}`);
   }
 
-  // Up to 24 simultaneously visible runs must all get 24 unique colors
-  const visible24 = runs.slice(30, 54).map(r => r.id);
-  const darkMap = buildRunColorMap(runs, { [visible24[0]]: '#abcdef' }, { theme: 'dark', priorityRunIds: visible24 });
-  assert.equal(darkMap.get(visible24[0]), '#abcdef');
-  assert.equal(new Set(visible24.map(id => darkMap.get(id))).size, 24);
-  assert.ok(SERIES_PALETTE_DARK.includes(darkMap.get(visible24[1])));
+  // Up to 16 simultaneously visible runs must all get 16 unique SwanLab colors
+  const visible16 = runs.slice(30, 46).map(r => r.id);
+  const darkMap = buildRunColorMap(runs, { [visible16[0]]: '#abcdef' }, { theme: 'dark', priorityRunIds: visible16 });
+  assert.equal(darkMap.get(visible16[0]), '#abcdef');
+  assert.equal(new Set(visible16.map(id => darkMap.get(id))).size, 16);
+  assert.ok(SERIES_PALETTE_DARK.includes(darkMap.get(visible16[1])));
 
   // Group color map avoids collisions across groups
   const grpMap = buildGroupColorMap(['baseline', 'sft-v10', 'rl-grpo', 'rl-ppo', 'ablation'], 'light');

@@ -654,7 +654,7 @@ export function NotebookApp() {
 
   const inspectRunColor = useMemo(() => {
     const targetId = inspectRunId ?? route.runId;
-    if (!targetId) return theme === 'dark' ? '#5ca4ff' : '#1d6fd6';
+    if (!targetId) return theme === 'dark' ? '#7596e6' : '#587ad2';
     return runColorMap.get(targetId) ?? runColor(targetId, undefined, theme);
   }, [inspectRunId, route.runId, runColorMap, theme]);
 

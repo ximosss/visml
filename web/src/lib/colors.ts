@@ -1,65 +1,48 @@
 /**
- * Perceptually uniform, colorblind-safe categorical palettes tuned in OKLCH.
- * Tier 1 (first 10) maximizes inter-hue distance with >= 3.2:1 non-text contrast
- * against its respective surface background (light #ffffff / dark #1a1b1e).
- * Tier 2 (11..24) interleaves distinct hue/lightness steps for dense comparisons.
+ * Official SwanLab MLOps 16-color matte categorical palette (SwanHubX/SwanLab-Dashboard
+ * `swanboard/utils/font.py`), reordered so the first 10 slots alternate maximally distinct
+ * warm/cool hues while keeping SwanLab's calm, low-glare editorial aesthetic.
  */
 export const SERIES_PALETTE_LIGHT = [
-  // Tier 1: 10 primary high-contrast hues (Okabe-Ito / Tableau / Tol inspired)
-  '#1d6fd6', // Cobalt Blue
-  '#e06014', // Vermilion Orange
-  '#168a5b', // Forest Emerald
-  '#c92a49', // Crimson Rose
-  '#7c4dff', // Royal Violet
-  '#b37b00', // Ochre Gold (legible on white)
-  '#0c8599', // Deep Teal
-  '#c22585', // Berry Magenta
-  '#5c7c19', // Olive Moss
-  '#8c564b', // Terracotta Brown
-  // Tier 2: 14 extended hues
-  '#3b5bdb', // Deep Indigo
-  '#d9480f', // Burnt Sienna
-  '#2b8a3e', // Pine Green
-  '#9c36b5', // Plum Purple
-  '#0b7285', // Petrol Cyan
-  '#a61e4d', // Burgundy
-  '#d97706', // Marigold
-  '#495057', // Charcoal Slate
-  '#4c6ef5', // Periwinkle
-  '#099268', // Sea Green
-  '#e64980', // Coral Pink
-  '#7048e8', // Amethyst
-  '#6b705c', // Sage Umber
-  '#1864ab', // Navy
+  // Tier 1: 10 maximally separated SwanLab hues (ideal for 2..10 simultaneous runs)
+  '#587ad2', // Cornflower Blue
+  '#d0703c', // Terracotta Orange
+  '#528d59', // Forest Green
+  '#c24d46', // Brick Red
+  '#6d4ba4', // Dusty Violet
+  '#40877c', // Deep Teal
+  '#dfb142', // Warm Ochre
+  '#d47694', // Dusty Rose
+  '#6ebad3', // Sky Blue
+  '#905f4a', // Cocoa Brown
+  // Tier 2: remaining 6 official SwanLab hues
+  '#9cbe5d', // Soft Olive
+  '#b15fbb', // Orchid
+  '#8cc5b7', // Mint Teal
+  '#892d58', // Deep Plum
+  '#e3b292', // Warm Apricot
+  '#989fa3', // Cool Slate
 ] as const;
 
 export const SERIES_PALETTE_DARK = [
-  // Tier 1: exact 1-to-1 hue match lifted to OKLCH L ~ 0.68-0.78 for dark surfaces
-  '#5ca4ff', // Cobalt Blue
-  '#ff924c', // Vermilion Orange
-  '#3cd094', // Forest Emerald
-  '#ff6b81', // Crimson Rose
-  '#b18cff', // Royal Violet
-  '#f2c14e', // Ochre Gold
-  '#3bc9db', // Deep Teal
-  '#f071b8', // Berry Magenta
-  '#a9d159', // Olive Moss
-  '#d49a89', // Terracotta Brown
-  // Tier 2: 14 extended hues
-  '#748ffc', // Deep Indigo
-  '#ff7a45', // Burnt Sienna
-  '#69db7c', // Pine Green
-  '#da77f2', // Plum Purple
-  '#4dd0e1', // Petrol Cyan
-  '#ff85a1', // Burgundy
-  '#ffc078', // Marigold
-  '#adb5bd', // Silver Slate
-  '#91a7ff', // Periwinkle
-  '#63e6be', // Sea Green
-  '#faa2c1', // Coral Pink
-  '#9775fa', // Amethyst
-  '#b7b7a4', // Sage Umber
-  '#4dabf7', // Sky Navy
+  // Dark-surface companion: exact SwanLab hues gently lifted for #1a1b1e readability
+  '#7596e6', // Cornflower Blue
+  '#e38b59', // Terracotta Orange
+  '#6fb077', // Forest Green
+  '#dc6e67', // Brick Red
+  '#9476c7', // Dusty Violet
+  '#5eada1', // Deep Teal
+  '#e8c264', // Warm Ochre
+  '#e292ac', // Dusty Rose
+  '#82c9e0', // Sky Blue
+  '#b88570', // Cocoa Brown
+  // Tier 2
+  '#b0cf76', // Soft Olive
+  '#c77fd0', // Orchid
+  '#9fd4c7', // Mint Teal
+  '#c25d8c', // Deep Plum
+  '#ebc3a8', // Warm Apricot
+  '#b0b7bb', // Cool Slate
 ] as const;
 
 export const PRIMARY_PALETTE_COUNT = 10;
@@ -94,7 +77,7 @@ export interface RunColorMapOptions {
   theme?: SeriesTheme;
   /**
    * Currently visible/active run IDs (e.g. selected runs in sidebar order).
-   * Assigned first so up to 24 simultaneously plotted runs are guaranteed distinct
+   * Assigned first so up to 16 simultaneously plotted runs are guaranteed distinct
    * (with the first 10 using Tier 1 maximum-contrast hues) without scrambling
    * non-colliding runs.
    */
@@ -106,7 +89,7 @@ export interface RunColorMapOptions {
  * - Explicit custom hex overrides always respected.
  * - Collision-free Tier 1 -> Tier 2 assignment for priority/visible runs (so large
  *   projects with 50+ runs never show duplicate colors in the same chart).
- * - Balanced least-used assignment when total runs exceed palette size (24).
+ * - Balanced least-used assignment when total runs exceed palette size (16).
  * - Deterministic ID-order stability for non-priority runs.
  */
 export function buildRunColorMap(
