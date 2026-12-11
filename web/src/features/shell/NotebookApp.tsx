@@ -101,6 +101,7 @@ export function NotebookApp() {
   const [groups, setGroups] = useState<RunGroup[]>([]);
   const [catalog, setCatalog] = useState<Metric[]>([]);
   const [initialRunsLayout, setInitialRunsLayout] = useState<LayoutRecord | null>(null);
+  const [initialRunsLayoutLoading, setInitialRunsLayoutLoading] = useState(false);
   const [ideaSnapshot, setIdeaSnapshot] = useState<IdeaSnapshot | null>(null);
   const [customRunColors, setCustomRunColors] = useState<Record<string, string>>({});
   const [revision, setRevision] = useState(0);
@@ -241,6 +242,7 @@ export function NotebookApp() {
       setCustomRunColors({});
     }
     setPendingUpdates(false);
+    setInitialRunsLayoutLoading(false);
     setLiveRunRevisions(new Map());
     setInspectRunId(null);
     // Tabs are per project; keep the ones of the project being opened (e.g. the tab restored from the URL).
@@ -322,6 +324,8 @@ export function NotebookApp() {
         }),
       ];
       if (includeLayout) {
+        const hasCachedLayout = Boolean(projectCacheRef.current.get(projectId)?.initialRunsLayout);
+        if (!hasCachedLayout) setInitialRunsLayoutLoading(true);
         tasks.push(
           api.getLayout(projectId, 'runs', signal).then(runsLayout => {
             if (!current()) return;
@@ -337,6 +341,8 @@ export function NotebookApp() {
             }
           }).catch(() => {
             // Non-blocking layout fallback
+          }).finally(() => {
+            if (current()) setInitialRunsLayoutLoading(false);
           }),
         );
       }
@@ -384,8 +390,7 @@ export function NotebookApp() {
     lastMetricsRevKeyRef.current = null;
     lastMetricsRevsRef.current = {};
     lastWsSectionsRef.current = null;
-    const needsLayoutNow = routePageRef.current !== 'overview' && routePageRef.current !== 'idea';
-    void loadProjectData(projectId, { includeLayout: needsLayoutNow });
+    void loadProjectData(projectId, { includeLayout: true });
 
     const flushDirty = () => {
       const flags = dirtyFlagsRef.current;
@@ -647,6 +652,32 @@ export function NotebookApp() {
     }
   }
 
+  const handleSyncRunsLayout = useCallback(
+    (projectId: string, record: LayoutRecord) => {
+      if (projectScope.current.projectId === projectId) {
+        setInitialRunsLayout(record);
+        setInitialRunsLayoutLoading(false);
+        if (record.payload.run_colors) {
+          setCustomRunColors(record.payload.run_colors);
+        }
+      }
+      updateProjectCache(projectId, {
+        initialRunsLayout: record,
+        ...(record.payload.run_colors ? { customRunColors: record.payload.run_colors } : {}),
+      });
+    },
+    [updateProjectCache],
+  );
+
+  const handleSyncCustomRunColors = useCallback(
+    (next: Record<string, string>) => {
+      setCustomRunColors(next);
+      const pid = projectScope.current.projectId;
+      if (pid) updateProjectCache(pid, { customRunColors: next });
+    },
+    [updateProjectCache],
+  );
+
   const runColorMap = useMemo(
     () => buildRunColorMap(runs, customRunColors, { theme }),
     [runs, customRunColors, theme],
@@ -761,10 +792,12 @@ export function NotebookApp() {
                     runs={runs}
                     runColorMap={runColorMap}
                     customRunColors={customRunColors}
-                    onSyncCustomRunColors={setCustomRunColors}
+                    onSyncCustomRunColors={handleSyncCustomRunColors}
                     groups={groups}
                     catalog={catalog}
                     initialRunsLayout={initialRunsLayout}
+                    initialRunsLayoutLoading={initialRunsLayoutLoading}
+                    onSyncRunsLayout={record => handleSyncRunsLayout(activeProject.id, record)}
                     revision={revision}
                     metricsRevision={metricsRevision}
                     liveRunRevisions={liveRunRevisions}

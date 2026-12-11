@@ -25,6 +25,8 @@ interface WorkspaceViewProps {
   groups: RunGroup[];
   catalog: Metric[];
   initialRunsLayout?: LayoutRecord | null;
+  initialRunsLayoutLoading?: boolean;
+  onSyncRunsLayout?: (record: LayoutRecord) => void;
   revision: number;
   metricsRevision?: number;
   liveRunRevisions?: ReadonlyMap<string, number>;
@@ -55,6 +57,8 @@ export function WorkspaceView({
   groups,
   catalog,
   initialRunsLayout = null,
+  initialRunsLayoutLoading = false,
+  onSyncRunsLayout,
   revision,
   metricsRevision = 0,
   liveRunRevisions,
@@ -89,8 +93,16 @@ export function WorkspaceView({
   const previousProject = useRef(project.id);
   const previousGroup = useRef<string | null>(null);
   const preGroupSelectionRef = useRef<Set<string> | null>(null);
-  const [pinnedRunIds, setPinnedRunIds] = useState<Set<string>>(() => new Set());
-  const [runGroupBy, setRunGroupBy] = useState('');
+  const [pinnedRunIds, setPinnedRunIds] = useState<Set<string>>(
+    () => new Set(initialRunsLayout?.payload.pinned_runs ?? []),
+  );
+  const [runGroupBy, setRunGroupBy] = useState(() =>
+    initialRunsLayout
+      ? (initialRunsLayout.generated && initialRunsLayout.payload.group_by === undefined && groups.length > 0
+          ? 'groups'
+          : (initialRunsLayout.payload.group_by ?? ''))
+      : '',
+  );
   const [sidebarWidth, setSidebarWidth] = useState(276);
 
   const activeGroup = useMemo(
@@ -100,8 +112,8 @@ export function WorkspaceView({
   const groupsCountRef = useRef(groups.length);
   groupsCountRef.current = groups.length;
   const userTouchedGroupByRef = useRef(false);
-  const loadedLayoutGeneratedRef = useRef(false);
-  const loadedLayoutHasGroupByRef = useRef(false);
+  const loadedLayoutGeneratedRef = useRef(Boolean(initialRunsLayout?.generated));
+  const loadedLayoutHasGroupByRef = useRef(initialRunsLayout?.payload.group_by !== undefined);
 
   const groupNameMap = useMemo(() => {
     const map = new Map<string, string>();
@@ -194,6 +206,10 @@ export function WorkspaceView({
       }
       return;
     }
+    // Avoid firing a duplicate GET /layouts/runs while NotebookApp or RunsView is already loading it.
+    if (initialRunsLayoutLoading || activeTab === 'metrics') {
+      return;
+    }
     const ctrl = new AbortController();
     api
       .getLayout(project.id, 'runs', ctrl.signal)
@@ -209,12 +225,13 @@ export function WorkspaceView({
         if (record.payload.run_colors) {
           onSyncCustomRunColors(record.payload.run_colors);
         }
+        onSyncRunsLayout?.(record);
       })
       .catch(() => {
         // Non-blocking fallback
       });
     return () => ctrl.abort();
-  }, [api, project.id, initialRunsLayout, onSyncCustomRunColors]);
+  }, [api, project.id, initialRunsLayout, initialRunsLayoutLoading, activeTab, onSyncCustomRunColors, onSyncRunsLayout]);
 
   // If groups arrive after an auto-generated layout with no saved group_by, default to grouping by Group (W&B UX)
   useEffect(() => {
@@ -265,15 +282,16 @@ export function WorkspaceView({
     async (patch: { run_colors?: Record<string, string>; pinned_runs?: string[]; group_by?: string }) => {
       try {
         const record = await api.getLayout(project.id, 'runs');
-        await api.saveLayout(project.id, 'runs', {
+        const saved = await api.saveLayout(project.id, 'runs', {
           expected_revision: record.revision,
           payload: { ...record.payload, ...patch },
         });
+        onSyncRunsLayout?.(saved);
       } catch {
         // Best-effort sync when edited from Rollouts tab
       }
     },
-    [api, project.id],
+    [api, project.id, onSyncRunsLayout],
   );
 
   const handleChangeWorkingSetIds = useCallback(
@@ -488,6 +506,8 @@ export function WorkspaceView({
               groups={groups}
               catalog={catalog}
               initialLayout={initialRunsLayout}
+              initialLayoutLoading={initialRunsLayoutLoading}
+              onSyncLayout={onSyncRunsLayout}
               revision={revision}
               metricsRevision={metricsRevision}
               liveRunRevisions={liveRunRevisions}

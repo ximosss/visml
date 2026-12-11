@@ -388,9 +388,12 @@ def table_catalog(
                 "SELECT run_id,revision FROM vis_data_revisions ORDER BY run_id"
             )
         }
-        # Include any legacy runs present in `metrics` that may predate revision triggers.
-        for (rid,) in conn.execute("SELECT DISTINCT run_id FROM metrics"):
-            revisions.setdefault(rid, 0)
+        # Only fall back to scanning `metrics` if `vis_data_revisions` is empty
+        # (pre-trigger legacy DBs); never scan `metrics` on the hot cache-hit path.
+        if not revisions and conn.execute("SELECT 1 FROM metrics LIMIT 1").fetchone():
+            for (rid,) in conn.execute("SELECT DISTINCT run_id FROM metrics"):
+                read_guard.check_cancelled()
+                revisions.setdefault(rid, 0)
         watermark = digest(sorted(revisions.items()))
         mem_hit = tracking._query_mem_get(("table_catalog", db_id, watermark))
         if mem_hit is not None:
@@ -423,7 +426,7 @@ def table_catalog(
         for rid, rev in revisions.items():
             read_guard.check_cancelled()
             hit = cached_per_run.get(rid)
-            if hit is not None and hit[0] == rev:
+            if hit is not None and rev > 0 and hit[0] == rev:
                 run_payloads[rid] = hit[1]
             else:
                 scanned = _scan_run_tables(conn, rid)

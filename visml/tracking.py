@@ -754,15 +754,12 @@ def catalog(project):
                 "SELECT run_id,revision FROM vis_data_revisions ORDER BY run_id"
             )
         }
-        # Include any legacy runs in `metrics` that predate triggers.
-        run_counts: dict[str, tuple[int, int]] = {}
-        for r in conn.execute(
-            "SELECT run_id, COUNT(*) n, MAX(id) max_id FROM metrics GROUP BY run_id"
-        ):
-            read_guard.check_cancelled()
-            rid = r["run_id"]
-            revisions.setdefault(rid, 0)
-            run_counts[rid] = (int(r["n"]), int(r["max_id"] or 0))
+        # Only fall back to scanning `metrics` if `vis_data_revisions` is empty
+        # (pre-trigger legacy DBs); never scan `metrics` on the hot cache-hit path.
+        if not revisions and conn.execute("SELECT 1 FROM metrics LIMIT 1").fetchone():
+            for (rid,) in conn.execute("SELECT DISTINCT run_id FROM metrics"):
+                read_guard.check_cancelled()
+                revisions.setdefault(rid, 0)
 
         watermark = digest(sorted(revisions.items()))
         mem_key = ("catalog", db_id, watermark)
@@ -808,8 +805,15 @@ def catalog(project):
 
         for rid, rev in revisions.items():
             read_guard.check_cancelled()
-            cur_n, cur_max_id = run_counts.get(rid, (0, 0))
             meta = meta_by_run.get(rid)
+            if meta is not None and rev > 0 and meta[0] == rev:
+                continue
+            stat = conn.execute(
+                "SELECT COUNT(*) n, MAX(id) max_id FROM metrics WHERE run_id=?",
+                (rid,),
+            ).fetchone()
+            cur_n = int(stat["n"]) if stat else 0
+            cur_max_id = int(stat["max_id"] or 0) if stat else 0
             if meta is not None and meta[0] == rev and meta[2] == cur_n:
                 continue
             if cur_n == 0:

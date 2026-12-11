@@ -354,3 +354,46 @@ def test_incremental_table_catalog_and_large_layout_and_ssh_tunnel_resilience(
 
     # 5. Remote client classifies timeout / 408 / 429 as transient for tunnel spooling
     assert is_transient_remote_error(TimeoutError("tunnel stalled")) is True
+
+
+def test_catalog_and_layout_cache_hits_never_scan_metrics_table(
+    experiment, monkeypatch
+):
+    """Cache-hit catalog(), table_catalog(), and get_layout() must never scan `metrics`."""
+    import contextlib
+
+    from visml import layouts, storage, tables
+
+    # Warm SQLite vis_query_cache
+    assert tracking.catalog("test-project")
+    tables.table_catalog("test-project")
+    layouts.get_layout("test-project", "runs")
+
+    # Clear in-memory query cache so we exercise the SQLite vis_query_cache path too
+    with tracking._QUERY_MEM_LOCK:
+        tracking._QUERY_MEM_CACHE.clear()
+
+    traced_sql: list[str] = []
+    orig_db = storage.db
+
+    @contextlib.contextmanager
+    def tracing_db(project: str, *, readonly: bool = False):
+        with orig_db(project, readonly=readonly) as conn:
+            conn.set_trace_callback(traced_sql.append)
+            try:
+                yield conn
+            finally:
+                conn.set_trace_callback(None)
+
+    monkeypatch.setattr(tracking, "db", tracing_db)
+    monkeypatch.setattr(tables, "db", tracing_db)
+    monkeypatch.setattr(layouts, "db", tracing_db)
+
+    assert tracking.catalog("test-project")
+    tables.table_catalog("test-project")
+    layouts.get_layout("test-project", "runs")
+
+    metric_scans = [sql for sql in traced_sql if "FROM metrics" in sql]
+    assert metric_scans == [], (
+        f"Unexpected metrics table scan on cache hit: {metric_scans}"
+    )

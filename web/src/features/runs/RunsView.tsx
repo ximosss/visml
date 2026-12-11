@@ -65,6 +65,8 @@ interface RunsViewProps {
   groups: RunGroup[];
   catalog: Metric[];
   initialLayout?: LayoutRecord | null;
+  initialLayoutLoading?: boolean;
+  onSyncLayout?: (record: LayoutRecord) => void;
   revision: number;
   metricsRevision?: number;
   liveRunRevisions?: ReadonlyMap<string, number>;
@@ -133,6 +135,8 @@ export function RunsView({
   groups,
   catalog,
   initialLayout = null,
+  initialLayoutLoading = false,
+  onSyncLayout,
   revision,
   metricsRevision = 0,
   liveRunRevisions,
@@ -190,33 +194,52 @@ export function RunsView({
   const previousGroup = useRef<string | null>(null);
   const hoverBus = useMemo(() => createHoverSyncBus(), []);
 
+  // Synchronously parse initialLayout on mount so returning from Ideas/Overview
+  // or switching back to a cached project renders on frame 1 with zero layout flicker.
+  const initialSplitRef = useRef<ReturnType<typeof splitNotebookPanels> | null | undefined>(undefined);
+  if (initialSplitRef.current === undefined) {
+    initialSplitRef.current = initialLayout ? splitNotebookPanels(initialLayout.payload.panels) : null;
+  }
+  const initLayoutPayload = initialLayout?.payload;
+  const initGridCols = initLayoutPayload?.grid_cols ?? 3;
+
   // Global chart controls (persisted in workspace layout)
-  const [search, setSearch] = useState('');
-  const [smoothing, setSmoothing] = useState(0);
-  const [smoothMethod, setSmoothMethod] = useState<SmoothMethod>('ema');
-  const [xAxis, setXAxis] = useState<XAxis>('defined');
-  const [logY, setLogY] = useState(false);
-  const [ignoreOutliers, setIgnoreOutliers] = useState(false);
+  const [search, setSearch] = useState(() => initLayoutPayload?.filter_regex ?? '');
+  const [smoothing, setSmoothing] = useState(() => initLayoutPayload?.global_smooth ?? 0);
+  const [smoothMethod, setSmoothMethod] = useState<SmoothMethod>(() => initLayoutPayload?.global_smooth_method ?? 'ema');
+  const [xAxis, setXAxis] = useState<XAxis>(() => initLayoutPayload?.x_axis ?? 'defined');
+  const [logY, setLogY] = useState(() => initLayoutPayload?.global_log_y ?? false);
+  const [ignoreOutliers, setIgnoreOutliers] = useState(() => initLayoutPayload?.ignore_outliers ?? false);
   const [pointAggregation, setPointAggregation] = useState<PointAggregationMethod>('full');
-  const [maxRuns, setMaxRuns] = useState(DEFAULT_MAX_RUNS);
-  const [sectionPageSize, setSectionPageSize] = useState<6 | 8>(DEFAULT_SECTION_PAGE_SIZE);
+  const [maxRuns, setMaxRuns] = useState(() => initLayoutPayload?.max_runs ?? DEFAULT_MAX_RUNS);
+  const [sectionPageSize, setSectionPageSize] = useState<6 | 8>(() => (initGridCols === 4 ? 8 : DEFAULT_SECTION_PAGE_SIZE));
   const [useGrouping, setUseGrouping] = useState(false);
-  const [internalRunGroupBy, setInternalRunGroupBy] = useState('');
+  const [internalRunGroupBy, setInternalRunGroupBy] = useState(() =>
+    initialLayout
+      ? (initialLayout.generated && initialLayout.payload.group_by === undefined && groups.length > 0
+          ? 'groups'
+          : (initialLayout.payload.group_by ?? ''))
+      : '',
+  );
   const runGroupBy = controlledRunGroupBy !== undefined ? controlledRunGroupBy : internalRunGroupBy;
   const setRunGroupBy = (field: string) => {
     setInternalRunGroupBy(field);
     onSyncRunGroupBy?.(field);
   };
-  const [groupAgg, setGroupAgg] = useState<GroupAggMode>('mean');
-  const [groupShading, setGroupShading] = useState<GroupShadingMode>('minmax');
-  const [showLegend, setShowLegend] = useState(true);
-  const [syncCrosshair, setSyncCrosshair] = useState(false);
-  const [tooltipMode, setTooltipMode] = useState<TooltipMode>('all');
-  const [relativeTime, setRelativeTime] = useState(true);
-  const [gridCols, setGridCols] = useState<1 | 2 | 3 | 4>(3);
-  const [internalCustomRunColors, setInternalCustomRunColors] = useState<Record<string, string>>({});
+  const [groupAgg, setGroupAgg] = useState<GroupAggMode>(() => initLayoutPayload?.group_agg ?? 'mean');
+  const [groupShading, setGroupShading] = useState<GroupShadingMode>(() => initLayoutPayload?.group_shading ?? 'minmax');
+  const [showLegend, setShowLegend] = useState(() => initLayoutPayload?.show_legend ?? true);
+  const [syncCrosshair, setSyncCrosshair] = useState(() => initLayoutPayload?.sync_crosshair ?? false);
+  const [tooltipMode, setTooltipMode] = useState<TooltipMode>(() => initLayoutPayload?.tooltip_mode ?? 'all');
+  const [relativeTime, setRelativeTime] = useState(() => initLayoutPayload?.relative_time ?? true);
+  const [gridCols, setGridCols] = useState<1 | 2 | 3 | 4>(() => initGridCols);
+  const [internalCustomRunColors, setInternalCustomRunColors] = useState<Record<string, string>>(
+    () => initLayoutPayload?.run_colors ?? {},
+  );
   const customRunColors = controlledCustomRunColors ?? internalCustomRunColors;
-  const [internalPinnedRunIds, setInternalPinnedRunIds] = useState<Set<string>>(() => new Set());
+  const [internalPinnedRunIds, setInternalPinnedRunIds] = useState<Set<string>>(
+    () => new Set(initLayoutPayload?.pinned_runs ?? []),
+  );
   const pinnedRunIds = controlledPinnedRunIds ?? internalPinnedRunIds;
   const [rangeDraft, setRangeDraft] = useState<[string, string]>(['', '']);
   const [appliedRange, setAppliedRange] = useState<[number, number] | null>(null);
@@ -226,13 +249,15 @@ export function RunsView({
   const expandedVizHandleRef = useRef<PanelChartHandle | null>(null);
 
   // Free section & panel organization state (drag-and-drop + custom sections + section renames + hidden logged metrics)
-  const [collapsedSections, setCollapsedSections] = useState<Set<string>>(new Set());
-  const autoCollapseAppliedRef = useRef(false);
-  const [sectionOrder, setSectionOrder] = useState<string[]>([]);
-  const [pinnedSections, setPinnedSections] = useState<string[]>([]);
-  const [customSectionNames, setCustomSectionNames] = useState<string[]>([]);
-  const [sectionRenames, setSectionRenames] = useState<Record<string, string>>({});
-  const [hiddenMetrics, setHiddenMetrics] = useState<string[]>([]);
+  const [collapsedSections, setCollapsedSections] = useState<Set<string>>(
+    () => new Set(initLayoutPayload?.collapsed_sections ?? []),
+  );
+  const autoCollapseAppliedRef = useRef(Boolean(initialLayout && !initialLayout.generated && initialLayout.revision > 0));
+  const [sectionOrder, setSectionOrder] = useState<string[]>(() => initLayoutPayload?.section_order ?? []);
+  const [pinnedSections, setPinnedSections] = useState<string[]>(() => initLayoutPayload?.pinned_sections ?? []);
+  const [customSectionNames, setCustomSectionNames] = useState<string[]>(() => initLayoutPayload?.custom_sections ?? []);
+  const [sectionRenames, setSectionRenames] = useState<Record<string, string>>(() => initLayoutPayload?.section_renames ?? {});
+  const [hiddenMetrics, setHiddenMetrics] = useState<string[]>(() => initLayoutPayload?.hidden_metrics ?? []);
   const [hiddenUndo, setHiddenUndo] = useState<{ key: string; title: string } | null>(null);
   useEffect(() => {
     if (!hiddenUndo) return;
@@ -247,7 +272,9 @@ export function RunsView({
     | { kind: 'section'; name: string }
     | null
   >(null);
-  const [metricOrder, setMetricOrder] = useState<string[]>([]);
+  const [metricOrder, setMetricOrder] = useState<string[]>(() =>
+    initialSplitRef.current ? [...initialSplitRef.current.automatic.keys()] : [],
+  );
   const [dragOverSection, setDragOverSection] = useState<string | null>(null);
   const [dragItem, setDragItem] = useState<
     | { kind: 'section'; name: string }
@@ -281,9 +308,13 @@ export function RunsView({
   const [compareInitial, setCompareInitial] = useState<[string, string] | null>(null);
 
   // Logged Tables & Media catalog: Plan A keeps summary small tables inside matching metric sections, sample/media tables in Rollouts
-  const [tableCatalog, setTableCatalog] = useState<TableCatalogEntry[]>([]);
-  const [summaryTableOrder, setSummaryTableOrder] = useState<string[]>([]);
-  const [tableSectionOverrides, setTableSectionOverrides] = useState<Record<string, string>>({});
+  const [tableCatalog, setTableCatalog] = useState<TableCatalogEntry[]>(
+    () => TABLE_CATALOG_CACHE.get(`${projectId}:${metricsRevision}`) ?? [],
+  );
+  const [summaryTableOrder, setSummaryTableOrder] = useState<string[]>(() => initLayoutPayload?.summary_table_order ?? []);
+  const [tableSectionOverrides, setTableSectionOverrides] = useState<Record<string, string>>(
+    () => initLayoutPayload?.table_section_overrides ?? {},
+  );
   const [pickedSummaryRows, setPickedSummaryRows] = useState<Record<string, TableRowRecord>>({});
   const [summaryCompareState, setSummaryCompareState] = useState<{ title: string; rows: TableRowRecord[] } | null>(null);
   const [clickedStepJump, setClickedStepJump] = useState<{ step: number; runId?: string } | null>(null);
@@ -294,9 +325,11 @@ export function RunsView({
   const [aggregateError, setAggregateError] = useState<string | null>(null);
 
   // Saved Layout (GET/PUT /layouts/runs — standard debounced auto-save without flicker/loop)
-  const [layoutRecord, setLayoutRecord] = useState<LayoutRecord | null>(null);
-  const [layoutLoaded, setLayoutLoaded] = useState(false);
-  const [autoPanels, setAutoPanels] = useState<Map<string, LayoutPanel>>(() => new Map());
+  const [layoutRecord, setLayoutRecord] = useState<LayoutRecord | null>(() => initialLayout);
+  const [layoutLoaded, setLayoutLoaded] = useState(() => Boolean(initialLayout));
+  const [autoPanels, setAutoPanels] = useState<Map<string, LayoutPanel>>(
+    () => initialSplitRef.current?.automatic ?? new Map(),
+  );
   const [reloadLayout, setReloadLayout] = useState(0);
   const [layoutError, setLayoutError] = useState<string | null>(null);
   const editRevision = useRef(0);
@@ -305,10 +338,18 @@ export function RunsView({
   const [saveSeq, setSaveSeq] = useState(0);
   const layoutWrite = useRef<AbortController | null>(null);
   const layoutSavingRef = useRef(false);
-  const layoutRevisionRef = useRef(0);
+  const layoutRevisionRef = useRef(initialLayout?.revision ?? 0);
   useEffect(() => () => layoutWrite.current?.abort(), []);
-  const [customPanels, setCustomPanels] = useState<LayoutPanel[]>([]);
-  const [vizPanels, setVizPanels] = useState<CustomVizPanel[]>([]);
+  const [customPanels, setCustomPanels] = useState<LayoutPanel[]>(() =>
+    initialSplitRef.current
+      ? initialSplitRef.current.pinned
+          .filter(p => p.custom || p.metric_keys.length !== 1)
+          .map(p => ({ ...p, custom: true, pinned: false }))
+      : [],
+  );
+  const [vizPanels, setVizPanels] = useState<CustomVizPanel[]>(
+    () => (initLayoutPayload ? parseSavedVizPanels(initLayoutPayload.viz_panels) : []),
+  );
   const [showSavingIndicator, setShowSavingIndicator] = useState(false);
 
   useEffect(() => {
@@ -385,7 +426,7 @@ export function RunsView({
     setLayoutLoaded(true);
   }, [onSyncRunGroupBy, onSyncCustomRunColors, onSyncPinnedRunIds]);
 
-  const hydratedProjectRef = useRef<string>('');
+  const hydratedProjectRef = useRef<string>(initialLayout ? projectId : '');
   useEffect(() => {
     if (reloadLayout === 0 && initialLayout && hydratedProjectRef.current !== projectId) {
       hydratedProjectRef.current = projectId;
@@ -394,6 +435,11 @@ export function RunsView({
       return;
     }
     if (reloadLayout === 0 && hydratedProjectRef.current === projectId) return;
+    // Wait for NotebookApp's in-flight layout request instead of firing a duplicate GET /layouts/runs.
+    if (reloadLayout === 0 && !initialLayout && initialLayoutLoading) {
+      setLayoutLoaded(false);
+      return;
+    }
     const ctrl = new AbortController();
     setLayoutError(null);
     setLayoutLoaded(false);
@@ -401,11 +447,12 @@ export function RunsView({
       if (ctrl.signal.aborted) return;
       hydratedProjectRef.current = projectId;
       applyLayoutRecord(record);
+      onSyncLayout?.(record);
     }).catch(error => {
       if (!ctrl.signal.aborted) setLayoutError(error instanceof Error ? error.message : 'Failed to load layout');
     });
     return () => ctrl.abort();
-  }, [api, projectId, reloadLayout, initialLayout, applyLayoutRecord]);
+  }, [api, projectId, reloadLayout, initialLayout, initialLayoutLoading, applyLayoutRecord, onSyncLayout]);
 
   useEffect(() => {
     if (controlledSelectedRunIds) return;
@@ -2166,6 +2213,7 @@ export function RunsView({
       layoutRevisionRef.current = saved.revision;
       savedEditRevision.current = Math.max(savedEditRevision.current, beforeSave);
       setLayoutRecord(saved);
+      onSyncLayout?.(saved);
     } catch (err) {
       if (controller.signal.aborted) return;
       setLayoutError(err instanceof Error ? err.message : 'Failed to save layout');
