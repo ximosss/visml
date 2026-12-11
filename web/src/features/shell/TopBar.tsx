@@ -1,7 +1,6 @@
-import { useState } from 'react';
 import {
   Activity, Columns2, FolderKanban, GitCompare, Home, Info, LineChart, ListTree, Moon, MoreHorizontal,
-  Pause, Play, RefreshCw, Rows3, Settings2, Sun, Table2, X, type LucideIcon,
+  RefreshCw, Rows3, Settings2, Sun, Table2, X, type LucideIcon,
 } from 'lucide-react';
 import type {
   ConnectionStatus, Project, Run,
@@ -12,7 +11,6 @@ import { cn } from '../../lib/cn';
 import { useI18n } from '../../lib/i18n';
 import type { MessageKey } from '../../lib/i18nDict';
 import { Button } from '../../components/ui/button';
-import { Popover, PopoverContent, PopoverTrigger } from '../../components/ui/popover';
 import {
   DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator,
   DropdownMenuSub, DropdownMenuSubContent, DropdownMenuSubTrigger, DropdownMenuTrigger,
@@ -73,12 +71,9 @@ export function TopBar({
   openTabs,
   runs,
   connectionStatus,
-  autoRefresh,
-  pendingUpdates,
   connectionError,
   theme,
   onToggleTheme,
-  onToggleAutoRefresh,
   onSelectProject,
   onGoHome,
   onShowAllProjects,
@@ -90,15 +85,23 @@ export function TopBar({
   onRefresh,
 }: TopBarProps) {
   const { t } = useI18n();
-  const [statusOpen, setStatusOpen] = useState(false);
 
   const runningRuns = runs.filter(r => r.status === 'running');
   const dotColor =
     connectionStatus === 'live'
-      ? (autoRefresh ? 'var(--status-ok)' : 'var(--status-warn)')
-      : connectionStatus === 'forbidden'
-      ? 'var(--status-err)'
-      : 'var(--status-warn)';
+      ? 'var(--status-ok)'
+      : connectionStatus === 'connecting'
+      ? 'var(--status-warn)'
+      : 'var(--status-err)';
+  const statusLabel =
+    connectionStatus === 'live'
+      ? t('conn.live')
+      : connectionStatus === 'reconnecting'
+      ? t('conn.reconnecting')
+      : connectionStatus === 'connecting'
+      ? t('conn.connecting')
+      : t('conn.disconnected');
+  const statusTitle = connectionError ? `${statusLabel} — ${connectionError}` : statusLabel;
 
   const otherProjects = project ? projects.filter(item => item.id !== project.id) : [];
 
@@ -250,84 +253,22 @@ export function TopBar({
 
       {!project && <div className="flex-1" />}
 
-      {/* Right Utility Strip: Connection Popover + concise [...] Menu */}
+      {/* Right Utility Strip: Read-only Connection Status + concise [...] Menu */}
       <div className="flex shrink-0 items-center gap-1 pl-2">
-        <Popover open={statusOpen} onOpenChange={setStatusOpen}>
-          <PopoverTrigger asChild>
-            <button
-              type="button"
-              className="inline-flex h-7 w-7 items-center justify-center rounded-lg transition-colors hover:bg-[var(--bg-hover)] cursor-pointer"
-              aria-label={t('nav.connectionStatus')}
-              title={
-                connectionStatus === 'live'
-                  ? (autoRefresh ? t('conn.live') : t('conn.paused'))
-                  : connectionStatus === 'reconnecting'
-                  ? t('conn.reconnecting')
-                  : t('conn.connecting')
-              }
-            >
-              <span
-                className={cn(
-                  'h-1.5 w-1.5 rounded-full',
-                  runningRuns.length > 0 && connectionStatus === 'live' && 'animate-pulse',
-                )}
-                style={{ background: dotColor }}
-              />
-            </button>
-          </PopoverTrigger>
-          <PopoverContent className="w-auto min-w-[200px] max-w-[260px] space-y-2 p-2.5">
-            <div className="flex items-center justify-between gap-3">
-              <div className="flex items-center gap-2 text-sm font-medium">
-                <span className="h-2 w-2 shrink-0 rounded-full" style={{ background: dotColor }} />
-                <span className="whitespace-nowrap">
-                  {connectionStatus === 'live'
-                    ? (autoRefresh ? t('conn.live') : t('conn.paused'))
-                    : connectionStatus === 'reconnecting'
-                    ? t('conn.reconnecting')
-                    : t('conn.connecting')}
-                </span>
-              </div>
-              <div className="flex shrink-0 items-center gap-0.5">
-                <Button
-                  variant="ghost"
-                  size="icon-sm"
-                  onClick={onToggleAutoRefresh}
-                  title={autoRefresh ? t('conn.pauseAutoRefresh') : t('conn.resumeAutoRefresh')}
-                >
-                  {autoRefresh ? <Pause className="h-3.5 w-3.5" strokeWidth={1.6} /> : <Play className="h-3.5 w-3.5" strokeWidth={1.6} />}
-                </Button>
-                <Button variant="ghost" size="icon-sm" onClick={onRefresh} title={t('common.refresh')}>
-                  <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.6} />
-                </Button>
-              </div>
-            </div>
-
-            {!autoRefresh && pendingUpdates && (
-              <div className="flex items-center justify-between gap-2 rounded-lg px-2 py-1 text-xs" style={{ background: 'var(--status-warn-soft)', color: 'var(--status-warn)' }}>
-                <span>{t('conn.pendingUpdates')}</span>
-                <button type="button" onClick={onToggleAutoRefresh} className="font-medium underline cursor-pointer">
-                  {t('conn.resumeAndUpdate')}
-                </button>
-              </div>
+        <span
+          role="status"
+          aria-label={statusTitle}
+          title={statusTitle}
+          className="inline-flex h-7 w-7 items-center justify-center rounded-lg"
+        >
+          <span
+            className={cn(
+              'h-2 w-2 rounded-full',
+              runningRuns.length > 0 && connectionStatus === 'live' && 'animate-pulse',
             )}
-
-            {runningRuns.length > 0 && (
-              <div className="space-y-1 rounded-lg bg-[var(--bg-subtle)] p-2">
-                <div className="text-xs text-[var(--ink-muted)]">{t('conn.activeRuns')}</div>
-                {runningRuns.slice(0, 4).map(r => (
-                  <div key={r.id} className="flex items-center justify-between gap-2 text-xs font-mono-num">
-                    <span className="truncate">{r.name || r.id}</span>
-                    <span className="shrink-0 text-[var(--ink-muted)]">step {r.last_step ?? 0}</span>
-                  </div>
-                ))}
-              </div>
-            )}
-
-            {connectionError && (
-              <p role="alert" className="text-xs text-[var(--status-err)]">{connectionError}</p>
-            )}
-          </PopoverContent>
-        </Popover>
+            style={{ background: dotColor }}
+          />
+        </span>
 
         {/* Concise [...] menu: Settings, Agents, Dark/Light mode, Refresh (no redundant Home) */}
         <DropdownMenu>

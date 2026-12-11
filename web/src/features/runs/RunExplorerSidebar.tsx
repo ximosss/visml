@@ -72,6 +72,219 @@ function TriCheckbox({
   );
 }
 
+function AssignGroupPopover({
+  api,
+  projectId,
+  targetRunIds,
+  manualGroups,
+  onGroupsChanged,
+  onEditGroup,
+  onDeleteGroup,
+  trigger,
+}: {
+  api: Api;
+  projectId: string;
+  targetRunIds: readonly string[];
+  manualGroups: readonly RunGroup[];
+  onGroupsChanged?: () => void;
+  onEditGroup: (group: RunGroup) => void;
+  onDeleteGroup: (group: RunGroup) => void;
+  trigger: React.ReactNode;
+}) {
+  const { t } = useI18n();
+  const [open, setOpen] = useState(false);
+  const [search, setSearch] = useState('');
+  const [newName, setNewName] = useState('');
+  const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const filteredManualGroups = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    if (!q) return manualGroups;
+    return manualGroups.filter(g => g.name.toLowerCase().includes(q));
+  }, [manualGroups, search]);
+
+  async function toggleGroupMembership(group: RunGroup, allIn: boolean) {
+    if (targetRunIds.length === 0 || busyKey) return;
+    setBusyKey(group.id);
+    setError(null);
+    try {
+      const existing = new Set(group.runs);
+      if (allIn) {
+        const toRemove = targetRunIds.filter(id => existing.has(id));
+        if (toRemove.length > 0) {
+          await api.updateGroupRuns(projectId, group.id, { remove: toRemove });
+        }
+      } else {
+        const toAdd = targetRunIds.filter(id => !existing.has(id));
+        if (toAdd.length > 0) {
+          await api.updateGroupRuns(projectId, group.id, { add: toAdd });
+        }
+      }
+      onGroupsChanged?.();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to update group');
+    } finally {
+      setBusyKey(null);
+    }
+  }
+
+  async function handleCreateAndAssign(e?: React.FormEvent) {
+    e?.preventDefault();
+    const trimmed = newName.trim();
+    if (!trimmed || targetRunIds.length === 0 || busyKey) return;
+    setBusyKey('__create__');
+    setError(null);
+    try {
+      const created = await api.saveGroup(projectId, {
+        name: trimmed,
+        meta: { source: 'manual' },
+      });
+      await api.updateGroupRuns(projectId, created.id, { add: [...targetRunIds] });
+      setNewName('');
+      onGroupsChanged?.();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to create group');
+    } finally {
+      setBusyKey(null);
+    }
+  }
+
+  return (
+    <Popover
+      open={open}
+      onOpenChange={next => {
+        setOpen(next);
+        if (!next) {
+          setSearch('');
+          setError(null);
+        }
+      }}
+    >
+      <PopoverTrigger asChild>{trigger}</PopoverTrigger>
+      <PopoverContent side="right" align="start" sideOffset={8} className="w-68 space-y-2.5 p-3 text-xs">
+        <div className="flex items-center justify-between gap-2">
+          <span className="font-medium text-[var(--ink-primary)]">{t('runs.addToGroup')}</span>
+          <span className="rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono-num text-[10.5px] text-[var(--ink-secondary)]">
+            {targetRunIds.length === 1
+              ? t('runs.assignTargetSingle')
+              : t('runs.assignTargetCount', { n: targetRunIds.length })}
+          </span>
+        </div>
+
+        {error && (
+          <div className="rounded-md px-2 py-1 text-[11px]" style={{ background: 'var(--status-err-soft)', color: 'var(--status-err)' }}>
+            {error}
+          </div>
+        )}
+
+        {manualGroups.length > 4 && (
+          <div className="flex items-center gap-1.5 rounded-md border border-[var(--border-default)] bg-[var(--bg-canvas)] px-2 py-1">
+            <Search className="h-3 w-3 shrink-0 text-[var(--ink-muted)]" />
+            <input
+              type="text"
+              value={search}
+              onChange={e => setSearch(e.target.value)}
+              placeholder={t('runs.searchGroups')}
+              className="min-w-0 flex-1 bg-transparent text-xs text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:outline-none"
+            />
+            {search && (
+              <button
+                type="button"
+                onClick={() => setSearch('')}
+                className="text-[var(--ink-muted)] hover:text-[var(--ink-primary)] cursor-pointer"
+              >
+                <X className="h-3 w-3" />
+              </button>
+            )}
+          </div>
+        )}
+
+        {manualGroups.length === 0 ? (
+          <div className="rounded-lg border border-dashed border-[var(--border-subtle)] bg-[var(--bg-canvas)]/50 px-3 py-3 text-center text-[11.5px] text-[var(--ink-muted)]">
+            {t('runs.noManualGroups')}
+          </div>
+        ) : filteredManualGroups.length === 0 ? (
+          <div className="py-2 text-center text-[11.5px] text-[var(--ink-muted)]">—</div>
+        ) : (
+          <div className="max-h-44 space-y-0.5 overflow-y-auto pr-0.5">
+            {filteredManualGroups.map(g => {
+              const memberSet = new Set(g.runs);
+              const inCount = targetRunIds.reduce((acc, id) => acc + (memberSet.has(id) ? 1 : 0), 0);
+              const allIn = targetRunIds.length > 0 && inCount === targetRunIds.length;
+              const someIn = inCount > 0 && !allIn;
+              const isBusy = busyKey === g.id;
+              return (
+                <div
+                  key={g.id}
+                  className={cn(
+                    'group/ag flex items-center gap-2 rounded-md px-2 py-1.5 transition-colors hover:bg-[var(--bg-hover)]',
+                    isBusy && 'opacity-60',
+                  )}
+                >
+                  <TriCheckbox
+                    checked={allIn}
+                    indeterminate={someIn}
+                    onChange={() => void toggleGroupMembership(g, allIn)}
+                    ariaLabel={g.name}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => void toggleGroupMembership(g, allIn)}
+                    disabled={isBusy}
+                    className="flex min-w-0 flex-1 items-center justify-between gap-1.5 text-left cursor-pointer"
+                  >
+                    <span className="truncate font-medium text-[var(--ink-primary)]">{g.name}</span>
+                    <span className="shrink-0 font-mono-num text-[10.5px] text-[var(--ink-muted)]">
+                      {g.runs.length}
+                    </span>
+                  </button>
+                  <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition-opacity group-hover/ag:opacity-100">
+                    <button
+                      type="button"
+                      onClick={() => { setOpen(false); onEditGroup(g); }}
+                      title={t('runs.editGroup')}
+                      className="inline-flex h-5 w-5 items-center justify-center rounded text-[var(--ink-muted)] hover:bg-[var(--bg-active)] hover:text-[var(--ink-primary)] cursor-pointer"
+                    >
+                      <Pencil className="h-3 w-3" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => { setOpen(false); onDeleteGroup(g); }}
+                      title={t('runs.deleteGroup')}
+                      className="inline-flex h-5 w-5 items-center justify-center rounded text-[var(--ink-muted)] hover:bg-[var(--bg-active)] hover:text-[var(--status-err)] cursor-pointer"
+                    >
+                      <Trash2 className="h-3 w-3" />
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        <form onSubmit={e => void handleCreateAndAssign(e)} className="flex items-center gap-1.5 border-t border-[var(--border-subtle)] pt-2.5">
+          <Input
+            value={newName}
+            onChange={e => setNewName(e.target.value)}
+            placeholder={t('runs.newGroupPlaceholder')}
+            className="h-7 min-w-0 flex-1 text-xs"
+            disabled={busyKey === '__create__'}
+          />
+          <Button
+            type="submit"
+            size="sm"
+            className="h-7 shrink-0 px-2.5 text-xs"
+            disabled={!newName.trim() || targetRunIds.length === 0 || busyKey !== null}
+          >
+            {busyKey === '__create__' ? t('common.saving') : t('runs.createAndAssign')}
+          </Button>
+        </form>
+      </PopoverContent>
+    </Popover>
+  );
+}
+
 interface FieldChoice {
   value: string;
   label: string;
@@ -316,7 +529,6 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
   } | null>(null);
   const [deleteConfirmGroup, setDeleteConfirmGroup] = useState<RunGroup | null>(null);
   const [groupActionBusy, setGroupActionBusy] = useState(false);
-  const [quickGroupNameByRun, setQuickGroupNameByRun] = useState<Record<string, string>>({});
 
   const runGroupBy = controlledGroupBy !== undefined ? controlledGroupBy : internalGroupBy;
   const groupByFields = useMemo(() => parseGroupByFields(runGroupBy), [runGroupBy]);
@@ -913,36 +1125,6 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
     }
   }
 
-  async function handleToggleRunManualGroup(runId: string, group: RunGroup) {
-    const isMember = group.runs.includes(runId);
-    try {
-      if (isMember) {
-        await api.removeGroupRun(projectId, group.id, runId);
-      } else {
-        await api.addGroupRun(projectId, group.id, runId);
-      }
-      onGroupsChanged?.();
-    } catch {
-      // Non-blocking
-    }
-  }
-
-  async function handleQuickCreateGroupForRun(runId: string) {
-    const raw = (quickGroupNameByRun[runId] ?? '').trim();
-    if (!raw) return;
-    try {
-      const created = await api.saveGroup(projectId, {
-        name: raw,
-        meta: { source: 'manual' },
-      });
-      await api.updateGroupRuns(projectId, created.id, { add: [runId] });
-      setQuickGroupNameByRun(prev => ({ ...prev, [runId]: '' }));
-      onGroupsChanged?.();
-    } catch {
-      // Non-blocking
-    }
-  }
-
   const editorFilteredRuns = useMemo(() => {
     if (!groupEditor) return [];
     const q = groupEditor.runFilter.trim().toLowerCase();
@@ -1123,8 +1305,15 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
             </button>
           )}
 
-          <Popover>
-            <PopoverTrigger asChild>
+          <AssignGroupPopover
+            api={api}
+            projectId={projectId}
+            targetRunIds={[run.id]}
+            manualGroups={manualGroups}
+            onGroupsChanged={onGroupsChanged}
+            onEditGroup={openEditManualGroup}
+            onDeleteGroup={setDeleteConfirmGroup}
+            trigger={
               <button
                 type="button"
                 className="inline-flex h-5 w-5 items-center justify-center rounded text-[var(--ink-muted)] hover:bg-[var(--bg-active)] hover:text-[var(--ink-primary)] cursor-pointer"
@@ -1133,63 +1322,8 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
               >
                 <FolderPlus className="h-3 w-3" strokeWidth={1.65} />
               </button>
-            </PopoverTrigger>
-            <PopoverContent align="end" className="w-56 space-y-2 p-2.5 text-xs">
-              <div className="font-medium text-[var(--ink-secondary)]">
-                {t('runs.addToGroup')}
-              </div>
-              {manualGroups.length === 0 ? (
-                <div className="py-1 text-[11px] text-[var(--ink-muted)]">
-                  {t('runs.noManualGroups')}
-                </div>
-              ) : (
-                <div className="max-h-36 space-y-0.5 overflow-y-auto">
-                  {manualGroups.map(g => {
-                    const member = g.runs.includes(run.id);
-                    return (
-                      <button
-                        key={g.id}
-                        type="button"
-                        onClick={() => void handleToggleRunManualGroup(run.id, g)}
-                        className="flex w-full items-center justify-between gap-2 rounded-md px-2 py-1 text-left hover:bg-[var(--bg-hover)] cursor-pointer"
-                      >
-                        <span className="truncate">{g.name}</span>
-                        {member && <Check className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />}
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
-              <div className="flex gap-1 border-t border-[var(--border-subtle)] pt-2">
-                <Input
-                  value={quickGroupNameByRun[run.id] ?? ''}
-                  onChange={e =>
-                    setQuickGroupNameByRun(prev => ({
-                      ...prev,
-                      [run.id]: e.target.value,
-                    }))
-                  }
-                  onKeyDown={e => {
-                    if (e.key === 'Enter') {
-                      e.preventDefault();
-                      void handleQuickCreateGroupForRun(run.id);
-                    }
-                  }}
-                  placeholder={t('runs.groupNamePlaceholder')}
-                  className="h-7 text-xs"
-                />
-                <Button
-                  type="button"
-                  size="sm"
-                  className="h-7 px-2"
-                  disabled={!(quickGroupNameByRun[run.id] ?? '').trim()}
-                  onClick={() => void handleQuickCreateGroupForRun(run.id)}
-                >
-                  <Plus className="h-3 w-3" />
-                </Button>
-              </div>
-            </PopoverContent>
-          </Popover>
+            }
+          />
 
           <button
             type="button"
@@ -1329,10 +1463,10 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
               </button>
             </div>
 
-            {/* Action Bar: Filter | Group | Sort | Save as Group */}
-            <div className="flex items-center justify-between gap-1">
+            {/* Action Bar: Filter | Group | Sort */}
+            <div className="flex items-center gap-1">
               <div className="flex items-center gap-1">
-                {/* Filter Popover (supports Run fields + Group fields!) */}
+                {/* Filter Popover (supports Run fields + Group fields) */}
                 <Popover>
                   <PopoverTrigger asChild>
                     <button
@@ -1341,7 +1475,7 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
                       aria-label={t('runs.filter')}
                       className={cn(
                         'inline-flex h-7 items-center gap-1 rounded-lg border px-2 text-xs transition-colors cursor-pointer',
-                        runFilters.length > 0 || hideEmptyRuns || hideManuallyHidden
+                        runFilters.length > 0
                           ? 'border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent)]'
                           : 'border-[var(--border-subtle)] bg-[var(--bg-subtle)]/70 text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]',
                       )}
@@ -1353,13 +1487,11 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
                   <PopoverContent align="start" className="w-80 space-y-3 text-xs">
                     <div className="flex items-center justify-between">
                       <span className="font-medium text-[var(--ink-secondary)]">{t('runs.filter')}</span>
-                      {(runFilters.length > 0 || hideEmptyRuns || hideManuallyHidden) && (
+                      {runFilters.length > 0 && (
                         <button
                           type="button"
                           onClick={() => {
                             setRunFilters([]);
-                            setHideEmptyRuns(false);
-                            setHideManuallyHidden(false);
                             setOuterPage(0);
                           }}
                           className="text-xs text-[var(--accent)] hover:underline cursor-pointer"
@@ -1423,17 +1555,6 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
                         </Button>
                       </div>
                     </div>
-                    {emptyRunCount > 0 && (
-                      <label className="flex items-center justify-between border-t border-[var(--border-subtle)] pt-2 text-[var(--ink-secondary)] cursor-pointer">
-                        <span>{t('runs.hideEmptyRuns')} ({emptyRunCount})</span>
-                        <input
-                          type="checkbox"
-                          checked={hideEmptyRuns}
-                          onChange={e => { setHideEmptyRuns(e.target.checked); setOuterPage(0); }}
-                          className="h-3.5 w-3.5 accent-[var(--accent)]"
-                        />
-                      </label>
-                    )}
                   </PopoverContent>
                 </Popover>
 
@@ -1691,16 +1812,6 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
                   </PopoverContent>
                 </Popover>
               </div>
-
-              <button
-                type="button"
-                onClick={() => openCreateManualGroup(checkedIds.size > 0 ? checkedIds : undefined)}
-                title={t('runs.saveAsGroup')}
-                aria-label={t('runs.saveAsGroup')}
-                className="inline-flex h-7 items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)]/70 px-2 text-xs text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
-              >
-                <FolderPlus className="h-3.5 w-3.5" strokeWidth={1.65} />
-              </button>
             </div>
 
             {/* Layer 1 Banner A: Editing Working Set (picking additional runs across all project runs) */}
@@ -1751,14 +1862,24 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
                   >
                     <Plus className="h-3 w-3" />
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => openCreateManualGroup(workingSetIds)}
-                    title={t('runs.saveAsGroup')}
-                    className="inline-flex h-5 w-5 items-center justify-center rounded text-[var(--accent)]/85 hover:bg-[var(--accent)]/15 hover:text-[var(--accent)] cursor-pointer"
-                  >
-                    <FolderPlus className="h-3 w-3" />
-                  </button>
+                  <AssignGroupPopover
+                    api={api}
+                    projectId={projectId}
+                    targetRunIds={[...workingSetIds]}
+                    manualGroups={manualGroups}
+                    onGroupsChanged={onGroupsChanged}
+                    onEditGroup={openEditManualGroup}
+                    onDeleteGroup={setDeleteConfirmGroup}
+                    trigger={
+                      <button
+                        type="button"
+                        title={t('runs.addToGroup')}
+                        className="inline-flex h-5 w-5 items-center justify-center rounded text-[var(--accent)]/85 hover:bg-[var(--accent)]/15 hover:text-[var(--accent)] cursor-pointer"
+                      >
+                        <FolderPlus className="h-3 w-3" />
+                      </button>
+                    }
+                  />
                   <button
                     type="button"
                     onClick={resetWorkingSet}
@@ -1840,6 +1961,24 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
                       <MinusCircle className="h-3 w-3" />
                     </Button>
                   )}
+                  <AssignGroupPopover
+                    api={api}
+                    projectId={projectId}
+                    targetRunIds={[...checkedIds]}
+                    manualGroups={manualGroups}
+                    onGroupsChanged={onGroupsChanged}
+                    onEditGroup={openEditManualGroup}
+                    onDeleteGroup={setDeleteConfirmGroup}
+                    trigger={
+                      <button
+                        type="button"
+                        title={t('runs.addToGroup')}
+                        className="inline-flex h-6 w-6 items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
+                      >
+                        <FolderPlus className="h-3 w-3" />
+                      </button>
+                    }
+                  />
                   <button
                     type="button"
                     onClick={() => toggleEyeForIds([...checkedIds])}
@@ -1863,7 +2002,7 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
             )}
           </div>
 
-          {/* Column Header Strip: [Master Checkbox] NAME [N visualized] [Visibility & Name Menu ...] */}
+          {/* Column Header Strip: [Master Checkbox] NAME [Visibility Menu ...] */}
           <div className="flex h-8 shrink-0 items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-subtle)]/35 px-2.5 text-xs text-[var(--ink-muted)]">
             <div className="flex min-w-0 items-center gap-2">
               <TriCheckbox
@@ -1874,9 +2013,6 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
                 ariaLabel={t('runs.checkAllShown')}
               />
               <span className="font-semibold tracking-wider text-[11px]">{t('runs.nameCol')}</span>
-              <span className="truncate rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono-num text-[10.5px] text-[var(--ink-secondary)]">
-                {t('runs.visualized', { n: effectiveVisibleCount })}
-              </span>
             </div>
 
             <Popover>
@@ -1947,23 +2083,6 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
                     </button>
                   </>
                 )}
-                <div className="my-1 border-t border-[var(--border-subtle)]" />
-                <button
-                  type="button"
-                  onClick={() => { setSortRules([{ field: 'name', dir: 'asc' }]); setOuterPage(0); }}
-                  className="flex w-full items-center justify-between rounded-md px-2 py-1.5 text-left text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
-                >
-                  <span>{t('runs.fieldName')} ({t('runs.sortAsc')})</span>
-                  <ArrowUp className="h-3 w-3" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() => { setSortRules([{ field: 'name', dir: 'desc' }]); setOuterPage(0); }}
-                  className="flex w-full items-center justify-between rounded-md px-2 py-1.5 text-left text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
-                >
-                  <span>{t('runs.fieldName')} ({t('runs.sortDesc')})</span>
-                  <ArrowDown className="h-3 w-3" />
-                </button>
               </PopoverContent>
             </Popover>
           </div>
