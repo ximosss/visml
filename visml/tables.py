@@ -17,7 +17,7 @@ from typing import Any
 import orjson
 
 from trackio.utils import canonical_project_name
-from visml import tracking
+from visml import read_guard, tracking
 from visml.storage import data_root, db, digest, dumps
 
 MAX_PAGE_SIZE = 500
@@ -259,7 +259,8 @@ def table_catalog(
 
     entries: dict[str, dict[str, Any]] = {}
     watermark: str | None = None
-    with db(project) as conn:
+    db_id = tracking._db_identity(project)
+    with db(project, readonly=True) as conn:
         if run_ids is None:
             conn.execute("BEGIN")
             watermark = digest(
@@ -270,54 +271,65 @@ def table_catalog(
                     )
                 ]
             )
+            mem_hit = tracking._query_mem_get(("table_catalog", db_id, watermark))
+            if mem_hit is not None:
+                return mem_hit
             cached = conn.execute(
                 "SELECT payload FROM vis_query_cache WHERE kind='table_catalog' AND watermark=?",
                 (watermark,),
             ).fetchone()
             if cached:
-                return orjson.loads(cached[0])
-        for row in conn.execute(
+                parsed = orjson.loads(cached[0])
+                tracking._query_mem_put(("table_catalog", db_id, watermark), parsed)
+                return parsed
+        cursor = conn.execute(
             f"SELECT id, run_id, step, timestamp, metrics FROM metrics{where} ORDER BY id",
             args,
-        ):
-            payload = orjson.loads(row["metrics"])
-            if not isinstance(payload, dict):
-                continue
-            rid = str(row["run_id"])
-            step_val = int(row["step"])
-            rec_id = int(row["id"])
-            ts = row["timestamp"]
-            for key, value in payload.items():
-                kind, expanded = _expand_entry_rows(
-                    rid, rec_id, step_val, ts, key, value
-                )
-                if kind is None:
+        )
+        while True:
+            read_guard.check_cancelled()
+            batch = cursor.fetchmany(1024)
+            if not batch:
+                break
+            for row in batch:
+                payload = orjson.loads(row["metrics"])
+                if not isinstance(payload, dict):
                     continue
-                info = entries.setdefault(
-                    key,
-                    {
-                        "key": key,
-                        "section": key.split("/")[0],
-                        "kind": kind,
-                        "media_kinds": set(),
-                        "runs": set(),
-                        "count": 0,
-                        "columns": [],
-                        "_col_set": set(),
-                        "steps_by_run": {},
-                    },
-                )
-                if kind == "table":
-                    info["kind"] = "table"
-                info["runs"].add(rid)
-                info["count"] += len(expanded)
-                info["steps_by_run"].setdefault(rid, set()).add(step_val)
-                for item in expanded:
-                    for col, cell in item["cells"].items():
-                        if col not in info["_col_set"]:
-                            info["_col_set"].add(col)
-                            info["columns"].append(col)
-                        _collect_media_kinds(cell, info["media_kinds"])
+                rid = str(row["run_id"])
+                step_val = int(row["step"])
+                rec_id = int(row["id"])
+                ts = row["timestamp"]
+                for key, value in payload.items():
+                    kind, expanded = _expand_entry_rows(
+                        rid, rec_id, step_val, ts, key, value
+                    )
+                    if kind is None:
+                        continue
+                    info = entries.setdefault(
+                        key,
+                        {
+                            "key": key,
+                            "section": key.split("/")[0],
+                            "kind": kind,
+                            "media_kinds": set(),
+                            "runs": set(),
+                            "count": 0,
+                            "columns": [],
+                            "_col_set": set(),
+                            "steps_by_run": {},
+                        },
+                    )
+                    if kind == "table":
+                        info["kind"] = "table"
+                    info["runs"].add(rid)
+                    info["count"] += len(expanded)
+                    info["steps_by_run"].setdefault(rid, set()).add(step_val)
+                    for item in expanded:
+                        for col, cell in item["cells"].items():
+                            if col not in info["_col_set"]:
+                                info["_col_set"].add(col)
+                                info["columns"].append(col)
+                            _collect_media_kinds(cell, info["media_kinds"])
 
     _result_cat = []
     for _, info in sorted(entries.items()):
@@ -344,12 +356,14 @@ def table_catalog(
             }
         )
     if run_ids is None and watermark is not None:
+        read_guard.check_cancelled()
         with db(project) as conn:
             conn.execute(
                 "INSERT INTO vis_query_cache VALUES('table_catalog',?,?) "
                 "ON CONFLICT(kind) DO UPDATE SET watermark=excluded.watermark,payload=excluded.payload",
                 (watermark, dumps(_result_cat)),
             )
+        tracking._query_mem_put(("table_catalog", db_id, watermark), _result_cat)
     return _result_cat
 
 
@@ -501,7 +515,7 @@ def query_tables(
         raise ValueError("step_min exceeds step_max")
     rules = _normalize_filter_rules(filters)
 
-    clauses: list[str] = []
+    clauses: list[str] = ["instr(metrics, '\"_type\"') > 0"]
     args: list[Any] = []
     if run_ids is not None:
         if not isinstance(run_ids, list) or not 1 <= len(run_ids) <= 200:
@@ -529,51 +543,60 @@ def query_tables(
     col_set: set[str] = set()
     steps_seen: set[int] = set()
 
-    with db(project) as conn:
-        for row in conn.execute(
+    with db(project, readonly=True) as conn:
+        cursor = conn.execute(
             f"SELECT id, run_id, step, timestamp, metrics FROM metrics{where} ORDER BY step DESC, run_id ASC, id ASC",
             args,
-        ):
-            payload = json.loads(row["metrics"])
-            if not isinstance(payload, dict):
-                continue
-            rid = str(row["run_id"])
-            step_val = int(row["step"])
-            rec_id = int(row["id"])
-            ts = row["timestamp"]
-            for key, value in payload.items():
-                if key_set is not None and key not in key_set:
+        )
+        while True:
+            read_guard.check_cancelled()
+            batch = cursor.fetchmany(1024)
+            if not batch:
+                break
+            for row in batch:
+                payload = orjson.loads(row["metrics"])
+                if not isinstance(payload, dict):
                     continue
-                kind, expanded = _expand_entry_rows(
-                    rid, rec_id, step_val, ts, key, value
-                )
-                if kind is None:
-                    continue
-                steps_seen.add(step_val)
-                for item in expanded:
-                    for col in item["cells"]:
-                        if col not in col_set:
-                            col_set.add(col)
-                            columns.append(col)
-                    if needle is not None:
-                        haystack = " ".join(
-                            [
-                                item["run_id"],
-                                item["key"],
-                                str(item["step"]),
-                                *(_cell_search_text(v) for v in item["cells"].values()),
-                            ]
-                        ).lower()
-                        if needle not in haystack:
-                            continue
-                    if rules and not all(
-                        _matches_filter_value(
-                            _table_row_field(item, field), op, value_target
-                        )
-                        for field, op, value_target in rules
-                    ):
+                rid = str(row["run_id"])
+                step_val = int(row["step"])
+                rec_id = int(row["id"])
+                ts = row["timestamp"]
+                for key, value in payload.items():
+                    if key_set is not None and key not in key_set:
                         continue
-                    all_rows.append(item)
+                    kind, expanded = _expand_entry_rows(
+                        rid, rec_id, step_val, ts, key, value
+                    )
+                    if kind is None:
+                        continue
+                    steps_seen.add(step_val)
+                    for item in expanded:
+                        for col in item["cells"]:
+                            if col not in col_set:
+                                col_set.add(col)
+                                columns.append(col)
+                        if needle is not None:
+                            haystack = " ".join(
+                                [
+                                    item["run_id"],
+                                    item["key"],
+                                    str(item["step"]),
+                                    *(
+                                        _cell_search_text(v)
+                                        for v in item["cells"].values()
+                                    ),
+                                ]
+                            ).lower()
+                            if needle not in haystack:
+                                continue
+                        if rules and not all(
+                            _matches_filter_value(
+                                _table_row_field(item, field), op, value_target
+                            )
+                            for field, op, value_target in rules
+                        ):
+                            continue
+                        all_rows.append(item)
 
     sort_field = (sort_by or "step").strip()
     non_null: list[dict[str, Any]] = []

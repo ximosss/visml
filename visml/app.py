@@ -6,11 +6,14 @@ import asyncio
 import contextlib
 import fcntl
 import json
+import os
 import sqlite3
 from contextlib import asynccontextmanager
+from pathlib import Path
 from urllib.parse import urlsplit
 
 import anyio
+import orjson
 from pydantic import ValidationError
 from starlette.concurrency import run_in_threadpool
 from starlette.responses import JSONResponse, Response
@@ -28,6 +31,7 @@ from visml import (
     lifecycle,
     notes,
     overview,
+    read_guard,
     resources,
     run_moves,
     subscriptions,
@@ -37,7 +41,7 @@ from visml import (
 from visml import contracts as c
 from visml.address import resolve
 from visml.capture import captured_logs
-from visml.storage import data_root, db, uid
+from visml.storage import data_root, db, project_path, uid
 
 API = "/api/vis/v1"
 
@@ -77,15 +81,57 @@ def create_app(*, token=None, lock=True, allowed_hosts=None):
     from trackio.sqlite_storage import SQLiteStorage
 
     async def poll_inbox():
-        from trackio.fragments import import_inbox_dir
+        from trackio.fragments import import_inbox_dir, local_inbox_dir
+
+        # Cache per-project DB file signature when a project has no active sdk-shared runs
+        # so idle background polling avoids opening every project SQLite DB every second.
+        idle_reconcile_sigs: dict[str, tuple[tuple[int, int, int], ...]] = {}
+
+        def _file_sig(p: Path) -> tuple[int, int, int]:
+            try:
+                st = os.stat(p)
+                return (st.st_ino, st.st_mtime_ns, st.st_size)
+            except OSError:
+                return (0, 0, 0)
+
+        def _poll_once() -> None:
+            inbox = local_inbox_dir()
+            if inbox.is_dir():
+                with os.scandir(inbox) as it:
+                    if any(it):
+                        import_inbox_dir()
+            from visml.shared import reconcile
+
+            for project in tracking.projects():
+                pid = project["id"]
+                try:
+                    db_p = project_path(pid)
+                except (FileNotFoundError, ValueError):
+                    continue
+                sig = (
+                    _file_sig(db_p),
+                    _file_sig(Path(f"{db_p}-wal")),
+                )
+                if idle_reconcile_sigs.get(pid) == sig:
+                    continue
+                reconcile(pid)
+                with db(pid, readonly=True) as conn:
+                    has_active_shared = bool(
+                        conn.execute(
+                            "SELECT 1 FROM vis_run_state WHERE source='sdk-shared' AND status='running' LIMIT 1"
+                        ).fetchone()
+                    )
+                if has_active_shared:
+                    idle_reconcile_sigs.pop(pid, None)
+                else:
+                    idle_reconcile_sigs[pid] = (
+                        _file_sig(db_p),
+                        _file_sig(Path(f"{db_p}-wal")),
+                    )
 
         while True:
             try:
-                await asyncio.to_thread(import_inbox_dir)
-                from visml.shared import reconcile
-
-                for project in await asyncio.to_thread(tracking.projects):
-                    await asyncio.to_thread(reconcile, project["id"])
+                await asyncio.to_thread(_poll_once)
             except Exception:
                 import logging
 
@@ -120,7 +166,24 @@ def create_app(*, token=None, lock=True, allowed_hosts=None):
         finally:
             handle.close()
 
-    async def endpoint(request, fn, model=None):
+    # Isolate heavy analytical scans from lightweight navigation/metadata endpoints.
+    heavy_read_slots = asyncio.Semaphore(3)
+
+    def encode_response(result, request_id: str) -> Response:
+        if isinstance(result, Response):
+            result.headers.setdefault("X-Request-ID", request_id)
+            return result
+        cleaned = tracking.clean(result)
+        raw_json = orjson.dumps(cleaned)
+        return Response(
+            content=raw_json,
+            media_type="application/json",
+            headers={"X-Request-ID": request_id},
+        )
+
+    async def endpoint(
+        request, fn, model=None, *, bounded_read=False, cancellable=False
+    ):
         request_id = uid("req")
         try:
             params = dict(request.path_params)
@@ -158,14 +221,22 @@ def create_app(*, token=None, lock=True, allowed_hosts=None):
                 params.update(payload)
             if asyncio.iscoroutinefunction(fn):
                 result = await fn(request, **params)
-            else:
-                result = await run_in_threadpool(fn, request, **params)
-            if isinstance(result, Response):
-                result.headers.setdefault("X-Request-ID", request_id)
-                return result
-            return JSONResponse(
-                tracking.clean(result), headers={"X-Request-ID": request_id}
-            )
+                return encode_response(result, request_id)
+
+            def invoke():
+                result = fn(request, **params)
+                read_guard.check_cancelled()
+                return encode_response(result, request_id)
+
+            if bounded_read:
+                return await read_guard.run_cancellable(
+                    request, invoke, heavy_read_slots
+                )
+            if cancellable:
+                return await read_guard.run_cancellable(request, invoke, None)
+            return await run_in_threadpool(invoke)
+        except read_guard.ReadCancelled:
+            return Response(status_code=499)
         except ValidationError as exc:
             status, code, message, details = (
                 422,
@@ -211,9 +282,15 @@ def create_app(*, token=None, lock=True, allowed_hosts=None):
 
     routes: list[BaseRoute] = []
 
-    def route(path, method, fn, model=None):
+    def route(path, method, fn, model=None, *, bounded_read=False, cancellable=False):
         async def handler(request):
-            return await endpoint(request, fn, model)
+            return await endpoint(
+                request,
+                fn,
+                model,
+                bounded_read=bounded_read,
+                cancellable=cancellable,
+            )
 
         routes.append(Route(API + path, handler, methods=[method]))
 
@@ -254,6 +331,7 @@ def create_app(*, token=None, lock=True, allowed_hosts=None):
         "/projects/{p}/overview",
         "GET",
         lambda req, p: overview.project_overview(p),
+        bounded_read=True,
     )
     route("/projects/{p}/state", "GET", lambda req, p: subscriptions.state(p))
     route("/projects/{p}/open", "POST", lambda req, p: tracking.open_project(p))
@@ -268,6 +346,7 @@ def create_app(*, token=None, lock=True, allowed_hosts=None):
         "POST",
         lambda req, p, **kw: tracking.query_runs(p, **kw),
         c.RunQuery,
+        cancellable=True,
     )
     route("/projects/{p}/runs/{r}", "GET", lambda req, p, r: tracking.run_detail(p, r))
     route(
@@ -275,12 +354,14 @@ def create_app(*, token=None, lock=True, allowed_hosts=None):
         "POST",
         lambda req, p, **kw: comparison.compare_runs(p, **kw),
         c.RunCompare,
+        bounded_read=True,
     )
     route(
         "/projects/{p}/groups/{g}/aggregate",
         "POST",
         lambda req, p, g, **kw: comparison.aggregate_group(p, g, **kw),
         c.GroupAggregate,
+        bounded_read=True,
     )
     route(
         "/projects/{p}/layouts/{name}",
@@ -314,23 +395,31 @@ def create_app(*, token=None, lock=True, allowed_hosts=None):
             int(req.query_params.get("limit", 65536)),
         ),
     )
-    route("/projects/{p}/metrics/catalog", "GET", lambda req, p: tracking.catalog(p))
+    route(
+        "/projects/{p}/metrics/catalog",
+        "GET",
+        lambda req, p: tracking.catalog(p),
+        cancellable=True,
+    )
     route(
         "/projects/{p}/metrics/query",
         "POST",
         lambda req, p, **kw: tracking.metric_query(p, **kw),
         c.MetricQuery,
+        bounded_read=True,
     )
     route(
         "/projects/{p}/tables/catalog",
         "GET",
         lambda req, p: tables.table_catalog(p),
+        bounded_read=True,
     )
     route(
         "/projects/{p}/tables/query",
         "POST",
         lambda req, p, **kw: tables.query_tables(p, **kw),
         c.TableQuery,
+        bounded_read=True,
     )
 
     def serve_media(req, p):
@@ -520,18 +609,38 @@ def create_app(*, token=None, lock=True, allowed_hosts=None):
         try:
             hello = await asyncio.wait_for(ws.receive_json(), 10)
             project = hello["project"]
-            tracking.project_info(project)
+            await asyncio.to_thread(tracking.project_info, project)
+
+            def _poll_revisions(
+                prev_sig: tuple[tuple[int, int, int], ...] | None,
+                prev_revs: dict[str, int] | None,
+            ) -> tuple[tuple[tuple[int, int, int], ...], dict[str, int]]:
+                db_p = project_path(project)
+
+                def _sig(p: Path) -> tuple[int, int, int]:
+                    try:
+                        st = os.stat(p)
+                        return (st.st_ino, st.st_mtime_ns, st.st_size)
+                    except OSError:
+                        return (0, 0, 0)
+
+                sig = (_sig(db_p), _sig(Path(f"{db_p}-wal")))
+                if prev_revs is not None and prev_sig == sig:
+                    return sig, prev_revs
+                with db(project, readonly=True) as conn:
+                    revs = dict(
+                        conn.execute("SELECT run_id,revision FROM vis_data_revisions")
+                    )
+                return sig, revs
 
             async def poll():
                 watermark = None
+                rev_sig = None
                 workspace_revision = None
                 while True:
-                    with db(project) as conn:
-                        current = dict(
-                            conn.execute(
-                                "SELECT run_id,revision FROM vis_data_revisions"
-                            )
-                        )
+                    rev_sig, current = await asyncio.to_thread(
+                        _poll_revisions, rev_sig, watermark
+                    )
                     if watermark != current:
                         await send(
                             {

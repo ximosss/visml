@@ -5,10 +5,16 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import os
 import sqlite3
+import threading
 import time
 import uuid
 from pathlib import Path
+
+_MIGRATED_LOCK = threading.Lock()
+_MIGRATED_DBS: set[tuple[str, int]] = set()
+_MIGRATED_DBS_MAX = 512
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS vis_migrations(version INTEGER PRIMARY KEY, checksum TEXT NOT NULL, applied_at REAL NOT NULL);
@@ -233,11 +239,21 @@ def project_path(project: str, *, must_exist=True) -> Path:
 
 
 @contextlib.contextmanager
-def db(project: str):
+def db(project: str, *, readonly: bool = False):
+    from visml import read_guard
     from visml.run_moves import admission
 
     with admission(data_dir=data_root()):
         path = project_path(project)
+        try:
+            st_ino = os.stat(path).st_ino
+        except OSError:
+            st_ino = 0
+        db_key = (str(path), st_ino)
+
+        with _MIGRATED_LOCK:
+            already_migrated = st_ino != 0 and db_key in _MIGRATED_DBS
+
         conn = sqlite3.connect(path, timeout=5)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys=ON")
@@ -247,24 +263,38 @@ def db(project: str):
         conn.execute("PRAGMA cache_size=-64000")
         conn.execute("PRAGMA mmap_size=268435456")
         try:
-            # Preserve applied migrations, including migration 7.
-            if (
-                not conn.execute(
-                    "SELECT 1 FROM sqlite_master WHERE name='vis_migrations'"
-                ).fetchone()
-                or not conn.execute(
-                    "SELECT 1 FROM vis_migrations WHERE version=7"
-                ).fetchone()
-            ):
-                conn.execute("BEGIN IMMEDIATE")
-                migrate(conn)
-                conn.commit()
+            if not already_migrated:
+                # Preserve applied migrations, including migration 7 (and any newer migrations).
+                if (
+                    not conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE name='vis_migrations'"
+                    ).fetchone()
+                    or not conn.execute(
+                        "SELECT 1 FROM vis_migrations WHERE version=7"
+                    ).fetchone()
+                ):
+                    conn.execute("BEGIN IMMEDIATE")
+                    migrate(conn)
+                    conn.commit()
+                if st_ino != 0:
+                    with _MIGRATED_LOCK:
+                        if len(_MIGRATED_DBS) >= _MIGRATED_DBS_MAX:
+                            _MIGRATED_DBS.clear()
+                        _MIGRATED_DBS.add(db_key)
+            if readonly:
+                read_guard.install_progress_handler(conn)
             yield conn
-            conn.commit()
+            if not readonly:
+                conn.commit()
+                from visml import subscriptions
+
+                subscriptions.invalidate_cache(project)
         except BaseException:
-            conn.rollback()
+            if not readonly:
+                conn.rollback()
             raise
         finally:
+            read_guard.clear_progress_handler(conn)
             conn.close()
 
 
@@ -287,6 +317,8 @@ def delete_run_extensions(cursor, run_id: str):
         "vis_import_jobs",
         "vis_resource_imports",
         "vis_resources",
+        "vis_series_cache",
+        "vis_series_cache_runs",
     ):
         if table in existing:
             cursor.execute(f"DELETE FROM {table} WHERE run_id=?", (run_id,))
