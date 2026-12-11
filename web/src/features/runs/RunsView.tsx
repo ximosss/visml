@@ -95,6 +95,7 @@ interface RunsViewProps {
 const DEFAULT_SECTION_PAGE_SIZE = 6;
 const DEFAULT_MAX_RUNS = 10;
 const DEFAULT_CUSTOM_SECTION = 'Custom';
+const TABLE_CATALOG_CACHE = new Map<string, TableCatalogEntry[]>();
 const METRIC_SERIES_PALETTE = [
   '#3b82f6', '#f59e0b', '#10b981', '#ef4444', '#8b5cf6', '#06b6d4', '#ec4899', '#84cc16',
 ];
@@ -411,16 +412,31 @@ export function RunsView({
   }, [activeGroupId]);
 
   useEffect(() => {
+    const cacheKey = `${projectId}:${metricsRevision}`;
+    const cached = TABLE_CATALOG_CACHE.get(cacheKey);
+    if (cached) {
+      setTableCatalog(cached);
+      return;
+    }
     const ctrl = new AbortController();
-    api
-      .tableCatalog(projectId, ctrl.signal)
-      .then(list => {
-        if (!ctrl.signal.aborted) setTableCatalog(list);
-      })
-      .catch(() => {
-        if (!ctrl.signal.aborted) setTableCatalog([]);
-      });
-    return () => ctrl.abort();
+    // Defer table catalog lookup slightly so initial metric charts never compete with it.
+    const timer = window.setTimeout(() => {
+      api
+        .tableCatalog(projectId, ctrl.signal)
+        .then(list => {
+          if (ctrl.signal.aborted) return;
+          if (TABLE_CATALOG_CACHE.size > 12) TABLE_CATALOG_CACHE.clear();
+          TABLE_CATALOG_CACHE.set(cacheKey, list);
+          setTableCatalog(list);
+        })
+        .catch(() => {
+          if (!ctrl.signal.aborted) setTableCatalog([]);
+        });
+    }, 220);
+    return () => {
+      window.clearTimeout(timer);
+      ctrl.abort();
+    };
   }, [api, projectId, metricsRevision]);
 
   function markLayoutDirty(delayMs = 1000) {
@@ -437,6 +453,12 @@ export function RunsView({
   const runByIdMap = useMemo(() => {
     const map = new Map<string, Run>();
     runs.forEach(r => map.set(r.id, r));
+    return map;
+  }, [runs]);
+
+  const runRowCountMap = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const r of runs) map.set(r.id, r.row_count || 0);
     return map;
   }, [runs]);
 
@@ -787,12 +809,11 @@ export function RunsView({
   }, [layoutLoaded, allSectionNames]);
 
   function panelQuery(panel: LayoutPanel | undefined, keys: string[]): PanelQuery {
-    const effSmoothMethod = panel?.smooth_method ?? smoothMethod;
-    const effSmooth = panel?.smooth ?? smoothing;
-    const needsRaw = Boolean(panel?.x_metric) || effSmoothMethod !== 'ema';
     const queryKeys = panel?.x_metric ? [...new Set([...keys, panel.x_metric])] : keys;
     const axis: XAxis = panel?.x_metric ? 'step' : (panel?.x_axis ?? xAxis);
-    return { keys: queryKeys, axis, smooth: needsRaw ? 0 : effSmooth };
+    // Always fetch unsmoothed series from the compact server series cache (smooth: 0)
+    // and apply EMA / running average / Gaussian smoothing client-side at 60fps with 0 rescans.
+    return { keys: queryKeys, axis, smooth: 0 };
   }
   function panelRange(axis: XAxis) {
     return axis === xAxis ? appliedRange : null;
@@ -982,15 +1003,11 @@ export function RunsView({
     appliedRange,
     metricsRevision,
     desiredMaxPoints,
+    runRowCountMap,
   );
   function metricScope(panel: PanelQuery) {
     const exact = scopes?.get(metricScopeKey(panel.axis, panel.smooth));
     if (exact) return { scope: exact, usedRawFallback: false };
-    // While smoothed scope is still loading, fall back to raw scope + client EMA so charts never flash blank
-    if (panel.smooth > 0) {
-      const raw = scopes?.get(metricScopeKey(panel.axis, 0));
-      if (raw) return { scope: raw, usedRawFallback: true };
-    }
     return { scope: undefined, usedRawFallback: false };
   }
 
@@ -1000,10 +1017,10 @@ export function RunsView({
     spec: PanelQuery,
     allowReplicateSeedBand = false,
   ) {
-    const { scope, usedRawFallback } = metricScope(spec);
+    const { scope } = metricScope(spec);
     const effSmooth = panel?.smooth ?? smoothing;
     const effSmoothMethod = panel?.smooth_method ?? smoothMethod;
-    const clientSmooth = Boolean(panel?.x_metric) || effSmoothMethod !== 'ema' || usedRawFallback;
+    const clientSmooth = effSmooth > 0;
     const effMaxRuns = panel?.max_runs ?? maxRuns;
     const allowedRunIds = new Set(selectedRunList.slice(0, effMaxRuns));
     const effGroupAgg: PanelGroupAggMode = panel?.group_agg ?? 'none';

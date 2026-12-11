@@ -114,7 +114,7 @@ export interface RunColumnDescriptor {
  */
 export function resolveRunField(run: Run, path: string): unknown {
   let value: unknown;
-  let rest = path;
+  let rest: string;
   if (path.startsWith('config.')) {
     value = run.config;
     rest = path.slice(7);
@@ -127,29 +127,96 @@ export function resolveRunField(run: Run, path: string): unknown {
   while (value && typeof value === 'object' && !Array.isArray(value)) {
     const obj = value as JsonObject;
     if (Object.hasOwn(obj, rest)) return obj[rest];
-    const matches = Object.keys(obj).filter(k => rest.startsWith(`${k}.`));
-    if (!matches.length) return undefined;
-    const best = matches.reduce((a, b) => (b.length > a.length ? b : a));
+    if (!rest.includes('.')) return undefined;
+    let best = '';
+    for (const k in obj) {
+      if (
+        Object.hasOwn(obj, k)
+        && rest.length > k.length
+        && rest.charCodeAt(k.length) === 46
+        && rest.startsWith(k)
+        && k.length > best.length
+      ) {
+        best = k;
+      }
+    }
+    if (!best) return undefined;
     value = obj[best];
     rest = rest.slice(best.length + 1);
   }
   return undefined;
 }
 
-function collectLeafKeys(obj: JsonObject | undefined, prefix: string, out: Set<string>, depth = 0): void {
+interface ColumnAcc {
+  seenCount: number;
+  lastRunIdx: number;
+  firstToken: string | number | boolean | null;
+  hasFirst: boolean;
+  differs: boolean;
+  hasNum: boolean;
+  hasOther: boolean;
+}
+
+function accumulateLeafEntries(
+  obj: JsonObject | undefined,
+  prefix: string,
+  acc: Map<string, ColumnAcc>,
+  runIdx: number,
+  depth = 0,
+): void {
   if (!obj || depth > 4) return;
-  for (const [k, v] of Object.entries(obj)) {
-    if (depth === 0 && k.startsWith('_')) continue;
+  for (const k in obj) {
+    if (!Object.hasOwn(obj, k)) continue;
+    if (depth === 0 && k.charCodeAt(0) === 95) continue; // skip '_' prefixed keys
+    const v = obj[k];
     const full = prefix ? `${prefix}.${k}` : k;
     if (v && typeof v === 'object' && !Array.isArray(v)) {
       const inner = v as JsonObject;
-      if (('nonfinite' in inner && Object.keys(inner).length === 1) || Object.keys(inner).length === 0) {
-        out.add(full);
+      const keys = Object.keys(inner);
+      if (keys.length === 0 || (keys.length === 1 && Object.hasOwn(inner, 'nonfinite'))) {
+        recordLeafValue(acc, full, inner, runIdx);
       } else {
-        collectLeafKeys(inner, full, out, depth + 1);
+        accumulateLeafEntries(inner, full, acc, runIdx, depth + 1);
       }
     } else {
-      out.add(full);
+      recordLeafValue(acc, full, v, runIdx);
+    }
+  }
+}
+
+function recordLeafValue(acc: Map<string, ColumnAcc>, key: string, val: unknown, runIdx: number): void {
+  let entry = acc.get(key);
+  if (!entry) {
+    entry = {
+      seenCount: 0,
+      lastRunIdx: -1,
+      firstToken: null,
+      hasFirst: false,
+      differs: false,
+      hasNum: false,
+      hasOther: false,
+    };
+    acc.set(key, entry);
+  }
+  if (entry.lastRunIdx !== runIdx) {
+    entry.seenCount += 1;
+    entry.lastRunIdx = runIdx;
+  }
+  if (typeof val === 'number' && Number.isFinite(val)) {
+    entry.hasNum = true;
+  } else if (val !== undefined && val !== null) {
+    entry.hasOther = true;
+  }
+  if (!entry.differs) {
+    const token: string | number | boolean | null =
+      val === null || typeof val === 'string' || typeof val === 'number' || typeof val === 'boolean'
+        ? val
+        : JSON.stringify(val);
+    if (!entry.hasFirst) {
+      entry.firstToken = token;
+      entry.hasFirst = true;
+    } else if (!Object.is(entry.firstToken, token)) {
+      entry.differs = true;
     }
   }
 }
@@ -158,56 +225,35 @@ export function extractRunColumns(runs: Run[]): {
   configCols: RunColumnDescriptor[];
   summaryCols: RunColumnDescriptor[];
 } {
-  const cfgKeys = new Set<string>();
-  const sumKeys = new Set<string>();
-  for (const run of runs) {
-    collectLeafKeys(run.config, '', cfgKeys);
-    collectLeafKeys(run.summary, '', sumKeys);
+  const cfgAcc = new Map<string, ColumnAcc>();
+  const sumAcc = new Map<string, ColumnAcc>();
+  const totalRuns = runs.length;
+  for (let i = 0; i < runs.length; i++) {
+    const run = runs[i];
+    accumulateLeafEntries(run.config, '', cfgAcc, i);
+    accumulateLeafEntries(run.summary, '', sumAcc, i);
   }
 
-  const build = (keys: Set<string>, group: 'config' | 'summary'): RunColumnDescriptor[] => {
-    const list: RunColumnDescriptor[] = [];
-    for (const key of [...keys].sort()) {
-      const path = `${group}.${key}`;
-      let firstToken: string | number | boolean | null | undefined;
-      let hasFirst = false;
-      let differs = false;
-      let hasNum = false;
-      let hasOther = false;
-      for (const run of runs) {
-        const val = resolveRunField(run, path);
-        if (typeof val === 'number' && Number.isFinite(val)) hasNum = true;
-        else if (val !== undefined && val !== null) hasOther = true;
-        if (!differs) {
-          const token =
-            val === undefined
-              ? '__MISSING__'
-              : val === null || typeof val === 'string' || typeof val === 'number' || typeof val === 'boolean'
-              ? val
-              : JSON.stringify(val);
-          if (!hasFirst) {
-            firstToken = token;
-            hasFirst = true;
-          } else if (!Object.is(firstToken, token)) {
-            differs = true;
-          }
-        }
-        if (differs && hasOther) break;
-      }
-      list.push({
+  const build = (acc: Map<string, ColumnAcc>, group: 'config' | 'summary'): RunColumnDescriptor[] => {
+    const keys = [...acc.keys()].sort();
+    const list: RunColumnDescriptor[] = new Array(keys.length);
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i];
+      const entry = acc.get(key)!;
+      list[i] = {
         key,
-        path,
+        path: `${group}.${key}`,
         group,
-        numeric: hasNum && !hasOther,
-        differs,
-      });
+        numeric: entry.hasNum && !entry.hasOther,
+        differs: entry.differs || entry.seenCount < totalRuns,
+      };
     }
     return list;
   };
 
   return {
-    configCols: build(cfgKeys, 'config'),
-    summaryCols: build(sumKeys, 'summary'),
+    configCols: build(cfgAcc, 'config'),
+    summaryCols: build(sumAcc, 'summary'),
   };
 }
 

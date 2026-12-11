@@ -34,6 +34,17 @@ interface OpenTabEntry {
   title: string;
 }
 
+interface ProjectSnapshotCacheEntry {
+  runs: Run[];
+  groups: RunGroup[];
+  catalog: Metric[];
+  initialRunsLayout: LayoutRecord | null;
+  customRunColors: Record<string, string>;
+  ideaSnapshot: IdeaSnapshot | null;
+}
+
+const MAX_CACHED_PROJECTS = 6;
+
 function tabKeyOf(project: string, target: TabTarget): string {
   return target.kind === 'run' ? liveHref(project, 'run', target.runId) : viewTabKey(project, target);
 }
@@ -67,6 +78,7 @@ export function NotebookApp() {
   const dirtyFlagsRef = useRef({ metrics: false, runs: false, groups: false, ideas: false });
   const lastMetricsRevKeyRef = useRef<string | null>(null);
   const lastWsSectionsRef = useRef<Record<string, string> | null>(null);
+  const projectCacheRef = useRef<Map<string, ProjectSnapshotCacheEntry>>(new Map());
 
   const t = useCallback(
     (key: Parameters<typeof translate>[1], params?: Record<string, string | number>) =>
@@ -186,13 +198,46 @@ export function NotebookApp() {
     [projects, route.project],
   );
 
-  function clearProjectData() {
-    setRuns([]);
-    setGroups([]);
-    setCatalog([]);
-    setInitialRunsLayout(null);
-    setIdeaSnapshot(null);
-    setCustomRunColors({});
+  const updateProjectCache = useCallback((
+    projectId: string,
+    patch: Partial<ProjectSnapshotCacheEntry>,
+  ) => {
+    const cache = projectCacheRef.current;
+    const prev = cache.get(projectId) ?? {
+      runs: [],
+      groups: [],
+      catalog: [],
+      initialRunsLayout: null,
+      customRunColors: {},
+      ideaSnapshot: null,
+    };
+    const next = { ...prev, ...patch };
+    cache.delete(projectId);
+    cache.set(projectId, next);
+    while (cache.size > MAX_CACHED_PROJECTS) {
+      const oldest = cache.keys().next().value;
+      if (oldest !== undefined) cache.delete(oldest);
+      else break;
+    }
+  }, []);
+
+  function clearProjectData(nextProjectId?: string) {
+    const cached = nextProjectId ? projectCacheRef.current.get(nextProjectId) : undefined;
+    if (cached) {
+      setRuns(cached.runs);
+      setGroups(cached.groups);
+      setCatalog(cached.catalog);
+      setInitialRunsLayout(cached.initialRunsLayout);
+      setIdeaSnapshot(cached.ideaSnapshot);
+      setCustomRunColors(cached.customRunColors);
+    } else {
+      setRuns([]);
+      setGroups([]);
+      setCatalog([]);
+      setInitialRunsLayout(null);
+      setIdeaSnapshot(null);
+      setCustomRunColors({});
+    }
     setPendingUpdates(false);
     setInspectRunId(null);
     // Tabs are per project; keep the ones of the project being opened (e.g. the tab restored from the URL).
@@ -205,8 +250,9 @@ export function NotebookApp() {
     const ideaData = await api.ideas(projectId, signal).catch(() => null);
     if (!signal?.aborted && projectScope.current.projectId === projectId) {
       setIdeaSnapshot(ideaData);
+      updateProjectCache(projectId, { ideaSnapshot: ideaData });
     }
-  }, [api]);
+  }, [api, updateProjectCache]);
 
   const loadProjectData = useCallback(async (
     projectId: string,
@@ -231,6 +277,7 @@ export function NotebookApp() {
         if (projectScope.current.projectId !== projectId) return;
         setRuns(runList);
         setGroups(groupList);
+        updateProjectCache(projectId, { runs: runList, groups: groupList });
         setRevision(value => value + 1);
       } catch {
         // Non-blocking partial refresh
@@ -244,21 +291,57 @@ export function NotebookApp() {
     const current = () => !signal.aborted && projectScope.current.projectId === projectId;
     const includeLayout = opts?.includeLayout ?? false;
     try {
-      const [runList, groupList, metricCatalog, runsLayout] = await Promise.all([
-        api.runs(projectId, signal),
-        api.groups(projectId, signal).catch(() => [] as RunGroup[]),
-        api.catalog(projectId, signal),
-        includeLayout ? api.getLayout(projectId, 'runs', signal).catch(() => null) : Promise.resolve(null),
-      ]);
-      if (!current()) return;
-      setRuns(runList);
-      setGroups(groupList);
-      setCatalog(metricCatalog);
+      // Progressive hydration: commit each endpoint as soon as it resolves so
+      // Runs / Groups / Catalog / Layout never block one another on large projects.
+      let firstErr: unknown = null;
+      const tasks: Promise<void>[] = [
+        api.runs(projectId, signal).then(runList => {
+          if (!current()) return;
+          setRuns(runList);
+          updateProjectCache(projectId, { runs: runList });
+        }).catch(err => {
+          if (current() && !firstErr) firstErr = err;
+        }),
+        api.groups(projectId, signal).then(groupList => {
+          if (!current()) return;
+          setGroups(groupList);
+          updateProjectCache(projectId, { groups: groupList });
+        }).catch(() => {
+          if (!current()) return;
+          setGroups([]);
+        }),
+        api.catalog(projectId, signal).then(metricCatalog => {
+          if (!current()) return;
+          setCatalog(metricCatalog);
+          updateProjectCache(projectId, { catalog: metricCatalog });
+        }).catch(err => {
+          if (current() && !firstErr) firstErr = err;
+        }),
+      ];
       if (includeLayout) {
-        setInitialRunsLayout(runsLayout);
-        if (runsLayout?.payload.run_colors) {
-          setCustomRunColors(runsLayout.payload.run_colors);
-        }
+        tasks.push(
+          api.getLayout(projectId, 'runs', signal).then(runsLayout => {
+            if (!current()) return;
+            setInitialRunsLayout(runsLayout);
+            if (runsLayout?.payload.run_colors) {
+              setCustomRunColors(runsLayout.payload.run_colors);
+              updateProjectCache(projectId, {
+                initialRunsLayout: runsLayout,
+                customRunColors: runsLayout.payload.run_colors,
+              });
+            } else {
+              updateProjectCache(projectId, { initialRunsLayout: runsLayout });
+            }
+          }).catch(() => {
+            // Non-blocking layout fallback
+          }),
+        );
+      }
+
+      await Promise.all(tasks);
+      if (!current()) return;
+      if (firstErr) {
+        throw firstErr;
       }
       setRevision(value => value + 1);
       if (opts?.bumpMetricsRevision) {
@@ -277,7 +360,7 @@ export function NotebookApp() {
     } finally {
       if (projectRequest.current === ctrl) projectRequest.current = null;
     }
-  }, [api, loadIdeasData]);
+  }, [api, loadIdeasData, updateProjectCache]);
 
   // Lazy-load ideas snapshot only when navigating to Overview or Idea tabs
   useEffect(() => {
@@ -290,14 +373,15 @@ export function NotebookApp() {
   }, [route.project, route.page, ideaSnapshot, loadIdeasData]);
 
   useEffect(() => {
-    clearProjectData();
+    clearProjectData(route.project);
     setConnectionError(null);
     if (!route.project) return;
     const projectId = route.project;
     dirtyFlagsRef.current = { metrics: false, runs: false, groups: false, ideas: false };
     lastMetricsRevKeyRef.current = null;
     lastWsSectionsRef.current = null;
-    void loadProjectData(projectId, { includeLayout: true });
+    const needsLayoutNow = routePageRef.current !== 'overview' && routePageRef.current !== 'idea';
+    void loadProjectData(projectId, { includeLayout: needsLayoutNow });
 
     const flushDirty = () => {
       const flags = dirtyFlagsRef.current;
@@ -404,14 +488,25 @@ export function NotebookApp() {
     });
   }, [openTabs, runs, currentTabKey]);
 
-  async function handleSelectProject(id: string) {
+  function handleSelectProject(id: string) {
     setActiveGroupId(null);
     setPendingIdeaNotePath(null);
-    try {
-      await api.openProject(id);
-    } catch { /* Non-blocking last_opened tracking */ }
+    // Navigate immediately so project switching never waits on a SQLite write lock.
     navigateHash(id, 'overview');
-    void loadProjects();
+    const openedAt = Date.now() / 1000;
+    setProjects(prev => {
+      const updated = prev.map(p => (p.id === id ? { ...p, last_opened_at: openedAt } : p));
+      return updated.sort((a, b) => (b.last_opened_at ?? 0) - (a.last_opened_at ?? 0) || a.id.localeCompare(b.id));
+    });
+    void api.openProject(id).then(opened => {
+      setProjects(prev => {
+        const exists = prev.some(p => p.id === opened.id);
+        const next = exists
+          ? prev.map(p => (p.id === opened.id ? { ...p, ...opened } : p))
+          : [opened, ...prev];
+        return next.sort((a, b) => (b.last_opened_at ?? 0) - (a.last_opened_at ?? 0) || a.id.localeCompare(b.id));
+      });
+    }).catch(() => { /* Non-blocking last_opened tracking */ });
   }
 
   async function handleCreateProject(payload: { id: string; brief?: string; repo?: string }) {

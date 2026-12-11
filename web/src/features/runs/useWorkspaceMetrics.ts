@@ -23,6 +23,37 @@ interface NormalizedScopeRequest {
   keys: string[];
 }
 
+interface MetricCacheEntry {
+  projectId: string;
+  envKey: string;
+  scopes: Map<string, MetricScope>;
+  loadedRunsByScopeKey: Map<string, Set<string>>;
+}
+
+const HEAVY_RUN_ROW_THRESHOLD = 20_000;
+const MAX_PROJECT_METRIC_CACHES = 3;
+const PROJECT_METRIC_CACHE = new Map<string, MetricCacheEntry>();
+
+function getProjectMetricCache(projectId: string, envKey: string): MetricCacheEntry | null {
+  const hit = PROJECT_METRIC_CACHE.get(projectId);
+  if (!hit || hit.envKey !== envKey) return null;
+  // Refresh LRU recency
+  PROJECT_METRIC_CACHE.delete(projectId);
+  PROJECT_METRIC_CACHE.set(projectId, hit);
+  return hit;
+}
+
+function setProjectMetricCache(entry: MetricCacheEntry): void {
+  if (!entry.projectId) return;
+  PROJECT_METRIC_CACHE.delete(entry.projectId);
+  PROJECT_METRIC_CACHE.set(entry.projectId, entry);
+  while (PROJECT_METRIC_CACHE.size > MAX_PROJECT_METRIC_CACHES) {
+    const oldest = PROJECT_METRIC_CACHE.keys().next().value;
+    if (oldest !== undefined) PROJECT_METRIC_CACHE.delete(oldest);
+    else break;
+  }
+}
+
 function normalizePriorityPanels(panels: PanelQuery[]): NormalizedScopeRequest[] {
   const byScope = new Map<string, { axis: XAxis; smooth: number; keys: string[]; seen: Set<string> }>();
   for (const panel of panels) {
@@ -60,14 +91,47 @@ function cloneScopes(source: Map<string, MetricScope>): Map<string, MetricScope>
   return next;
 }
 
+function partitionRunChunksBySize(
+  missingRuns: string[],
+  rowCounts: ReadonlyMap<string, number> | undefined,
+): string[][] {
+  if (!rowCounts || rowCounts.size === 0 || missingRuns.length <= 1) {
+    return chunkRunIds(missingRuns);
+  }
+  const fast: string[] = [];
+  const heavy: { id: string; rows: number }[] = [];
+  for (const rid of missingRuns) {
+    const rows = rowCounts.get(rid) ?? 0;
+    if (rows > HEAVY_RUN_ROW_THRESHOLD) {
+      heavy.push({ id: rid, rows });
+    } else {
+      fast.push(rid);
+    }
+  }
+  const chunks: string[][] = [];
+  if (fast.length > 0) {
+    // Fast/medium runs paint together first so charts appear in <150ms.
+    chunks.push(...chunkRunIds(fast, 10));
+  }
+  if (heavy.length > 0) {
+    // Heavy runs (e.g. 100k–2.5M rows) stream 1-per-request, smallest first,
+    // so one giant run never blocks fast runs or other heavy runs.
+    heavy.sort((a, b) => a.rows - b.rows);
+    for (const item of heavy) {
+      chunks.push([item.id]);
+    }
+  }
+  return chunks;
+}
+
 /**
- * Viewport-prioritized, non-destructive metric query hook:
+ * Viewport-prioritized, size-aware, non-destructive metric query hook:
+ * - Fast runs (<= 20k rows) batch first so charts render immediately; heavy runs stream
+ *   1-per-request afterwards so one multi-million-row run never blocks fast runs.
+ * - Keeps an in-memory LRU cache across tab & project switches so returning to a project
+ *   paints cached curves in 0ms without re-fetching.
  * - Never aborts in-flight batches when scrolling/paging/expanding new sections;
- *   newly visible keys jump straight to the front of the queue while completing
- *   batches write their results into the persistent per-(run, metric) cache.
- * - Per-run delta fetching: hiding a run requires 0 network requests; adding a
- *   run only fetches the newly added run IDs and merges them into cached series.
- * - Only resets/aborts when fundamental scope parameters (project, axis, range,
+ *   only resets/aborts when fundamental scope parameters (project, axis, range,
  *   metricsRevision, desiredMaxPoints) change.
  */
 export function useWorkspaceMetrics(
@@ -79,6 +143,7 @@ export function useWorkspaceMetrics(
   range: [number, number] | null,
   revision: number,
   desiredMaxPoints = 450,
+  runRowCounts?: ReadonlyMap<string, number>,
 ) {
   const scopesRequested = useMemo(() => normalizePriorityPanels(panels), [panels]);
   const runsKey = useMemo(() => JSON.stringify(runs), [runs]);
@@ -95,17 +160,14 @@ export function useWorkspaceMetrics(
   const [state, setState] = useState<{
     projectId: string;
     scopes: Map<string, MetricScope>;
-  } | null>(null);
+  } | null>(() => {
+    const cached = getProjectMetricCache(projectId, envKey);
+    return cached ? { projectId: cached.projectId, scopes: cached.scopes } : null;
+  });
   const [inFlight, setInFlight] = useState(false);
   const [failure, setFailure] = useState<{ envKey: string; message: string } | null>(null);
 
-  // Per-(scope, metricKey) set of runIds already loaded for the current envKey.
-  const cacheRef = useRef<{
-    projectId: string;
-    envKey: string;
-    scopes: Map<string, MetricScope>;
-    loadedRunsByScopeKey: Map<string, Set<string>>;
-  }>({
+  const cacheRef = useRef<MetricCacheEntry>({
     projectId: '',
     envKey: '',
     scopes: new Map(),
@@ -121,6 +183,7 @@ export function useWorkspaceMetrics(
     desiredMaxPoints: number;
     envKey: string;
     scopesRequested: NormalizedScopeRequest[];
+    runRowCounts?: ReadonlyMap<string, number>;
   }>({
     projectId,
     runs,
@@ -129,6 +192,7 @@ export function useWorkspaceMetrics(
     desiredMaxPoints,
     envKey,
     scopesRequested,
+    runRowCounts,
   });
   desiredRef.current = {
     projectId,
@@ -138,35 +202,44 @@ export function useWorkspaceMetrics(
     desiredMaxPoints,
     envKey,
     scopesRequested,
+    runRowCounts,
   };
 
   const controllerRef = useRef<AbortController | null>(null);
   const drainingRef = useRef(false);
   const kickDrainRef = useRef<((force?: boolean) => void) | null>(null);
 
-  // Reset controller & invalidate loaded-run index ONLY when envKey changes
+  // Reset controller & hydrate or invalidate cache ONLY when envKey changes
   useEffect(() => {
     controllerRef.current?.abort();
     const ctrl = new AbortController();
     controllerRef.current = ctrl;
     const signal = ctrl.signal;
 
-    const sameProject = cacheRef.current.projectId === projectId;
-    if (!sameProject) {
-      cacheRef.current = {
-        projectId,
-        envKey,
-        scopes: new Map(),
-        loadedRunsByScopeKey: new Map(),
-      };
-    } else if (cacheRef.current.envKey !== envKey) {
-      // Keep stale scopes visually intact until new data arrives so charts never flash blank
-      cacheRef.current = {
-        projectId,
-        envKey,
-        scopes: cloneScopes(cacheRef.current.scopes),
-        loadedRunsByScopeKey: new Map(),
-      };
+    const moduleCached = getProjectMetricCache(projectId, envKey);
+    if (moduleCached) {
+      cacheRef.current = moduleCached;
+      setState({ projectId, scopes: moduleCached.scopes });
+    } else {
+      const sameProject = cacheRef.current.projectId === projectId;
+      if (!sameProject) {
+        const nextEntry: MetricCacheEntry = {
+          projectId,
+          envKey,
+          scopes: new Map(),
+          loadedRunsByScopeKey: new Map(),
+        };
+        cacheRef.current = nextEntry;
+        setState(null);
+      } else if (cacheRef.current.envKey !== envKey) {
+        // Keep stale scopes visually intact until new data arrives so charts never flash blank
+        cacheRef.current = {
+          projectId,
+          envKey,
+          scopes: cloneScopes(cacheRef.current.scopes),
+          loadedRunsByScopeKey: new Map(),
+        };
+      }
     }
 
     const pickNextWave = (): { scope: string; body: MetricQuery }[] => {
@@ -174,11 +247,8 @@ export function useWorkspaceMetrics(
       if (!target.runs.length || !target.scopesRequested.length) return [];
 
       const batches: { scope: string; body: MetricQuery }[] = [];
-      // Pick up to 2 priority batches from the front of the live desired queue
       for (const spec of target.scopesRequested) {
         if (batches.length >= 2) break;
-        // Group missing keys by the exact set of missing runIds so we batch efficiently
-        // while preserving caller priority order.
         const missingByRunSig = new Map<string, { missingRuns: string[]; keys: string[] }>();
         for (const mk of spec.keys) {
           const sk = `${spec.scope}\u0000${mk}`;
@@ -198,7 +268,7 @@ export function useWorkspaceMetrics(
 
         for (const { missingRuns, keys } of missingByRunSig.values()) {
           if (batches.length >= 2) break;
-          const runChunks = chunkRunIds(missingRuns);
+          const runChunks = partitionRunChunksBySize(missingRuns, target.runRowCounts);
           for (const runChunk of runChunks) {
             if (batches.length >= 2) break;
             // Batch size 8 matches one full section page (6 or 8 panels) in a single HTTP round-trip!
@@ -223,6 +293,47 @@ export function useWorkspaceMetrics(
       return batches;
     };
 
+    const commitResponse = (
+      activeProject: string,
+      scope: string,
+      requestedRuns: string[],
+      requestedKeys: string[],
+      data: MetricQueryResult,
+    ) => {
+      const workingScopes = cloneScopes(cacheRef.current.scopes);
+      const entry = workingScopes.get(scope) ?? { series: new Map(), axes: Object.create(null) };
+      const requestedRunSet = new Set(requestedRuns);
+
+      const returnedByKey = new Map<string, MetricQueryResult['series']>();
+      for (const item of data.series) {
+        const list = returnedByKey.get(item.metric_key) ?? [];
+        list.push(item);
+        returnedByKey.set(item.metric_key, list);
+      }
+
+      for (const mk of requestedKeys) {
+        const sk = `${scope}\u0000${mk}`;
+        const loadedRuns = cacheRef.current.loadedRunsByScopeKey.get(sk) ?? new Set<string>();
+        const prevRows = (entry.series.get(mk) ?? []).filter(
+          (row: MetricQueryResult['series'][number]) =>
+            loadedRuns.has(row.run_id) && !requestedRunSet.has(row.run_id),
+        );
+        const nextRows = [...prevRows, ...(returnedByKey.get(mk) ?? [])];
+        entry.series.set(mk, nextRows);
+        for (const rid of requestedRuns) loadedRuns.add(rid);
+        cacheRef.current.loadedRunsByScopeKey.set(sk, loadedRuns);
+      }
+
+      for (const [id, axes] of Object.entries(data.axis_definitions ?? {})) {
+        entry.axes[id] = { ...entry.axes[id], ...axes };
+      }
+      workingScopes.set(scope, entry);
+      cacheRef.current.scopes = workingScopes;
+      setProjectMetricCache(cacheRef.current);
+      setState({ projectId: activeProject, scopes: workingScopes });
+      setFailure(null);
+    };
+
     const drain = async (force = false) => {
       if (signal.aborted) return;
       if (force) {
@@ -238,52 +349,16 @@ export function useWorkspaceMetrics(
 
           setInFlight(true);
           const activeProject = desiredRef.current.projectId;
-          const responses = await Promise.all(
-            wave.map(async ({ scope, body }) => ({
-              scope,
-              requestedRuns: body.run_ids,
-              requestedKeys: body.metric_keys,
-              data: await api.query(activeProject, body, signal),
-            })),
+          // Commit each request in the wave as soon as it returns so fast requests
+          // paint immediately without waiting for a slower sibling request.
+          await Promise.all(
+            wave.map(async ({ scope, body }) => {
+              const data = await api.query(activeProject, body, signal);
+              if (signal.aborted) return;
+              commitResponse(activeProject, scope, body.run_ids, body.metric_keys, data);
+            }),
           );
           if (signal.aborted) return;
-
-          const workingScopes = cloneScopes(cacheRef.current.scopes);
-          for (const { scope, requestedRuns, requestedKeys, data } of responses) {
-            const entry = workingScopes.get(scope) ?? { series: new Map(), axes: Object.create(null) };
-            const requestedRunSet = new Set(requestedRuns);
-
-            // Group returned series by metric_key
-            const returnedByKey = new Map<string, MetricQueryResult['series']>();
-            for (const item of data.series) {
-              const list = returnedByKey.get(item.metric_key) ?? [];
-              list.push(item);
-              returnedByKey.set(item.metric_key, list);
-            }
-
-            for (const mk of requestedKeys) {
-              const sk = `${scope}\u0000${mk}`;
-              const loadedRuns = cacheRef.current.loadedRunsByScopeKey.get(sk) ?? new Set<string>();
-              // Keep previously cached runs that were NOT in this request, and replace/add the requested runs
-              const prevRows = (entry.series.get(mk) ?? []).filter(
-                (row: MetricQueryResult['series'][number]) =>
-                  loadedRuns.has(row.run_id) && !requestedRunSet.has(row.run_id),
-              );
-              const nextRows = [...prevRows, ...(returnedByKey.get(mk) ?? [])];
-              entry.series.set(mk, nextRows);
-              for (const rid of requestedRuns) loadedRuns.add(rid);
-              cacheRef.current.loadedRunsByScopeKey.set(sk, loadedRuns);
-            }
-
-            for (const [id, axes] of Object.entries(data.axis_definitions ?? {})) {
-              entry.axes[id] = { ...entry.axes[id], ...axes };
-            }
-            workingScopes.set(scope, entry);
-          }
-
-          cacheRef.current.scopes = workingScopes;
-          setState({ projectId: activeProject, scopes: workingScopes });
-          setFailure(null);
         }
       } catch (err) {
         if (!signal.aborted) {
@@ -295,7 +370,6 @@ export function useWorkspaceMetrics(
       } finally {
         drainingRef.current = false;
         if (!signal.aborted) {
-          // If new panels arrived right as the last wave finished, immediately continue
           if (pickNextWave().length > 0) {
             void drain(false);
           } else {

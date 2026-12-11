@@ -116,6 +116,47 @@ test('extractRunColumns flattens nested configs, detects differing keys, and exp
   assert.equal(formatBytes(2048), '2.00 KB');
 });
 
+test('extractRunColumns scales linearly on wide summary runs and detects sparse differences', () => {
+  const wideRuns = Array.from({ length: 60 }, (_, rIdx) => {
+    const summary = { 'shared/const': 1.0 };
+    for (let k = 0; k < 1000; k++) {
+      // Half the keys are sparse (present only in even runs)
+      if (k % 2 === 0 || rIdx % 2 === 0) {
+        summary[`train/metric_${k}`] = k % 3 === 0 ? 42 : rIdx + k;
+      }
+    }
+    return {
+      id: `r${rIdx}`,
+      name: `run-${rIdx}`,
+      status: 'finished',
+      source: 'sdk',
+      row_count: 100,
+      last_step: 99,
+      last_timestamp: null,
+      revision: 1,
+      exit_code: 0,
+      shared: null,
+      tags: [],
+      notes: '',
+      groups: [],
+      provenance: {},
+      config: { lr: 1e-4, seed: rIdx },
+      summary,
+    };
+  });
+  const t0 = performance.now();
+  const { configCols, summaryCols } = extractRunColumns(wideRuns);
+  const elapsedMs = performance.now() - t0;
+  assert.equal(summaryCols.length, 1001);
+  assert.equal(summaryCols.find(c => c.key === 'shared/const').differs, false);
+  // Sparse key with identical value when present still differs from missing runs
+  assert.equal(summaryCols.find(c => c.key === 'train/metric_3').differs, true);
+  assert.equal(summaryCols.find(c => c.key === 'train/metric_6').differs, false);
+  assert.equal(configCols.find(c => c.key === 'lr').differs, false);
+  assert.equal(configCols.find(c => c.key === 'seed').differs, true);
+  assert.ok(elapsedMs < 500, `Expected linear extractRunColumns < 500ms, got ${elapsedMs.toFixed(1)}ms`);
+});
+
 test('W&B chart helpers compute auto-bar, grouped bars, histogram, boxplot, heatmap, pie, and importance', () => {
   assert.equal(
     shouldAutoBarChart([
