@@ -260,17 +260,10 @@ def projects():
     return sorted(result, key=lambda item: (-(item["last_opened_at"] or 0), item["id"]))
 
 
-def _runs_agg_has_bounds(records: dict[str, dict[str, Any]]) -> bool:
-    for entry in records.values():
-        if entry.get("n", 0) > 0 and ("min_id" not in entry or "max_id" not in entry):
-            return False
-    return True
-
-
 def _load_runs_agg(
     conn, db_id: tuple[str, int], watermark: str
 ) -> tuple[dict[str, dict[str, Any]], bool]:
-    """Load per-run row counts and PK bounds from memory/SQLite cache or compute once."""
+    """Load per-run row counts and metadata from memory/SQLite cache or compute once."""
     mem_key = ("runs_agg", db_id, watermark)
     mem_hit = _query_mem_get(mem_key)
     if mem_hit is not None:
@@ -281,9 +274,8 @@ def _load_runs_agg(
     ).fetchone()
     if cached_agg:
         parsed = orjson.loads(cached_agg[0])
-        if _runs_agg_has_bounds(parsed):
-            _query_mem_put(mem_key, parsed)
-            return parsed, False
+        _query_mem_put(mem_key, parsed)
+        return parsed, False
     # Split into two covering-index scans (idx_metrics_run_step + idx_metrics_run_record)
     # so SQLite never full-scans gigabytes of inline `metrics` JSON text.
     records: dict[str, dict[str, Any]] = {}
@@ -1427,19 +1419,23 @@ def _get_or_build_run_series(
             continue
 
         try:
-            # Ensure we have bounds for clustered PK scan even if runs_agg was not yet cached.
+            # Ensure we have bounds for clustered PK scan even if legacy runs_agg omitted min_id/max_id.
             run_bounds = bounds
             if run_bounds is None or "min_id" not in run_bounds:
-                row = conn.execute(
-                    "SELECT COUNT(*) n,MIN(id) min_id,MAX(id) max_id FROM metrics WHERE run_id=?",
-                    (rid,),
-                ).fetchone()
-                if row and row["n"]:
-                    run_bounds = {
-                        "n": row["n"],
-                        "min_id": row["min_id"],
-                        "max_id": row["max_id"],
-                    }
+                bounds_key = ("run_bounds", db_id, rid, rev)
+                run_bounds = _query_mem_get(bounds_key)
+                if run_bounds is None:
+                    row = conn.execute(
+                        "SELECT COUNT(*) n,MIN(id) min_id,MAX(id) max_id FROM metrics WHERE run_id=?",
+                        (rid,),
+                    ).fetchone()
+                    if row and row["n"]:
+                        run_bounds = {
+                            "n": row["n"],
+                            "min_id": row["min_id"],
+                            "max_id": row["max_id"],
+                        }
+                        _query_mem_put(bounds_key, run_bounds)
             extracted = _extract_run_series_cache(
                 conn,
                 rid,
@@ -1614,11 +1610,8 @@ def metric_query(
             ).fetchone()
             if cached_runs_agg:
                 parsed_bounds = orjson.loads(cached_runs_agg[0])
-                if _runs_agg_has_bounds(parsed_bounds):
-                    cached_bounds = parsed_bounds
-                    _query_mem_put(
-                        ("runs_agg", db_identity, full_watermark), parsed_bounds
-                    )
+                cached_bounds = parsed_bounds
+                _query_mem_put(("runs_agg", db_identity, full_watermark), parsed_bounds)
 
         # Fast path: compact per-(run, axis, metric) compressed cache + singleflight.
         # Reads ONLY the requested metric keys via PK lookup (<3ms) instead of loading
