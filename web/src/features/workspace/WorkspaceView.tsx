@@ -79,6 +79,9 @@ export function WorkspaceView({
   const [compareSignal, setCompareSignal] = useState(0);
 
   // Shared Run Explorer state across Metrics & Rollouts (single consistent runs sidebar!)
+  // Layer 1: Working Set (null = All runs; Set = manually narrowed working set)
+  const [workingSetIds, setWorkingSetIds] = useState<Set<string> | null>(null);
+  // Layer 3: Eye Visibility (which runs are enabled for plotting on charts/rollouts)
   const [selectedRunIds, setSelectedRunIds] = useState<Set<string>>(() => new Set(runs.map(r => r.id)));
   const selectionInitialized = useRef(runs.length > 0);
   const previousProject = useRef(project.id);
@@ -111,6 +114,7 @@ export function WorkspaceView({
       previousGroup.current = null;
       preGroupSelectionRef.current = null;
       selectionInitialized.current = runs.length > 0;
+      setWorkingSetIds(null);
       setSelectedRunIds(new Set(runs.map(r => r.id)));
       setPinnedRunIds(new Set());
       setRunGroupBy('');
@@ -132,6 +136,7 @@ export function WorkspaceView({
           preGroupSelectionRef.current = new Set(selectedRunIds);
         }
         selectionInitialized.current = true;
+        setWorkingSetIds(null);
         setSelectedRunIds(new Set(activeGroup.runs));
         return;
       }
@@ -249,6 +254,33 @@ export function WorkspaceView({
       }
     },
     [api, project.id],
+  );
+
+  const handleChangeWorkingSetIds = useCallback(
+    (next: Set<string> | null) => {
+      if (activeGroupId) {
+        onSelectGroup(null);
+      }
+      setWorkingSetIds(next);
+      // If user explicitly enters a Working Set whose runs all currently have Eyes off,
+      // turn their Eyes on so they immediately see the chosen runs' sections/charts.
+      if (next && next.size > 0) {
+        setSelectedRunIds(prev => {
+          let anyVisible = false;
+          for (const id of next) {
+            if (prev.has(id)) {
+              anyVisible = true;
+              break;
+            }
+          }
+          if (anyVisible) return prev;
+          const merged = new Set(prev);
+          for (const id of next) merged.add(id);
+          return merged;
+        });
+      }
+    },
+    [activeGroupId, onSelectGroup],
   );
 
   // Toggling an individual run stays inside the active group filter!
@@ -440,6 +472,8 @@ export function WorkspaceView({
               metricsRevision={metricsRevision}
               theme={theme}
               activeGroupId={activeGroupId}
+              workingSetIds={workingSetIds}
+              onChangeWorkingSetIds={handleChangeWorkingSetIds}
               selectedRunIds={selectedRunIds}
               onSetSelectedRunIds={setSelectedRunIds}
               onToggleRun={handleToggleRun}
@@ -476,6 +510,8 @@ export function WorkspaceView({
               revision={revision}
               theme={theme}
               activeGroupId={activeGroupId}
+              workingSetIds={workingSetIds}
+              onChangeWorkingSetIds={handleChangeWorkingSetIds}
               selectedRunIds={selectedRunIds}
               onSetSelectedRunIds={setSelectedRunIds}
               onToggleRun={handleToggleRun}

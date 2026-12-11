@@ -2,12 +2,13 @@ import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDown, ArrowUp, ArrowUpDown, Check, ChevronDown, ChevronLeft, ChevronRight,
   Database, Eye, EyeOff, Filter, Focus, FolderPlus, GitCompare, GripVertical, Info,
-  Layers, List, MoreHorizontal, Pencil, Pin, Plus, RotateCcw, Search, Table2, Trash2, Users, X,
+  Layers, List, MinusCircle, MoreHorizontal, Pencil, Pin, Plus, RotateCcw, Search,
+  Table2, Trash2, Users, X,
 } from 'lucide-react';
 import type { Api, Run, RunGroup } from '../../lib/api';
 import {
-  filterAndSortRuns, groupExplorerRuns, middleTruncate,
-  parseGroupByFields, reorderItems, serializeGroupByFields,
+  middleTruncate, parseGroupByFields, reorderItems, resolveExplorerPipeline,
+  serializeGroupByFields,
   type ExplorerFilterOp, type ExplorerFilterRule, type ExplorerSortRule,
 } from '../../lib/runExplorer';
 import { extractRunColumns } from '../../lib/panelBank';
@@ -24,8 +25,8 @@ import { RunTable } from './RunTable';
 const INNER_GROUP_PAGE_SIZE = 10;
 const PAGE_SIZE_OPTIONS = [10, 20, 50, 100] as const;
 const MAX_FIELD_DROPDOWN_ITEMS = 50;
-const DEFAULT_SIDEBAR_WIDTH = 284;
-const MIN_SIDEBAR_WIDTH = 228;
+const DEFAULT_SIDEBAR_WIDTH = 288;
+const MIN_SIDEBAR_WIDTH = 232;
 const MAX_SIDEBAR_WIDTH = 480;
 const DEFAULT_SORT_RULES: ExplorerSortRule[] = [{ field: 'last_timestamp', dir: 'desc' }];
 
@@ -40,10 +41,41 @@ function pad2(n: number): string {
   return n < 10 ? `0${n}` : String(n);
 }
 
+function TriCheckbox({
+  checked,
+  indeterminate = false,
+  onChange,
+  title,
+  ariaLabel,
+}: {
+  checked: boolean;
+  indeterminate?: boolean;
+  onChange: () => void;
+  title?: string;
+  ariaLabel?: string;
+}) {
+  const ref = useRef<HTMLInputElement | null>(null);
+  useEffect(() => {
+    if (ref.current) ref.current.indeterminate = indeterminate && !checked;
+  }, [indeterminate, checked]);
+
+  return (
+    <input
+      ref={ref}
+      type="checkbox"
+      checked={checked}
+      onChange={onChange}
+      title={title}
+      aria-label={ariaLabel}
+      className="h-3.5 w-3.5 shrink-0 rounded border-[var(--border-strong)] accent-[var(--accent)] cursor-pointer"
+    />
+  );
+}
+
 interface FieldChoice {
   value: string;
   label: string;
-  category?: 'builtin' | 'config' | 'summary';
+  category?: 'builtin' | 'group' | 'config' | 'summary';
 }
 
 function SearchableFieldDropdown({
@@ -162,6 +194,10 @@ export interface RunExplorerSidebarProps {
   groups: RunGroup[];
   revision: number;
   activeGroupId: string | null;
+  /** Layer 1: Optional active Working Set (null = All runs) */
+  workingSetIds?: Set<string> | null;
+  onChangeWorkingSetIds?: (next: Set<string> | null) => void;
+  /** Layer 3: Eye visibility set (which runs are enabled for chart/rollout plotting) */
   selectedRunIds: Set<string>;
   runColorMap: Map<string, string>;
   viewMode: 'explorer' | 'full-table';
@@ -173,22 +209,22 @@ export interface RunExplorerSidebarProps {
   onHoverRun?: (runId: string | null) => void;
   onOpenCompare: (initialPair: [string, string]) => void;
   onGroupsChanged?: () => void;
-  /** Optional controlled Group By field (single field or JSON array for multi-level grouping) */
+  /** Controlled Group By field (single field or JSON array for multi-level grouping) */
   runGroupBy?: string;
   onChangeRunGroupBy?: (field: string) => void;
-  /** Optional controlled pinned runs (persisted in workspace layout) */
+  /** Controlled pinned runs (persisted in workspace layout) */
   pinnedRunIds?: Set<string>;
   onTogglePinRun?: (runId: string) => void;
-  /** Optional custom per-run hex colors (persisted in workspace layout) */
+  /** Custom per-run hex colors (persisted in workspace layout) */
   customRunColors?: Record<string, string>;
   onChangeRunColor?: (runId: string, color: string | null) => void;
-  /** Optional colors assigned to active Group By categories */
+  /** Colors assigned to active Group By categories */
   groupColorMap?: Map<string, string>;
-  /** Optional controlled sidebar width shared across Workspace tabs */
+  /** Controlled sidebar width shared across Workspace tabs */
   sidebarWidth?: number;
   onChangeSidebarWidth?: (width: number) => void;
-  /** Reports the sidebar's active ordered run IDs so chart maxRuns matches sidebar order */
-  onOrderedRunIdsChange?: (orderedIds: string[]) => void;
+  /** Real-time ordered run IDs after Layer 1 (Working Set) + Layer 2 (Search/Filter/Group/Sort) */
+  onMatchedRunIdsChange?: (orderedMatchedIds: string[]) => void;
 }
 
 export const RunExplorerSidebar = memo(function RunExplorerSidebar({
@@ -198,6 +234,8 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
   groups,
   revision,
   activeGroupId,
+  workingSetIds: controlledWorkingSetIds,
+  onChangeWorkingSetIds,
   selectedRunIds,
   runColorMap,
   viewMode,
@@ -218,7 +256,7 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
   groupColorMap,
   sidebarWidth: controlledSidebarWidth,
   onChangeSidebarWidth,
-  onOrderedRunIdsChange,
+  onMatchedRunIdsChange,
 }: RunExplorerSidebarProps) {
   const { t } = useI18n();
   const [internalSidebarWidth, setInternalSidebarWidth] = useState(DEFAULT_SIDEBAR_WIDTH);
@@ -231,7 +269,20 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
   setSidebarWidthRef.current = setSidebarWidth;
   const resizingRef = useRef<{ startX: number; startW: number } | null>(null);
 
+  // Layer 1: Working Set + Checkbox Picking State
+  const [internalWorkingSetIds, setInternalWorkingSetIds] = useState<Set<string> | null>(null);
+  const workingSetIds = controlledWorkingSetIds !== undefined ? controlledWorkingSetIds : internalWorkingSetIds;
+  const setWorkingSetIds = (next: Set<string> | null) => {
+    const normalized = next && next.size > 0 ? next : null;
+    if (onChangeWorkingSetIds) onChangeWorkingSetIds(normalized);
+    else setInternalWorkingSetIds(normalized);
+  };
+  const [checkedIds, setCheckedIds] = useState<Set<string>>(() => new Set());
+  const [editingWorkingSet, setEditingWorkingSet] = useState(false);
+
+  // Layer 2: Unified Search / Filter / Group / Sort State
   const [runSearch, setRunSearch] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
   const [runRegex, setRunRegex] = useState(false);
   const [runFilters, setRunFilters] = useState<ExplorerFilterRule[]>([]);
   const [filterFieldDraft, setFilterFieldDraft] = useState('status');
@@ -245,12 +296,11 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
   const [hideManuallyHidden, setHideManuallyHidden] = useState(false);
   const [hideEmptyRuns, setHideEmptyRuns] = useState(false);
 
-  // Two-tier W&B pagination: outer page (groups when grouped, unpinned runs when ungrouped) + inner group pages
+  // Two-tier W&B pagination
   const [outerPage, setOuterPage] = useState(0);
   const [outerPageSize, setOuterPageSize] = useState<number>(20);
   const [expandedGroups, setExpandedGroups] = useState<Set<string>>(() => new Set());
   const [innerGroupPages, setInnerGroupPages] = useState<Record<string, number>>({});
-  const preSoloSelectionRef = useRef<Set<string> | null>(null);
 
   // Manual Group Create / Edit Dialog state
   const [groupEditor, setGroupEditor] = useState<{
@@ -282,11 +332,29 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
 
   const pinnedRunIds = controlledPinnedRunIds ?? internalPinnedRunIds;
 
-  // Reset pagination & expand state cleanly when switching project or active group scope
+  // Debounce search propagation to right-hand canvas by 120ms while sidebar filters at 0ms
+  useEffect(() => {
+    if (runSearch === debouncedSearch) return;
+    if (runSearch === '') {
+      setDebouncedSearch('');
+      return;
+    }
+    const timer = window.setTimeout(() => setDebouncedSearch(runSearch), 120);
+    return () => window.clearTimeout(timer);
+  }, [runSearch, debouncedSearch]);
+
+  // Reset per-project ephemeral state cleanly
+  useEffect(() => {
+    setCheckedIds(new Set());
+    setEditingWorkingSet(false);
+    setOuterPage(0);
+    setInnerGroupPages({});
+  }, [projectId]);
+
   useEffect(() => {
     setOuterPage(0);
     setInnerGroupPages({});
-  }, [projectId, activeGroupId, runGroupBy]);
+  }, [activeGroupId, runGroupBy, workingSetIds]);
 
   useEffect(() => {
     const onMove = (e: MouseEvent) => {
@@ -314,10 +382,15 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
     [activeGroupId, groups],
   );
 
-  const activeGroupRunIdSet = useMemo(
-    () => (activeGroup ? new Set(activeGroup.runs) : null),
-    [activeGroup],
-  );
+  // Layer 1 effective scope for sidebar display (temporarily opens to All while user clicks "+ Add runs")
+  const committedScopeSet = useMemo(() => {
+    if (workingSetIds && workingSetIds.size > 0) return workingSetIds;
+    if (activeGroup) return new Set(activeGroup.runs);
+    return null;
+  }, [workingSetIds, activeGroup]);
+
+  const displayScopeSet = editingWorkingSet ? null : committedScopeSet;
+  const hasActiveWorkingSet = Boolean(workingSetIds && workingSetIds.size > 0);
 
   const groupNameMap = useMemo(() => {
     const map = new Map<string, string>();
@@ -339,8 +412,8 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
   const { configCols, summaryCols } = useMemo(() => extractRunColumns(runs), [runs]);
 
   const scopedRuns = useMemo(
-    () => (activeGroupRunIdSet ? runs.filter(r => activeGroupRunIdSet.has(r.id)) : runs),
-    [runs, activeGroupRunIdSet],
+    () => (displayScopeSet ? runs.filter(r => displayScopeSet.has(r.id)) : runs),
+    [runs, displayScopeSet],
   );
 
   const emptyRunCount = useMemo(
@@ -348,9 +421,10 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
     [scopedRuns],
   );
 
-  const filteredRuns = useMemo(
+  // Instant sidebar display pipeline (0ms on every keystroke)
+  const displayPipeline = useMemo(
     () =>
-      filterAndSortRuns(runs, {
+      resolveExplorerPipeline(runs, {
         search: runSearch,
         regex: runRegex,
         filters: runFilters,
@@ -359,7 +433,7 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
         sortRules,
         groupBy: runGroupBy,
         pinnedIds: pinnedRunIds,
-        activeGroupRunIds: activeGroupRunIdSet,
+        activeGroupRunIds: displayScopeSet,
         groupNameMap,
         hideEmptyRuns,
         hideManuallyHidden,
@@ -373,7 +447,7 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
       sortRules,
       runGroupBy,
       pinnedRunIds,
-      activeGroupRunIdSet,
+      displayScopeSet,
       groupNameMap,
       hideEmptyRuns,
       hideManuallyHidden,
@@ -381,10 +455,46 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
     ],
   );
 
-  const allGroupedRuns = useMemo(
-    () => groupExplorerRuns(filteredRuns, groupByFields, groupNameMap, sortRules),
-    [filteredRuns, groupByFields, groupNameMap, sortRules],
-  );
+  // Committed canvas pipeline: uses debounced search + committedScopeSet so editing Working Set doesn't flash all 248 runs onto charts
+  const canvasPipeline = useMemo(() => {
+    if (!editingWorkingSet && debouncedSearch === runSearch) {
+      return displayPipeline;
+    }
+    return resolveExplorerPipeline(runs, {
+      search: debouncedSearch,
+      regex: runRegex,
+      filters: runFilters,
+      sortBy: sortRules[0]?.field ?? 'last_timestamp',
+      sortDir: sortRules[0]?.dir ?? 'desc',
+      sortRules,
+      groupBy: runGroupBy,
+      pinnedIds: pinnedRunIds,
+      activeGroupRunIds: committedScopeSet,
+      groupNameMap,
+      hideEmptyRuns,
+      hideManuallyHidden,
+      selectedRunIds,
+    });
+  }, [
+    editingWorkingSet,
+    debouncedSearch,
+    runSearch,
+    displayPipeline,
+    runs,
+    runRegex,
+    runFilters,
+    sortRules,
+    runGroupBy,
+    pinnedRunIds,
+    committedScopeSet,
+    groupNameMap,
+    hideEmptyRuns,
+    hideManuallyHidden,
+    selectedRunIds,
+  ]);
+
+  const filteredRuns = displayPipeline.matchedRuns;
+  const allGroupedRuns = displayPipeline.groupedRuns;
 
   const allGroupedRunsMap = useMemo(() => {
     const map = new Map<string, Run[]>();
@@ -395,14 +505,30 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
     return map;
   }, [allGroupedRuns, isGrouped]);
 
-  // Default group expansion: if <= 5 groups, expand all; if > 5 groups (like cm-ssl 52 groups), collapse all just like W&B
+  // Emit real-time matched run IDs up to RunsView / RolloutsView (drives Sections & Charts in real time!)
+  const matchedIdsKey = useMemo(
+    () => canvasPipeline.orderedMatchedIds.join('\u0001'),
+    [canvasPipeline.orderedMatchedIds],
+  );
+  const lastReportedMatchedRef = useRef<string | null>(null);
+  useEffect(() => {
+    lastReportedMatchedRef.current = null;
+  }, [projectId]);
+  useEffect(() => {
+    if (!onMatchedRunIdsChange) return;
+    if (lastReportedMatchedRef.current === matchedIdsKey) return;
+    lastReportedMatchedRef.current = matchedIdsKey;
+    onMatchedRunIdsChange(canvasPipeline.orderedMatchedIds);
+  }, [onMatchedRunIdsChange, canvasPipeline.orderedMatchedIds, matchedIdsKey]);
+
+  // Default group expansion: <= 5 groups expanded; > 5 groups collapsed for fast scanning
   const groupInitSigRef = useRef<string>('');
   useEffect(() => {
     if (!isGrouped) {
       groupInitSigRef.current = '';
       return;
     }
-    const sig = `${projectId}\u0000${runGroupBy}\u0000${activeGroupId ?? ''}`;
+    const sig = `${projectId}\u0000${runGroupBy}\u0000${activeGroupId ?? ''}\u0000${hasActiveWorkingSet ? 'ws' : 'all'}`;
     if (groupInitSigRef.current === sig) return;
     groupInitSigRef.current = sig;
     if (allGroupedRuns.length <= 5) {
@@ -410,32 +536,12 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
     } else {
       setExpandedGroups(new Set());
     }
-    // Match W&B: default outer page size to 50 when many groups exist so all groups are scannable
     if (allGroupedRuns.length > 20) {
       setOuterPageSize(prev => (prev < 50 ? 50 : prev));
     }
-  }, [isGrouped, projectId, runGroupBy, activeGroupId, allGroupedRuns]);
+  }, [isGrouped, projectId, runGroupBy, activeGroupId, hasActiveWorkingSet, allGroupedRuns]);
 
-  // Ordered display run IDs (reported up to RunsView so chart maxRuns matches sidebar order!)
-  const orderedRunIds = useMemo(() => {
-    if (!isGrouped) return filteredRuns.map(r => r.id);
-    const out: string[] = [];
-    for (const [, list] of allGroupedRuns) {
-      for (const r of list) out.push(r.id);
-    }
-    return out;
-  }, [isGrouped, filteredRuns, allGroupedRuns]);
-
-  const orderedRunIdsKey = useMemo(() => orderedRunIds.join('\u0001'), [orderedRunIds]);
-  const lastReportedOrderRef = useRef<string>('');
-  useEffect(() => {
-    if (!onOrderedRunIdsChange) return;
-    if (lastReportedOrderRef.current === orderedRunIdsKey) return;
-    lastReportedOrderRef.current = orderedRunIdsKey;
-    onOrderedRunIdsChange(orderedRunIds);
-  }, [onOrderedRunIdsChange, orderedRunIds, orderedRunIdsKey]);
-
-  // Ungrouped mode splits pinned runs above the paginated unpinned list (W&B pattern)
+  // Ungrouped mode splits pinned runs above the paginated unpinned list
   const { pinnedUngroupedRuns, unpinnedUngroupedRuns } = useMemo(() => {
     if (isGrouped) return { pinnedUngroupedRuns: [] as Run[], unpinnedUngroupedRuns: [] as Run[] };
     const pinned: Run[] = [];
@@ -467,22 +573,24 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
     [isGrouped, unpinnedUngroupedRuns, safeOuterPage, outerPageSize],
   );
 
-  const selectedInScopeCount = useMemo(
-    () => scopedRuns.reduce((acc, r) => acc + (selectedRunIds.has(r.id) ? 1 : 0), 0),
-    [scopedRuns, selectedRunIds],
+  // Real-time visualized count = matched runs whose Eye is currently ON
+  const effectiveVisibleCount = useMemo(
+    () => canvasPipeline.matchedRuns.reduce((acc, r) => acc + (selectedRunIds.has(r.id) ? 1 : 0), 0),
+    [canvasPipeline.matchedRuns, selectedRunIds],
   );
 
-  const selectedRunList = useMemo(
-    () => scopedRuns.filter(r => selectedRunIds.has(r.id)).map(r => r.id),
-    [scopedRuns, selectedRunIds],
-  );
+  const compareCandidateIds = useMemo(() => {
+    const active = canvasPipeline.matchedRuns.filter(r => selectedRunIds.has(r.id)).map(r => r.id);
+    return active.length >= 2 ? active : scopedRuns.map(r => r.id);
+  }, [canvasPipeline.matchedRuns, selectedRunIds, scopedRuns]);
 
-  const shownVisibleCount = useMemo(
-    () => filteredRuns.reduce((acc, r) => acc + (selectedRunIds.has(r.id) ? 1 : 0), 0),
-    [filteredRuns, selectedRunIds],
+  // Checkbox state over currently shown (filtered) runs
+  const checkedInShownCount = useMemo(
+    () => filteredRuns.reduce((acc, r) => acc + (checkedIds.has(r.id) ? 1 : 0), 0),
+    [filteredRuns, checkedIds],
   );
-  const allShownSelected = filteredRuns.length > 0 && shownVisibleCount === filteredRuns.length;
-  const someShownSelected = shownVisibleCount > 0;
+  const allShownChecked = filteredRuns.length > 0 && checkedInShownCount === filteredRuns.length;
+  const someShownChecked = checkedInShownCount > 0 && !allShownChecked;
 
   const isCustomSort = useMemo(() => {
     if (sortRules.length !== 1) return true;
@@ -497,6 +605,9 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
     if (field === 'row_count') return t('runs.fieldRowCount');
     if (field === 'status') return t('runs.fieldStatus');
     if (field === 'tags') return t('runs.fieldTags');
+    if (field === 'group.name') return t('runs.fieldGroupName');
+    if (field === 'group.size') return t('runs.fieldGroupSize');
+    if (field === 'group.non_empty') return t('runs.fieldGroupNonEmpty');
     return field.replace(/^config\./, '');
   };
 
@@ -508,10 +619,17 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
       { value: 'tags', label: t('runs.fieldTags'), category: 'builtin' },
       { value: 'row_count', label: t('runs.fieldRowCount'), category: 'builtin' },
       { value: 'last_step', label: t('runs.fieldStep'), category: 'builtin' },
+      ...(isGrouped
+        ? [
+            { value: 'group.name', label: t('runs.fieldGroupName'), category: 'group' as const },
+            { value: 'group.size', label: t('runs.fieldGroupSize'), category: 'group' as const },
+            { value: 'group.non_empty', label: t('runs.fieldGroupNonEmpty'), category: 'group' as const },
+          ]
+        : []),
       ...configCols.map(c => ({ value: c.path, label: c.path, category: 'config' as const })),
       ...summaryCols.map(c => ({ value: c.path, label: c.path, category: 'summary' as const })),
     ],
-    [configCols, summaryCols, t],
+    [configCols, summaryCols, isGrouped, t],
   );
 
   const groupFields = useMemo<FieldChoice[]>(
@@ -548,10 +666,13 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
       { value: 'row_count', label: t('runs.fieldRowCount'), category: 'builtin' },
       { value: 'status', label: t('runs.fieldStatus'), category: 'builtin' },
       { value: 'groups', label: t('runs.fieldGroup'), category: 'builtin' },
+      ...(isGrouped
+        ? [{ value: 'group.size', label: t('runs.fieldGroupSize'), category: 'group' as const }]
+        : []),
       ...summaryCols.map(c => ({ value: c.path, label: c.path, category: 'summary' as const })),
       ...configCols.map(c => ({ value: c.path, label: c.path, category: 'config' as const })),
     ],
-    [configCols, summaryCols, t],
+    [configCols, summaryCols, isGrouped, t],
   );
 
   function togglePinRun(id: string) {
@@ -567,62 +688,99 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
     });
   }
 
-  function handleToggleSoloRun(runId: string) {
-    const scopeList = scopedRuns;
-    const isCurrentlySolo = scopeList.length > 1 && selectedRunIds.size === 1 && selectedRunIds.has(runId);
-    if (isCurrentlySolo) {
-      const validIds = new Set(scopeList.map(r => r.id));
-      const saved = preSoloSelectionRef.current
-        ? [...preSoloSelectionRef.current].filter(id => validIds.has(id))
-        : [];
-      preSoloSelectionRef.current = null;
-      if (saved.length > 1) {
-        onSetSelectedRunIds(new Set(saved));
+  // --- Layer 1: Checkbox & Working Set Operations (100% symmetric for Run & Group) ---
+  function toggleCheckRun(runId: string) {
+    setCheckedIds(prev => {
+      const next = new Set(prev);
+      if (next.has(runId)) next.delete(runId);
+      else next.add(runId);
+      return next;
+    });
+  }
+
+  function toggleCheckMany(ids: readonly string[], allCurrentlyChecked: boolean) {
+    setCheckedIds(prev => {
+      const next = new Set(prev);
+      if (allCurrentlyChecked) {
+        for (const id of ids) next.delete(id);
       } else {
-        onSetSelectedRunIds(new Set(scopeList.map(r => r.id)));
+        for (const id of ids) next.add(id);
       }
-      return;
-    }
-    if (selectedRunIds.size > 1) {
-      preSoloSelectionRef.current = new Set(selectedRunIds);
-    }
-    onSetSelectedRunIds(new Set([runId]));
+      return next;
+    });
   }
 
-  // Header eye: if ANY shown run is visible, hide all shown runs; if NONE are visible, show all shown runs.
-  function toggleAllFilteredRuns() {
-    const next = new Set(selectedRunIds);
-    if (someShownSelected) {
-      for (const r of filteredRuns) next.delete(r.id);
-    } else {
-      for (const r of filteredRuns) next.add(r.id);
-    }
-    onSetSelectedRunIds(next);
+  function applyShowOnly(ids: Iterable<string>) {
+    const next = new Set(ids);
+    if (next.size === 0) return;
+    setWorkingSetIds(next);
+    setCheckedIds(new Set());
+    setEditingWorkingSet(false);
+    setOuterPage(0);
   }
 
+  function removeIdsFromWorkingSet(idsToRemove: Iterable<string>) {
+    if (!workingSetIds) return;
+    const removeSet = new Set(idsToRemove);
+    const next = new Set<string>();
+    for (const id of workingSetIds) {
+      if (!removeSet.has(id)) next.add(id);
+    }
+    setWorkingSetIds(next.size > 0 ? next : null);
+    setCheckedIds(prev => {
+      const cleaned = new Set(prev);
+      for (const id of removeSet) cleaned.delete(id);
+      return cleaned;
+    });
+  }
+
+  function startEditingWorkingSet() {
+    setCheckedIds(new Set(workingSetIds ?? []));
+    setEditingWorkingSet(true);
+    setOuterPage(0);
+  }
+
+  function cancelEditingWorkingSet() {
+    setCheckedIds(new Set());
+    setEditingWorkingSet(false);
+  }
+
+  function resetWorkingSet() {
+    setWorkingSetIds(null);
+    setCheckedIds(new Set());
+    setEditingWorkingSet(false);
+    if (activeGroupId) onSelectGroup(null);
+    setOuterPage(0);
+  }
+
+  // --- Layer 3: Eye Visibility Operations (moved to hover & visibility menu, 100% symmetric) ---
   function makeAllShownVisible() {
     const next = new Set(selectedRunIds);
-    for (const r of scopedRuns) next.add(r.id);
+    for (const r of filteredRuns) next.add(r.id);
     onSetSelectedRunIds(next);
   }
 
   function makeAllShownHidden() {
     const next = new Set(selectedRunIds);
-    for (const r of scopedRuns) next.delete(r.id);
+    for (const r of filteredRuns) next.delete(r.id);
     onSetSelectedRunIds(next);
   }
 
-  function toggleGroupRuns(grpLabel: string) {
-    const members = allGroupedRunsMap.get(grpLabel) ?? [];
-    if (members.length === 0) return;
-    const anyVis = members.some(r => selectedRunIds.has(r.id));
+  function toggleEyeForIds(ids: readonly string[]) {
+    if (ids.length === 0) return;
+    const anyVis = ids.some(id => selectedRunIds.has(id));
     const next = new Set(selectedRunIds);
     if (anyVis) {
-      for (const r of members) next.delete(r.id);
+      for (const id of ids) next.delete(id);
     } else {
-      for (const r of members) next.add(r.id);
+      for (const id of ids) next.add(id);
     }
     onSetSelectedRunIds(next);
+  }
+
+  function toggleGroupEye(grpLabel: string) {
+    const members = allGroupedRunsMap.get(grpLabel) ?? [];
+    toggleEyeForIds(members.map(r => r.id));
   }
 
   function toggleGroupExpanded(grpLabel: string) {
@@ -675,7 +833,10 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
   }
 
   function openCreateManualGroup(initialRunIds?: Iterable<string>) {
-    const initial = new Set(initialRunIds ?? selectedRunList);
+    const fallback = workingSetIds && workingSetIds.size > 0
+      ? workingSetIds
+      : canvasPipeline.matchedRuns.filter(r => selectedRunIds.has(r.id)).map(r => r.id);
+    const initial = new Set(initialRunIds ?? fallback);
     setGroupEditor({
       mode: 'create',
       name: '',
@@ -794,9 +955,9 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
   }, [groupEditor, runs, groupNameMap]);
 
   function renderRunRow(run: Run, opts?: { indented?: boolean; hideColorDot?: boolean }) {
-    const visible = selectedRunIds.has(run.id);
+    const eyeVisible = selectedRunIds.has(run.id);
+    const checked = checkedIds.has(run.id);
     const pinned = pinnedRunIds.has(run.id);
-    const soloed = scopedRuns.length > 1 && selectedRunIds.size === 1 && visible;
     const isEmpty = (run.row_count ?? 0) === 0;
     const color = runColorMap.get(run.id) ?? runColor(run.id);
     const hasCustomColor = Boolean(customRunColors?.[run.id]);
@@ -809,20 +970,16 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
         onMouseLeave={() => onHoverRun?.(null)}
         className={cn(
           'group relative flex items-center gap-1.5 rounded-lg py-1 pr-1.5 transition-colors hover:bg-[var(--bg-hover)]',
-          opts?.indented ? 'pl-6' : 'pl-1.5',
+          opts?.indented ? 'pl-6' : 'pl-2',
+          checked && 'bg-[var(--accent-soft)]/50',
         )}
       >
-        <button
-          type="button"
-          onClick={() => onToggleRun(run.id)}
-          aria-label={fullName}
-          title={visible ? t('runs.hideAll') : t('runs.showAll')}
-          className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-[var(--ink-muted)] hover:text-[var(--ink-primary)] cursor-pointer"
-        >
-          {visible
-            ? <Eye className="h-3.5 w-3.5 text-[var(--ink-secondary)]" strokeWidth={1.65} />
-            : <EyeOff className="h-3.5 w-3.5 opacity-40" strokeWidth={1.65} />}
-        </button>
+        {/* Primary left control: Checkbox for Working Set / manual picking */}
+        <TriCheckbox
+          checked={checked}
+          onChange={() => toggleCheckRun(run.id)}
+          ariaLabel={fullName}
+        />
 
         {!opts?.hideColorDot && (
           onChangeRunColor ? (
@@ -836,7 +993,7 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
                 >
                   <span
                     className="h-2.5 w-2.5 rounded-full transition-opacity"
-                    style={{ background: color, opacity: visible ? 1 : 0.35 }}
+                    style={{ background: color, opacity: eyeVisible ? 1 : 0.35 }}
                   />
                 </button>
               </PopoverTrigger>
@@ -875,7 +1032,7 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
           ) : (
             <span
               className="h-2.5 w-2.5 shrink-0 rounded-full transition-opacity"
-              style={{ background: color, opacity: visible ? 1 : 0.3 }}
+              style={{ background: color, opacity: eyeVisible ? 1 : 0.3 }}
             />
           )
         )}
@@ -886,12 +1043,21 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
           title={isEmpty ? `${fullName} · ${t('runs.emptyRunHint')}` : fullName}
           className={cn(
             'min-w-0 flex-1 truncate text-left text-xs transition-colors cursor-pointer',
-            visible ? 'text-[var(--ink-primary)] font-medium' : 'text-[var(--ink-muted)]',
+            eyeVisible ? 'text-[var(--ink-primary)] font-medium' : 'text-[var(--ink-muted)] line-through decoration-[var(--ink-muted)]/40',
           )}
         >
           {fullName}
         </button>
 
+        {/* Idle right indicators (fade cleanly on hover when action bar slides in) */}
+        {!eyeVisible && (
+          <span
+            title={t('runs.eyeHiddenBadge')}
+            className="shrink-0 text-[var(--ink-muted)] opacity-60 transition-opacity group-hover:opacity-0"
+          >
+            <EyeOff className="h-3 w-3" strokeWidth={1.7} />
+          </span>
+        )}
         {isEmpty && (
           <span
             title={t('runs.emptyRunHint')}
@@ -900,7 +1066,6 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
             {t('runs.emptyRunBadge')}
           </span>
         )}
-
         {run.status === 'running' && (
           <span
             title="running"
@@ -913,31 +1078,51 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
             className="h-1.5 w-1.5 shrink-0 rounded-full bg-red-500 transition-opacity group-hover:opacity-0"
           />
         )}
-
-        {soloed && (
-          <Focus className="h-3 w-3 shrink-0 text-[var(--accent)] transition-opacity group-hover:opacity-0" strokeWidth={1.75} />
-        )}
         {pinned && (
           <Pin className="h-3 w-3 shrink-0 text-[var(--accent)] transition-opacity group-hover:opacity-0" strokeWidth={1.7} />
         )}
 
+        {/* Hover Actions: [Eye] [Show only (Working Set)] [Remove from WS] [Add to group] [Inspect] [Pin] */}
         <div className="pointer-events-none absolute right-1 top-1/2 flex -translate-y-1/2 items-center gap-0.5 rounded-md bg-[var(--bg-hover)] py-0.5 pl-2 opacity-0 shadow-[-10px_0_12px_var(--bg-hover)] transition-opacity group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100">
-          {scopedRuns.length > 1 && (
+          <button
+            type="button"
+            onClick={() => onToggleRun(run.id)}
+            className={cn(
+              'inline-flex h-5 w-5 items-center justify-center rounded hover:bg-[var(--bg-active)] cursor-pointer',
+              eyeVisible ? 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]' : 'text-[var(--ink-muted)] hover:text-[var(--ink-primary)]',
+            )}
+            title={t('runs.toggleEye')}
+            aria-label={t('runs.toggleEye')}
+          >
+            {eyeVisible
+              ? <Eye className="h-3 w-3" strokeWidth={1.75} />
+              : <EyeOff className="h-3 w-3" strokeWidth={1.75} />}
+          </button>
+
+          {!editingWorkingSet && (
             <button
               type="button"
-              onClick={() => handleToggleSoloRun(run.id)}
-              className={cn(
-                'inline-flex h-5 w-5 items-center justify-center rounded hover:bg-[var(--bg-active)] cursor-pointer',
-                soloed
-                  ? 'text-[var(--accent)]'
-                  : 'text-[var(--ink-muted)] hover:text-[var(--ink-primary)]',
-              )}
-              title={soloed ? t('runs.showAll') : t('runs.soloRun')}
-              aria-label={soloed ? t('runs.showAll') : t('runs.soloRun')}
+              onClick={() => applyShowOnly([run.id])}
+              className="inline-flex h-5 w-5 items-center justify-center rounded text-[var(--ink-muted)] hover:bg-[var(--bg-active)] hover:text-[var(--accent)] cursor-pointer"
+              title={t('runs.showOnlyRun')}
+              aria-label={t('runs.showOnlyRun')}
             >
-              <Focus className="h-3 w-3" strokeWidth={1.7} />
+              <Focus className="h-3 w-3" strokeWidth={1.75} />
             </button>
           )}
+
+          {hasActiveWorkingSet && !editingWorkingSet && (
+            <button
+              type="button"
+              onClick={() => removeIdsFromWorkingSet([run.id])}
+              className="inline-flex h-5 w-5 items-center justify-center rounded text-[var(--ink-muted)] hover:bg-[var(--bg-active)] hover:text-[var(--status-err)] cursor-pointer"
+              title={t('runs.removeFromWorkingSet')}
+              aria-label={t('runs.removeFromWorkingSet')}
+            >
+              <MinusCircle className="h-3 w-3" strokeWidth={1.7} />
+            </button>
+          )}
+
           <Popover>
             <PopoverTrigger asChild>
               <button
@@ -1005,6 +1190,7 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
               </div>
             </PopoverContent>
           </Popover>
+
           <button
             type="button"
             onClick={() => onInspectRun(run.id)}
@@ -1014,6 +1200,7 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
           >
             <Info className="h-3 w-3" strokeWidth={1.6} />
           </button>
+
           <button
             type="button"
             onClick={() => togglePinRun(run.id)}
@@ -1047,7 +1234,7 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
           <span className="text-sm font-semibold text-[var(--ink-primary)]">{t('runs.title')}</span>
           <span
             className="rounded-md bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono-num text-xs text-[var(--ink-secondary)]"
-            title={t('runs.visualized', { n: selectedInScopeCount })}
+            title={t('runs.visualized', { n: effectiveVisibleCount })}
           >
             {scopedRuns.length}
           </span>
@@ -1059,8 +1246,8 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
               size="icon-sm"
               onClick={() =>
                 onOpenCompare([
-                  selectedRunList[0] ?? scopedRuns[0].id,
-                  selectedRunList[1] ?? scopedRuns[1].id,
+                  compareCandidateIds[0] ?? scopedRuns[0].id,
+                  compareCandidateIds[1] ?? scopedRuns[1].id,
                 ])
               }
               title={t('runs.compare')}
@@ -1103,7 +1290,7 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
           />
         </div>
       ) : (
-        /* Unified W&B-Style Runs Explorer (Groups fully integrated into Runs!) */
+        /* Unified 4-Layer Runs Explorer: Working Set -> Search/Filter/Group/Sort -> Hover Eye -> Real-time Sections */
         <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
           {/* Search + Filter / Group / Sort Toolbar */}
           <div className="shrink-0 space-y-2 border-b border-[var(--border-subtle)] px-2.5 py-2.5">
@@ -1142,10 +1329,10 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
               </button>
             </div>
 
-            {/* W&B Action Bar: Filter | Group | Sort | Save as Group */}
+            {/* Action Bar: Filter | Group | Sort | Save as Group */}
             <div className="flex items-center justify-between gap-1">
               <div className="flex items-center gap-1">
-                {/* Filter Popover */}
+                {/* Filter Popover (supports Run fields + Group fields!) */}
                 <Popover>
                   <PopoverTrigger asChild>
                     <button
@@ -1185,7 +1372,7 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
                       <div className="space-y-1">
                         {runFilters.map(rule => (
                           <div key={rule.id} className="flex items-center justify-between gap-2 rounded-lg bg-[var(--bg-subtle)] px-2.5 py-1 font-mono-num text-xs">
-                            <span className="truncate">{rule.field} {rule.op} {rule.value}</span>
+                            <span className="truncate">{fieldLabelFor(rule.field)} {rule.op} {rule.value}</span>
                             <button
                               type="button"
                               onClick={() => setRunFilters(prev => prev.filter(f => f.id !== rule.id))}
@@ -1250,7 +1437,7 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
                   </PopoverContent>
                 </Popover>
 
-                {/* W&B-Style Multi-Field Group Popover */}
+                {/* Multi-Field Group Popover */}
                 <Popover onOpenChange={open => { if (!open) setGroupFieldSearch(''); }}>
                   <PopoverTrigger asChild>
                     <button
@@ -1291,7 +1478,6 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
                       )}
                     </div>
 
-                    {/* Active draggable group field pills */}
                     {groupByFields.length > 0 && (
                       <div className="flex flex-wrap gap-1.5 rounded-lg border border-[var(--border-default)] bg-[var(--bg-canvas)] p-1.5">
                         {groupByFields.map(field => (
@@ -1324,7 +1510,6 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
                       </div>
                     )}
 
-                    {/* Searchable field list */}
                     <div className="flex items-center gap-1.5 rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-2 py-1">
                       <Search className="h-3 w-3 shrink-0 text-[var(--ink-muted)]" />
                       <input
@@ -1396,8 +1581,9 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
                             >
                               <button
                                 type="button"
-                                onClick={() => onSelectGroup(activeGroupId === g.id ? null : g.id)}
+                                onClick={() => applyShowOnly(g.runs)}
                                 className="flex min-w-0 flex-1 items-center gap-1.5 text-left text-[11.5px] text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] cursor-pointer"
+                                title={t('runs.showOnlyGroup')}
                               >
                                 <Users className="h-3 w-3 shrink-0 opacity-70" />
                                 <span className="truncate">{g.name}</span>
@@ -1427,7 +1613,7 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
                   </PopoverContent>
                 </Popover>
 
-                {/* W&B-Style Multi-Level Sort Popover */}
+                {/* Multi-Level Sort Popover (supports Run fields + Group size!) */}
                 <Popover>
                   <PopoverTrigger asChild>
                     <button
@@ -1508,7 +1694,7 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
 
               <button
                 type="button"
-                onClick={() => openCreateManualGroup(selectedRunList)}
+                onClick={() => openCreateManualGroup(checkedIds.size > 0 ? checkedIds : undefined)}
                 title={t('runs.saveAsGroup')}
                 aria-label={t('runs.saveAsGroup')}
                 className="inline-flex h-7 items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)]/70 px-2 text-xs text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
@@ -1517,8 +1703,77 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
               </button>
             </div>
 
-            {/* Active Group Scope Banner (when focused into a single group) */}
-            {activeGroup && (
+            {/* Layer 1 Banner A: Editing Working Set (picking additional runs across all project runs) */}
+            {editingWorkingSet && (
+              <div className="space-y-1.5 rounded-lg border border-[var(--accent-border)] bg-[var(--accent-soft)] px-2.5 py-2 text-xs">
+                <div className="font-medium text-[var(--accent)]">{t('runs.workingSetEditing')}</div>
+                <div className="flex items-center gap-1.5">
+                  <Button
+                    type="button"
+                    size="sm"
+                    className="h-6 flex-1 px-2 text-[11px]"
+                    disabled={checkedIds.size === 0}
+                    onClick={() => applyShowOnly(checkedIds)}
+                  >
+                    {t('runs.workingSetApply', { n: checkedIds.size })}
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    className="h-6 px-2 text-[11px]"
+                    onClick={cancelEditingWorkingSet}
+                  >
+                    {t('common.cancel')}
+                  </Button>
+                </div>
+              </div>
+            )}
+
+            {/* Layer 1 Banner B: Active Working Set (manual curated run/group set) */}
+            {!editingWorkingSet && hasActiveWorkingSet && workingSetIds && (
+              <div className="flex items-center justify-between gap-1.5 rounded-lg border border-[var(--accent-border)] bg-[var(--accent-soft)] px-2 py-1.5 text-xs">
+                <div className="flex min-w-0 items-center gap-1.5">
+                  <Focus className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" strokeWidth={1.8} />
+                  <span className="truncate font-medium text-[var(--accent)]">
+                    {t('runs.workingSetLabel')}
+                  </span>
+                  <span className="shrink-0 font-mono-num text-[10.5px] text-[var(--accent)]/85">
+                    {t('runs.workingSetCount', { n: workingSetIds.size, total: runs.length })}
+                  </span>
+                </div>
+                <div className="flex shrink-0 items-center gap-0.5">
+                  <button
+                    type="button"
+                    onClick={startEditingWorkingSet}
+                    title={t('runs.workingSetAdd')}
+                    className="inline-flex h-5 items-center gap-0.5 rounded px-1.5 text-[11px] font-medium text-[var(--accent)] hover:bg-[var(--accent)]/15 cursor-pointer"
+                  >
+                    <Plus className="h-3 w-3" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => openCreateManualGroup(workingSetIds)}
+                    title={t('runs.saveAsGroup')}
+                    className="inline-flex h-5 w-5 items-center justify-center rounded text-[var(--accent)]/85 hover:bg-[var(--accent)]/15 hover:text-[var(--accent)] cursor-pointer"
+                  >
+                    <FolderPlus className="h-3 w-3" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={resetWorkingSet}
+                    title={t('runs.workingSetReset')}
+                    aria-label={t('runs.workingSetReset')}
+                    className="inline-flex h-5 w-5 items-center justify-center rounded text-[var(--accent)]/85 hover:bg-[var(--accent)]/15 hover:text-[var(--accent)] cursor-pointer"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Active Group Scope Banner (when navigated to a group from Overview/Seed-Agg) */}
+            {!editingWorkingSet && !hasActiveWorkingSet && activeGroup && (
               <div className="flex items-center justify-between gap-1.5 rounded-lg border border-[var(--accent-border)] bg-[var(--accent-soft)] px-2 py-1.5 text-xs">
                 <div className="flex min-w-0 items-center gap-1.5">
                   {groupSourceOf(activeGroup) === 'recorded' ? (
@@ -1556,29 +1811,71 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
                 </div>
               </div>
             )}
+
+            {/* Batch Checkbox Action Bar (appears immediately whenever >= 1 run/group is checked) */}
+            {!editingWorkingSet && checkedIds.size > 0 && (
+              <div className="flex flex-wrap items-center justify-between gap-1.5 rounded-lg border border-[var(--border-default)] bg-[var(--bg-subtle)] px-2 py-1.5 text-xs">
+                <span className="font-mono-num text-[11px] font-medium text-[var(--ink-primary)]">
+                  {t('runs.checkedCount', { n: checkedIds.size })}
+                </span>
+                <div className="flex items-center gap-1">
+                  <Button
+                    type="button"
+                    size="sm"
+                    className="h-6 px-2 text-[11px]"
+                    onClick={() => applyShowOnly(checkedIds)}
+                  >
+                    <Focus className="h-3 w-3" />
+                    <span>{t('runs.showOnlyChecked')}</span>
+                  </Button>
+                  {hasActiveWorkingSet && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      className="h-6 px-1.5 text-[11px]"
+                      onClick={() => removeIdsFromWorkingSet(checkedIds)}
+                      title={t('runs.removeFromWorkingSet')}
+                    >
+                      <MinusCircle className="h-3 w-3" />
+                    </Button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => toggleEyeForIds([...checkedIds])}
+                    title={t('runs.toggleEye')}
+                    className="inline-flex h-6 w-6 items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
+                  >
+                    {[...checkedIds].some(id => selectedRunIds.has(id))
+                      ? <EyeOff className="h-3 w-3" />
+                      : <Eye className="h-3 w-3" />}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setCheckedIds(new Set())}
+                    title={t('common.cancel')}
+                    className="inline-flex h-6 w-5 items-center justify-center rounded text-[var(--ink-muted)] hover:text-[var(--ink-primary)] cursor-pointer"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
 
-          {/* W&B Column Header Strip: [Master Eye] NAME [N visualized] [Visibility & Name Menu ...] */}
+          {/* Column Header Strip: [Master Checkbox] NAME [N visualized] [Visibility & Name Menu ...] */}
           <div className="flex h-8 shrink-0 items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-subtle)]/35 px-2.5 text-xs text-[var(--ink-muted)]">
-            <div className="flex min-w-0 items-center gap-1.5">
-              <button
-                type="button"
-                onClick={toggleAllFilteredRuns}
-                title={someShownSelected ? t('runs.makeAllHidden') : t('runs.makeAllVisible')}
-                aria-label={t('runs.toggleAllVisible')}
-                className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
-              >
-                {allShownSelected ? (
-                  <Eye className="h-3.5 w-3.5 text-[var(--ink-primary)]" strokeWidth={1.75} />
-                ) : someShownSelected ? (
-                  <Eye className="h-3.5 w-3.5 opacity-60" strokeWidth={1.75} />
-                ) : (
-                  <EyeOff className="h-3.5 w-3.5 opacity-55" strokeWidth={1.75} />
-                )}
-              </button>
+            <div className="flex min-w-0 items-center gap-2">
+              <TriCheckbox
+                checked={allShownChecked}
+                indeterminate={someShownChecked}
+                onChange={() => toggleCheckMany(filteredRuns.map(r => r.id), allShownChecked)}
+                title={t('runs.checkAllShown')}
+                ariaLabel={t('runs.checkAllShown')}
+              />
               <span className="font-semibold tracking-wider text-[11px]">{t('runs.nameCol')}</span>
               <span className="truncate rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono-num text-[10.5px] text-[var(--ink-secondary)]">
-                {t('runs.visualized', { n: selectedInScopeCount })}
+                {t('runs.visualized', { n: effectiveVisibleCount })}
               </span>
             </div>
 
@@ -1681,8 +1978,13 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
               <div className="space-y-0.5 px-1.5">
                 {pagedGroups.map(([grpLabel, grpRuns]) => {
                   const key = grpLabel ?? '—';
-                  const allVisible = grpRuns.length > 0 && grpRuns.every(r => selectedRunIds.has(r.id));
-                  const someVisible = grpRuns.some(r => selectedRunIds.has(r.id));
+                  const memberIds = grpRuns.map(r => r.id);
+                  const checkedCount = grpRuns.reduce((acc, r) => acc + (checkedIds.has(r.id) ? 1 : 0), 0);
+                  const allChecked = grpRuns.length > 0 && checkedCount === grpRuns.length;
+                  const someChecked = checkedCount > 0 && !allChecked;
+
+                  const allEyeVisible = grpRuns.length > 0 && grpRuns.every(r => selectedRunIds.has(r.id));
+                  const someEyeVisible = grpRuns.some(r => selectedRunIds.has(r.id));
                   const grpColor = groupColorMap?.get(key) ?? runColor(`group:${key}`);
                   const isExpanded = expandedGroups.has(key);
                   const matchedGroup = groupByFields.length === 1 && groupByFields[0] === 'groups'
@@ -1699,27 +2001,24 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
 
                   return (
                     <div key={key}>
-                      {/* W&B Group Row: [Eye] [Color dot] [Chevron] [Group label] [Count] */}
-                      <div className="group/grprow relative flex items-center gap-1.5 rounded-lg px-1.5 py-1.5 text-xs transition-colors hover:bg-[var(--bg-hover)]">
-                        <button
-                          type="button"
-                          onClick={() => toggleGroupRuns(key)}
-                          title={t('runs.toggleGroupVisible')}
-                          aria-label={t('runs.toggleGroupVisible')}
-                          className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-[var(--ink-muted)] hover:text-[var(--ink-primary)] cursor-pointer"
-                        >
-                          {allVisible ? (
-                            <Eye className="h-3.5 w-3.5 text-[var(--ink-secondary)]" strokeWidth={1.7} />
-                          ) : someVisible ? (
-                            <Eye className="h-3.5 w-3.5 opacity-55" strokeWidth={1.7} />
-                          ) : (
-                            <EyeOff className="h-3.5 w-3.5 opacity-40" strokeWidth={1.7} />
-                          )}
-                        </button>
+                      {/* Group Row: [Checkbox] [Color dot] [Chevron] [Group label] [Status/Count] + Hover [Eye | Show only | Remove | Edit/Delete] */}
+                      <div
+                        className={cn(
+                          'group/grprow relative flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-xs transition-colors hover:bg-[var(--bg-hover)]',
+                          allChecked && 'bg-[var(--accent-soft)]/50',
+                        )}
+                      >
+                        <TriCheckbox
+                          checked={allChecked}
+                          indeterminate={someChecked}
+                          onChange={() => toggleCheckMany(memberIds, allChecked)}
+                          title={t('runs.checkGroup')}
+                          ariaLabel={`${key} (${grpRuns.length})`}
+                        />
 
                         <span
                           className="h-2.5 w-2.5 shrink-0 rounded-full transition-opacity"
-                          style={{ background: grpColor, opacity: someVisible ? 1 : 0.35 }}
+                          style={{ background: grpColor, opacity: someEyeVisible ? 1 : 0.35 }}
                         />
 
                         <button
@@ -1737,12 +2036,23 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
                           <span
                             className={cn(
                               'truncate',
-                              someVisible ? 'font-medium text-[var(--ink-primary)]' : 'text-[var(--ink-muted)]',
+                              someEyeVisible
+                                ? 'font-medium text-[var(--ink-primary)]'
+                                : 'text-[var(--ink-muted)] line-through decoration-[var(--ink-muted)]/40',
                             )}
                           >
-                            {middleTruncate(key, 26)}
+                            {middleTruncate(key, 24)}
                           </span>
                         </button>
+
+                        {!allEyeVisible && (
+                          <span
+                            title={t('runs.eyeHiddenBadge')}
+                            className="shrink-0 text-[var(--ink-muted)] opacity-60 transition-opacity group-hover/grprow:opacity-0"
+                          >
+                            <EyeOff className="h-3 w-3" strokeWidth={1.7} />
+                          </span>
+                        )}
 
                         {nonEmptyCount === 0 && (
                           <span
@@ -1757,43 +2067,68 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
                           {grpRuns.length}
                         </span>
 
-                        {/* Group hover quick actions */}
-                        {matchedGroup && (
-                          <div className="pointer-events-none absolute right-1 top-1/2 flex -translate-y-1/2 items-center gap-0.5 rounded-md bg-[var(--bg-hover)] py-0.5 pl-2 opacity-0 shadow-[-10px_0_12px_var(--bg-hover)] transition-opacity group-hover/grprow:pointer-events-auto group-hover/grprow:opacity-100">
+                        {/* Group Hover Actions — 100% symmetric with Run rows! */}
+                        <div className="pointer-events-none absolute right-1 top-1/2 flex -translate-y-1/2 items-center gap-0.5 rounded-md bg-[var(--bg-hover)] py-0.5 pl-2 opacity-0 shadow-[-10px_0_12px_var(--bg-hover)] transition-opacity group-focus-within/grprow:pointer-events-auto group-focus-within/grprow:opacity-100 group-hover/grprow:pointer-events-auto group-hover/grprow:opacity-100">
+                          <button
+                            type="button"
+                            onClick={() => toggleGroupEye(key)}
+                            title={t('runs.toggleGroupVisible')}
+                            aria-label={t('runs.toggleGroupVisible')}
+                            className="inline-flex h-5 w-5 items-center justify-center rounded text-[var(--ink-secondary)] hover:bg-[var(--bg-active)] hover:text-[var(--ink-primary)] cursor-pointer"
+                          >
+                            {someEyeVisible
+                              ? <Eye className="h-3 w-3" strokeWidth={1.75} />
+                              : <EyeOff className="h-3 w-3" strokeWidth={1.75} />}
+                          </button>
+
+                          {!editingWorkingSet && (
                             <button
                               type="button"
-                              onClick={() => onSelectGroup(activeGroupId === matchedGroup.id ? null : matchedGroup.id)}
-                              title={t('runs.focusGroup')}
-                              aria-label={t('runs.focusGroup')}
-                              className="inline-flex h-5 w-5 items-center justify-center rounded text-[var(--ink-muted)] hover:bg-[var(--bg-active)] hover:text-[var(--ink-primary)] cursor-pointer"
+                              onClick={() => applyShowOnly(memberIds)}
+                              title={t('runs.showOnlyGroup')}
+                              aria-label={t('runs.showOnlyGroup')}
+                              className="inline-flex h-5 w-5 items-center justify-center rounded text-[var(--ink-muted)] hover:bg-[var(--bg-active)] hover:text-[var(--accent)] cursor-pointer"
                             >
-                              <Focus className="h-3 w-3" strokeWidth={1.7} />
+                              <Focus className="h-3 w-3" strokeWidth={1.75} />
                             </button>
-                            {isManualMatched && (
-                              <>
-                                <button
-                                  type="button"
-                                  onClick={() => openEditManualGroup(matchedGroup)}
-                                  title={t('runs.editGroup')}
-                                  className="inline-flex h-5 w-5 items-center justify-center rounded text-[var(--ink-muted)] hover:bg-[var(--bg-active)] hover:text-[var(--ink-primary)] cursor-pointer"
-                                >
-                                  <Pencil className="h-3 w-3" />
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => setDeleteConfirmGroup(matchedGroup)}
-                                  title={t('runs.deleteGroup')}
-                                  className="inline-flex h-5 w-5 items-center justify-center rounded text-[var(--ink-muted)] hover:bg-[var(--bg-active)] hover:text-[var(--status-err)] cursor-pointer"
-                                >
-                                  <Trash2 className="h-3 w-3" />
-                                </button>
-                              </>
-                            )}
-                          </div>
-                        )}
+                          )}
+
+                          {hasActiveWorkingSet && !editingWorkingSet && (
+                            <button
+                              type="button"
+                              onClick={() => removeIdsFromWorkingSet(memberIds)}
+                              title={t('runs.removeFromWorkingSet')}
+                              aria-label={t('runs.removeFromWorkingSet')}
+                              className="inline-flex h-5 w-5 items-center justify-center rounded text-[var(--ink-muted)] hover:bg-[var(--bg-active)] hover:text-[var(--status-err)] cursor-pointer"
+                            >
+                              <MinusCircle className="h-3 w-3" strokeWidth={1.7} />
+                            </button>
+                          )}
+
+                          {isManualMatched && matchedGroup && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => openEditManualGroup(matchedGroup)}
+                                title={t('runs.editGroup')}
+                                className="inline-flex h-5 w-5 items-center justify-center rounded text-[var(--ink-muted)] hover:bg-[var(--bg-active)] hover:text-[var(--ink-primary)] cursor-pointer"
+                              >
+                                <Pencil className="h-3 w-3" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setDeleteConfirmGroup(matchedGroup)}
+                                title={t('runs.deleteGroup')}
+                                className="inline-flex h-5 w-5 items-center justify-center rounded text-[var(--ink-muted)] hover:bg-[var(--bg-active)] hover:text-[var(--status-err)] cursor-pointer"
+                              >
+                                <Trash2 className="h-3 w-3" />
+                              </button>
+                            </>
+                          )}
+                        </div>
                       </div>
 
-                      {/* Expanded child runs + W&B inner pagination (< 01-10 of 50 >) */}
+                      {/* Expanded child runs + inline pagination (< 01-10 of 50 >) */}
                       {isExpanded && (
                         <div className="mb-1 space-y-0.5">
                           {visibleMembers.map(run => renderRunRow(run, { indented: true, hideColorDot: true }))}
@@ -1845,7 +2180,7 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
             )}
           </div>
 
-          {/* W&B Footer Pagination Bar with Page Size Selector (10 / 20 / 50 / 100) */}
+          {/* Footer Pagination Bar with Page Size Selector (10 / 20 / 50 / 100) */}
           {outerTotal > 0 && (
             <div className="flex h-9 shrink-0 items-center justify-between border-t border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 text-xs text-[var(--ink-muted)]">
               <div className="flex items-center gap-1">

@@ -34,6 +34,8 @@ interface RolloutsViewProps {
   revision: number;
   theme: 'light' | 'dark';
   activeGroupId: string | null;
+  workingSetIds?: Set<string> | null;
+  onChangeWorkingSetIds?: (next: Set<string> | null) => void;
   selectedRunIds: Set<string>;
   onSetSelectedRunIds: (ids: Set<string>) => void;
   onToggleRun: (runId: string) => void;
@@ -69,6 +71,8 @@ export function RolloutsView({
   revision,
   theme,
   activeGroupId,
+  workingSetIds = null,
+  onChangeWorkingSetIds,
   selectedRunIds,
   onSetSelectedRunIds,
   onToggleRun,
@@ -106,6 +110,10 @@ export function RolloutsView({
 
   // Shared Metrics-style Run Explorer state
   const [viewMode, setViewMode] = useState<'explorer' | 'full-table'>('explorer');
+  const [sidebarMatchedRunIds, setSidebarMatchedRunIds] = useState<string[] | null>(null);
+  useEffect(() => {
+    setSidebarMatchedRunIds(null);
+  }, [projectId]);
   const [rolloutTab, setRolloutTab] = useState<'traces' | 'samples'>(() => initialRolloutTab ?? 'traces');
   const userChoseTab = useRef(Boolean(initialRolloutTab));
   const [tableCatalog, setTableCatalog] = useState<TableCatalogEntry[]>([]);
@@ -207,10 +215,15 @@ export function RolloutsView({
     return map;
   }, [runs, runColorMap]);
 
-  const selectedRunList = useMemo(
-    () => runs.filter(r => selectedRunIds.has(r.id)).map(r => r.id),
-    [runs, selectedRunIds],
-  );
+  const selectedRunList = useMemo(() => {
+    if (sidebarMatchedRunIds !== null) {
+      return sidebarMatchedRunIds.filter(id => selectedRunIds.has(id));
+    }
+    return runs
+      .filter(r => (!workingSetIds || workingSetIds.has(r.id)) && selectedRunIds.has(r.id))
+      .map(r => r.id);
+  }, [runs, selectedRunIds, sidebarMatchedRunIds, workingSetIds]);
+  const effectiveRunIdSet = useMemo(() => new Set(selectedRunList), [selectedRunList]);
 
   // Load Table & Media catalog
   useEffect(() => {
@@ -228,7 +241,7 @@ export function RolloutsView({
 
   const matchingTableEntries = useMemo(() => {
     const filtered = tableCatalog.filter(
-      entry => selectedRunIds.size === 0 || entry.runs.some(r => selectedRunIds.has(r)),
+      entry => effectiveRunIdSet.size > 0 && entry.runs.some(r => effectiveRunIdSet.has(r)),
     );
     const rank = new Map(tableOrder.map((k, idx) => [k, idx]));
     return [...filtered].sort((a, b) => {
@@ -239,7 +252,7 @@ export function RolloutsView({
       if (rb !== undefined) return 1;
       return a.key.localeCompare(b.key);
     });
-  }, [tableCatalog, selectedRunIds, tableOrder]);
+  }, [tableCatalog, effectiveRunIdSet, tableOrder]);
 
   useEffect(() => {
     setExpandedTables(prev => {
@@ -598,6 +611,8 @@ export function RolloutsView({
         groups={groups}
         revision={revision}
         activeGroupId={activeGroupId}
+        workingSetIds={workingSetIds}
+        onChangeWorkingSetIds={onChangeWorkingSetIds}
         selectedRunIds={selectedRunIds}
         runColorMap={runColorMap}
         viewMode={viewMode}
@@ -624,6 +639,7 @@ export function RolloutsView({
         groupColorMap={groupColorMap}
         sidebarWidth={sidebarWidth}
         onChangeSidebarWidth={onChangeSidebarWidth}
+        onMatchedRunIdsChange={setSidebarMatchedRunIds}
       />
 
       {/* Right Main Area */}

@@ -67,6 +67,8 @@ interface RunsViewProps {
   metricsRevision?: number;
   theme: 'light' | 'dark';
   activeGroupId: string | null;
+  workingSetIds?: Set<string> | null;
+  onChangeWorkingSetIds?: (next: Set<string> | null) => void;
   selectedRunIds?: Set<string>;
   onSetSelectedRunIds?: (ids: Set<string>) => void;
   onToggleRun?: (runId: string) => void;
@@ -135,6 +137,8 @@ export function RunsView({
   metricsRevision = 0,
   theme,
   activeGroupId,
+  workingSetIds: controlledWorkingSetIds,
+  onChangeWorkingSetIds: controlledSetWorkingSetIds,
   selectedRunIds: controlledSelectedRunIds,
   onSetSelectedRunIds: controlledSetSelectedRunIds,
   onToggleRun: controlledToggleRun,
@@ -160,8 +164,18 @@ export function RunsView({
   const { t } = useI18n();
   // Only Explorer + Charts (default) or Full-Width Table (no split-table mode!)
   const [viewMode, setViewMode] = useState<'explorer' | 'full-table'>('explorer');
+  const [internalWorkingSetIds, setInternalWorkingSetIds] = useState<Set<string> | null>(null);
+  const workingSetIds = controlledWorkingSetIds !== undefined ? controlledWorkingSetIds : internalWorkingSetIds;
+  const setWorkingSetIds = useCallback(
+    (next: Set<string> | null) => {
+      if (controlledSetWorkingSetIds) controlledSetWorkingSetIds(next);
+      else setInternalWorkingSetIds(next);
+    },
+    [controlledSetWorkingSetIds],
+  );
   const [internalSelectedRunIds, setInternalSelectedRunIds] = useState<Set<string>>(() => new Set(runs.map(r => r.id)));
-  const [sidebarOrderedRunIds, setSidebarOrderedRunIds] = useState<string[] | null>(null);
+  // Real-time ordered run IDs matching Layer 1 (Working Set) + Layer 2 (Search/Filter/Group/Sort) from the sidebar
+  const [sidebarMatchedRunIds, setSidebarMatchedRunIds] = useState<string[] | null>(null);
   const selectedRunIds = controlledSelectedRunIds ?? internalSelectedRunIds;
   const setSelectedRunIds = (next: Set<string> | ((prev: Set<string>) => Set<string>)) => {
     if (controlledSetSelectedRunIds) {
@@ -641,27 +655,23 @@ export function RunsView({
     }
   }
 
-  // Order selected runs by the sidebar's active sort/pin order so chart maxRuns always matches what the user sees at the top
+  // Reset sidebar-matched runs cleanly when switching projects
+  useEffect(() => {
+    setSidebarMatchedRunIds(null);
+  }, [projectId]);
+
+  // Layer 3 Effective Runs = (Working Set ∩ Search/Filter/Group Matched) ∩ Eye-On, in exact sidebar order!
+  // Drives right-hand Sections & Charts in real time (WYSIWYG).
   const selectedRunList = useMemo(() => {
-    if (sidebarOrderedRunIds && sidebarOrderedRunIds.length > 0) {
-      const seen = new Set<string>();
-      const ordered: string[] = [];
-      for (const id of sidebarOrderedRunIds) {
-        if (selectedRunIds.has(id) && !seen.has(id)) {
-          seen.add(id);
-          ordered.push(id);
-        }
-      }
-      for (const r of runs) {
-        if (selectedRunIds.has(r.id) && !seen.has(r.id)) {
-          seen.add(r.id);
-          ordered.push(r.id);
-        }
-      }
-      return ordered;
+    if (sidebarMatchedRunIds !== null && !focus) {
+      return sidebarMatchedRunIds.filter(id => selectedRunIds.has(id));
     }
-    return runs.filter(r => selectedRunIds.has(r.id)).map(r => r.id);
-  }, [runs, selectedRunIds, sidebarOrderedRunIds]);
+    return runs
+      .filter(r => (!workingSetIds || workingSetIds.has(r.id)) && selectedRunIds.has(r.id))
+      .map(r => r.id);
+  }, [runs, selectedRunIds, sidebarMatchedRunIds, workingSetIds, focus]);
+
+  const effectiveRunIdSet = useMemo(() => new Set(selectedRunList), [selectedRunList]);
 
   const catalogRunSetByKey = useMemo(() => {
     const map = new Map<string, Set<string>>();
@@ -697,8 +707,8 @@ export function RunsView({
     [selectedRunList, catalogRunSetByKey],
   );
   const selectedRunsObj = useMemo(
-    () => runs.filter(r => selectedRunIds.has(r.id)),
-    [runs, selectedRunIds],
+    () => runs.filter(r => effectiveRunIdSet.has(r.id)),
+    [runs, effectiveRunIdSet],
   );
 
   const hiddenMetricSet = useMemo(() => new Set(hiddenMetrics), [hiddenMetrics]);
@@ -715,7 +725,8 @@ export function RunsView({
       .filter(metric => {
         if (!metric.numeric) return false;
         if (hiddenMetricSet.has(metric.key)) return false;
-        if (selectedRunIds.size > 0 && metric.runs.length > 0 && !metric.runs.some(r => selectedRunIds.has(r))) {
+        if (effectiveRunIdSet.size === 0) return false;
+        if (metric.runs.length > 0 && !metric.runs.some(r => effectiveRunIdSet.has(r))) {
           return false;
         }
         if (!filter) return true;
@@ -724,17 +735,18 @@ export function RunsView({
         return filter.test(metric.key) || filter.test(effectiveSec) || (effectiveTitle ? filter.test(effectiveTitle) : false);
       })
       .sort((a, b) => (orderRank.get(a.key) ?? Infinity) - (orderRank.get(b.key) ?? Infinity));
-  }, [catalog, hiddenMetricSet, selectedRunIds, search, metricOrder, autoPanels, sectionRenames]);
+  }, [catalog, hiddenMetricSet, effectiveRunIdSet, search, metricOrder, autoPanels, sectionRenames]);
 
   const matchingTableEntries = useMemo(() => {
     const filter = notebookMetricSearch(search);
     return tableCatalog.filter(entry => {
-      const hasSelectedRun = selectedRunIds.size === 0 || entry.runs.some(r => selectedRunIds.has(r));
+      if (effectiveRunIdSet.size === 0) return false;
+      const hasSelectedRun = entry.runs.some(r => effectiveRunIdSet.has(r));
       if (!hasSelectedRun) return false;
       if (!filter) return true;
       return filter.test(entry.key) || filter.test(entry.section);
     });
-  }, [tableCatalog, selectedRunIds, search]);
+  }, [tableCatalog, effectiveRunIdSet, search]);
 
   const summaryTableEntries = useMemo(() => {
     const list = matchingTableEntries.filter(isSummaryTableEntry);
@@ -2397,6 +2409,8 @@ export function RunsView({
         groups={groups}
         revision={revision}
         activeGroupId={activeGroupId}
+        workingSetIds={workingSetIds}
+        onChangeWorkingSetIds={setWorkingSetIds}
         selectedRunIds={selectedRunIds}
         runColorMap={runColorMap}
         viewMode={viewMode}
@@ -2423,7 +2437,7 @@ export function RunsView({
         groupColorMap={groupColorMap}
         sidebarWidth={sidebarWidth}
         onChangeSidebarWidth={onChangeSidebarWidth}
-        onOrderedRunIdsChange={setSidebarOrderedRunIds}
+        onMatchedRunIdsChange={setSidebarMatchedRunIds}
       />
 
       {/* Main Chart Panel Bank Canvas */}

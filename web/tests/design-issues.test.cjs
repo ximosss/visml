@@ -31,6 +31,7 @@ const {
   orderMetricSections,
   parseGroupByFields,
   reorderItems,
+  resolveExplorerPipeline,
   serializeGroupByFields,
 } = require('../.test-build/lib/runExplorer.js');
 const { notebookPanelsForSave } = require('../.test-build/lib/notebookLayout.js');
@@ -321,4 +322,47 @@ test('multi-field grouping, multi-level sort, missing-value sinking, and empty/h
     grouped.map(([k, list]) => [k, list.length]),
     [['beta · 0.0001', 2], ['alpha · 0.0002', 1], ['alpha · 0.0001', 1]],
   );
+
+  // Unified pipeline: dynamic group search (matches config.lr=0.0002), group.size filter, group.size sort, pinned group bubbling
+  const dynSearch = resolveExplorerPipeline(runs, {
+    search: '0.0002',
+    regex: false,
+    filters: [],
+    sortBy: 'name',
+    sortDir: 'asc',
+    groupBy: 'config.lr',
+    pinnedIds: new Set(),
+    groupNameMap: gmap,
+  });
+  assert.deepEqual(dynSearch.orderedMatchedIds, ['r4']);
+
+  const grpFilteredAndSorted = resolveExplorerPipeline(runs, {
+    search: '',
+    regex: false,
+    filters: [{ id: 'g1', field: 'group.size', op: 'gte', value: '2' }],
+    sortBy: 'group.size',
+    sortDir: 'desc',
+    sortRules: [{ field: 'group.size', dir: 'desc' }],
+    groupBy: 'groups',
+    pinnedIds: new Set(['r1']), // alpha has pinned run r1 -> bubbles above beta
+    groupNameMap: gmap,
+  });
+  assert.deepEqual(
+    grpFilteredAndSorted.groupedRuns.map(([k, list]) => [k, list.length]),
+    [['alpha', 2], ['beta', 2]],
+  );
+
+  // Working set scoping composes cleanly with subsequent search, group, and sort
+  const wsScoped = resolveExplorerPipeline(runs, {
+    search: '',
+    regex: false,
+    filters: [{ id: 'g2', field: 'group.non_empty', op: 'gte', value: '1' }],
+    sortBy: 'row_count',
+    sortDir: 'desc',
+    groupBy: 'groups',
+    pinnedIds: new Set(),
+    activeGroupRunIds: new Set(['r1', 'r2', 'r3']),
+    groupNameMap: gmap,
+  });
+  assert.deepEqual(wsScoped.orderedMatchedIds, ['r3', 'r2', 'r1']);
 });
