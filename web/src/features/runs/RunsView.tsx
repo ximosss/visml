@@ -694,16 +694,6 @@ export function RunsView({
 
   const effectiveRunIdSet = useMemo(() => new Set(selectedRunList), [selectedRunList]);
 
-  // Ensure the runs currently plotted in sidebar order never collide in color,
-  // while keeping sidebar dots and chart curves 100% consistent.
-  const runColorMap = useMemo(() => {
-    if (runs.length === 0) return controlledRunColorMap ?? new Map<string, string>();
-    if (selectedRunList.length > 0) {
-      return buildRunColorMap(runs, customRunColors, { theme, priorityRunIds: selectedRunList });
-    }
-    return controlledRunColorMap ?? buildRunColorMap(runs, customRunColors, { theme });
-  }, [controlledRunColorMap, runs, customRunColors, theme, selectedRunList]);
-
   const catalogRunSetByKey = useMemo(() => {
     const map = new Map<string, Set<string>>();
     for (const metric of catalog) {
@@ -737,10 +727,14 @@ export function RunsView({
     },
     [selectedRunList, catalogRunSetByKey],
   );
-  const selectedRunsObj = useMemo(
-    () => runs.filter(r => effectiveRunIdSet.has(r.id)),
-    [runs, effectiveRunIdSet],
-  );
+  const selectedRunsObj = useMemo(() => {
+    const out: Run[] = [];
+    for (const rid of selectedRunList) {
+      const r = runByIdMap.get(rid);
+      if (r) out.push(r);
+    }
+    return out;
+  }, [selectedRunList, runByIdMap]);
 
   const hiddenMetricSet = useMemo(() => new Set(hiddenMetrics), [hiddenMetrics]);
   const resolveNaturalSection = (raw: string | undefined) => {
@@ -808,13 +802,6 @@ export function RunsView({
     [matchingTableEntries],
   );
   const pickedSummaryRowIds = useMemo(() => new Set(Object.keys(pickedSummaryRows)), [pickedSummaryRows]);
-  const runMetaMap = useMemo(() => {
-    const map = new Map<string, { label: string; color: string }>();
-    runs.forEach(r => {
-      map.set(r.id, { label: shortRunLabel(r.name, r.id), color: runColorMap.get(r.id) ?? runColor(r.id) });
-    });
-    return map;
-  }, [runs, runColorMap]);
 
   function moveSummaryTableBy(sectionName: string, key: string, delta: -1 | 1) {
     const list = summaryTablesBySection.get(sectionName) ?? [];
@@ -1131,11 +1118,40 @@ export function RunsView({
       pushSectionPage(section, slice.safePage, 1);
     }
   }
+  const plottedRunIdsSignature = chartPanels
+    .filter(panel => panel.priority === 0)
+    .flatMap(panel => panel.runIds ?? [])
+    .join(',');
+
+  // Prioritize runs that are ACTUALLY plotted in the visible/expanded charts ahead of
+  // non-plotting runs in the sidebar so up to 16 curves on screen never share a color.
+  const runColorMap = useMemo(() => {
+    if (runs.length === 0) return controlledRunColorMap ?? new Map<string, string>();
+    const plotted = plottedRunIdsSignature ? plottedRunIdsSignature.split(',') : [];
+    const priorityRunIds = plotted.length > 0 ? [...plotted, ...selectedRunList] : selectedRunList;
+    if (priorityRunIds.length > 0) {
+      return buildRunColorMap(runs, customRunColors, { theme, priorityRunIds });
+    }
+    return controlledRunColorMap ?? buildRunColorMap(runs, customRunColors, { theme });
+  }, [controlledRunColorMap, runs, customRunColors, theme, plottedRunIdsSignature, selectedRunList]);
+
+  const runMetaMap = useMemo(() => {
+    const map = new Map<string, { label: string; color: string }>();
+    runs.forEach(r => {
+      map.set(r.id, {
+        label: shortRunLabel(r.name, r.id),
+        color: runColorMap.get(r.id) ?? runColor(r.id, undefined, theme),
+      });
+    });
+    return map;
+  }, [runs, runColorMap, theme]);
+
   const allMetricKeysNeeded = [...new Set(chartPanels.filter(panel => panel.priority === 0 && panel.axis === xAxis).flatMap(panel => panel.keys))];
   const aggregateKeys = JSON.stringify(allMetricKeysNeeded.slice(0, 30));
+  // Keep expanded/focus max_points <= 512 so every chart hits backend vis_series_cache (<3ms).
   const desiredMaxPoints =
     focus || expandedMetric
-      ? 1000
+      ? 512
       : pointAggregation === 'full'
       ? 450
       : 250;
@@ -3858,6 +3874,10 @@ export function RunsView({
         defaultCustomSection={DEFAULT_CUSTOM_SECTION}
         runLabelMap={runLabelMap}
         runColorMap={runColorMap}
+        groupNameMap={groupNameMap}
+        groupColorMap={groupColorMap}
+        cachedScopes={scopes}
+        appliedRange={appliedRange}
         theme={theme}
         defaults={{
           xAxis,

@@ -7,7 +7,7 @@ import {
   Search,
   X,
 } from 'lucide-react';
-import type { Api, LayoutPanel, Metric, MetricPoint, Run, XAxis } from '../../lib/api';
+import type { Api, LayoutPanel, Metric, MetricPoint, MetricQueryResult, Run, XAxis } from '../../lib/api';
 import type {
   ChartFontSize,
   ChartStyle,
@@ -19,7 +19,9 @@ import type {
   SmoothMethod,
 } from '../../lib/extendedTypes';
 import { cn } from '../../lib/cn';
-import { runColor, type XAxisFormatMode } from '../../lib/colors';
+import { getSeriesPalette, runColor, type XAxisFormatMode } from '../../lib/colors';
+import { metricScopeKey } from '../../lib/metricScheduler';
+import type { MetricScope } from '../../features/runs/useWorkspaceMetrics';
 import { useI18n } from '../../lib/i18n';
 import {
   alignMetricXYSeries,
@@ -146,6 +148,10 @@ export function PanelEditorDialog({
   defaultCustomSection,
   runLabelMap,
   runColorMap,
+  groupNameMap,
+  groupColorMap,
+  cachedScopes,
+  appliedRange = null,
   theme,
   defaults,
   onSaveLinePanel,
@@ -163,6 +169,10 @@ export function PanelEditorDialog({
   defaultCustomSection: string;
   runLabelMap: Map<string, string>;
   runColorMap: Map<string, string>;
+  groupNameMap?: ReadonlyMap<string, string>;
+  groupColorMap?: ReadonlyMap<string, string>;
+  cachedScopes?: Map<string, MetricScope>;
+  appliedRange?: [number, number] | null;
   theme: 'light' | 'dark';
   defaults: WorkspaceChartDefaults;
   onSaveLinePanel: (payload: {
@@ -253,6 +263,9 @@ export function PanelEditorDialog({
   // Preview query state (for live NotebookChart preview on the left)
   const [previewRawByKey, setPreviewRawByKey] = useState<Map<string, { run_id: string; points: MetricPoint[] }[]>>(
     new Map(),
+  );
+  const [previewAxes, setPreviewAxes] = useState<NonNullable<MetricQueryResult['axis_definitions']>>(
+    () => Object.create(null),
   );
   const [previewLoading, setPreviewLoading] = useState(false);
 
@@ -447,48 +460,161 @@ export function PanelEditorDialog({
   const activeAxis: XAxis = activeXMetric
     ? 'step'
     : ((xAxisChoice || defaults.xAxis) as XAxis);
-  const previewRunIdsKey = useMemo(
-    () => runs.slice(0, Math.min(runs.length, maxRunsOverride ?? defaults.maxRuns)).map(r => r.id).join(','),
-    [runs, maxRunsOverride, defaults.maxRuns],
-  );
-  const previewMetricKeysKey = useMemo(() => {
+  const effectiveGroupAgg: PanelGroupAggMode = groupAggOverride ?? 'none';
+  const effectiveMaxRuns = maxRunsOverride ?? defaults.maxRuns;
+
+  const catalogRunSetByKey = useMemo(() => {
+    const map = new Map<string, Set<string>>();
+    for (const metric of catalog) {
+      if (metric.runs.length > 0) {
+        map.set(metric.key, new Set(metric.runs));
+      }
+    }
+    return map;
+  }, [catalog]);
+
+  const previewMetricKeys = useMemo(() => {
     const set = new Set<string>(yKeys);
     if (activeXMetric) set.add(activeXMetric);
-    return [...set].sort().join(',');
+    return [...set];
   }, [yKeys, activeXMetric]);
+  const previewMetricKeysKey = useMemo(
+    () => [...previewMetricKeys].sort().join(','),
+    [previewMetricKeys],
+  );
 
-  // Fetch raw metric data for live preview whenever Y metrics, X axis, or runs change
+  // Resolve target runs identically to RunsView.resolveRunsForPanel: filter ordered runs to
+  // those that actually logged the panel's metrics via catalog BEFORE applying max_runs.
+  const previewTargetRuns = useMemo(() => {
+    if (runs.length === 0) return [] as Run[];
+    let union: Set<string> | null = null;
+    let allKnown = previewMetricKeys.length > 0;
+    for (const k of previewMetricKeys) {
+      const set = catalogRunSetByKey.get(k);
+      if (!set) {
+        allKnown = false;
+        break;
+      }
+      if (!union) union = new Set(set);
+      else for (const rid of set) union.add(rid);
+    }
+    const candidates = allKnown && union ? runs.filter(r => union.has(r.id)) : runs;
+    return effectiveGroupAgg !== 'none' ? candidates : candidates.slice(0, effectiveMaxRuns);
+  }, [runs, previewMetricKeys, catalogRunSetByKey, effectiveGroupAgg, effectiveMaxRuns]);
+
+  const previewRunIdsKey = useMemo(
+    () => previewTargetRuns.map(r => r.id).join(','),
+    [previewTargetRuns],
+  );
+  const previewRange = activeAxis === defaults.xAxis ? appliedRange : null;
+  const previewRangeKey = useMemo(() => JSON.stringify(previewRange), [previewRange]);
+
+  // Instant 0ms hydration from workspace cachedScopes + fast cache-backed fetch only for missing pairs
   useEffect(() => {
     if (!open || chartKind !== 'line') return;
     const runIds = previewRunIdsKey ? previewRunIdsKey.split(',') : [];
     const keys = previewMetricKeysKey ? previewMetricKeysKey.split(',') : [];
     if (runIds.length === 0 || keys.length === 0) {
       setPreviewRawByKey(new Map());
+      setPreviewAxes(Object.create(null));
+      setPreviewLoading(false);
       return;
     }
+
+    const wantedRunSet = new Set(runIds);
+    const seedMap = new Map<string, { run_id: string; points: MetricPoint[] }[]>();
+    const seedAxes: NonNullable<MetricQueryResult['axis_definitions']> = Object.create(null);
+    const missingRunSet = new Set<string>();
+    const missingKeySet = new Set<string>();
+
+    const scopeHit = cachedScopes?.get(metricScopeKey(activeAxis, 0));
+    if (scopeHit) {
+      for (const rid of runIds) {
+        if (scopeHit.axes?.[rid]) {
+          seedAxes[rid] = { ...scopeHit.axes[rid] };
+        }
+      }
+      for (const mk of keys) {
+        const cachedList = scopeHit.series.get(mk);
+        if (cachedList) {
+          const matched = cachedList.filter(s => wantedRunSet.has(s.run_id));
+          if (matched.length > 0) {
+            seedMap.set(
+              mk,
+              matched.map(s => ({ run_id: s.run_id, points: s.points })),
+            );
+          }
+          const covered = new Set(matched.map(s => s.run_id));
+          for (const rid of runIds) {
+            if (!covered.has(rid)) {
+              missingRunSet.add(rid);
+              missingKeySet.add(mk);
+            }
+          }
+        } else {
+          missingKeySet.add(mk);
+          for (const rid of runIds) missingRunSet.add(rid);
+        }
+      }
+    } else {
+      for (const mk of keys) missingKeySet.add(mk);
+      for (const rid of runIds) missingRunSet.add(rid);
+    }
+
+    if (seedMap.size > 0) {
+      setPreviewRawByKey(seedMap);
+      setPreviewAxes(seedAxes);
+    }
+
+    // All requested (metric, run) pairs are already warm in workspace cache -> 0ms instant open!
+    if (missingKeySet.size === 0 || missingRunSet.size === 0) {
+      setPreviewLoading(false);
+      return;
+    }
+
     const ctrl = new AbortController();
     setPreviewLoading(true);
+    // Keep max_points <= 512 so the backend serves from compressed vis_series_cache (<3ms)
+    // instead of falling back to a slow full-run raw SQLite json_extract scan.
+    const queryRunIds = runIds.filter(rid => missingRunSet.has(rid)).slice(0, 200);
+    const queryMetricKeys = keys.filter(mk => missingKeySet.has(mk)).slice(0, 50);
     api
       .query(
         projectId,
         {
-          run_ids: runIds,
-          metric_keys: keys.slice(0, 50),
+          run_ids: queryRunIds,
+          metric_keys: queryMetricKeys,
           x_axis: activeAxis,
-          max_points: defaults.pointAggregation === 'full' ? 1200 : 500,
+          max_points: defaults.pointAggregation === 'full' ? 512 : 250,
           smooth: 0,
+          ...(previewRange ? { range: previewRange } : {}),
         },
         ctrl.signal,
       )
       .then(res => {
         if (ctrl.signal.aborted) return;
-        const map = new Map<string, { run_id: string; points: MetricPoint[] }[]>();
-        for (const s of res.series) {
-          const arr = map.get(s.metric_key) ?? [];
-          arr.push({ run_id: s.run_id, points: s.points });
-          map.set(s.metric_key, arr);
+        const merged = new Map<string, { run_id: string; points: MetricPoint[] }[]>();
+        for (const [mk, arr] of seedMap.entries()) {
+          merged.set(mk, [...arr]);
         }
-        setPreviewRawByKey(map);
+        const fetchedRunSet = new Set(queryRunIds);
+        const byKey = new Map<string, { run_id: string; points: MetricPoint[] }[]>();
+        for (const s of res.series) {
+          const arr = byKey.get(s.metric_key) ?? [];
+          arr.push({ run_id: s.run_id, points: s.points });
+          byKey.set(s.metric_key, arr);
+        }
+        for (const mk of queryMetricKeys) {
+          const kept = (merged.get(mk) ?? []).filter(item => !fetchedRunSet.has(item.run_id));
+          merged.set(mk, [...kept, ...(byKey.get(mk) ?? [])]);
+        }
+        const nextAxes: NonNullable<MetricQueryResult['axis_definitions']> = Object.create(null);
+        for (const [rid, defs] of Object.entries(seedAxes)) nextAxes[rid] = { ...defs };
+        for (const [rid, defs] of Object.entries(res.axis_definitions ?? {})) {
+          nextAxes[rid] = { ...nextAxes[rid], ...defs };
+        }
+        setPreviewRawByKey(merged);
+        setPreviewAxes(nextAxes);
       })
       .catch(() => {
         // Keep last preview on transient error
@@ -497,16 +623,25 @@ export function PanelEditorDialog({
         if (!ctrl.signal.aborted) setPreviewLoading(false);
       });
     return () => ctrl.abort();
-  }, [open, chartKind, api, projectId, previewRunIdsKey, previewMetricKeysKey, activeAxis, defaults.pointAggregation]);
+  }, [
+    open,
+    chartKind,
+    api,
+    projectId,
+    previewRunIdsKey,
+    previewMetricKeysKey,
+    activeAxis,
+    defaults.pointAggregation,
+    previewRangeKey,
+    cachedScopes,
+  ]);
 
   // Build live preview NotebookChart series & bands
   const effectiveLogY = logYOverride ?? defaults.logY;
   const effectiveSmooth = smoothOverride ?? defaults.smoothing;
   const effectiveSmoothMethod = smoothMethodOverride ?? defaults.smoothMethod;
   const effectiveOutliers = outliersOverride ?? defaults.ignoreOutliers;
-  const effectiveMaxRuns = maxRunsOverride ?? defaults.maxRuns;
   const effectiveShowLegend = showLegendOverride ?? (yKeys.length > 1 || defaults.showLegend);
-  const effectiveGroupAgg: PanelGroupAggMode = groupAggOverride ?? 'none';
   const effectiveGroupShading: GroupShadingMode = groupShadingOverride ?? defaults.groupShading;
   const previewChartHeight = Math.max(
     280,
@@ -518,8 +653,9 @@ export function PanelEditorDialog({
       : 'number';
 
   const { previewSeries, previewBands, previewBarItems, previewIsBar } = useMemo(() => {
-    const visibleRuns = runs.slice(0, effectiveMaxRuns);
+    const visibleRuns = previewTargetRuns;
     const allowedRunIds = new Set(visibleRuns.map(r => r.id));
+    const runOrder = new Map(visibleRuns.map((r, idx) => [r.id, idx]));
     const runById = new Map(visibleRuns.map(r => [r.id, r]));
     const xByRun = new Map<string, MetricPoint[]>();
     if (activeXMetric) {
@@ -530,10 +666,12 @@ export function PanelEditorDialog({
 
     const builtSeries: NotebookSeries[] = [];
     const bands: NotebookBandSeries[] = [];
-    const metricPalette = ['#2563eb', '#d97706', '#0d9488', '#7c3aed', '#dc2626', '#0284c7', '#16a34a', '#db2777'];
+    const metricPalette = getSeriesPalette(theme);
 
     yKeys.forEach((mk, mIdx) => {
-      const rawList = (previewRawByKey.get(mk) ?? []).filter(s => allowedRunIds.has(s.run_id));
+      const rawList = (previewRawByKey.get(mk) ?? [])
+        .filter(s => allowedRunIds.has(s.run_id))
+        .sort((a, b) => (runOrder.get(a.run_id) ?? Infinity) - (runOrder.get(b.run_id) ?? Infinity));
       const perRunPoints: { runId: string; points: MetricPoint[] }[] = [];
 
       for (const s of rawList) {
@@ -555,6 +693,7 @@ export function PanelEditorDialog({
           const groupedRuns = groupExplorerRuns(
             perRunPoints.map(p => runById.get(p.runId)).filter((r): r is Run => Boolean(r)),
             defaults.groupBy,
+            groupNameMap,
           );
           const ptsByRun = new Map(perRunPoints.map(p => [p.runId, p.points]));
           groupedRuns.forEach(([grpLabel, grpRuns]) => {
@@ -566,7 +705,10 @@ export function PanelEditorDialog({
                 label: yKeys.length > 1
                   ? `${label} · ${prettyKey(mk)} (n=${grpPts.length})`
                   : `${label} (n=${grpPts.length})`,
-                color: runColor(`group:${label}`),
+                color:
+                  colorByMetric && yKeys.length > 1
+                    ? metricPalette[mIdx % metricPalette.length]
+                    : (groupColorMap?.get(label) ?? runColor(`group:${label}`, undefined, theme)),
                 points: aggPts,
               });
             }
@@ -590,7 +732,7 @@ export function PanelEditorDialog({
           const color =
             colorByMetric && yKeys.length > 1
               ? metricPalette[mIdx % metricPalette.length]
-              : (runColorMap.get(item.runId) ?? runColor(item.runId));
+              : (runColorMap.get(item.runId) ?? runColor(item.runId, undefined, theme));
           builtSeries.push({
             runId: `${item.runId}:${mk}`,
             baseRunId: item.runId,
@@ -637,12 +779,12 @@ export function PanelEditorDialog({
           }
         }
       }
+      barItems.sort((a, b) => b.value - a.value);
     }
 
     return { previewSeries: builtSeries, previewBands: bands, previewBarItems: barItems, previewIsBar: isBar };
   }, [
-    runs,
-    effectiveMaxRuns,
+    previewTargetRuns,
     activeXMetric,
     activeAxis,
     previewRawByKey,
@@ -650,6 +792,9 @@ export function PanelEditorDialog({
     defaults.pointAggregation,
     defaults.relativeTime,
     defaults.groupBy,
+    groupNameMap,
+    groupColorMap,
+    theme,
     effectiveSmooth,
     effectiveSmoothMethod,
     effectiveGroupAgg,
@@ -1031,8 +1176,22 @@ export function PanelEditorDialog({
       ? (yKeys.length > 0 ? yKeys.map(prettyKey).join(', ') : (zh ? '折线图预览' : 'Line Plot Preview'))
       : (title.trim() || draftVizPanel?.title || (zh ? '图表预览' : 'Chart Preview')));
 
-  const resolvedXLabel =
-    xLabel.trim() || (activeXMetric ? prettyKey(activeXMetric) : activeAxis === 'defined' ? 'step' : activeAxis);
+  const resolvedXLabel = useMemo(() => {
+    if (xLabel.trim()) return xLabel.trim();
+    if (activeXMetric) return prettyKey(activeXMetric);
+    if (activeAxis === 'defined' && yKeys[0]) {
+      for (const r of previewTargetRuns) {
+        const defAxis = previewAxes[r.id]?.[yKeys[0]];
+        if (defAxis) return defAxis === '_step' ? 'step' : defAxis;
+      }
+      return 'step';
+    }
+    if (activeAxis === 'timestamp') {
+      return defaults.relativeTime ? t('metrics.relativeTime') : t('metrics.wallTime');
+    }
+    if (activeAxis === 'record') return t('metrics.axis.record');
+    return 'step';
+  }, [xLabel, activeXMetric, activeAxis, yKeys, previewTargetRuns, previewAxes, defaults.relativeTime, t]);
 
   const isEditingLogged = mode?.kind === 'edit-logged';
   const isCreateMode = mode?.kind === 'create';
