@@ -14,7 +14,7 @@
 
 | 页面 / 标签 | 承载的数据实体 | 展示与核心操作 |
 |---|---|---|
-| **Metrics** | 标量指标曲线 + **聚合/参数类小表**（不含媒体列且非样本级记录的汇总表） | 聚合小表直接归入对应的指标 Section（如 `eval`）内，默认显示全部 Run 并采用纵向 **Group by Run 折叠分组**（默认只展开第 1 组，单 Run 自动退化为无分组单表）；左侧 Run Explorer 行 hover 提供纯图标 `Focus`（Solo 聚焦/恢复）；点击曲线任意 step 提供轻量快捷跳转 `Inspect samples @ step N →`。 |
+| **Metrics** | 标量指标曲线 + **聚合/参数类小表**（不含媒体列且非样本级记录的汇总表） | 聚合小表直接作为**面板卡片**归入对应的指标 Section（如 `eval`）内（与标量图卡同级，支持 Open in tab），多 Run 默认采用纵向 **Group by Run 折叠分组**（默认只展开第 1 组，单 Run 自动退化为无分组单表）；左侧 Run Explorer 行 hover 提供眼睛显隐与 `Focus`（Solo 聚焦/恢复）；点击曲线任意 step 提供轻量快捷跳转 `Inspect samples @ step N →`。 |
 | **Rollouts → `Traces`** | 多轮 Agent / LLM / VLM 交互轨迹（`vis_episodes`） | 主视图本身就是一张交互式大表（通用搜索/Filter/Sort/Columns/行勾选对比），点击任意行直接弹出 **Prime-RL 折叠式 Trace Viewer** 完整大窗（100% 原始文本 + VLM 多模态内联）。 |
 | **Rollouts → `Samples`** | 非对话式的视觉 / 语音 / 结构化样本与媒体大表（`trackio.Table` & 独立 `Image / Audio / Video`） | 多张表按顺序**纵向排列、各自可折叠、支持上/下移动与拖拽排序、每张表独立排序、折叠态懒加载**；顶部直接展示 `Expand all · Collapse all` 控制条，与 `Traces` 共用统一顶栏与行级双模式 Compare。 |
 
@@ -67,7 +67,7 @@
 
 - **路径归一化**：Trackio SDK 写入的 `trackio.image / audio / video` 在查询层自动归一化为 `MediaRef`；`trackio.video` 为 `.gif` 时归为 `kind="image", mime="image/gif"`。
 - **鉴权与路径安全**：
-  - 媒体字节由 `GET /api/vis/v1/projects/{project}/media?path=<relative_path>` 提供，复用本机回环安全边界（校验 `Host`/`Origin`，前端通过 `Authorization: Bearer` 请求 `Blob` 并做有界 `ObjectURL` 缓存，**严禁将 token 放入 URL**）。
+  - 媒体字节由 `GET /api/vis/v1/projects/{project}/media?path=<relative_path>` 提供，复用本机回环安全边界（校验 `Host`/`Origin`，无本机 token；响应附 `Cache-Control: private, max-age=300` 与 `X-Content-Type-Options: nosniff`）。
   - 服务端严格拒绝 `..`、反斜杠、空字节、跨项目路径、符号链接逃逸（`O_NOFOLLOW`）及非允许扩展名（拒绝 `.svg` 等）。
 
 ### 2.2 载荷形态 A：多模态 Traces（`vis_episodes`）
@@ -81,6 +81,7 @@
 
 - **显式表格（`trackio.Table`）**：每行展开为带 `{id, run_id, step, key, record_id, timestamp, row_index, cells}` 的归一化行记录。
 - **独立媒体（`trackio.Image / Audio / Video` 及其列表）**：自动映射为标准列 `["media", "caption"]`，与 `Table` 共享同一套查询、通用 Filter、Sort 与行级 Compare 能力。
+- **增量行级索引（`vis_table_rows`）**：`visml/tables.py` 按 run 增量将表格与媒体行展开写入 `vis_run_table_meta`、`vis_run_table_catalog`、`vis_table_rows` 与 `vis_table_key_columns`（感知 `vis_metrics_mutations` 历史变更并在需要时重建），使目录查询、过滤、排序与分页无需每次全扫 `metrics` 原始 JSON。`visml/episodes.py` 的查询路径采用 `readonly=True` 事务与服务端过滤/排序/分页，不在只读请求中触发写锁。
 
 ---
 
@@ -90,9 +91,9 @@
 
 | 方法与路径 | 说明 |
 |---|---|
-| `GET /projects/{p}/tables/catalog` | 扫描 `metrics` 表，返回所有 Table / Media 键目录：`key`, `section`, `kind` (`"table" \| "media"`), `category` (`"sample" \| "summary"`), `media_kinds`, `runs`, `count`, `columns`, `steps_by_run`。 |
-| `POST /projects/{p}/tables/query` | 支持 `run_ids`, `keys`, `step` / `step_min` / `step_max`, `search`, **`filters: list[{field, op, value}]`**, **`sort_by`**, **`descending`**, `limit`, `offset`，返回 `{items, total, columns, steps, limit, offset}`。 |
-| `POST /projects/{p}/episodes/query` | 保留原有字段并向后兼容扩展 **`search`**、**`filters: list[{field, op, value}]`**（支持 `step`, `status`, `split`, `sample_id`, `sampling_group`, `reward`, `num_turns`, `num_tokens`, `reward_components.*`, `scores.*`）以及动态 **`sort_by`**（含 `sample_id`, `status`, `reward_components.*`, `scores.*`），并在摘要中返回 `scores` 以便列表列展示与筛选。 |
+| `GET /projects/{p}/tables/catalog` | 经增量索引（`vis_run_table_catalog`）返回所有 Table / Media 键目录：`key`, `section`, `kind` (`"table" \| "media"`), `category` (`"sample" \| "summary"`), `media_kinds`, `runs`, `count`, `columns`, `steps_by_run`；隔离在 `heavy_read_slots` 并支持断连取消。 |
+| `POST /projects/{p}/tables/query` | 经 `vis_table_rows` 索引支持 `run_ids`（上限 2,000）, `keys`（上限 100）, `step` / `step_min` / `step_max`, `search`, **`filters: list[{field, op, value}]`**, **`sort_by`**, **`descending`**, `limit`（上限 500）, `offset`，返回 `{items, total, columns, steps, limit, offset}`。 |
+| `POST /projects/{p}/episodes/query` | 以 `readonly=True` 只读连接执行，保留原有字段并向后兼容扩展 **`search`**、**`filters: list[{field, op, value}]`**（支持 `step`, `status`, `split`, `sample_id`, `sampling_group`, `reward`, `num_turns`, `num_tokens`, `reward_components.*`, `scores.*`）以及动态 **`sort_by`**（含 `sample_id`, `status`, `reward_components.*`, `scores.*`），在摘要中返回 `scores`；受 `heavy_read_slots` 保护与断连取消。 |
 | `GET /projects/{p}/media?path=...` | 受安全边界保护的项目媒体字节读取端点。 |
 | `POST /projects/{p}/runs/{r}/episodes` | 支持多模态 `ContentPart[]` 与可选 `scores`。 |
 
@@ -114,9 +115,9 @@
 
 ### 4.1 统一 Filter / Sort / Compare 基础设施
 
-- **`web/src/lib/tableFilters.ts`**：统一定义 `StructuredFilterRule`、`FilterFieldOption`、客户端匹配与排序辅助函数，复用在 `Traces`、`Samples` 和 `Metrics` 聚合小表中。
+- **`web/src/lib/tables.ts`**：统一定义 `StructuredFilterRule`、`FilterFieldOption`、规则序列化与表格辅助函数，复用在 `Traces`、`Samples` 和 `Metrics` 聚合小表中。
 - **`web/src/components/notebook/FilterSortControls.tsx`**：紧凑的 `Filter` Popover（添加/清除多条 `Field + Op + Value` 规则）与 `Sort` Popover（任意字段 + 升/降序）以及生效条件 Chip 条。
-- **`web/src/components/notebook/RowCompareModal.tsx`**（或行级并排对比面板）：
+- **`web/src/components/notebook/RowCompareDialog.tsx`**（行级并排对比弹窗，并支持通过 `OpenInTabButton` 在 `#/p/{p}/view/compare-samples` / `compare-traces` 标签页打开）：
   - **Samples 行对比**：选中的 2~N 行以**每行一列**并排对齐所有可见属性（文本、数值、图像/GIF/音频/视频），高亮各列间存在差异的属性，支持列头 `×` 移除单项与 `Columns` 控制。
   - **Traces 行对比**：选中的 2~4 条轨迹以**每条一列**并排，顶部对齐核心 `Info` 指标，下方直接复用 Prime-RL 折叠式 Trace Viewer，支持逐轮对照。
 
@@ -137,8 +138,9 @@
    - `Traces`：交互式主表（每行左侧带勾选框，点击任意行直接弹出完整 Trace Viewer 窗口，支持 `scores.*` / `reward_components.*` 列显隐）。
    - `Samples`：画布顶部直接提供与 Metrics 一致的 `Expand all · Collapse all` 条；所有表按顺序纵向排列为可折叠、可上移/下移与拖拽排序的 `CollapsibleTableSection`，每张表独立维护点击表头的排序状态，默认平铺便于跨 Run 筛选对比，并支持一键切换纵向 `Group by Run` 折叠分组（单 Run 自动退化为无分组单表）。
 2. **Metrics 页（`RunsView.tsx`）**：
-   - 默认显示全部 Run，保持标量指标曲线为主体；`category === "summary"` 的聚合/参数类小表不单辟独立区域，直接归入对应的曲线 Section（如 `eval`）内展示，多 Run 时默认按 `Group by Run` 纵向折叠分组且只展开第 1 组（单 Run 自动退化为无分组单表），不引入表内横向 Run 胶囊条。
-   - 点击曲线任意数据点（以及放大图弹窗中）提供轻量快捷跳转 **`Inspect samples @ step N →`**，点击后携带 `step = N` 的通用 Filter 规则直接跳入 `Rollouts` 检视该步样本；单 Run 详情页（`RunWorkspacePage`）继续承接单实验视图。
+   - 默认与 Rollouts 共享 4 层 Working Set，保持标量指标曲线为主体；`category === "summary"` 的聚合/参数类小表直接作为**面板卡片**归入对应的曲线 Section（如 `eval`）内展示（不再嵌套次级折叠子区），多 Run 时默认按 `Group by Run` 纵向折叠分组且只展开第 1 组（单 Run 自动退化为无分组单表），并支持在独立标签页（`#/p/{p}/view/table?...`）打开。
+   - 点击曲线任意数据点（以及放大图弹窗中）提供轻量快捷跳转 **`Inspect samples @ step N →`**，点击后携带一次性 `step = N` 规则直接跳入 `Rollouts` 检视该步样本（离开后自动消费，不重复覆盖）；单 Run 详情页（`RunWorkspacePage`）继续承接单实验视图。
+   - Rollouts 详情缓存采用前端有界 LRU（`MAX_CACHED_EPISODE_DETAILS = 40`）与折叠按需请求，避免大项目浏览时内存膨胀。
 
 ---
 

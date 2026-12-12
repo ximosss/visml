@@ -18,15 +18,16 @@
 | `trackio/utils.py` | 持久数据目录默认 `~/.vis-ml/`，继续支持 TRACKIO_DIR |
 | `trackio/__init__.py` | stable ID/resume、有限 W&B 兼容、disabled/Settings/define_metric/exit_code/capture；delete_project 的移动准入及依赖保护 |
 | `trackio/run.py` | SDK hook、来源/flush/summary/commit/终态/inbox；shared scalar/媒体/Table/Trace；后台线程前注册 producer；local/self-hosted 不请求 HF whoami |
-| `trackio/sqlite_storage.py` | vis migrate；shared 点/producer 关联；删除扩展及失败回滚；连接生命周期移动准入。原热 move 仍拒绝 Vis run，显式离线移动走 visml/run_moves.py |
+| `trackio/sqlite_storage.py` | vis migrate；写事务 `BEGIN IMMEDIATE` 避免多进程死锁；shared 点/producer 关联；删除扩展及失败回滚；连接生命周期移动准入。原热 move 仍拒绝 Vis run，显式离线移动走 `visml/run_moves.py` |
+| `trackio/remote_client.py` | 细分 HTTP connect/read/write/pool 超时（10s/30s/30s/10s），将 `408`/`429`/`>=500` 与 `TimeoutError` 纳入瞬态重试，提升 SSH 隧道与不稳定网络下的容错 |
 | `trackio/fragments.py` / `typehints.py` | fallback/inbox 保留 producer ID；未重写上游 metrics JSON schema |
 | `trackio/package.json` | fork 的 Python local version 标识 |
-| `pyproject.toml` / `uv.lock` | 包含 visml、vis 命令、Python 3.11+ 与可选 ACP/W&B/test 依赖 |
+| `pyproject.toml` / `uv.lock` | 包含 visml、vis 命令、Python 3.11+ 与可选导入/测试依赖 |
 | `README.md` / `.gitignore` / `AGENTS.md` | fork 入口、本地数据排除、项目开发说明 |
 
-所有领域服务、新 HTTP/WS 路由、ACP 管理、CLI、skill 和扩展存储在 `visml/`。Vis-ML 使用上游 `create_trackio_starlette_app` 及其 API registry；没有添加独立 Node agent 服务。
+所有领域服务、版本化 HTTP/WS 路由、读隔离取消守卫、增量缓存/索引、CLI 和内置 Skill 均位于 `visml/`。Vis-ML 使用上游 `create_trackio_starlette_app` 及其 API registry；没有添加独立 Node 业务服务，也不再内置 ACP/agent 进程管理。
 
-上游 `trackio/frontend/`、Artifact、Registry、Trace、原始表结构与导出代码均保留。没有删除或迁移上游前端。`web/` 是另一个仍未接线的前端 demo。
+上游 `trackio/frontend/`、Artifact、Registry、Trace、原始表结构与导出代码均保留，没有删除上游前端。仓库根目录 `web/` 是 Vis-ML 的正式 Notebook 工作区前端（直连 `/api/vis/v1`），与上游 `trackio/frontend/` 相互独立。
 
 ## 扩展迁移
 
@@ -37,11 +38,15 @@
   3. 追加式 run 来源 attempts。
   4. 项目级单调 revision 时钟，避免删除/重建相同 run ID 后误命中旧分析版本。
   5. shared run 状态、producer 尝试、metric→producer 映射；上游事实表不变。
-  6. Episode 与持久研究维护会话。
-  7. 人工评论、Runs 布局、ACP session receipt 和资源 catalog。
-- 导入任务、笔记 operation 兼容列及移动 alias/reservation/producer mapping 等操作表按各领域的幂等 ensure 或离线克隆事务建立；不改已应用的 v1–v7 定义。
+  6. Episode 主表（`vis_episodes`）。
+  7. Runs 布局（`vis_layouts`）与资源目录（`vis_resources`）。
+- 增量缓存、行级索引与运维辅助表按各领域的幂等 ensure 或离线克隆事务建立，不改已应用的 v1–v7 定义与 v1 checksum：
+  - `tracking.py`：`vis_project_access`、`vis_run_agg_meta`、`vis_run_catalog_meta`、`vis_run_catalog_keys`、`vis_series_cache`、`vis_series_cache_runs`、`vis_metrics_mutations`（及 `vis_metrics_mut_update/delete` 触发器）。
+  - `tables.py`：`vis_run_table_meta`、`vis_run_table_catalog`、`vis_table_rows`、`vis_table_key_columns`。
+  - `import_jobs.py` / `run_moves.py`：导入任务、移动 alias/reservation/producer mapping 表。
+  - v1 schema 中早期研究页/线程/指标卡/分析表定义保留在 `visml/storage.py::SCHEMA` 以维持既有库 checksum 兼容，不再由当前功能写入。
 - 所有新表/触发器加 `vis_` 前缀。
-- 删除 run：清理来源、组成员、修订、导入映射、缓存和捕获日志；历史页面/线程/冻结证据有意保留，解析已删除对象时显式失败。
+- 删除 run：由 `storage.py::delete_run_extensions()` 统一清理状态、组成员、修订、导入映射、所有派生缓存/行级索引表与捕获日志。
 - 带 Vis 状态的 run 仅通过显式离线 move：服务/所有 writer 停止、目标预初始化、inbox 已恢复；pre/post images 与 journal 支持 roll-forward，准入锁覆盖连接和导出/删除/诊断。未知 run-bound 表或唯一键冲突拒绝，不假装固定表清单自动支持未来插件。
 - 研究页/冻结内容与原始媒体文件保留；old run/Episode 地址有 alias，终点删除后身份不可复用。项目删除必须保护 retained alias/media/Artifact 依赖；不要绕过 `lifecycle.py`。完整行为与恢复命令见[后端指南](../guides/BACKEND.md)。
 - 上游 Parquet/Space 同步仍不会包含所有 Vis 表；不要用它当 Vis-ML 完整备份。
@@ -62,7 +67,9 @@ make test
 
 2026-11-27：本轮实际 `make ci` 为 **973 Python tests passed、9 Node tests passed**，包含新增本地后端及逐移动发布边界的子进程故障恢复。确切范围与保留事项见[状态文档](../status/BACKEND_STATUS.md)，不把此结果称为全上游/浏览器/GPU/所有云端 CLI 验收。
 
-SDK 故障/不同 run 并发/同一 run shared 并发与 ACP 事件顺序/权限/取消的测试在 `tests/visml/`；假 ACP 协议进程仅供测试，生产 profiles 默认空，真实 Codex 另行实测。
+2026-12-12：架构重构（移除嵌入式 ACP/研究页与本机 token 鉴权）、Notebook 工作区（Working Set / SwanLab 调色板 / 面板 CRUD / Rollouts / 动态标签）与增量缓存/索引优化均已并入 `main`；最新 `make ci` 验收数字与保留边界见[状态文档](../status/BACKEND_STATUS.md)。
+
+SDK 故障、不同 run 并发、同一 run shared 并发、增量缓存/取消/索引与移动故障恢复测试均在 `tests/visml/`；默认 CI 完全离线，不依赖外部训练环境或云凭证。
 
 ## 后续合并
 

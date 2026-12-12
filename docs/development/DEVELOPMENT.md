@@ -50,16 +50,16 @@ make worktree-finish BRANCH=feat/my-task   # 工作区干净；只 fast-forward 
 ## 3. 启动与隔离
 
 ```sh
-make dev                 # 后端，默认不启动真实 agent
+make dev                 # 后端，仅绑定 loopback，隔离 .local/data
 make dev PORT=7862 DATA_DIR=/explicit/development/data
-make dev-web             # 真实数据/指标研究/History，另开终端；代理同 worktree 后端
+make dev-web             # Notebook 工作区前端，另开终端；代理同 worktree 后端
 ```
 
 开发服务默认使用当前 worktree 的 `.local/data`，不碰真实 `~/.vis-ml/`。main 后端默认 7861、web 默认 5173；任务目录派生稳定端口。端口冲突会失败，不自动换端口或终止其他进程；可显式指定 PORT。派生端口不是数学上的全局唯一保证。
 
-前端代理自动跟随同 worktree 默认后端端口；自定义后端 `PORT` 时给前端显式设置 `VISML_API_TARGET=http://127.0.0.1:PORT`。token、真实数据浏览器用法与可选验收脚本见[前端指南](../guides/WEB.md)。
+前端代理自动跟随同 worktree 默认后端端口；自定义后端 `PORT` 时给前端显式设置 `VISML_API_TARGET=http://127.0.0.1:PORT`。Notebook 工作区用法与验证说明见[前端指南](../guides/WEB.md)。
 
-若要查看真实数据，必须显式指定 `DATA_DIR`；这不是默认测试/开发步骤。真实 agent 配置和生产用法见[后端指南](../guides/BACKEND.md)，不要将凭证复制到任务分支。
+若要查看真实数据，必须显式指定 `DATA_DIR`；这不是默认测试/开发步骤。运维与生产用法见[后端指南](../guides/BACKEND.md)，不要将凭证复制到任务分支。
 
 ## 4. 检查、测试与 CI
 
@@ -80,7 +80,7 @@ Python 静态门禁覆盖 `visml/`、`tests/visml/`、`tests/infra/` 与入口/�
 
 前端仍由 `typescript-compiler` 别名下的 TypeScript 7 编译；TypeScript 6 仅提供 ESLint parser 所需 API，不是把实际类型检查降级。`tsconfig.json` 只检查浏览器 `src/`，`tsconfig.node.json` 单独检查 Vite 配置并显式使用本 worktree 的 Node 类型；`make check-web` / build 同时执行两者。`@types/node` 是锁定的直接开发依赖，不依赖父目录恰好存在的 `node_modules/@types`。依赖变化后先 `make install`，不要借用上级或其他 checkout 的安装掩盖缺包。
 
-默认测试先清除继承的 TRACKIO_*/VISML_*/WANDB_* 和 GIT_* 配置（包括远端地址、write token、运行模式、bucket 与 webhook），以及 Space/HF 鉴权和代理配置，再注入临时 TRACKIO_DIR、HF 离线和直连本地测试的代理豁免。HF 离线标志本身不能阻止自托管传输；不需要真实模型、GPU、W&B 登录或云凭证。它们不等于断电、soak、真实 agent 或浏览器端到端验收。web 默认测试地址、统计、研究页事件/选区状态及真实 API/WS 客户端的离线 mock，不是假称 UI 交互已经测全；真实 bird 浏览器验收为显式可选步骤，见前端指南。
+默认测试先清除继承的 TRACKIO_*/VISML_*/WANDB_* 和 GIT_* 配置（包括远端地址、write token、运行模式、bucket 与 webhook），以及 Space/HF 鉴权和代理配置，再注入临时 TRACKIO_DIR、HF 离线和直连本地测试的代理豁免。HF 离线标志本身不能阻止自托管传输；不需要真实模型、GPU、W&B 登录或云凭证。它们不等于断电、soak 或浏览器端到端验收。web 默认测试覆盖路由/动态标签、API/WS 客户端、Working Set/面板库、SwanLab 调色板与按需调度器、表格过滤与思维块纯函数，不假称所有浏览器 UI 交互已经测全；真实数据浏览器验收为显式可选步骤，见前端指南。
 
 `.github/workflows/visml-ci.yml` 对 main 的 push/PR 启用 backend 与 web jobs，使用 Python 3.13、固定 uv 与 `.node-version`。权限仅 contents: read，不发布、不调用本机 W&B。上游 15 个 workflows 原样归档为 `.yml.disabled`，不再误跑 Python 3.10、云清理、评论或发包。已退役的 Changesets/pnpm 整组材料在 `archive/upstream/release-tooling/`，不再保留根 Node 工程。
 

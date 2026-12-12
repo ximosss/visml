@@ -10,4 +10,4 @@
 
 提交中不得包含真实数据、凭证、本地管理员配置或依赖目录。默认测试使用临时数据，不能修改本机 W&B/实验仓库。
 
-根目录 `web/` 的 Runs / Overview、指标研究与 History 已接真实 API/WS（其余未接线 demo 源码仍保留），`trackio/frontend/` 是保留的上游 dashboard；两者不是同一套前端。自动检查范围与已验证边界见开发指南。
+根目录 `web/` 是完整的 Notebook 工作区前端（Overview、Ideas/Notes、Workspace [Metrics / Rollouts / Artifacts] 与动态视图标签页），全部直连真实 API/WS；`trackio/frontend/` 是保留的上游 dashboard，两者不是同一套前端。自动检查范围与已验证边界见开发指南。

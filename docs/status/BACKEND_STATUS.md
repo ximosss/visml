@@ -1,43 +1,38 @@
-# 后端实现与验收状态
+# 实现与验收状态
 
-更新：2026-11-29（UTC）。以实际代码和测试为准，不代表[PRD](../product/PRD.md)的 P0 已全部完成。
+更新：2026-12-12。以实际代码和测试为准，不代表[PRD](../product/PRD.md)的全部条目已按早期草案形式实现。
 
-[文档索引](../README.md) · [后端使用](../guides/BACKEND.md) · [开发入口](../development/DEVELOPMENT.md)。本文件含当前待办（第 6 节）和各轮验收历史；早期记录中的根目录文件名已迁入分类目录。
+[文档索引](../README.md) · [系统架构与知识库](../design/ARCHITECTURE.md) · [后端指南](../guides/BACKEND.md) · [前端指南](../guides/WEB.md) · [开发入口](../development/DEVELOPMENT.md)。本文件含当前实现范围（第 1 节）、当前待办（第 6 节）和各轮验收历史（第 7–15 节保留历史记录，不覆盖过往事实）。
 
 ## 结论
 
-**指标研究 / 真实 agent / 笔记提案 / History 浏览器验收见第 13 节，干净 GitHub CI 类型环境修复见第 14 节；Runs 与 W&B 核对见第 12 节，后端收口见第 11 节。**
+**最新一轮架构重构、完整 Notebook 工作区落地与大规模性能优化见第 15 节；此前阶段历史记录见第 11–14 节。**
 
-此前后端验收： `feat/backend-completion` 已完成本轮本地后端补全，核心代码提交 `5fdb0f5`；正式 `make ci` 为 **973 Python tests passed、9 Node tests passed**。第 10 节是此前沙箱受限阶段的历史记录，环境阻碍已解除；不能把那个阶段的“尚未测试”当成当前结论，也不能把当前测试当作所有外部 CLI/GPU/浏览器均已验收。
+当前主线（基于 `29c8ede`）已完成从早期嵌入式 ACP/研究页原型到 **本地优先实验工作区 + 外部 Agent CLI 协作** 的演进：
 
-已从纯前端 demo 进入 **Trackio fork 上的可运行后端**：真数据记录/查询、只读 W&B 导入、持久化研究工作区、真实 Codex ACP、结构化证据与笔记提案均有实现。
+- **外部 Coding Agent 边界清晰化（`9c057d5`）**：移除进程内嵌入式 ACP agent、研究页/冻结上下文/History/指标卡/笔记提案审批子系统与本机 `service.token` Bearer 鉴权（保留 loopback 绑定与 `Host`/`Origin` 校验）；统一通过 `vis` CLI（HTTP + `--offline`）与 [Vis-ML Skill](../../.agents/skills/visml/SKILL.md) 供外部 coding agent 直接调查实验并读写 Markdown 笔记/Idea（自动 Git 提交）。
+- **完整 Notebook 工作区前端（`web/`）**：`Overview`、`Ideas`（多看板 Thought Blocks + 全局/项目 Notes 分栏阅读/实时编辑）、`Workspace`（`Metrics` / `Rollouts [Traces & Samples]` / `Artifacts`）以及 `#/p/{p}/view/{kind}` 动态多标签全部直连真实 `/api/vis/v1` HTTP/WS，并引入统一 4 层 Working Set、SwanLab 16 色调色板与分栏预览面板编辑器；旧 demo 源码已移除。
+- **大规模性能与稳定性架构**：后端新增 `read_guard` 读写隔离与客户端断连取消、per-run 增量目录/聚合/mutation-safe 紧凑序列缓存、`vis_table_rows` 表格行级索引、只读 Episode 查询与 SSH 隧道心跳/重试；前端新增抢占式按需 `MetricScheduler`（`P0`/`P1`、有界 LRU、退避重试与按 run 增量刷新）。
+- **最新离线门禁实测**（2026-12-12，Python 3.13.12 + Node 22.23.5）：`make ci` 全部通过——**898 Python tests passed（7 warnings）、56 Node tests passed**，Ruff、mypy（34 个源文件）、ESLint、TypeScript、本地文档链接与 Vite 生产构建均通过。
 
-**个人实验的核心记录与查询已经可用；不能宣称完整替代 W&B。** 本机多进程记录是 Vis-ML 的原生能力。用户已明确：要所需功能，不要接入 prime-rl；此前新增的专用入口、import 转换、facade、bootstrap 及对应测试已移除，不再把特定框架接入当作实现目标或验收标准。
+**个人实验的核心记录、查询、多模态表格/Rollout、Notebook 工作区与外部 Agent 读写已经可用；不能宣称完整替代 W&B 或已完成大规模高并发生产压测。** 本机多进程记录是 Vis-ML 的原生能力；仍不接入特定训练框架代替原生功能。
 
-第 11 节后端轮未改 `web/`；第 12 节接通 Runs / Overview，第 13 节接通持久化指标研究、显式真实 agent、数值核验笔记提案与 History。Idea / Episode 查看器、指标卡编辑与笔记审批等界面仍未接线，保留的旧 demo 不参与默认入口。
-
-## 1. 实现范围
+## 1. 当前实现范围
 
 | 领域 | 已实现 | 仍有边界 |
 |---|---|---|
-| SDK | `init/log/finish`、resume/config/summary/reducer、disabled/退出码；本机 shared scalar/Table/媒体/Trace；显式 Episode API | 兼容子集；shared 不支持远端、显式 SDK step 或重新开放已关闭 ID；Episode 同步写入且仅支持本地 SQLite |
-| 本地记录 | 复用 Trackio 后台写入，服务离线可记录；flush/失败计数/持久步数；SQLite 失败尝试 JSONL inbox | SIGKILL、断电、磁盘满不是零丢失保证；元数据扩展主要支持本地 SQLite |
+| SDK | `init/log/finish`、resume/config/summary/reducer、disabled/退出码；本机 shared scalar/Table/媒体/Trace；显式 `log_episode` API | 兼容子集；shared 不支持远端、显式 SDK step 或重新开放已关闭 ID；Episode 同步写入且仅支持本地 SQLite |
+| 本地记录 | 复用 Trackio 后台写入与 `BEGIN IMMEDIATE` 事务，服务离线可记录；flush/失败计数/持久步数；SQLite 失败尝试 JSONL inbox | SIGKILL、断电、磁盘满不是零丢失保证；元数据扩展主要支持本地 SQLite |
 | 来源 | 命令、commit、dirty、有限 diff、log 调用位置、追加式 resume 来源记录、shared producer 来源 | 未跟踪文件/子模块不是完整快照；混合代码来源的 run 不假装定义一致 |
-| 查询 | config/summary 排序过滤分组、指标目录、原始分页、精确统计、EMA、保极值降采样、源定义横轴、producer 筛选 | 冷查询仍需扫描源 JSON；不是全量指标列式索引 |
-| run 组/对比 | 多对多成员、目标方向、replicate_key、SDK 自动入组；原始点的种子聚合、样本标准差和 run config/代码/指标对比 | 聚合要求可信且相同定义、不同种子及一致非种子配置；仅精确公共 x，不插值，不证明显著性；参数敏感度未做 |
-| 实时 | 数据库 revision/项目时钟、线程 seq 补齐；workspace 内容 token 覆盖外部笔记、Idea、评论、布局、提案、资源 | 通知型订阅需重拉；内容 token 不是单调序号；未做大规模压力测试 |
-| 生命周期 | 改名/删除扩展；离线跨项目移动的 journal、进程中断 roll-forward、准入锁、旧地址重定向及 ID 保留 | 仅本机规范 ID，目标先初始化；冲突拒绝；需停服务/全部 writer 并清空 inbox；旧页/文件留作证据，有依赖的项目禁止直接删除 |
-| 地址 | run/metric/group/config/note/page/context/Idea/code/episode/thread/overflow block；点/区间/final/min/max；移动地址多跳重定向 | 非全部未来对象；自定义轴不隐式改变地址 step 语义；历史对话为有界、明确标注的提取式摘要 |
-| 页面/History | 持久化、run 集合去重、并发唯一性、CAS、关闭/恢复、历史入口删除 | 删除入口保留旧笔记需要的证据；未做拖拽排序 UI |
-| 上下文 | 默认关联 Idea/指标笔记/评论，搜索与显式引用；超限内容可经冻结 block 地址取回；精确 prompt/hash | CLI 内部系统提示/原生记忆不可见；v3 同时冻结 native 与 fallback 文本，降级摘录不假称模型总结 |
-| Agent | ACP 多 profile/安全模式显式映射、环境白名单、能力/usage；原生 load_session 与冻结 fallback；真 Codex 历史验收 | 其余 CLI 的安装/登录与真实回合尚未逐个验收；无空闲池，回合后回收；不编造费用或原生支持 |
-| 权限/取消 | 60 秒超时、一次性决定、迟到拒绝、协议取消与进程组回收；回合级 scoped token | 最终文件/命令沙箱仍依赖 CLI，本平台不是额外 OS 沙箱 |
-| 指标卡 | 严格四段/历史引用校验；逐 run 按历史文件 hash 选卡；可选结构化导航链到 code/metric/episode | 出处和导航存在不等于解释或因果链正确；未知/dirty/mixed 来源不伪造定义 |
-| 分析 | 数字对冻结点/统计校验、query/marks/revision、过期检查、旧输入保存 | 自由聊天不是验证产物；额外临时查询不自动变成 read receipt；不证明因果/显著性 |
-| 笔记/想法 | Markdown/CAS/git、Idea 状态/进度/谱系/孤立 run、维护会话、属性提案、审核/拒绝/删除式撤销/恢复；回答与分析数值引用/核对 | 搜索读取时构建，无常驻 watcher；不臆测自由文本数字，歧义默认不保存，显式放行有警告 |
-| Artifact/Registry | 保留上游本地引用/版本/别名/血缘；Vis API 读列表 | 未做模型×数据集矩阵、磁盘清理或 W&B artifact 文件迁移 |
-| 部署/运维 | 单 worker/目录锁/loopback/Host/Origin/Bearer；诊断、离线全目录备份、单项目包、恢复与移动启动恢复 | 不开放公网；无远端采集/恢复上传；非在线跨文件快照，恢复原子发布依赖 Linux |
-| LLM 可观测性 | 原生 Episode/奖励分量/对话/工具事件/文本 token 任意数值流、同题比较，保留上游 Trace | 浏览器查看器、多模态 token 未做，不能称完整 M4 已验收 |
+| 查询与增量缓存 | config/summary 排序过滤分组、per-run 增量目录与 `vis_run_agg_meta`、原始分页、精确统计、EMA、保极值降采样、源定义横轴、producer 筛选、mutation-safe 紧凑序列缓存、`read_guard` 并发隔离（metric=4 / heavy=2）与断连取消 | 跨版本并发写回缓存存在竞态风险需优先加固；`max_points > 512` / range / raw / smooth / producer 绕开紧凑缓存；单 run 首次冷扫描与大积压回退成本仍明显 |
+| 表格、媒体与 Rollouts | `trackio.Table` 与独立媒体归一化为 `MediaRef`、`vis_table_rows` 增量行级索引、`tables/catalog` 与 `tables/query` 通用过滤/排序、只读 `episodes/query`（多模态 `ContentPart[]`、`reward_components`、`scores`、文本 `tokens`、数值 `streams`）、安全媒体读取 | 暂不为尚无通用标准的 UMM 引入张量/交错 token 协议；媒体受 64 MB 与扩展名白名单限制 |
+| run 组/对比/布局 | 多对多成员、批量增删、目标方向、replicate_key、SDK 自动入组；原始点种子聚合、样本标准差与 run config/代码/指标对比；Runs 布局与自定义面板/分组/隐藏/颜色覆盖 CAS 持久化 | 聚合要求可信同口径、不同种子及一致非种子配置；仅精确公共 x，不插值，不证明显著性；参数敏感度未做 |
+| 实时同步 | 数据库单调时钟/per-run revision、`workspace.changed` 内容摘要、WS 15 秒 `ping` 心跳、SSH 隧道与远程客户端细分超时/瞬态重试、前端退避与按 run 增量刷新 | WS 仅为通知机制；每个连接独立轮询尚未合并为项目级单轮询；大规模高并发实时压测未完成 |
+| 笔记、Idea 与 Agent 边界 | `<data_dir>/notes/` 纯 Markdown 直接读写/重命名/删除（自动 Git 提交、可选 CAS）；多看板 Thought Blocks（Board/List/Lineage）、孤立 run 谱系与 `related_cards`/`related_notes` 关联；外部 Agent 通过 `vis` CLI（HTTP/`--offline`）与同步的 `SKILL.md` 协作 | 已移除进程内 ACP、嵌入式研究页、指标卡提案与审批流；搜索读取时构建，无常驻 watcher |
+| Notebook 前端 | 完整 `web/`：FrontPage/Overview、Ideas/全局 Notes（分栏阅读/实时编辑）、Workspace（Metrics / Rollouts [Traces & Samples] / Artifacts）、4 层 Working Set、SwanLab 16 色调色板、`PanelEditorDialog` 缓存预览、抢占式按需 `MetricScheduler`、动态 `#/p/{p}/view/{kind}` 多标签、i18n 与明暗主题 | 生产部署仍需同源反向代理 `/api/vis/v1`；Vite 存在大包提示；浏览器端到端验收单列，不混入默认 CI |
+| 地址与生命周期 | `vis://`（run/group/metric/config/table/episode/note/idea/code，含移动多跳重定向）；改名/删除扩展清理全部缓存与索引表；离线跨项目 run 移动（pre/post images + journal + roll-forward + 准入锁） | 移动仅本机规范 ID，需停服务/全部 writer 并清空 inbox；有依赖项目禁止直接删除 |
+| Artifact/Registry | 保留上游本地引用/版本/别名/血缘；Vis API 与 Workspace Artifacts 视图只读展示 | 未做模型×数据集矩阵、磁盘清理或 W&B artifact 文件迁移 |
+| 部署/运维 | 单 worker/`service.lock`/loopback/`Host`+`Origin` 校验（无本机 `service.token`）；诊断、离线全目录备份/原子恢复、单项目包、流式 JSONL 导入任务与本地资源 manifest 导入 | 仅面向可信本机个人使用，不开放公网；远程访问须走 SSH 隧道或受保护反向代理；非在线跨文件快照 |
 
 ## 2. 本机 W&B 实测：不是 demo 数据
 
@@ -135,13 +130,13 @@ shared 的规范是：primary 拥有 canonical 配置/名称；其他 producer �
 
 ## 6. 当前剩余事项
 
-本轮本地后端已通过正式门禁，验收范围见第 11 节。下列边界仍明确保留，不用“后端完成”冒充所有未来功能或人工集成均已通过：
+当前主线已通过正式离线门禁（见第 15 节）。下列技术边界与待办明确保留，不用单机离线测试冒充高并发生产压测或全部未来能力：
 
-1. Runs / Overview（第 12 节）及真实指标研究/agent/待审笔记提案/History 闭环（第 13 节）已完成本轮接线。继续接 Idea、Episode/token 查看器、指标卡/评论/提案审批等界面；当前前端不支持元数据编辑、完整 run 表格列配置、Registry 或全部 PRD 图表交互。
-2. 其余目标 CLI 的实际安装、登录和真实回合验收；默认 CI 只用真实 stdio 协议端测通多 profile/native load/fallback，不依赖云凭证。断网期间没有重新跑云端 agent。
-3. W&B 媒体/日志/产物自动下载与上游 Registry 整体迁移未做；本轮资源迁移要求显式本地 manifest，产物只登记引用，不复制 checkpoint。
-4. 长期云端/真实训练 soak、GPU、断电/磁盘满、非合作 writer 故障验证；本轮已有有界取消/队列 stress 和逐发布边界的真实进程死亡恢复测试，不等于上述全部情况。
-5. 后续 P2：参数敏感度、模型×数据集矩阵、磁盘/历史 journal 自动 GC、多模态 token，以及远端 transport 等。仍不增加特定训练框架适配层。
+1. **跨版本并发缓存一致性（P0 优先）**：`tracking.py` 紧凑序列缓存的增量/全量写回在跨版本并发乱序时需在写事务内核对基准版本、轴定义与 mutation 序号，防止旧版本覆写新缓存或混入不一致统计；前端 `useWorkspaceMetrics.ts` 需按服务端实际水位单调提交、拒绝过期响应。
+2. **大项目冷读与积压路径优化**：改善单 run 首次宽表提取、大积压（超过 2,000 行）回退重建以及进程 LRU 内存占用（按最新覆盖与字节预算约束）；评估合并多 WS 连接为项目级单轮询，以及 `runs/query` 按变更增量刷新。
+3. **核心模块拆分与可维护性**：`visml/tracking.py` 与 `web/src/features/runs/RunsView.tsx` 体量偏大，后续拆分为更独立的缓存发布/查询/工作区状态模块并补齐确定性对照回归。
+4. **真实高并发与长时验收**：真实浏览器在大项目（百级 run、多活跃 writer、多标签页）下的实时追赶延迟（P50/P95/P99）、长期 soak、GPU 训练、断电/磁盘满与非合作 writer 故障验证。
+5. **W&B 资源迁移与后续 P2**：W&B 媒体/日志/产物自动下载与上游 Registry 整体迁移未做（当前资源导入要求显式本地 manifest，产物仅登记引用）；P2 包括参数敏感度、模型×数据集矩阵、磁盘/历史 journal 自动 GC、远端 transport 等。仍不增加特定训练框架适配层。
 
 ## 7. 开发基础设施（2026-11-26）
 
@@ -318,3 +313,32 @@ API、CLI 与 skill 已同步；用法见[后端指南](../guides/BACKEND.md)。
 - **隔离验收**：同一干净副本覆入修复后，冻结重装、检查、36 个 Node 测试和生产构建均通过；主 JS/CSS 产物与修复前本地构建 hash 一致，这是类型/依赖修复，不修改产品业务逻辑。
 
 本轮在 Node 22.23.5 下实际 `make ci`：**1002 Python tests passed，15 warnings；36 Node tests passed**，格式/lint/类型/文档链接和构建通过。另在 Node 24.14.1 下重跑前端检查、36 测试和构建通过。远端旧 run 仍是失败记录；只有推送修复后的新 run 才能确认 GitHub CI 已转绿，不以本地验收替代远端状态。
+
+## 15. 架构重构、Notebook 工作区与大规模性能优化（2026-12-02 – 2026-12-12）
+
+本阶段在 `main` 上连续落地 30+ 个功能与性能提交（截至 `29c8ede`），完成产品形态与工程底座的全面升级，并在 2026-12-12 同步更新全部项目文档、知识库（`docs/design/ARCHITECTURE.md`）与双份 Agent Skill：
+
+### 核心演进
+
+1. **CLI/Agent 边界重构与本机去 Token 化（`9c057d5`）**：
+   - 移除后端内置 ACP agent、研究页/冻结上下文/History/指标卡/笔记提案审批子系统与前端旧 demo 源码；改为外部 coding agent 通过 `vis` CLI（`overview` / `search` / `catalog` / `run-info` / `metrics` / `compare` / `aggregate` / `table` / `episode` / `console` / `artifact` / `note` / `idea` / `show`，均支持 `--offline`）与同步维护的 `SKILL.md` 直接查询并读写 Markdown 知识库（自动 Git 提交）。
+   - 移除本机 `service.token` Bearer 鉴权（含 WS 首包 token），保持 loopback 绑定与 HTTP/WS `Host`+`Origin` 校验。
+   - 修复 SQLite 多进程写事务死锁（`BEGIN IMMEDIATE`）与布局自适应防抖自动保存。
+2. **Notebook 研究工作区全面落地（`24957dd` → `2fb2761` → `7d68c05` → `d8e2de7` → `ca9c108`）**：
+   - 构建完整的 `Overview`、`Ideas`（多看板 Thought Blocks + 全局/项目 Notes 分栏阅读与实时编辑 + 笔记重命名 + 极简卡片 Agent 关联）与 `Workspace`（`Metrics` / `Rollouts [Traces & Samples]` / `Artifacts`）。
+   - 支持通用动态多标签（`#/p/{p}/view/{panel|table|trace|sample|compare-runs|compare-samples|compare-traces}`）与共享 `OpenInTabButton`。
+   - 统一 `Metrics` 与 `Rollouts` 左侧 **4 层 Working Set 模型**（Working Set 范围 / W&B 风格多级过滤分组排序 / Eye 绘图显隐与 Solo Focus / Checkbox 批量操作），采用 **SwanLab 16 色哑光调色板**（含暗色配套与可见集合防撞色），完成 Runs 分区与面板 CRUD 及缓存驱动的即时 `PanelEditorDialog` 预览。
+3. **表格、多模态 Rollouts 与索引化查询（`bc6bb79` → `27355a2` → `6f06325`）**：
+   - 落地统一 `MediaRef`、`trackio.Table` / 独立媒体归一化、VLM 多模态 `vis_episodes`、`scores` 扩展与 Prime-RL 风格 100% 原始折叠式 Trace Viewer、双模式行级 Compare。
+   - 新增 `vis_table_rows` / `vis_table_key_columns` / `vis_run_table_*` 增量行级索引表、只读 `episodes/query` 与前端按需 Rollouts UI（详情有界 LRU = 40）。
+4. **大规模查询性能、取消隔离与实时弹性（`bdf87fc` → `c081ac6` → `a9e1d52` → `f3d0b7f` → `29c8ede`）**：
+   - 后端引入 SQLite 连接 PRAGMA 调优、`read_guard` 读写信号量隔离（`metric_read=4` / `heavy_read=2`）与客户端断连取消 SQLite、`vis_run_agg_meta` / `vis_run_catalog_*` / `vis_series_cache*` 增量缓存、`vis_metrics_mutations` 历史修改/删除追踪触发器、WS 15 秒 `ping` 心跳、SSH 隧道细分超时与 `408`/`429`/`TimeoutError` 重试，以及严格请求体规模上限。
+   - 前端引入抢占式按需 `MetricScheduler`（`P0`/`P1` 工作窃取、断连取消、有界项目/序列 LRU、指数退避重试与按 run 增量刷新），修复 `O(R*K^2)` 列扫描并缓存最近 6 个项目切换快照。
+
+### 2026-12-12 离线门禁实测
+
+在独立任务 worktree（Python 3.13.12 + Node 22.23.5）执行完整 `make ci`：
+
+- **Python 门禁**：`uv.lock` 校验、Ruff format/check（81 files）、mypy（34 source files）、fork 版本 `0.45.1+visml.0.1.0` 与本地文档链接检查全部通过；`make test` **898 passed, 7 warnings**（相比第 14 节 1002 项的变化源于 `9c057d5` 移除旧 ACP/研究页/审批流测试，同时新增 CLI、表格/多模态、性能/缓存/索引/取消回归）。
+- **Web 门禁**：ESLint（0 warnings）、TypeScript 双配置（浏览器 `src/` + Node `vite.config.ts`）通过；`make test-web` **56 passed, 0 failed**；Vite 生产构建通过（仍保留大 chunk 提示）。
+- 已知技术债与下一步优先级已同步记录在本文第 6 节与[系统架构与知识库](../design/ARCHITECTURE.md)。

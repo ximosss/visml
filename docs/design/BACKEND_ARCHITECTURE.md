@@ -1,6 +1,6 @@
 # Vis-ML 后端架构提案
 
-日期：2026-11-24。状态：架构提案，已开始实施；本文中的完整 schema/API 不代表全部已实现。实际代码、测试与缺口以[状态文档](../status/BACKEND_STATUS.md)为准；分类导航见[索引](../README.md)。
+日期：2026-11-24。状态：**历史架构提案**（原方案中的嵌入式 ACP、研究页与本机 `service.token` 已于 2026-12-08 重构移除，保留为设计历史记录）。**当前系统架构与知识库以 [ARCHITECTURE](ARCHITECTURE.md) 为准**，实际代码、测试与缺口以[状态文档](../status/BACKEND_STATUS.md)为准，分类导航见[索引](../README.md)。
 
 依据：完整阅读[PRD](../product/PRD.md)、[设计纪要](DESIGN.md)，检查 demo 的 store、agent、types、数据、上下文、地址、报告、图表、Runs、MetricPage、Idea、Overview 等主要实现；补查 Trackio 和 ACP 官方代码/文档。提案初稿时未启动 Trackio 或真实 ACP agent；后续已完成后端、真实 ACP 回合与本机 shared 能力验证，见 `BACKEND_STATUS.md`。下文保留设计阶段记录，不能把未标记完成的设计视为实测结果。
 

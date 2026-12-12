@@ -1,40 +1,35 @@
-# Notebook 工作区与 W&B API 映射
+# Notebook 工作区与 Vis-ML API 映射
 
-[Notebook 设计规范](FRONTEND_DESIGN_SPEC.md) · [产品需求](../product/PRD.md) · [后端指南](../guides/BACKEND.md)
+[系统架构与知识库](ARCHITECTURE.md) · [Notebook 设计规范](FRONTEND_DESIGN_SPEC.md) · [表格与多模态 Rollout 规范](TABLES_AND_MULTIMODAL_ROLLOUTS.md) · [后端指南](../guides/BACKEND.md)
 
 ## 产品与界面基线
 
-以 `feat/web-notebook-ui` 的源码和当前未提交的前端版本为起点。在已有的暖纸主题、双段顶栏、Run 列表、图卡、Center Peek 和 Thought Blocks 上逐步展开操作。常驻画布继续留给笔记、run 和曲线。筛选、面板属性与可视化配置放在已有的工具栏、Popover 或对话框。沿用 Tailwind、shadcn/ui 与 `NotebookChart` 的设计约定。
+Notebook 前端（`web/`）采用暖纸浅色 / 沉静深色主题、双段顶栏（`Overview` · `Ideas` · `Workspace` + 动态视图标签）、共享 `RunExplorerSidebar`、ECharts 图卡、`PanelEditorDialog`、Trace Viewer 与 Thought Blocks/Notes。所有交互均直接调用 Vis-ML `/api/vis/v1`，契约由 `visml/app.py`、`visml/contracts.py` 及对应领域模块定义。
 
-W&B 官方的 Workspace 模型把 run set、分区、面板和轴等设置作为独立对象。附件 `wandb-frontend-rebuild.tar.gz` 中的 `docs/api/README.md` 与 GraphQL 索引补充了前端操作名、参数意图和返回结构。附件数据来自静态分析，可用于识别工作流。实际调用统一走 Vis-ML 的 `/api/vis/v1`，契约由 `visml/app.py`、`visml/contracts.py` 及相应服务定义。[W&B Workspace 官方模型](https://github.com/wandb/wandb-workspaces/blob/main/wandb_workspaces/workspaces/interface.py) · [W&B Models 工作区说明](https://wandb.ai/site/models-performance/)
+参考模型：[W&B Workspace 官方模型](https://github.com/wandb/wandb-workspaces/blob/main/wandb_workspaces/workspaces/interface.py) · [W&B Models 工作区说明](https://wandb.ai/site/models-performance/)。团队协作、Sweep、云端 Registry 与 W&B 私有 GraphQL 不在当前本地 API 范围之内。
 
-## 可落地的接口
+## 已落地的接口映射
 
-下表中的路径相对于 `/api/vis/v1`。`p` 为项目 ID，`r` 为 run ID，`g` 为组 ID。
+下表路径相对于 `/api/vis/v1`。`p` 为项目 ID，`r` 为 run ID，`g` 为组 ID。所有接口仅执行本机 `Host`/`Origin` 白名单校验，不使用 `service.token`。
 
-| W&B 设计或操作 | Vis-ML 接口 | Notebook 行为 |
+| 工作区能力 / 对标操作 | Vis-ML 接口 | Notebook 行为与后端机制 |
 | --- | --- | --- |
-| `FetchProjectRuns`、`RunSetSummary`、`AllRunGroups` | `POST /projects/{p}/runs/query` | 以 `offset`、`limit`、`total` 翻页。组合已有的排序、字段筛选、组筛选和 config 分组。图表选中的 run 保留独立身份，翻页不清空选择 |
-| `HistoryKeys`、`QuickAddMetricSearch`、`RunHistoryQuery` | `GET /projects/{p}/metrics/catalog`、`POST /projects/{p}/metrics/query` | 按分区发现指标，按轴和 EMA 分批取曲线。只请求展示中的图卡及其 run。面板请求按设置划分，研究入口沿用该面板的轴、EMA 及已应用选区 |
-| `MultiRunWorkspace`、`UpsertView2` | `GET /projects/{p}/layouts/runs`、`PUT /projects/{p}/layouts/runs` | 在自动发现的目录上保存面板顺序、显式面板和单指标覆盖设置、置顶、折叠区、过滤与全局 EMA。草稿基于读到的 revision 保存，冲突后保留编辑并提供读取最新布局入口 |
-| `RunComparer` 和 run set 的 baseline 设置 | `POST /projects/{p}/runs/compare`，项目的 `baseline_run` | 保留现有对比对话框和两个真实 run ID。以项目基线为入口时直接预填左侧，指标差、配置差与 Git 比较由服务解释 |
-| `AllRunGroups`、`upsertRunGroup` | `GET/POST /projects/{p}/groups`，`PUT/DELETE /projects/{p}/groups/{g}/runs/{r}`，`POST /projects/{p}/groups/{g}/aggregate` | 沿用 Overview 的组管理和 Runs 的聚合曲线。均值与区间来自后端原始点对齐结果 |
-| `RunDetails`、`FetchRunOutputLog`、`RunFilesAndFolders` | `GET /projects/{p}/runs/{r}` 及 `/logs`、`/console`、`/resources` | 保留 Center Peek 和完整 Run 页。详情按标签页加载；日志和可用资源按服务端游标读取 |
-| `RunArtifactVersions`、`RegistryProjectArtifactTypes` | `GET /projects/{p}/artifacts`、`GET /projects/{p}/runs/{r}/artifacts` | 沿用 Overview 的本地产物目录和 Run 详情中的输入、输出关系。版本、别名和大小直接来自返回内容 |
-| W&B Workspace 保存分析上下文的交互 | `POST /projects/{p}/pages/open`、研究页 CAS、冻结证据与线程接口 | 通过 Notebook 的研究标签页发送已预览的冻结快照，延续评注、Idea、Episode 和笔记提案流程 |
-
-项目之间以真实 ID 隔离状态，实时连接在鉴权后通过 WebSocket 收到失效通知并刷新数据。自动面板应让后续记录的新指标可发现。自定义图表的展示属性以现有布局 schema 为准。团队、Sweep、云端 Registry、自动运行控制和 W&B 私有 GraphQL 调用留在当前本地 API 范围之外。
+| 项目列表、创建、元数据与概览 | `GET/POST /projects`，`GET/PATCH /projects/{p}`，`POST /projects/{p}/open`，`GET /projects/{p}/overview` | 首页按最近打开排序；Overview 展示/编辑项目封面、基线与聚合摘要；切项目缓存最近 6 个项目快照 |
+| Run 列表、筛选、排序与分组 | `POST /projects/{p}/runs/query` | 支持 `filters`、`sort_by`、`group_id`、`group_by`、`offset`、`limit`（单页上限 500）；支持断连取消；与左侧 4 层 Working Set 侧边栏及全宽表联动 |
+| 指标目录与按需曲线查询 | `GET /projects/{p}/metrics/catalog`，`POST /projects/{p}/metrics/query` | 后端维护 per-run 目录缓存与 mutation-safe 紧凑序列缓存，`metric_read_slots=4` 隔离并支持断连取消；前端 `MetricScheduler` 按 `P0`/`P1` 抢占调度、有界 LRU 与 per-run 增量刷新 |
+| 工作区布局与面板 CRUD | `GET/PUT /projects/{p}/layouts/{name}`（默认 `runs`） | 持久化面板顺序、显式/自定义面板、隐藏面板、单指标覆盖、置顶、折叠区、分组与自定义 Run 颜色；自适应防抖 + `expected_revision` CAS |
+| Run 对比与项目基线 | `POST /projects/{p}/runs/compare`，`baseline_run` | 两 Run 指标差、配置 diff 与可选历史 Git 代码 diff；支持弹窗及 `#/p/{p}/view/compare-runs` 独立标签页 |
+| Run 组与种子聚合 | `GET/POST /projects/{p}/groups`，`DELETE /projects/{p}/groups/{g}`，`POST /projects/{p}/groups/{g}/runs`，`PUT/DELETE /projects/{p}/groups/{g}/runs/{r}`，`POST /projects/{p}/groups/{g}/aggregate` | 支持批量增删成员、Overview 入口与 Workspace 组收窄；聚合按精确公共 x 对齐原始点 |
+| Run 详情、日志与受管资源 | `GET /projects/{p}/runs/{r}`，`/logs`，`/console`，`/resources`，`/resources/{id}` | Center Peek 与 `#/p/{p}/run/{r}` 全屏详情页按标签页加载 |
+| 表格、多模态媒体与 Rollouts | `GET /projects/{p}/tables/catalog`，`POST /projects/{p}/tables/query`，`GET /projects/{p}/media?path=...`，`POST /projects/{p}/episodes/query`，`GET /projects/{p}/episodes/{id}`，`POST /projects/{p}/runs/{r}/episodes` | `tables/query` 经 `vis_table_rows` 索引表分页过滤排序；`episodes/query` 只读分页过滤；`heavy_read_slots=2` 隔离防饿死图表 |
+| 本地产物目录与血缘 | `GET /projects/{p}/artifacts`，`GET /projects/{p}/runs/{r}/artifacts` | Workspace → `Artifacts`（Model / Dataset / Lineage）与 Run 详情输入输出关系 |
+| 笔记与离散思维块（Ideas） | `GET /notes`，`GET /notes/search`，`POST /notes/rename`，`GET/PUT/DELETE /notes/{path}`，`GET/POST /projects/{p}/ideas`，`GET /projects/{p}/ideas/lineage`，`GET /projects/{p}/notes/tree`，`GET /projects/{p}/notes/search`，`PATCH /ideas/properties`，`POST /ideas/status` | 直接读写 `<data_dir>/notes/` Markdown 并自动 Git 提交（可选 `expected_hash` CAS）；支持多看板 `.visml-boards.md`、全局笔记导航、重命名与分栏阅读/编辑 |
+| 全局地址解析、搜索与诊断 | `POST /resolve`，`POST /projects/{p}/contexts/search`，`GET /projects/{p}/state`，`GET /health`，`GET /schema`，`GET /diagnostics` | 解析 `vis://` 链接与跨对象搜索；`state` 返回工作区内容摘要 |
+| 实时变更与隧道心跳 | `WS /api/vis/v1/events` | 首条消息发送 `{"project": p}`（无 token）；推送 `metrics.changed`、`workspace.changed` 及 15 秒 `ping` 心跳；客户端退避重连 |
 
 ## 请求与状态约定
 
-- Run 表格请求将排序键映射为 `last_step`、`row_count`、`config.<key>` 或 `summary.<key>`。筛选组合使用 `filters: [{field, op, value}]`。响应中的 `items` 驱动当前页，`total` 决定页数，`groups` 用于该页的分组标题。导出使用当前页和当前显示列。
-- 曲线请求包含 `run_ids`、`metric_keys`、`x_axis`、`smooth`、可选 `range` 与 `max_points`。相同轴和 EMA 共享请求批次。图卡覆盖横轴后，工作区选区只在同轴图卡上生效。详情表的 `statistics` 来自后端全量查询，`axis_definitions` 解释声明轴的实际字段。
-- 布局保存提交 `{ expected_revision, payload }`。图卡保存既支持普通单指标覆盖，也支持置顶或多指标面板。同一指标可出现在普通分区和置顶面板，并使用不同的轴与 EMA。超出布局容量时优先保存用户设置，自动图卡继续从目录发现。散点、柱状、平行坐标及手动纵轴范围为当前会话设置。
-- 研究页按指标和 Run 集合复用身份。复用或恢复时，以 CAS 更新选区，再保留原线程跳转；历史页面冲突维持现有恢复或新建选择。鉴权令牌由文件输入在浏览器内读取，凭证只用于当前本机 Vis-ML 会话。
-
-## 实现与验收顺序
-
-1. 保存这份映射，建立新 worktree，再导入 Notebook 底稿的前端差异。
-2. 把 run 查询的分页、组与选择状态接到原有表格，补项目基线的对比入口。
-3. 让图卡的标题、轴、EMA、对数刻度和布局 revision 经过保存与重新载入闭环。确保清空 run 选择在实时刷新后仍清空，慢查询不会被高频通知反复取消。
-4. 用隔离数据检查原有研究、产物和 Episode 入口。浏览器验证实际图卡、筛选分页、布局冲突、深链接和凭证读取，运行相同的 `make ci` 门禁。
+- **Run 查询**：排序键支持 `name`、`last_step`、`last_timestamp`、`row_count`、`config.<key>`、`summary.<key>`；筛选规则统一为 `filters: [{field, op, value}]`。
+- **曲线查询**：请求体为 `{run_ids, metric_keys, x_axis, smooth, range?, max_points, after?, raw?, producer_ids?}`（上限 200 run × 200 key、10,000 点）。同 `(x_axis, smooth)` 共享调度作用域；`statistics` 始终基于查询范围内的有限原始点，不从降采样点估算；`axis_definitions` 返回声明轴字段。
+- **布局保存**：提交 `{expected_revision, payload}`。版本冲突保留本地草稿并提示重新加载。
+- **URL 与标签状态**：固定路由 `#/p/{p}/overview`、`#/p/{p}/idea`、`#/p/{p}/workspace/{metrics|rollouts|artifacts}`；动态标签 `#/p/{p}/run/{r}` 与 `#/p/{p}/view/{panel|table|trace|sample|compare-runs|compare-samples|compare-traces}?...` 自包含目标身份，刷新不丢失。
