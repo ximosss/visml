@@ -1,4 +1,4 @@
-"""Regression tests for guarantees found during real-data/real-agent integration."""
+"""Regression tests for SDK recording, nonfinite values, recovery inbox, and axis semantics."""
 
 from pathlib import Path
 from types import SimpleNamespace

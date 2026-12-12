@@ -131,7 +131,7 @@ def test_table_catalog_query_and_media_serving(multimodal_project):
     assert first_media["kind"] == "image"
     assert first_media["mime"] == "image/gif"
 
-    # Query audio cell and verify secure media byte serving over HTTP with Bearer auth
+    # Query audio cell and verify secure media byte serving over local HTTP
     audio_res = tables.query_tables(
         multimodal_project,
         run_ids=["r1"],

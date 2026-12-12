@@ -13,7 +13,7 @@
 - **外部 Coding Agent 边界清晰化（`9c057d5`）**：移除进程内嵌入式 ACP agent、研究页/冻结上下文/History/指标卡/笔记提案审批子系统与本机 `service.token` Bearer 鉴权（保留 loopback 绑定与 `Host`/`Origin` 校验）；统一通过 `vis` CLI（HTTP + `--offline`）与 [Vis-ML Skill](../../.agents/skills/visml/SKILL.md) 供外部 coding agent 直接调查实验并读写 Markdown 笔记/Idea（自动 Git 提交）。
 - **完整 Notebook 工作区前端（`web/`）**：`Overview`、`Ideas`（多看板 Thought Blocks + 全局/项目 Notes 分栏阅读/实时编辑）、`Workspace`（`Metrics` / `Rollouts [Traces & Samples]` / `Artifacts`）以及 `#/p/{p}/view/{kind}` 动态多标签全部直连真实 `/api/vis/v1` HTTP/WS，并引入统一 4 层 Working Set、SwanLab 16 色调色板与分栏预览面板编辑器；旧 demo 源码已移除。
 - **大规模性能与稳定性架构**：后端新增 `read_guard` 读写隔离与客户端断连取消、per-run 增量目录/聚合/mutation-safe 紧凑序列缓存、`vis_table_rows` 表格行级索引、只读 Episode 查询与 SSH 隧道心跳/重试；前端新增抢占式按需 `MetricScheduler`（`P0`/`P1`、有界 LRU、退避重试与按 run 增量刷新）。
-- **最新离线门禁实测**（2026-12-12，Python 3.13.12 + Node 22.23.5）：`make ci` 全部通过——**898 Python tests passed（7 warnings）、56 Node tests passed**，Ruff、mypy（34 个源文件）、ESLint、TypeScript、本地文档链接与 Vite 生产构建均通过。
+- **最新离线门禁实测**（2026-12-12，Python 3.13.12 + Node 22.23.5）：`make ci` 全部通过——**906 Python tests passed（7 warnings）、50 Node tests passed**，Ruff、mypy（34 个源文件）、ESLint、TypeScript、本地文档链接与 Vite 生产构建均通过。
 
 **个人实验的核心记录、查询、多模态表格/Rollout、Notebook 工作区与外部 Agent 读写已经可用；不能宣称完整替代 W&B 或已完成大规模高并发生产压测。** 本机多进程记录是 Vis-ML 的原生能力；仍不接入特定训练框架代替原生功能。
 
@@ -339,6 +339,6 @@ API、CLI 与 skill 已同步；用法见[后端指南](../guides/BACKEND.md)。
 
 在独立任务 worktree（Python 3.13.12 + Node 22.23.5）执行完整 `make ci`：
 
-- **Python 门禁**：`uv.lock` 校验、Ruff format/check（81 files）、mypy（34 source files）、fork 版本 `0.45.1+visml.0.1.0` 与本地文档链接检查全部通过；`make test` **898 passed, 7 warnings**（相比第 14 节 1002 项的变化源于 `9c057d5` 移除旧 ACP/研究页/审批流测试，同时新增 CLI、表格/多模态、性能/缓存/索引/取消回归）。
-- **Web 门禁**：ESLint（0 warnings）、TypeScript 双配置（浏览器 `src/` + Node `vite.config.ts`）通过；`make test-web` **56 passed, 0 failed**；Vite 生产构建通过（仍保留大 chunk 提示）。
+- **Python 门禁**：`uv.lock` 校验、Ruff format/check（81 files）、mypy（34 source files）、fork 版本 `0.45.1+visml.0.1.0` 与本地文档链接检查全部通过；`make test` **906 passed, 7 warnings**（相比第 14 节 1002 项的变化源于 `9c057d5` 移除旧 ACP/研究页/审批流测试，同时新增 CLI、笔记重命名/搜索、全地址解析、表格/多模态、性能/缓存/索引/取消与 Skill 同步回归）。
+- **Web 门禁**：ESLint（0 warnings）、TypeScript 双配置（浏览器 `src/` + Node `vite.config.ts`）通过；`make test-web` **50 passed, 0 failed**（已移除废弃的 `demo.test.cjs` / `research.browser.cjs` 及无引用的旧 demo 源码，重写 `bird.browser.cjs`，补全全量 `Api` 路由、二进制媒体/资源、`chartSync` 与 VLM 原始轨迹单测）；Vite 生产构建通过（仍保留大 chunk 提示）。
 - 已知技术债与下一步优先级已同步记录在本文第 6 节与[系统架构与知识库](../design/ARCHITECTURE.md)。

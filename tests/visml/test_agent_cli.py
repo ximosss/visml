@@ -14,10 +14,7 @@ from visml.app import create_app
 
 @pytest.fixture
 def api():
-    with TestClient(
-        create_app(token="secret", lock=False, allowed_hosts=["testserver"])
-    ) as client:
-        client.headers["Authorization"] = "Bearer secret"
+    with TestClient(create_app(lock=False, allowed_hosts=["testserver"])) as client:
         yield client
 
 
@@ -70,6 +67,19 @@ def test_project_overview_and_direct_open_writes_http(experiment, api):
     assert api.get(prefix + "/cards").status_code == 404
     assert api.post(prefix + "/notes/verify", json={"path": "a.md"}).status_code == 404
     assert "code_map" not in overview
+
+    # Batch group membership update & group deletion
+    grp = api.post(
+        prefix + "/groups",
+        json={"name": "batch-grp", "objective_metric": "train/loss", "goal": "min"},
+    )
+    assert grp.status_code == 200, grp.text
+    gid = grp.json()["id"]
+    added = api.post(prefix + f"/groups/{gid}/runs", json={"add": ["r1"]})
+    assert added.status_code == 200 and "r1" in added.json()["runs"]
+    removed_run = api.post(prefix + f"/groups/{gid}/runs", json={"remove": ["r1"]})
+    assert removed_run.status_code == 200 and "r1" not in removed_run.json()["runs"]
+    assert api.delete(prefix + f"/groups/{gid}").json()["deleted"] is True
 
     # Direct note delete
     removed = api.delete("/api/vis/v1/notes/projects/test-project/notes/findings.md")
@@ -199,7 +209,21 @@ def test_external_agent_cli_discovery_query_and_write_offline(experiment, capsys
     shown = json.loads(capsys.readouterr().out)
     assert "CLI Finding" in shown["text"]
 
+    assert cli.main(["note", "list", "--project", "test-project", "--offline"]) == 0
+    listed = json.loads(capsys.readouterr().out)
+    assert any(item["path"] == note_path for item in listed)
+
     assert cli.main(["note", "delete", "--path", note_path, "--offline"]) == 0
     capsys.readouterr()
     with pytest.raises(FileNotFoundError):
         notes.read_note(note_path)
+
+    # 6. vis group / artifact / idea offline CLI discovery
+    assert cli.main(["group", "list", "test-project", "--offline"]) == 0
+    assert isinstance(json.loads(capsys.readouterr().out), list)
+    assert cli.main(["artifact", "list", "test-project", "--offline"]) == 0
+    assert isinstance(json.loads(capsys.readouterr().out), list)
+    assert cli.main(["idea", "list", "test-project", "--offline"]) == 0
+    assert "cards" in json.loads(capsys.readouterr().out)
+    assert cli.main(["idea", "lineage", "test-project", "--offline"]) == 0
+    assert "orphan_runs" in json.loads(capsys.readouterr().out)

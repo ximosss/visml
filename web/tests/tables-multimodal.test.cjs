@@ -181,4 +181,47 @@ test('summary table classification, filter serialization, row compare diffs, and
   });
   assert.deepEqual(rawEntries.map(e => `${e.seq}:${e.roleTag}`), ['1:SYSTEM', '2:USER', '3:ASSISTANT']);
   assert.equal(rawEntries[2].rawText, '<think>keep raw</think>\n<solution>42</solution>');
+
+  // Multimodal VLM raw trace entries preserve ordered text + media parts verbatim
+  const vlmRaw = buildRawTraceEntries({
+    id: 'ep-raw-vlm',
+    run_id: 'r1',
+    step: 60,
+    split: 'val',
+    sample_id: 'vlm-raw-1',
+    sampling_group: null,
+    sample_index: 0,
+    reward: 0.5,
+    reward_components: {},
+    scores: { iou: 0.88 },
+    status: 'normal',
+    num_turns: 1,
+    num_tokens: 0,
+    created_at: 1,
+    messages: [
+      {
+        turn: 0,
+        role: 'user',
+        content: [
+          { type: 'text', text: 'Locate object' },
+          { type: 'media', kind: 'image', path: 'proj/r1/60/in.png' },
+        ],
+      },
+    ],
+    tool_events: [
+      {
+        turn: 0,
+        type: 'tool_result',
+        call_id: 'c1',
+        name: 'detect',
+        content: [{ type: 'media', kind: 'image', path: 'proj/r1/60/out.png' }],
+      },
+    ],
+    tokens: [],
+    streams: {},
+  });
+  assert.deepEqual(vlmRaw.map(e => `${e.seq}:${e.roleTag}`), ['1:USER', '2:TOOL']);
+  assert.equal(vlmRaw[0].parts.length, 2);
+  assert.equal(vlmRaw[0].parts[1].type, 'media');
+  assert.equal(vlmRaw[1].parts[0].type, 'media');
 });

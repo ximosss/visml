@@ -43,6 +43,6 @@ web/src/
 │   └── idea/                    # IdeaView（多看板/列表/谱系 + 全局 Notes）, ThoughtBlockPeek
 └── lib/                         # api, liveRoute, openTab, metricScheduler, panelBank,
                                  # runExplorer, colors, boards, thoughtBlocks, tables, rollouts,
-                                 # artifacts, address, chartSync, notebookLayout, stats,
+                                 # artifacts, chartSync, notebookLayout,
                                  # markdownOutline, extendedTypes, ideaTypes, i18n, i18nDict, cn
 ```

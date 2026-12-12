@@ -9,10 +9,7 @@ from visml.app import create_app
 
 @pytest.fixture
 def client():
-    with TestClient(
-        create_app(token="secret", lock=False, allowed_hosts=["testserver"])
-    ) as api:
-        api.headers["Authorization"] = "Bearer secret"
+    with TestClient(create_app(lock=False, allowed_hosts=["testserver"])) as api:
         yield api
 
 

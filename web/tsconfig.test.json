@@ -9,9 +9,8 @@
     "types": []
   },
   "include": [
-    "src/lib/address.ts",
-    "src/lib/stats.ts",
     "src/lib/api.ts",
+    "src/lib/chartSync.ts",
     "src/lib/ideaTypes.ts",
     "src/lib/extendedTypes.ts",
     "src/lib/thoughtBlocks.ts",

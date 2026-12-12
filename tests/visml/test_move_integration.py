@@ -146,11 +146,10 @@ def test_pending_move_blocks_delete_export_backup_and_diagnostics(
 
 def test_service_startup_recovers_before_accepting_requests(experiment, monkeypatch):
     _pending(monkeypatch)
-    with TestClient(create_app(token="secret", allowed_hosts=["testserver"])) as api:
+    with TestClient(create_app(allowed_hosts=["testserver"])) as api:
         assert api.get("/api/vis/v1/health").status_code == 200
         response = api.post(
             "/api/vis/v1/resolve",
-            headers={"Authorization": "Bearer secret"},
             json={"address": f"vis://{SOURCE}/run/r1/metric/train/loss@4"},
         )
         assert response.status_code == 200, response.text

@@ -24,7 +24,7 @@ from visml.app import API, create_app
 )
 def test_event_tasks_are_joined(experiment, monkeypatch, exit_mode):
     async def exercise():
-        app = create_app(token="secret", lock=False)
+        app = create_app(lock=False)
         endpoint = next(
             route.endpoint for route in app.routes if route.path == API + "/events"
         )
@@ -33,7 +33,7 @@ def test_event_tasks_are_joined(experiment, monkeypatch, exit_mode):
         incoming.put_nowait(
             {
                 "type": "websocket.receive",
-                "text": json.dumps({"token": "secret", "project": "test-project"}),
+                "text": json.dumps({"project": "test-project"}),
             }
         )
         ready = asyncio.Event()
@@ -109,7 +109,7 @@ def test_scope_cancel_during_idle_disconnect_join(experiment):
     """TestClient cancels its scope just after delivering the peer disconnect."""
 
     async def exercise():
-        app = create_app(token="secret", lock=False)
+        app = create_app(lock=False)
         endpoint = next(
             route.endpoint for route in app.routes if route.path == API + "/events"
         )
@@ -118,7 +118,7 @@ def test_scope_cancel_during_idle_disconnect_join(experiment):
         incoming.put_nowait(
             {
                 "type": "websocket.receive",
-                "text": json.dumps({"token": "secret", "project": "test-project"}),
+                "text": json.dumps({"project": "test-project"}),
             }
         )
         metrics = asyncio.Event()
@@ -175,7 +175,7 @@ def test_real_idle_websocket_allows_graceful_shutdown(experiment, tmp_path, peer
                 sys.executable,
                 "-c",
                 "import uvicorn; from visml.app import create_app; "
-                f"uvicorn.run(create_app(token='secret'), fd={listener.fileno()}, log_level='info')",
+                f"uvicorn.run(create_app(), fd={listener.fileno()}, log_level='info')",
             ],
             pass_fds=(listener.fileno(),),
             stdout=log,
@@ -192,7 +192,7 @@ def test_real_idle_websocket_allows_graceful_shutdown(experiment, tmp_path, peer
                     if time.monotonic() >= deadline:
                         pytest.fail("server did not start")
             with ws:
-                ws.send(json.dumps({"token": "secret", "project": "test-project"}))
+                ws.send(json.dumps({"project": "test-project"}))
                 assert json.loads(ws.recv(timeout=5))["type"] == "metrics.changed"
                 assert json.loads(ws.recv(timeout=5))["type"] == "workspace.changed"
                 if peer_close:

@@ -213,7 +213,7 @@ test('WS backoff is bounded, does not reset on open, and pending retry is cancel
   assert.equal(env.timers.size, 0);
 });
 
-test('authenticated traffic resets reconnect backoff', t => {
+test('live server traffic resets reconnect backoff', t => {
   const env = sockets(t);
   const stop = new Api().subscribe('p', () => {}, () => {});
   env.instances[0].end();

@@ -27,6 +27,22 @@ def test_owned_documents_have_one_canonical_classified_location():
         assert (ROOT / new).is_file(), new
     assert not (ROOT / "chat-images").exists()
     assert (ROOT / "docs/assets/chat-images/chip-impatiens/pasted").is_dir()
+    assert (ROOT / "docs/design/ARCHITECTURE.md").is_file()
+
+
+def test_agent_skill_copies_stay_in_sync_and_retired_legacy_tests_removed():
+    repo_skill = ROOT / ".agents/skills/visml/SKILL.md"
+    pkg_skill = ROOT / "visml/skill/SKILL.md"
+    assert repo_skill.is_file() and pkg_skill.is_file()
+    assert repo_skill.read_text(encoding="utf-8") == pkg_skill.read_text(
+        encoding="utf-8"
+    )
+    for retired in (
+        "web/tests/research.browser.cjs",
+        "web/tests/demo.test.cjs",
+        "tests/visml/test_research.py",
+    ):
+        assert not (ROOT / retired).exists(), retired
 
 
 def test_retired_release_tooling_is_grouped_and_not_an_active_root_project():

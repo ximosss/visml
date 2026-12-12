@@ -1,4 +1,4 @@
-"""Regressions for shared ownership, late definitions and frozen chart axes."""
+"""Regressions for shared ownership, late definitions, and defined-axis query updates."""
 
 import os
 import subprocess

@@ -51,19 +51,17 @@ def test_command_without_sdk_still_has_logs():
 
 
 def test_service_is_single_owner():
-    with TestClient(create_app(token="one", lock=True)):
+    with TestClient(create_app(lock=True)):
         with pytest.raises(RuntimeError, match="Another Vis-ML"):
-            with TestClient(create_app(token="two", lock=True)):
+            with TestClient(create_app(lock=True)):
                 pass
 
 
 def test_metrics_ws_detects_sdk_commit_without_service_write():
     run = trackio.init(project="live", auto_log_cpu=False, auto_log_gpu=False)
-    with TestClient(
-        create_app(token="test", lock=False, allowed_hosts=["testserver"])
-    ) as client:
+    with TestClient(create_app(lock=False, allowed_hosts=["testserver"])) as client:
         with client.websocket_connect("/api/vis/v1/events") as websocket:
-            websocket.send_json({"token": "test", "project": "live"})
+            websocket.send_json({"project": "live"})
             assert websocket.receive_json()["type"] == "metrics.changed"
             before = time.monotonic()
             run.log({"loss": 1}, step=0)
