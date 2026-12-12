@@ -266,6 +266,7 @@ export function NotebookApp() {
       bumpMetricsRevision?: boolean;
       onlyGroupsAndRuns?: boolean;
       onlyIdeas?: boolean;
+      skipGroups?: boolean;
     },
   ) => {
     if (projectScope.current.projectId !== projectId) return;
@@ -307,14 +308,18 @@ export function NotebookApp() {
         }).catch(err => {
           if (current() && !firstErr) firstErr = err;
         }),
-        api.groups(projectId, signal).then(groupList => {
-          if (!current()) return;
-          setGroups(groupList);
-          updateProjectCache(projectId, { groups: groupList });
-        }).catch(() => {
-          if (!current()) return;
-          setGroups([]);
-        }),
+        ...(opts?.skipGroups
+          ? []
+          : [
+              api.groups(projectId, signal).then(groupList => {
+                if (!current()) return;
+                setGroups(groupList);
+                updateProjectCache(projectId, { groups: groupList });
+              }).catch(() => {
+                if (!current()) return;
+                setGroups([]);
+              }),
+            ]),
         api.catalog(projectId, signal).then(metricCatalog => {
           if (!current()) return;
           setCatalog(metricCatalog);
@@ -403,7 +408,11 @@ export function NotebookApp() {
         void loadProjectData(projectId, { bumpMetricsRevision: true });
       } else if (snap.metrics) {
         // Live incremental update: refresh runs/catalog metadata without wiping unrelated runs' chart caches
-        void loadProjectData(projectId, { bumpMetricsRevision: false });
+        // and skip refetching groups unless workspace.changed also flagged a group mutation.
+        void loadProjectData(projectId, {
+          bumpMetricsRevision: false,
+          skipGroups: !snap.groups,
+        });
       } else if (snap.runs || snap.groups) {
         void loadProjectData(projectId, { onlyGroupsAndRuns: true });
       }

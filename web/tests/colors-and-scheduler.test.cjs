@@ -13,6 +13,7 @@ const {
   HEAVY_RUN_BYTES_THRESHOLD,
   HEAVY_RUN_ROW_THRESHOLD,
   buildWantedScopeKeys,
+  computeRetryBackoffMs,
   enforceSeriesLruCap,
   metricScopeKey,
   normalizePriorityPanels,
@@ -139,4 +140,64 @@ test('lookahead section selection and bounded series LRU eviction protect visibl
   assert.ok(wanted.wantedP0.has(scopeMetricId(scope, 'a')));
   assert.ok(!wanted.wantedP0.has(scopeMetricId(scope, 'b')));
   assert.ok(wanted.wantedAll.has(scopeMetricId(scope, 'b')));
+});
+
+test('scheduler accepts newer server revisions (>=) and enforces retry backoff', () => {
+  const scopesRequested = normalizePriorityPanels(
+    [{ keys: ['train/loss'], axis: 'step', smooth: 0, runIds: ['r1'], priority: 0 }],
+    ['r1'],
+  );
+  const sk = scopeMetricId(metricScopeKey('step', 0), 'train/loss');
+
+  // Client target revision is 10, server already returned watermark 11 -> must NOT refetch.
+  const aheadTasks = pickNextMetricTasks({
+    scopesRequested,
+    loadedRunRevs: new Map([[sk, new Map([['r1', 11]])]]),
+    inFlightRunKeys: new Set(),
+    runRevisions: new Map([['r1', 10]]),
+    primaryAxis: 'step',
+    range: null,
+    desiredMaxPoints: 450,
+    maxTasks: 3,
+    allowPriority1: false,
+  });
+  assert.equal(aheadTasks.length, 0);
+
+  // Backoff cooldown prevents immediate spin-retry after failure.
+  const token = `${sk}\u0001r1\u000110`;
+  const cooledTasks = pickNextMetricTasks({
+    scopesRequested,
+    loadedRunRevs: new Map(),
+    inFlightRunKeys: new Set(),
+    backoffUntil: new Map([[token, 5000]]),
+    nowMs: 4500,
+    runRevisions: new Map([['r1', 10]]),
+    primaryAxis: 'step',
+    range: null,
+    desiredMaxPoints: 450,
+    maxTasks: 3,
+    allowPriority1: false,
+  });
+  assert.equal(cooledTasks.length, 0);
+
+  // Once backoff expires, the task becomes eligible again.
+  const retryTasks = pickNextMetricTasks({
+    scopesRequested,
+    loadedRunRevs: new Map(),
+    inFlightRunKeys: new Set(),
+    backoffUntil: new Map([[token, 5000]]),
+    nowMs: 5000,
+    runRevisions: new Map([['r1', 10]]),
+    primaryAxis: 'step',
+    range: null,
+    desiredMaxPoints: 450,
+    maxTasks: 3,
+    allowPriority1: false,
+  });
+  assert.equal(retryTasks.length, 1);
+
+  assert.deepEqual(
+    [1, 2, 3, 4].map(attempt => computeRetryBackoffMs(attempt)),
+    [1000, 2000, 4000, null],
+  );
 });

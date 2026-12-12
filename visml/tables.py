@@ -588,11 +588,18 @@ def _sort_key_for_value(val: Any) -> tuple[int, float, str]:
 
 
 def _ensure_table_row_schema(conn: sqlite3.Connection) -> None:
+    tracking._ensure_mutation_tracker(conn)
     conn.execute(
         "CREATE TABLE IF NOT EXISTS vis_run_table_meta("
         "run_id TEXT PRIMARY KEY, revision INTEGER NOT NULL, "
-        "last_metric_id INTEGER NOT NULL, row_count INTEGER NOT NULL) WITHOUT ROWID"
+        "last_metric_id INTEGER NOT NULL, row_count INTEGER NOT NULL, "
+        "mutation_seq INTEGER NOT NULL DEFAULT -1) WITHOUT ROWID"
     )
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(vis_run_table_meta)")}
+    if "mutation_seq" not in cols:
+        conn.execute(
+            "ALTER TABLE vis_run_table_meta ADD COLUMN mutation_seq INTEGER NOT NULL DEFAULT -1"
+        )
     conn.execute(
         "CREATE TABLE IF NOT EXISTS vis_table_key_columns("
         "run_id TEXT NOT NULL, metric_key TEXT NOT NULL, columns_json TEXT NOT NULL, "
@@ -722,15 +729,25 @@ def _sync_table_rows(project: str, run_ids: list[str] | None) -> bool:
             "vis_table_key_columns",
         }.issubset(existing_tables)
 
-        meta_by_run: dict[str, tuple[int, int, int]] = {}
+        tracker_ready, mut_seqs = tracking._read_mutation_seqs(conn)
+        meta_by_run: dict[str, tuple[int, int, int, int]] = {}
         if has_index:
-            for row in conn.execute(
-                "SELECT run_id, revision, last_metric_id, row_count FROM vis_run_table_meta"
-            ):
+            meta_cols = {
+                r["name"] for r in conn.execute("PRAGMA table_info(vis_run_table_meta)")
+            }
+            q_tmeta = (
+                "SELECT run_id, revision, last_metric_id, row_count, mutation_seq "
+                "FROM vis_run_table_meta"
+                if "mutation_seq" in meta_cols
+                else "SELECT run_id, revision, last_metric_id, row_count, -1 AS mutation_seq "
+                "FROM vis_run_table_meta"
+            )
+            for row in conn.execute(q_tmeta):
                 meta_by_run[row["run_id"]] = (
                     int(row["revision"]),
                     int(row["last_metric_id"]),
                     int(row["row_count"]),
+                    int(row["mutation_seq"]),
                 )
 
         empty_catalog_runs: dict[str, int] = {}
@@ -774,10 +791,16 @@ def _sync_table_rows(project: str, run_ids: list[str] | None) -> bool:
                 continue
 
             can_incremental = False
-            if has_index and meta is not None:
-                _, prev_last_id, prev_rows = meta
+            if has_index and meta is not None and tracker_ready:
+                _, prev_last_id, prev_rows, prev_mut_seq = meta
                 delta = cur_n - prev_rows
-                if delta > 0 and prev_rows > 0 and cur_max_id > prev_last_id:
+                if (
+                    prev_mut_seq >= 0
+                    and mut_seqs.get(rid, 0) == prev_mut_seq
+                    and delta > 0
+                    and prev_rows > 0
+                    and cur_max_id > prev_last_id
+                ):
                     gt_count = int(
                         conn.execute(
                             "SELECT COUNT(*) FROM metrics WHERE run_id=? AND id>?",
@@ -788,7 +811,7 @@ def _sync_table_rows(project: str, run_ids: list[str] | None) -> bool:
                         can_incremental = True
 
             if can_incremental and meta is not None:
-                _, prev_last_id, _ = meta
+                _, prev_last_id, _, _ = meta
                 new_rows, new_cols = _scan_run_table_rows(
                     conn, rid, after_id=prev_last_id
                 )
@@ -854,12 +877,24 @@ def _sync_table_rows(project: str, run_ids: list[str] | None) -> bool:
                         [(rid, mk, dumps(cols)) for mk, cols in r_cols.items()],
                     )
             if meta_updates:
+                meta_with_mut = [
+                    (
+                        rid,
+                        rev,
+                        last_id,
+                        rc,
+                        tracking._resolve_write_mutation_seq(
+                            conn, rid, rev, tracker_ready, mut_seqs.get(rid, 0)
+                        ),
+                    )
+                    for rid, rev, last_id, rc in meta_updates
+                ]
                 conn.executemany(
-                    "INSERT INTO vis_run_table_meta VALUES(?,?,?,?) "
+                    "INSERT INTO vis_run_table_meta VALUES(?,?,?,?,?) "
                     "ON CONFLICT(run_id) DO UPDATE SET "
                     "revision=excluded.revision,last_metric_id=excluded.last_metric_id,"
-                    "row_count=excluded.row_count",
-                    meta_updates,
+                    "row_count=excluded.row_count,mutation_seq=excluded.mutation_seq",
+                    meta_with_mut,
                 )
         return True
     except sqlite3.OperationalError:

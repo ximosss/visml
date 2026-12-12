@@ -512,3 +512,136 @@ def test_rollouts_indexed_tables_and_readonly_episodes(experiment, monkeypatch):
     fetched = episodes.get_episode("test-project", ep["id"])
     assert fetched["sample_id"] == "ep-ro-1"
     assert readonly_flags == [True, True]
+
+
+def test_incremental_caches_invalidate_on_historical_update_plus_insert(experiment):
+    """Updating a historical metrics row AND inserting a new row must never leave stale values
+    in vis_series_cache, vis_table_rows, vis_run_catalog_meta, or vis_run_agg_meta."""
+    import json
+
+    from visml import storage, tables
+
+    run = _init(id="mut-r1")
+    run.log(
+        {
+            "loss": 1.0,
+            "eval/samples": trackio.Table(
+                columns=["sample_id", "text"],
+                data=[["old_sample", "initial"]],
+            ),
+        },
+        step=0,
+    )
+    run.finish()
+
+    # Warm all 4 derived caches (series, tables, catalog, runs_agg)
+    s1 = tracking.metric_query("test-project", ["mut-r1"], ["loss"], max_points=100)
+    assert [p["y"] for p in s1["series"][0]["points"]] == [pytest.approx(1.0)]
+    t1 = tables.query_tables("test-project", run_ids=["mut-r1"], keys=["eval/samples"])
+    assert [r["cells"]["sample_id"] for r in t1["items"]] == ["old_sample"]
+    assert tracking.catalog("test-project")
+    assert tracking.runs("test-project")
+
+    # Simultaneously UPDATE the historical row (loss 1 -> 100, remove old_sample) AND INSERT a new row
+    with storage.db("test-project") as conn:
+        first_row = conn.execute(
+            "SELECT id, metrics FROM metrics WHERE run_id=? ORDER BY id LIMIT 1",
+            ("mut-r1",),
+        ).fetchone()
+        assert first_row is not None
+        updated_payload = json.loads(first_row["metrics"])
+        updated_payload["loss"] = 100.0
+        updated_payload.pop("eval/samples", None)
+        conn.execute(
+            "UPDATE metrics SET metrics=? WHERE id=?",
+            (json.dumps(updated_payload), first_row["id"]),
+        )
+
+    run2 = _init(id="mut-r1", resume="allow")
+    run2.log(
+        {
+            "loss": 2.0,
+            "eval/samples": trackio.Table(
+                columns=["sample_id", "text"],
+                data=[["new_sample", "appended"]],
+            ),
+        },
+        step=1,
+    )
+    run2.finish()
+
+    # Verify series cache reflects [100.0, 2.0] rather than stale [1.0, 2.0]
+    s2 = tracking.metric_query("test-project", ["mut-r1"], ["loss"], max_points=100)
+    assert [p["y"] for p in s2["series"][0]["points"]] == [
+        pytest.approx(100.0),
+        pytest.approx(2.0),
+    ]
+    assert s2["series"][0]["statistics"]["max"] == pytest.approx(100.0)
+
+    # Verify table row index dropped the removed historical sample and kept only new_sample
+    t2 = tables.query_tables("test-project", run_ids=["mut-r1"], keys=["eval/samples"])
+    assert t2["total"] == 1
+    assert [r["cells"]["sample_id"] for r in t2["items"]] == ["new_sample"]
+
+    # Verify catalog and runs_agg remain exact
+    cat2 = {m["key"]: m for m in tracking.catalog("test-project")}
+    assert cat2["loss"]["count"] == 2
+    run_map = {r["id"]: r for r in tracking.runs("test-project")}
+    assert run_map["mut-r1"]["row_count"] == 2
+    assert run_map["mut-r1"]["last_step"] == 1
+
+
+def test_runs_agg_updates_incrementally_without_project_wide_group_by(
+    experiment, monkeypatch
+):
+    """A live append to one run must update runs() incrementally via vis_run_agg_meta
+    without triggering a project-wide `GROUP BY run_id` scan over all runs."""
+    import contextlib
+
+    from visml import storage
+
+    r_static = _init(id="agg-static")
+    for step in range(4):
+        r_static.log({"loss": 1.0 + step}, step=step)
+    r_static.finish()
+
+    r_live = _init(id="agg-live")
+    for step in range(3):
+        r_live.log({"loss": 2.0 + step}, step=step)
+    r_live.finish()
+
+    # Warm vis_run_agg_meta
+    before = {r["id"]: r for r in tracking.runs("test-project")}
+    assert before["agg-live"]["row_count"] == 3
+    assert before["agg-live"]["last_step"] == 2
+
+    # Append 2 live steps to agg-live only
+    r_live2 = _init(id="agg-live", resume="allow")
+    r_live2.log({"loss": 0.5}, step=3)
+    r_live2.log({"loss": 0.25}, step=4)
+    r_live2.finish()
+
+    traced_sql: list[str] = []
+    orig_db = storage.db
+
+    @contextlib.contextmanager
+    def tracing_db(project: str, *, readonly: bool = False):
+        with orig_db(project, readonly=readonly) as conn:
+            conn.set_trace_callback(traced_sql.append)
+            try:
+                yield conn
+            finally:
+                conn.set_trace_callback(None)
+
+    monkeypatch.setattr(tracking, "db", tracing_db)
+    after = {r["id"]: r for r in tracking.runs("test-project")}
+    assert after["agg-live"]["row_count"] == 5
+    assert after["agg-live"]["last_step"] == 4
+    assert after["agg-static"]["row_count"] == 4
+
+    group_by_scans = [
+        sql for sql in traced_sql if "FROM metrics" in sql and "GROUP BY run_id" in sql
+    ]
+    assert group_by_scans == [], (
+        f"Unexpected project-wide GROUP BY scan: {group_by_scans}"
+    )

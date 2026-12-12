@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { Api, MetricQueryResult, XAxis } from '../../lib/api';
 import {
   buildWantedScopeKeys,
+  computeRetryBackoffMs,
   enforceSeriesLruCap,
   metricScopeKey,
   normalizePriorityPanels,
@@ -201,6 +202,9 @@ export function useWorkspaceMetrics(
 
   const activeRequestsRef = useRef<Map<number, ActiveRequest>>(new Map());
   const inFlightTokensRef = useRef<Set<string>>(new Set());
+  const retryAttemptsRef = useRef<Map<string, number>>(new Map());
+  const backoffUntilRef = useRef<Map<string, number>>(new Map());
+  const retryTimerRef = useRef<number | null>(null);
   const nextReqIdRef = useRef(1);
   const epochRef = useRef(0);
   const prefetchTimerRef = useRef<number | null>(null);
@@ -214,11 +218,17 @@ export function useWorkspaceMetrics(
       window.clearTimeout(prefetchTimerRef.current);
       prefetchTimerRef.current = null;
     }
+    if (retryTimerRef.current !== null) {
+      window.clearTimeout(retryTimerRef.current);
+      retryTimerRef.current = null;
+    }
     for (const req of activeRequestsRef.current.values()) {
       req.controller.abort();
     }
     activeRequestsRef.current.clear();
     inFlightTokensRef.current.clear();
+    retryAttemptsRef.current.clear();
+    backoffUntilRef.current.clear();
 
     const moduleCached = getProjectMetricCache(projectId, envKey);
     if (moduleCached) {
@@ -291,11 +301,15 @@ export function useWorkspaceMetrics(
         entry.series.set(mk, nextRows);
         for (const rid of task.body.run_ids) {
           const serverRev = data.watermark?.[rid];
+          const targetRev = task.targetRevs.get(rid) ?? 0;
           const committedRev =
             typeof serverRev === 'number'
-              ? serverRev
-              : (task.targetRevs.get(rid) ?? 0);
+              ? Math.max(serverRev, targetRev)
+              : targetRev;
           loadedRevs.set(rid, committedRev);
+          const tok = `${sk}\u0001${rid}\u0001${targetRev}`;
+          retryAttemptsRef.current.delete(tok);
+          backoffUntilRef.current.delete(tok);
         }
         cacheRef.current.loadedRunRevs.set(sk, loadedRevs);
         touchLru(cacheRef.current.lruOrder, sk);
@@ -327,6 +341,27 @@ export function useWorkspaceMetrics(
       setProjectMetricCache(cacheRef.current);
       setState({ projectId: activeProject, scopes: workingScopes });
       setFailure(null);
+    };
+
+    const scheduleNextRetry = () => {
+      if (retryTimerRef.current !== null) {
+        window.clearTimeout(retryTimerRef.current);
+        retryTimerRef.current = null;
+      }
+      const now = Date.now();
+      let earliest = Number.POSITIVE_INFINITY;
+      for (const until of backoffUntilRef.current.values()) {
+        if (Number.isFinite(until) && until < earliest) {
+          earliest = until;
+        }
+      }
+      if (!Number.isFinite(earliest)) return;
+      const waitMs = Math.max(20, earliest - now);
+      retryTimerRef.current = window.setTimeout(() => {
+        retryTimerRef.current = null;
+        if (epochRef.current !== myEpoch) return;
+        pump({ allowP1Now: false });
+      }, waitMs);
     };
 
     const launchTask = (task: PlannedMetricTask) => {
@@ -363,6 +398,19 @@ export function useWorkspaceMetrics(
         .catch(err => {
           if (epochRef.current !== myEpoch || controller.signal.aborted) return;
           if (err instanceof Error && err.name === 'AbortError') return;
+          // Record exponential backoff for failed tokens so `.finally() -> pump()`
+          // never hot-loops retries against a struggling backend or SSH tunnel.
+          const now = Date.now();
+          for (const tok of tokens) {
+            const attempt = (retryAttemptsRef.current.get(tok) ?? 0) + 1;
+            retryAttemptsRef.current.set(tok, attempt);
+            const delayMs = computeRetryBackoffMs(attempt);
+            backoffUntilRef.current.set(
+              tok,
+              delayMs === null ? Number.POSITIVE_INFINITY : now + delayMs,
+            );
+          }
+          scheduleNextRetry();
           // Only surface errors for P0 visible panels; P1 lookahead failures fail silently
           if (task.priority === 0) {
             setFailure({
@@ -388,6 +436,12 @@ export function useWorkspaceMetrics(
 
       if (opts?.force) {
         cacheRef.current.loadedRunRevs = new Map();
+        retryAttemptsRef.current.clear();
+        backoffUntilRef.current.clear();
+        if (retryTimerRef.current !== null) {
+          window.clearTimeout(retryTimerRef.current);
+          retryTimerRef.current = null;
+        }
         for (const req of [...activeRequestsRef.current.values()]) {
           abortRequest(req);
         }
@@ -419,11 +473,14 @@ export function useWorkspaceMetrics(
       }
 
       const p0Capacity = MAX_CONCURRENT_P0 - activeP0;
+      const nowMs = Date.now();
       if (p0Capacity > 0) {
         const p0Tasks = pickNextMetricTasks({
           scopesRequested: target.scopesRequested,
           loadedRunRevs: cacheRef.current.loadedRunRevs,
           inFlightRunKeys: inFlightTokensRef.current,
+          backoffUntil: backoffUntilRef.current,
+          nowMs,
           runRevisions: target.runRevisions,
           primaryAxis: target.axis,
           range: target.range,
@@ -468,6 +525,8 @@ export function useWorkspaceMetrics(
             scopesRequested: target.scopesRequested,
             loadedRunRevs: cacheRef.current.loadedRunRevs,
             inFlightRunKeys: inFlightTokensRef.current,
+            backoffUntil: backoffUntilRef.current,
+            nowMs,
             runRevisions: target.runRevisions,
             primaryAxis: target.axis,
             range: target.range,
@@ -500,11 +559,17 @@ export function useWorkspaceMetrics(
         window.clearTimeout(prefetchTimerRef.current);
         prefetchTimerRef.current = null;
       }
+      if (retryTimerRef.current !== null) {
+        window.clearTimeout(retryTimerRef.current);
+        retryTimerRef.current = null;
+      }
       for (const req of activeRequestsRef.current.values()) {
         req.controller.abort();
       }
       activeRequestsRef.current.clear();
       inFlightTokensRef.current.clear();
+      retryAttemptsRef.current.clear();
+      backoffUntilRef.current.clear();
       pumpRef.current = null;
     };
   }, [api, projectId, envKey]);
@@ -525,11 +590,17 @@ export function useWorkspaceMetrics(
       }
       const revs = desiredRef.current.runRevisions;
       for (const mk of keys) {
-        const loaded = cacheRef.current.loadedRunRevs.get(scopeMetricId(scope, mk));
-        if (!loaded) return true;
+        const sk = scopeMetricId(scope, mk);
+        const loaded = cacheRef.current.loadedRunRevs.get(sk);
         for (const rid of targetRunIds) {
           const wantRev = revs?.get(rid) ?? 0;
-          if (loaded.get(rid) !== wantRev) return true;
+          const loadedRev = loaded?.get(rid);
+          if (loadedRev !== undefined && loadedRev >= wantRev) continue;
+          const tok = `${sk}\u0001${rid}\u0001${wantRev}`;
+          if (backoffUntilRef.current.get(tok) === Number.POSITIVE_INFINITY) {
+            continue;
+          }
+          return true;
         }
       }
       return false;

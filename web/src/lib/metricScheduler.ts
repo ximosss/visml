@@ -161,10 +161,32 @@ export function partitionRunChunksByWeight(
  * Plans the next highest-priority batch tasks that are neither fresh in cache
  * nor already in-flight. P0 tasks always precede P1 lookahead tasks.
  */
+export const DEFAULT_MAX_AUTO_RETRIES = 3;
+export const DEFAULT_RETRY_BASE_MS = 1000;
+export const DEFAULT_RETRY_MAX_MS = 8000;
+
+/**
+ * Exponential backoff delay for failed metric queries (`1s -> 2s -> 4s`).
+ * Returns `null` once `attempt` exceeds `maxAttempts` so callers stop retrying
+ * automatically until manual refresh, reconnect, or a newer run revision arrives.
+ */
+export function computeRetryBackoffMs(
+  attempt: number,
+  maxAttempts = DEFAULT_MAX_AUTO_RETRIES,
+  baseDelayMs = DEFAULT_RETRY_BASE_MS,
+  maxDelayMs = DEFAULT_RETRY_MAX_MS,
+): number | null {
+  if (!Number.isFinite(attempt) || attempt <= 0) return baseDelayMs;
+  if (attempt > maxAttempts) return null;
+  return Math.min(maxDelayMs, baseDelayMs * 2 ** (attempt - 1));
+}
+
 export function pickNextMetricTasks(opts: {
   scopesRequested: readonly NormalizedScopeRequest[];
   loadedRunRevs: ReadonlyMap<string, ReadonlyMap<string, number>>;
   inFlightRunKeys: ReadonlySet<string>;
+  backoffUntil?: ReadonlyMap<string, number>;
+  nowMs?: number;
   runRevisions?: ReadonlyMap<string, number>;
   primaryAxis: XAxis;
   range: [number, number] | null;
@@ -178,6 +200,8 @@ export function pickNextMetricTasks(opts: {
     scopesRequested,
     loadedRunRevs,
     inFlightRunKeys,
+    backoffUntil,
+    nowMs = Date.now(),
     runRevisions,
     primaryAxis,
     range,
@@ -206,8 +230,14 @@ export function pickNextMetricTasks(opts: {
         const missingRuns: string[] = [];
         for (const rid of item.runIds) {
           const targetRev = revOf(rid);
-          if (loadedMap && loadedMap.get(rid) === targetRev) continue;
-          if (inFlightRunKeys.has(`${sk}\u0001${rid}\u0001${targetRev}`)) continue;
+          const loadedRev = loadedMap?.get(rid);
+          if (loadedRev !== undefined && loadedRev >= targetRev) continue;
+          const token = `${sk}\u0001${rid}\u0001${targetRev}`;
+          if (inFlightRunKeys.has(token)) continue;
+          if (backoffUntil) {
+            const until = backoffUntil.get(token);
+            if (until !== undefined && until > nowMs) continue;
+          }
           missingRuns.push(rid);
         }
         if (missingRuns.length === 0) continue;

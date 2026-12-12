@@ -95,16 +95,101 @@ def _series_mem_put(key: tuple[Any, ...], value: dict[str, Any]) -> None:
             _SERIES_MEM_CACHE.popitem(last=False)
 
 
+def _ensure_mutation_tracker(conn) -> None:
+    """Lazily install UPDATE/DELETE mutation counters on `metrics` without altering migrations."""
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS vis_metrics_mutations("
+        "run_id TEXT PRIMARY KEY, mutation_seq INTEGER NOT NULL) WITHOUT ROWID"
+    )
+    conn.execute(
+        "CREATE TRIGGER IF NOT EXISTS vis_metrics_mut_update "
+        "AFTER UPDATE ON metrics BEGIN "
+        "INSERT INTO vis_metrics_mutations(run_id, mutation_seq) VALUES(OLD.run_id, 1) "
+        "ON CONFLICT(run_id) DO UPDATE SET mutation_seq = mutation_seq + 1; "
+        "INSERT INTO vis_metrics_mutations(run_id, mutation_seq) VALUES(NEW.run_id, 1) "
+        "ON CONFLICT(run_id) DO UPDATE SET mutation_seq = mutation_seq + 1; "
+        "END"
+    )
+    conn.execute(
+        "CREATE TRIGGER IF NOT EXISTS vis_metrics_mut_delete "
+        "AFTER DELETE ON metrics BEGIN "
+        "INSERT INTO vis_metrics_mutations(run_id, mutation_seq) VALUES(OLD.run_id, 1) "
+        "ON CONFLICT(run_id) DO UPDATE SET mutation_seq = mutation_seq + 1; "
+        "END"
+    )
+
+
+def _read_mutation_seqs(conn) -> tuple[bool, dict[str, int]]:
+    """Return `(tracker_ready, {run_id: mutation_seq})` from a readonly connection."""
+    has_table = bool(
+        conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='vis_metrics_mutations'"
+        ).fetchone()
+    )
+    if not has_table:
+        return False, {}
+    trig_count = int(
+        conn.execute(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' "
+            "AND name IN ('vis_metrics_mut_update','vis_metrics_mut_delete')"
+        ).fetchone()[0]
+    )
+    if trig_count < 2:
+        return False, {}
+    seqs = {
+        r["run_id"]: int(r["mutation_seq"])
+        for r in conn.execute("SELECT run_id, mutation_seq FROM vis_metrics_mutations")
+    }
+    return True, seqs
+
+
+def _resolve_write_mutation_seq(
+    write_conn,
+    rid: str,
+    rev: int,
+    read_tracker_ready: bool,
+    read_mut_seq: int,
+) -> int:
+    """Resolve the safe mutation_seq to persist alongside a derived cache entry."""
+    if read_tracker_ready:
+        return read_mut_seq
+    cur_rev_row = write_conn.execute(
+        "SELECT revision FROM vis_data_revisions WHERE run_id=?",
+        (rid,),
+    ).fetchone()
+    cur_rev = int(cur_rev_row[0]) if cur_rev_row else 0
+    if cur_rev != rev:
+        return -1
+    mut_row = write_conn.execute(
+        "SELECT mutation_seq FROM vis_metrics_mutations WHERE run_id=?",
+        (rid,),
+    ).fetchone()
+    return int(mut_row[0]) if mut_row else 0
+
+
+def _ensure_run_agg_schema(conn) -> None:
+    _ensure_mutation_tracker(conn)
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS vis_run_agg_meta("
+        "run_id TEXT PRIMARY KEY, revision INTEGER NOT NULL,"
+        " row_count INTEGER NOT NULL, last_step INTEGER,"
+        " min_id INTEGER, max_id INTEGER, run_name TEXT,"
+        " last_timestamp TEXT, mutation_seq INTEGER NOT NULL DEFAULT -1) WITHOUT ROWID"
+    )
+
+
 def _ensure_series_cache_schema(conn, db_id: tuple[str, int]) -> None:
     with _SERIES_SCHEMA_LOCK:
         if db_id[1] != 0 and db_id in _SERIES_SCHEMA_READY:
             return
+    _ensure_mutation_tracker(conn)
     conn.execute(
         "CREATE TABLE IF NOT EXISTS vis_series_cache_runs("
         "run_id TEXT NOT NULL, x_axis TEXT NOT NULL, revision INTEGER NOT NULL,"
         " defs_hash TEXT NOT NULL, max_points INTEGER NOT NULL,"
         " last_metric_id INTEGER NOT NULL DEFAULT 0,"
         " cached_row_count INTEGER NOT NULL DEFAULT 0,"
+        " mutation_seq INTEGER NOT NULL DEFAULT -1,"
         " PRIMARY KEY(run_id, x_axis)) WITHOUT ROWID"
     )
     cols = {r["name"] for r in conn.execute("PRAGMA table_info(vis_series_cache_runs)")}
@@ -115,6 +200,10 @@ def _ensure_series_cache_schema(conn, db_id: tuple[str, int]) -> None:
     if "cached_row_count" not in cols:
         conn.execute(
             "ALTER TABLE vis_series_cache_runs ADD COLUMN cached_row_count INTEGER NOT NULL DEFAULT 0"
+        )
+    if "mutation_seq" not in cols:
+        conn.execute(
+            "ALTER TABLE vis_series_cache_runs ADD COLUMN mutation_seq INTEGER NOT NULL DEFAULT -1"
         )
     conn.execute(
         "CREATE TABLE IF NOT EXISTS vis_series_cache("
@@ -134,12 +223,19 @@ def _ensure_run_catalog_schema(conn, db_id: tuple[str, int]) -> None:
     with _SERIES_SCHEMA_LOCK:
         if db_id[1] != 0 and db_id in _CATALOG_SCHEMA_READY:
             return
+    _ensure_mutation_tracker(conn)
     conn.execute(
         "CREATE TABLE IF NOT EXISTS vis_run_catalog_meta("
         "run_id TEXT PRIMARY KEY, revision INTEGER NOT NULL,"
         " last_metric_id INTEGER NOT NULL, row_count INTEGER NOT NULL,"
-        " total_bytes INTEGER NOT NULL) WITHOUT ROWID"
+        " total_bytes INTEGER NOT NULL,"
+        " mutation_seq INTEGER NOT NULL DEFAULT -1) WITHOUT ROWID"
     )
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(vis_run_catalog_meta)")}
+    if "mutation_seq" not in cols:
+        conn.execute(
+            "ALTER TABLE vis_run_catalog_meta ADD COLUMN mutation_seq INTEGER NOT NULL DEFAULT -1"
+        )
     conn.execute(
         "CREATE TABLE IF NOT EXISTS vis_run_catalog_keys("
         "run_id TEXT NOT NULL, metric_key TEXT NOT NULL,"
@@ -298,25 +394,196 @@ def projects():
     return sorted(result, key=lambda item: (-(item["last_opened_at"] or 0), item["id"]))
 
 
+def _scan_single_run_agg(conn, rid: str) -> dict[str, Any] | None:
+    """Compute aggregate metadata for one run using covering indexes only."""
+    r1 = conn.execute(
+        "SELECT COUNT(*) n,MAX(step) last_step,MIN(id) min_id,MAX(id) max_id "
+        "FROM metrics WHERE run_id=?",
+        (rid,),
+    ).fetchone()
+    if not r1 or not r1["n"]:
+        return None
+    r2 = conn.execute(
+        "SELECT MAX(run_name) run_name,MAX(timestamp) last_timestamp "
+        "FROM metrics WHERE run_id=?",
+        (rid,),
+    ).fetchone()
+    return {
+        "run_id": rid,
+        "n": int(r1["n"]),
+        "last_step": r1["last_step"],
+        "min_id": r1["min_id"],
+        "max_id": r1["max_id"],
+        "run_name": r2["run_name"] if r2 else None,
+        "last_timestamp": r2["last_timestamp"] if r2 else None,
+    }
+
+
 def _load_runs_agg(
-    conn, db_id: tuple[str, int], watermark: str
-) -> tuple[dict[str, dict[str, Any]], bool]:
-    """Load per-run row counts and metadata from memory/SQLite cache or compute once."""
+    conn,
+    db_id: tuple[str, int],
+    watermark: str,
+    revisions: dict[str, int],
+) -> tuple[
+    dict[str, dict[str, Any]],
+    bool,
+    list[tuple[str, int, dict[str, Any] | None, bool, int]],
+    list[str],
+]:
+    """Load per-run row counts and metadata from memory/SQLite cache or incrementally per run.
+
+    Returns `(records, write_query_cache, meta_updates, deleted_runs)` where each item in
+    `meta_updates` is `(run_id, revision, record_or_none, read_tracker_ready, read_mut_seq)`.
+    """
     mem_key = ("runs_agg", db_id, watermark)
     mem_hit = _query_mem_get(mem_key)
     if mem_hit is not None:
-        return mem_hit, False
+        return mem_hit, False, [], []
+
+    has_agg_meta = bool(
+        conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='vis_run_agg_meta'"
+        ).fetchone()
+    )
+    tracker_ready, mut_seqs = _read_mutation_seqs(conn)
+
     cached_agg = conn.execute(
         "SELECT payload FROM vis_query_cache WHERE kind='runs_agg' AND watermark=?",
         (watermark,),
     ).fetchone()
     if cached_agg:
-        parsed = orjson.loads(cached_agg[0])
+        parsed: dict[str, dict[str, Any]] = orjson.loads(cached_agg[0])
         _query_mem_put(mem_key, parsed)
-        return parsed, False
-    # Split into two covering-index scans (idx_metrics_run_step + idx_metrics_run_record)
+        if not has_agg_meta:
+            # Opportunistically seed per-run vis_run_agg_meta from the exact warm snapshot
+            # so the very next live write on a large project updates in O(delta) instead of full scan.
+            seed_updates = [
+                (rid, rev, parsed.get(rid), tracker_ready, mut_seqs.get(rid, 0))
+                for rid, rev in revisions.items()
+            ]
+            return parsed, False, seed_updates, []
+        return parsed, False, [], []
+
+    if has_agg_meta:
+        meta_by_run: dict[str, dict[str, Any]] = {}
+        for row in conn.execute(
+            "SELECT run_id, revision, row_count, last_step, min_id, max_id, "
+            "run_name, last_timestamp, mutation_seq FROM vis_run_agg_meta"
+        ):
+            meta_by_run[row["run_id"]] = {
+                "revision": int(row["revision"]),
+                "row_count": int(row["row_count"]),
+                "last_step": row["last_step"],
+                "min_id": row["min_id"],
+                "max_id": row["max_id"],
+                "run_name": row["run_name"],
+                "last_timestamp": row["last_timestamp"],
+                "mutation_seq": int(row["mutation_seq"]),
+            }
+
+        eff_revisions = dict(revisions)
+        if (
+            not eff_revisions
+            and conn.execute("SELECT 1 FROM metrics LIMIT 1").fetchone()
+        ):
+            for (rid,) in conn.execute("SELECT DISTINCT run_id FROM metrics"):
+                read_guard.check_cancelled()
+                eff_revisions.setdefault(rid, 0)
+
+        table_max_id: int | None = None
+        records: dict[str, dict[str, Any]] = {}
+        meta_updates: list[tuple[str, int, dict[str, Any] | None, bool, int]] = []
+        for rid, rev in eff_revisions.items():
+            read_guard.check_cancelled()
+            meta = meta_by_run.get(rid)
+            if meta is not None and rev > 0 and meta["revision"] == rev:
+                if meta["row_count"] > 0:
+                    records[rid] = {
+                        "run_id": rid,
+                        "n": meta["row_count"],
+                        "last_step": meta["last_step"],
+                        "min_id": meta["min_id"],
+                        "max_id": meta["max_id"],
+                        "run_name": meta["run_name"],
+                        "last_timestamp": meta["last_timestamp"],
+                    }
+                continue
+
+            # Fast O(delta) PK-range append when no UPDATE/DELETE occurred on this run.
+            rec: dict[str, Any] | None = None
+            used_incremental = False
+            if (
+                meta is not None
+                and tracker_ready
+                and meta["mutation_seq"] >= 0
+                and mut_seqs.get(rid, 0) == meta["mutation_seq"]
+                and meta["row_count"] > 0
+                and isinstance(meta["max_id"], int)
+                and meta["max_id"] > 0
+            ):
+                if table_max_id is None:
+                    tm = conn.execute("SELECT MAX(id) FROM metrics").fetchone()
+                    table_max_id = int(tm[0] or 0) if tm else 0
+                if table_max_id >= meta["max_id"] and (
+                    table_max_id - meta["max_id"] <= 50_000
+                ):
+                    delta_row = conn.execute(
+                        "SELECT COUNT(*) n, MAX(step) last_step, MAX(id) max_id, "
+                        "MAX(run_name) run_name, MAX(timestamp) last_timestamp "
+                        "FROM metrics NOT INDEXED WHERE id > ? AND run_id = ?",
+                        (meta["max_id"], rid),
+                    ).fetchone()
+                    delta_n = int(delta_row["n"]) if delta_row else 0
+                    if delta_n > 0:
+                        prev_step = meta["last_step"]
+                        d_step = delta_row["last_step"]
+                        last_step = (
+                            d_step
+                            if prev_step is None
+                            else (
+                                prev_step if d_step is None else max(prev_step, d_step)
+                            )
+                        )
+                        prev_ts = meta["last_timestamp"]
+                        d_ts = delta_row["last_timestamp"]
+                        last_ts = (
+                            d_ts
+                            if prev_ts is None
+                            else (prev_ts if d_ts is None else max(prev_ts, d_ts))
+                        )
+                        prev_name = meta["run_name"]
+                        d_name = delta_row["run_name"]
+                        run_name = (
+                            d_name
+                            if prev_name is None
+                            else (
+                                prev_name if d_name is None else max(prev_name, d_name)
+                            )
+                        )
+                        rec = {
+                            "run_id": rid,
+                            "n": meta["row_count"] + delta_n,
+                            "last_step": last_step,
+                            "min_id": meta["min_id"],
+                            "max_id": delta_row["max_id"],
+                            "run_name": run_name,
+                            "last_timestamp": last_ts,
+                        }
+                        used_incremental = True
+
+            if not used_incremental:
+                rec = _scan_single_run_agg(conn, rid)
+            if rec is not None:
+                records[rid] = rec
+            meta_updates.append((rid, rev, rec, tracker_ready, mut_seqs.get(rid, 0)))
+
+        deleted_runs = [rid for rid in meta_by_run if rid not in eff_revisions]
+        _query_mem_put(mem_key, records)
+        return records, True, meta_updates, deleted_runs
+
+    # Cold initial build (no vis_run_agg_meta yet): split into two covering-index scans
     # so SQLite never full-scans gigabytes of inline `metrics` JSON text.
-    records: dict[str, dict[str, Any]] = {}
+    records = {}
     for r in conn.execute(
         "SELECT run_id,COUNT(*) n,MAX(step) last_step,MIN(id) min_id,MAX(id) max_id "
         "FROM metrics GROUP BY run_id"
@@ -336,12 +603,25 @@ def _load_runs_agg(
         entry = records.setdefault(r["run_id"], {"run_id": r["run_id"], "n": 0})
         entry["run_name"] = r["run_name"]
         entry["last_timestamp"] = r["last_timestamp"]
+    all_rids = set(revisions.keys()) | set(records.keys())
+    cold_updates = [
+        (
+            rid,
+            revisions.get(rid, 0),
+            records.get(rid),
+            tracker_ready,
+            mut_seqs.get(rid, 0),
+        )
+        for rid in sorted(all_rids)
+    ]
     _query_mem_put(mem_key, records)
-    return records, True
+    return records, True, cold_updates, []
 
 
 def runs(project):
     records_to_cache: tuple[str, dict[str, dict[str, Any]]] | None = None
+    agg_meta_updates: list[tuple[str, int, dict[str, Any] | None, bool, int]] = []
+    agg_deleted_runs: list[str] = []
     db_id = _db_identity(project)
     with db(project, readonly=True) as conn:
         conn.execute("BEGIN")
@@ -352,7 +632,9 @@ def runs(project):
             )
         )
         watermark = digest(list(revisions.items()))
-        records, computed = _load_runs_agg(conn, db_id, watermark)
+        records, computed, agg_meta_updates, agg_deleted_runs = _load_runs_agg(
+            conn, db_id, watermark, revisions
+        )
         if computed:
             records_to_cache = (watermark, records)
         states = {
@@ -383,14 +665,52 @@ def runs(project):
                 "SELECT run_id, total_bytes FROM vis_run_catalog_meta"
             ):
                 run_bytes[row["run_id"]] = int(row["total_bytes"])
-    if records_to_cache is not None:
+    if records_to_cache is not None or agg_meta_updates or agg_deleted_runs:
         try:
             with db(project) as conn:
-                conn.execute(
-                    "INSERT INTO vis_query_cache VALUES('runs_agg',?,?) "
-                    "ON CONFLICT(kind) DO UPDATE SET watermark=excluded.watermark,payload=excluded.payload",
-                    (records_to_cache[0], dumps(records_to_cache[1])),
-                )
+                conn.execute("BEGIN IMMEDIATE")
+                if agg_meta_updates or agg_deleted_runs:
+                    _ensure_run_agg_schema(conn)
+                    if agg_deleted_runs:
+                        conn.executemany(
+                            "DELETE FROM vis_run_agg_meta WHERE run_id=?",
+                            [(rid,) for rid in agg_deleted_runs],
+                        )
+                    if agg_meta_updates:
+                        rows_to_upsert = []
+                        for rid, rev, rec, tr_ready, r_mut in agg_meta_updates:
+                            m_seq = _resolve_write_mutation_seq(
+                                conn, rid, rev, tr_ready, r_mut
+                            )
+                            rows_to_upsert.append(
+                                (
+                                    rid,
+                                    rev,
+                                    int(rec["n"]) if rec else 0,
+                                    rec.get("last_step") if rec else None,
+                                    rec.get("min_id") if rec else None,
+                                    rec.get("max_id") if rec else None,
+                                    rec.get("run_name") if rec else None,
+                                    rec.get("last_timestamp") if rec else None,
+                                    m_seq,
+                                )
+                            )
+                        conn.executemany(
+                            "INSERT INTO vis_run_agg_meta VALUES(?,?,?,?,?,?,?,?,?) "
+                            "ON CONFLICT(run_id) DO UPDATE SET "
+                            "revision=excluded.revision,row_count=excluded.row_count,"
+                            "last_step=excluded.last_step,min_id=excluded.min_id,"
+                            "max_id=excluded.max_id,run_name=excluded.run_name,"
+                            "last_timestamp=excluded.last_timestamp,"
+                            "mutation_seq=excluded.mutation_seq",
+                            rows_to_upsert,
+                        )
+                if records_to_cache is not None:
+                    conn.execute(
+                        "INSERT INTO vis_query_cache VALUES('runs_agg',?,?) "
+                        "ON CONFLICT(kind) DO UPDATE SET watermark=excluded.watermark,payload=excluded.payload",
+                        (records_to_cache[0], dumps(records_to_cache[1])),
+                    )
         except sqlite3.OperationalError:
             pass
     result = []
@@ -780,18 +1100,29 @@ def catalog(project):
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='vis_run_catalog_meta'"
             ).fetchone()
         )
-        meta_by_run: dict[str, tuple[int, int, int, int]] = {}
+        tracker_ready, mut_seqs = _read_mutation_seqs(conn)
+        meta_by_run: dict[str, tuple[int, int, int, int, int]] = {}
         keys_by_run: dict[str, dict[str, list[int]]] = {}
         if has_run_index:
-            for row in conn.execute(
-                "SELECT run_id, revision, last_metric_id, row_count, total_bytes "
+            meta_cols = {
+                r["name"]
+                for r in conn.execute("PRAGMA table_info(vis_run_catalog_meta)")
+            }
+            has_mut_col = "mutation_seq" in meta_cols
+            q_meta = (
+                "SELECT run_id, revision, last_metric_id, row_count, total_bytes, mutation_seq "
                 "FROM vis_run_catalog_meta"
-            ):
+                if has_mut_col
+                else "SELECT run_id, revision, last_metric_id, row_count, total_bytes, -1 AS mutation_seq "
+                "FROM vis_run_catalog_meta"
+            )
+            for row in conn.execute(q_meta):
                 meta_by_run[row["run_id"]] = (
                     int(row["revision"]),
                     int(row["last_metric_id"]),
                     int(row["row_count"]),
                     int(row["total_bytes"]),
+                    int(row["mutation_seq"]),
                 )
             for row in conn.execute(
                 "SELECT run_id, metric_key, count, has_numeric, has_non_numeric "
@@ -822,13 +1153,19 @@ def catalog(project):
                 updated_keys[rid] = {}
                 continue
 
-            # Incremental fast-path: if live run only appended rows with id > last_metric_id,
-            # scan ONLY the newly appended rows instead of rescanning the entire run or project.
+            # Incremental fast-path: only when zero UPDATE/DELETE occurred on this run
+            # since last sync AND all new rows strictly have id > prev_last_id.
             can_incremental = False
-            if meta is not None:
-                _, prev_last_id, prev_rows, prev_bytes = meta
+            if meta is not None and tracker_ready:
+                _, prev_last_id, prev_rows, prev_bytes, prev_mut_seq = meta
                 delta = cur_n - prev_rows
-                if delta > 0 and prev_rows > 0 and cur_max_id > prev_last_id:
+                if (
+                    prev_mut_seq >= 0
+                    and mut_seqs.get(rid, 0) == prev_mut_seq
+                    and delta > 0
+                    and prev_rows > 0
+                    and cur_max_id > prev_last_id
+                ):
                     gt_count = int(
                         conn.execute(
                             "SELECT COUNT(*) FROM metrics WHERE run_id=? AND id>?",
@@ -839,7 +1176,7 @@ def catalog(project):
                         can_incremental = True
 
             if can_incremental and meta is not None:
-                _, prev_last_id, prev_rows, prev_bytes = meta
+                _, prev_last_id, prev_rows, prev_bytes, _ = meta
                 last_id, row_count, total_bytes, rkeys = _scan_run_catalog_rows(
                     conn,
                     rid,
@@ -909,12 +1246,26 @@ def catalog(project):
                     [(rid,) for rid in deleted_runs],
                 )
             if updated_meta:
+                meta_with_mut = [
+                    (
+                        rid,
+                        rev,
+                        last_id,
+                        rc,
+                        tb,
+                        _resolve_write_mutation_seq(
+                            conn, rid, rev, tracker_ready, mut_seqs.get(rid, 0)
+                        ),
+                    )
+                    for rid, rev, last_id, rc, tb in updated_meta
+                ]
                 conn.executemany(
-                    "INSERT INTO vis_run_catalog_meta VALUES(?,?,?,?,?) "
+                    "INSERT INTO vis_run_catalog_meta VALUES(?,?,?,?,?,?) "
                     "ON CONFLICT(run_id) DO UPDATE SET "
                     "revision=excluded.revision,last_metric_id=excluded.last_metric_id,"
-                    "row_count=excluded.row_count,total_bytes=excluded.total_bytes",
-                    updated_meta,
+                    "row_count=excluded.row_count,total_bytes=excluded.total_bytes,"
+                    "mutation_seq=excluded.mutation_seq",
+                    meta_with_mut,
                 )
             for rid, rkeys in updated_keys.items():
                 conn.execute("DELETE FROM vis_run_catalog_keys WHERE run_id=?", (rid,))
@@ -1476,6 +1827,8 @@ def _persist_run_series_cache(
     *,
     last_metric_id: int = 0,
     cached_row_count: int = 0,
+    read_tracker_ready: bool = False,
+    read_mut_seq: int = 0,
 ) -> bool:
     read_guard.check_cancelled()
     rows = [
@@ -1496,6 +1849,9 @@ def _persist_run_series_cache(
         with db(project) as write_conn:
             write_conn.execute("BEGIN IMMEDIATE")
             _ensure_series_cache_schema(write_conn, db_id)
+            m_seq = _resolve_write_mutation_seq(
+                write_conn, rid, rev, read_tracker_ready, read_mut_seq
+            )
             write_conn.execute(
                 "DELETE FROM vis_series_cache WHERE run_id=? AND x_axis=?",
                 (rid, x_axis),
@@ -1506,11 +1862,12 @@ def _persist_run_series_cache(
                     rows,
                 )
             write_conn.execute(
-                "INSERT INTO vis_series_cache_runs VALUES(?,?,?,?,?,?,?) "
+                "INSERT INTO vis_series_cache_runs VALUES(?,?,?,?,?,?,?,?) "
                 "ON CONFLICT(run_id, x_axis) DO UPDATE SET "
                 "revision=excluded.revision,defs_hash=excluded.defs_hash,"
                 "max_points=excluded.max_points,last_metric_id=excluded.last_metric_id,"
-                "cached_row_count=excluded.cached_row_count",
+                "cached_row_count=excluded.cached_row_count,"
+                "mutation_seq=excluded.mutation_seq",
                 (
                     rid,
                     x_axis,
@@ -1519,6 +1876,7 @@ def _persist_run_series_cache(
                     _SERIES_CACHE_MAX_POINTS,
                     last_metric_id,
                     cached_row_count,
+                    m_seq,
                 ),
             )
         return True
@@ -1561,7 +1919,18 @@ def _try_incremental_series_update(
     if meta is None:
         return None
     meta_cols = set(meta.keys())
-    if "last_metric_id" not in meta_cols or "cached_row_count" not in meta_cols:
+    if (
+        "last_metric_id" not in meta_cols
+        or "cached_row_count" not in meta_cols
+        or "mutation_seq" not in meta_cols
+    ):
+        return None
+    tracker_ready, mut_seqs = _read_mutation_seqs(conn)
+    if not tracker_ready:
+        return None
+    prev_mut_seq = int(meta["mutation_seq"])
+    cur_mut_seq = mut_seqs.get(rid, 0)
+    if prev_mut_seq < 0 or cur_mut_seq != prev_mut_seq:
         return None
     prev_last_id = int(meta["last_metric_id"])
     prev_row_count = int(meta["cached_row_count"])
@@ -1748,9 +2117,9 @@ def _try_incremental_series_update(
                     upsert_rows,
                 )
             write_conn.execute(
-                "UPDATE vis_series_cache_runs SET revision=?, last_metric_id=?, cached_row_count=? "
+                "UPDATE vis_series_cache_runs SET revision=?, last_metric_id=?, cached_row_count=?, mutation_seq=? "
                 "WHERE run_id=? AND x_axis=?",
-                (rev, cur_max_id, cur_n, rid, x_axis),
+                (rev, cur_max_id, cur_n, cur_mut_seq, rid, x_axis),
             )
     except sqlite3.OperationalError:
         return None
@@ -1934,6 +2303,7 @@ def _get_or_build_run_series(
             if inc_hit is not None:
                 return inc_hit
 
+            tracker_ready, mut_seqs = _read_mutation_seqs(conn)
             extracted = _extract_run_series_cache(
                 conn,
                 rid,
@@ -1953,6 +2323,8 @@ def _get_or_build_run_series(
                 if run_bounds and isinstance(run_bounds.get("max_id"), int)
                 else 0,
                 cached_row_count=int(run_bounds["n"]) if run_bounds else 0,
+                read_tracker_ready=tracker_ready,
+                read_mut_seq=mut_seqs.get(rid, 0),
             )
             out: dict[str, dict[str, Any]] = {}
             wanted = set(metric_keys)
