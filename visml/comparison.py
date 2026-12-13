@@ -50,9 +50,10 @@ def _rows(conn, sql, args=()):
 
 
 def _json(text):
-    if len(text.encode()) > MAX_METADATA_BYTES:
+    raw = text if isinstance(text, (bytes, bytearray)) else text.encode()
+    if len(raw) > MAX_METADATA_BYTES:
         raise ValueError("Metadata budget exceeded")
-    return json.loads(text)
+    return json.loads(raw)
 
 
 def _bounded(value):

@@ -350,12 +350,109 @@ def test_benchmark_is_opt_in_and_uses_isolated_runner(monkeypatch):
     monkeypatch.setattr(dev, "tests", calls.append)
     monkeypatch.setattr(sys, "argv", ["dev.py", "benchmark"])
     monkeypatch.delenv("BENCH_COMPARE", raising=False)
+    monkeypatch.delenv("BENCH_FILTER", raising=False)
     monkeypatch.setenv("BENCH_FAIL", "median:20%")
     assert dev.main() == 1 and not calls
     monkeypatch.setenv("BENCH_COMPARE", "0001")
     assert dev.main() == 0
+    assert "--benchmark-save=tracking-v3" in calls[0]
     assert "--benchmark-compare=0001" in calls[0]
     assert "--benchmark-compare-fail=median:20%" in calls[0]
     assert "--benchmark-only" in calls[0]
     assert (REPO / calls[0][0]).is_file()
     assert not Path(calls[0][0]).name.startswith("test_")
+    monkeypatch.setenv("BENCH_FILTER", "rollout")
+    assert dev.main() == 0
+    assert "-k" in calls[1] and "rollout" in calls[1]
+    assert not any(arg.startswith("--benchmark-save") for arg in calls[1])
+
+    # Memory benchmarks use pytest-memray on a separate opt-in bench_ file.
+    monkeypatch.setattr(sys, "argv", ["dev.py", "benchmark-memory"])
+    monkeypatch.delenv("BENCH_FILTER", raising=False)
+    assert dev.main() == 0
+    assert "--memray" in calls[2]
+    assert (REPO / calls[2][0]).is_file()
+    assert not Path(calls[2][0]).name.startswith("test_")
+
+
+def test_k6_load_suite_contracts_and_safety(tmp_path, monkeypatch):
+    """Verify k6 seeder refuses ~/.vis-ml, seeds valid data for all k6 endpoints, and runner checks k6."""
+    seed_spec = importlib.util.spec_from_file_location(
+        "k6_seed", REPO / "benchmarks/k6/seed.py"
+    )
+    seed_mod = importlib.util.module_from_spec(seed_spec)
+    assert seed_spec.loader is not None
+    seed_spec.loader.exec_module(seed_mod)
+
+    run_spec = importlib.util.spec_from_file_location(
+        "k6_run", REPO / "benchmarks/k6/run.py"
+    )
+    run_mod = importlib.util.module_from_spec(run_spec)
+    assert run_spec.loader is not None
+    run_spec.loader.exec_module(run_mod)
+
+    assert (REPO / "benchmarks/k6/workspace_load.js").is_file()
+    with pytest.raises(ValueError, match="~/.vis-ml"):
+        seed_mod._assert_isolated_dir(Path.home() / ".vis-ml")
+
+    monkeypatch.setattr(run_mod.shutil, "which", lambda _name: None)
+    with pytest.raises(ValueError, match="Grafana k6 is not installed"):
+        run_mod.find_k6()
+
+    # Seed a miniature k6 dataset and verify every HTTP & WS endpoint used by workspace_load.js.
+    data_dir = (tmp_path / "k6-data").resolve()
+    monkeypatch.setenv("TRACKIO_DIR", str(data_dir))
+    manifest = seed_mod.seed_project(
+        data_dir,
+        project="bench-k6",
+        runs=3,
+        steps=20,
+        metrics=6,
+        rollout_rows=50,
+        episode_rows=20,
+    )
+    assert len(manifest["run_ids"]) == 3
+
+    from starlette.testclient import TestClient
+
+    from visml.app import API, create_app
+
+    with TestClient(create_app(lock=False, allowed_hosts=["testserver"])) as client:
+        assert client.get(f"{API}/projects/bench-k6/overview").status_code == 200
+        runs_resp = client.post(
+            f"{API}/projects/bench-k6/runs/query", json={"limit": 50, "offset": 0}
+        )
+        assert runs_resp.status_code == 200 and runs_resp.json()["total"] == 3
+        assert client.get(f"{API}/projects/bench-k6/metrics/catalog").status_code == 200
+        assert client.get(f"{API}/projects/bench-k6/layouts/runs").status_code == 200
+        assert client.get(f"{API}/projects/bench-k6/groups").status_code == 200
+        m_resp = client.post(
+            f"{API}/projects/bench-k6/metrics/query",
+            json={
+                "run_ids": manifest["run_ids"],
+                "metric_keys": ["loss", "reward"],
+                "max_points": 256,
+            },
+        )
+        assert m_resp.status_code == 200 and len(m_resp.json()["series"]) == 6
+        t_resp = client.post(
+            f"{API}/projects/bench-k6/tables/query",
+            json={
+                "keys": ["rollouts"],
+                "search": "cohort retention",
+                "sort_by": "step",
+                "descending": True,
+                "limit": 10,
+                "offset": 0,
+            },
+        )
+        assert t_resp.status_code == 200 and t_resp.json()["total"] == 50
+        e_resp = client.post(
+            f"{API}/projects/bench-k6/episodes/query",
+            json={"search": "sql", "limit": 10, "offset": 0},
+        )
+        assert e_resp.status_code == 200 and e_resp.json()["total"] > 0
+        with client.websocket_connect(f"{API}/events") as ws:
+            ws.send_json({"project": "bench-k6"})
+            first = ws.receive_json()
+            assert first["type"] in ("metrics.changed", "workspace.changed")

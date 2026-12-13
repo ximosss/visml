@@ -17,6 +17,8 @@ BACKEND_PATHS = [
     "visml",
     "tests/visml",
     "tests/infra",
+    "benchmarks/k6/seed.py",
+    "benchmarks/k6/run.py",
     "scripts/dev.py",
     "scripts/worktree.py",
     "scripts/hooks.py",
@@ -313,6 +315,8 @@ def main() -> int:
             "test",
             "test-backend",
             "benchmark",
+            "benchmark-memory",
+            "benchmark-load",
             "test-web",
             "build-web",
             "format",
@@ -348,9 +352,17 @@ def main() -> int:
                 "tests/visml/bench_tracking.py",
                 "--benchmark-only",
                 "--benchmark-storage=.local/benchmarks",
-                "--benchmark-save=tracking-v1",
-                "--benchmark-save-data",
             ]
+            bench_filter = os.environ.get("BENCH_FILTER")
+            if bench_filter:
+                options.extend(["-k", bench_filter])
+            else:
+                options.extend(
+                    [
+                        "--benchmark-save=tracking-v3",
+                        "--benchmark-save-data",
+                    ]
+                )
             baseline = os.environ.get("BENCH_COMPARE")
             if baseline:
                 options.append(f"--benchmark-compare={baseline}")
@@ -359,6 +371,17 @@ def main() -> int:
                     raise ValueError("BENCH_FAIL requires BENCH_COMPARE")
                 options.append(f"--benchmark-compare-fail={limit}")
             tests(options)
+        elif args.command == "benchmark-memory":
+            if os.name == "nt":
+                raise ValueError(
+                    "pytest-memray memory benchmarks require Linux or macOS"
+                )
+            options = ["tests/visml/bench_memory.py", "--memray"]
+            if bench_filter := os.environ.get("BENCH_FILTER"):
+                options.extend(["-k", bench_filter])
+            tests(options)
+        elif args.command == "benchmark-load":
+            run([python(), "benchmarks/k6/run.py"])
         elif args.command == "test-web":
             web("test")
         elif args.command == "build-web":

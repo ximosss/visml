@@ -1,3 +1,4 @@
+import math
 import os
 import shutil
 import threading
@@ -1437,17 +1438,18 @@ class Run:
                         self.summary._pop_auto(metric_key)
                     else:
                         self.summary.pop(metric_key, None)
-                elif reducer in ('min', 'max', 'mean') and isinstance(value, (int, float)) and not isinstance(value, bool):
-                    stats = self._vis_summary_stats.setdefault(metric_key, {'count': 0, 'sum': 0, 'min': value, 'max': value})
-                    stats['count'] += 1
-                    stats['sum'] += value
-                    stats['min'] = min(stats['min'], value)
-                    stats['max'] = max(stats['max'], value)
-                    auto_val = stats['sum'] / stats['count'] if reducer == 'mean' else stats[reducer]
-                    if hasattr(self.summary, '_set_auto'):
-                        self.summary._set_auto(metric_key, auto_val)
-                    else:
-                        self.summary[metric_key] = auto_val
+                elif reducer in ('min', 'max', 'mean'):
+                    if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
+                        stats = self._vis_summary_stats.setdefault(metric_key, {'count': 0, 'sum': 0, 'min': value, 'max': value})
+                        stats['count'] += 1
+                        stats['sum'] += value
+                        stats['min'] = min(stats['min'], value)
+                        stats['max'] = max(stats['max'], value)
+                        auto_val = stats['sum'] / stats['count'] if reducer == 'mean' else stats[reducer]
+                        if hasattr(self.summary, '_set_auto'):
+                            self.summary._set_auto(metric_key, auto_val)
+                        else:
+                            self.summary[metric_key] = auto_val
                 else:
                     if hasattr(self.summary, '_set_auto'):
                         self.summary._set_auto(metric_key, value)

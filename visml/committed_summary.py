@@ -11,6 +11,7 @@ Separates three distinct progress states:
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 from typing import Any
 
@@ -93,22 +94,25 @@ def _fold_payload(
         if reducer == "none":
             auto_summary.pop(key, None)
             continue
-        if (
-            reducer in ("min", "max", "mean")
-            and isinstance(value, (int, float))
-            and not isinstance(value, bool)
-        ):
-            entry = stats.get(key)
-            if entry is None:
-                entry = {"count": 0, "sum": 0, "min": value, "max": value}
-                stats[key] = entry
-            entry["count"] += 1
-            entry["sum"] += value
-            entry["min"] = min(entry["min"], value)
-            entry["max"] = max(entry["max"], value)
-            auto_summary[key] = (
-                entry["sum"] / entry["count"] if reducer == "mean" else entry[reducer]
-            )
+        if reducer in ("min", "max", "mean"):
+            if (
+                isinstance(value, (int, float))
+                and not isinstance(value, bool)
+                and math.isfinite(value)
+            ):
+                entry = stats.get(key)
+                if entry is None:
+                    entry = {"count": 0, "sum": 0, "min": value, "max": value}
+                    stats[key] = entry
+                entry["count"] += 1
+                entry["sum"] += value
+                entry["min"] = min(entry["min"], value)
+                entry["max"] = max(entry["max"], value)
+                auto_summary[key] = (
+                    entry["sum"] / entry["count"]
+                    if reducer == "mean"
+                    else entry[reducer]
+                )
         else:
             auto_summary[key] = value
 

@@ -254,3 +254,11 @@ def publish(root, scope, entries, budget: PublishBudget, *, background: bool):
 def flush(timeout: float = 5.0) -> None:
     """Wait for queued optional background cache writes to finish."""
     _WRITER.submit(lambda: None).result(timeout=timeout)
+
+
+def clear_memory() -> None:
+    """Drop in-memory checkpoints without touching the on-disk SQLite cache."""
+    global _memory_size
+    with _lock:
+        _memory.clear()
+        _memory_size = 0
