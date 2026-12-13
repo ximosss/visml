@@ -237,9 +237,25 @@ def _compute_db_sections(project: str, db_sig: tuple[Any, ...]) -> dict[str, str
             if has_artifacts
             else []
         )
-        episode_state = tuple(
-            conn.execute("SELECT COUNT(*),MAX(created_at) FROM vis_episodes").fetchone()
+        schema = {row[0] for row in conn.execute("SELECT name FROM sqlite_master")}
+        tracked = "vis_trace_clock" in schema and all(
+            f"vis_watch_{table}_{event}" in schema
+            for table in ("traces", "vis_episodes")
+            if table in schema
+            for event in ("insert", "update", "delete")
         )
+        episode_state = (
+            tuple(
+                conn.execute(
+                    "SELECT revision,epoch FROM vis_trace_clock WHERE id=1"
+                ).fetchone()
+            )
+            if tracked
+            else db_sig
+        )
+        sample_state = facts.read_table_revisions(conn)
+        if not sample_state[0]:
+            sample_state = db_sig
         has_imports = conn.execute(
             "SELECT 1 FROM sqlite_master WHERE name='vis_import_jobs'"
         ).fetchone()
@@ -276,6 +292,7 @@ def _compute_db_sections(project: str, db_sig: tuple[Any, ...]) -> dict[str, str
         "runs": runs_hash,
         "groups": digest(group_rows),
         "episodes": digest(episode_state),
+        "samples": digest(sample_state),
         "imports": digest(import_state),
         "layouts": digest(layouts),
         "resources": digest({"resources": resources, "artifacts": artifacts}),

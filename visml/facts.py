@@ -179,42 +179,6 @@ def resolve_write_mutation_seq(
     return int(cur_mut_row[0]) if cur_mut_row else 0
 
 
-def ensure_table_change_tracker(conn) -> None:
-    """Lazily install table/media-only change counters on `metrics` without altering migrations.
-
-    Fires only on INSERT/UPDATE/DELETE touching rows whose JSON payload contains `"_type"`
-    (Trackio Tables, Images, Audio, Video), so pure scalar appends do not invalidate table caches.
-    """
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS vis_table_revisions("
-        "run_id TEXT PRIMARY KEY, revision INTEGER NOT NULL) WITHOUT ROWID"
-    )
-    conn.execute(
-        "CREATE TRIGGER IF NOT EXISTS vis_metrics_tbl_insert "
-        "AFTER INSERT ON metrics WHEN instr(NEW.metrics, '\"_type\"') > 0 BEGIN "
-        "INSERT INTO vis_table_revisions(run_id, revision) VALUES(NEW.run_id, 1) "
-        "ON CONFLICT(run_id) DO UPDATE SET revision = revision + 1; "
-        "END"
-    )
-    conn.execute(
-        "CREATE TRIGGER IF NOT EXISTS vis_metrics_tbl_update "
-        "AFTER UPDATE ON metrics WHEN instr(OLD.metrics, '\"_type\"') > 0 "
-        "OR instr(NEW.metrics, '\"_type\"') > 0 BEGIN "
-        "INSERT INTO vis_table_revisions(run_id, revision) VALUES(OLD.run_id, 1) "
-        "ON CONFLICT(run_id) DO UPDATE SET revision = revision + 1; "
-        "INSERT INTO vis_table_revisions(run_id, revision) VALUES(NEW.run_id, 1) "
-        "ON CONFLICT(run_id) DO UPDATE SET revision = revision + 1; "
-        "END"
-    )
-    conn.execute(
-        "CREATE TRIGGER IF NOT EXISTS vis_metrics_tbl_delete "
-        "AFTER DELETE ON metrics WHEN instr(OLD.metrics, '\"_type\"') > 0 BEGIN "
-        "INSERT INTO vis_table_revisions(run_id, revision) VALUES(OLD.run_id, 1) "
-        "ON CONFLICT(run_id) DO UPDATE SET revision = revision + 1; "
-        "END"
-    )
-
-
 def read_table_revisions(conn) -> tuple[bool, dict[str, int]]:
     """Return `(tracker_ready, {run_id: table_revision})` from a readonly connection."""
     has_table = bool(

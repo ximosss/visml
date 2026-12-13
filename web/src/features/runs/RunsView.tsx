@@ -1,3 +1,4 @@
+import { useRolloutPage } from '../../lib/useRolloutPage';
 import { buildChartData, prettyMetricTitle, type NotebookBandSeries } from '../../lib/lineChart';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -71,6 +72,7 @@ interface RunsViewProps {
   onSyncLayout?: (record: LayoutRecord) => void;
   revision: number;
   metricsRevision?: number;
+  samplesRevision?: number;
   liveRunRevisions?: ReadonlyMap<string, number>;
   theme: 'light' | 'dark';
   activeGroupId: string | null;
@@ -104,7 +106,7 @@ interface RunsViewProps {
 const DEFAULT_SECTION_PAGE_SIZE = 6;
 const DEFAULT_MAX_RUNS = 10;
 const DEFAULT_CUSTOM_SECTION = 'Custom';
-const TABLE_CATALOG_CACHE = new Map<string, TableCatalogEntry[]>();
+
 function downloadCsvFile(filename: string, csvText: string) {
   const blob = new Blob([csvText], { type: 'text/csv;charset=utf-8;' });
   const url = URL.createObjectURL(blob);
@@ -133,6 +135,7 @@ export function RunsView({
   onSyncLayout,
   revision,
   metricsRevision = 0,
+  samplesRevision = metricsRevision,
   liveRunRevisions,
   theme,
   activeGroupId,
@@ -289,9 +292,8 @@ export function RunsView({
   const [compareInitial, setCompareInitial] = useState<[string, string] | null>(null);
 
   // Logged Tables & Media catalog: Plan A keeps summary small tables inside matching metric sections, sample/media tables in Rollouts
-  const [tableCatalog, setTableCatalog] = useState<TableCatalogEntry[]>(
-    () => TABLE_CATALOG_CACHE.get(`${projectId}:${metricsRevision}`) ?? [],
-  );
+  const [tableCatalog, setTableCatalog] = useState<TableCatalogEntry[]>([]);
+  const [catalogEnabled, setCatalogEnabled] = useState(false);
   const [summaryTableOrder, setSummaryTableOrder] = useState<string[]>(() => initLayoutPayload?.summary_table_order ?? []);
   const [tableSectionOverrides, setTableSectionOverrides] = useState<Record<string, string>>(
     () => initLayoutPayload?.table_section_overrides ?? {},
@@ -424,32 +426,15 @@ export function RunsView({
   }, [activeGroupId]);
 
   useEffect(() => {
-    const cacheKey = `${projectId}:${metricsRevision}`;
-    const cached = TABLE_CATALOG_CACHE.get(cacheKey);
-    if (cached) {
-      setTableCatalog(cached);
-      return;
-    }
-    const ctrl = new AbortController();
-    // Defer table catalog lookup slightly so initial metric charts never compete with it.
-    const timer = window.setTimeout(() => {
-      api
-        .tableCatalog(projectId, ctrl.signal)
-        .then(list => {
-          if (ctrl.signal.aborted) return;
-          if (TABLE_CATALOG_CACHE.size > 12) TABLE_CATALOG_CACHE.clear();
-          TABLE_CATALOG_CACHE.set(cacheKey, list);
-          setTableCatalog(list);
-        })
-        .catch(() => {
-          if (!ctrl.signal.aborted) setTableCatalog([]);
-        });
-    }, 220);
-    return () => {
-      window.clearTimeout(timer);
-      ctrl.abort();
-    };
-  }, [api, projectId, metricsRevision]);
+    const timer = window.setTimeout(() => setCatalogEnabled(true), 220);
+    return () => window.clearTimeout(timer);
+  }, []);
+  useRolloutPage({
+    identity: projectId, enabled: catalogEnabled, revision: samplesRevision,
+    offset: 0, first: () => {},
+    load: signal => api.tableCatalog(projectId, signal, true),
+    accept: list => setTableCatalog(list),
+  });
 
   const runByIdMap = useMemo(() => {
     const map = new Map<string, Run>();
@@ -1897,7 +1882,7 @@ export function RunsView({
               hoverRunId={null}
               entry={focusTable}
               displayTitle={focusTable.key}
-              revision={revision}
+              revision={samplesRevision}
               expanded
               onToggleExpanded={() => {}}
               defaultGroupByRun
@@ -2562,7 +2547,7 @@ export function RunsView({
                           hoverRunId={null}
                           entry={onlyTable}
                           displayTitle={prettyTableTitle(onlyTable.key, sectionName)}
-                          revision={revision}
+                          revision={samplesRevision}
                           expanded={!collapsed}
                           onToggleExpanded={() => toggleSection(sectionName)}
                           defaultGroupByRun
@@ -3109,7 +3094,7 @@ export function RunsView({
                                   hoverRunId={null}
                                   entry={entry}
                                   displayTitle={prettyTableTitle(entry.key, sectionName)}
-                                  revision={revision}
+                                  revision={samplesRevision}
                                   variant="card"
                                   expanded
                                   onToggleExpanded={() => {}}

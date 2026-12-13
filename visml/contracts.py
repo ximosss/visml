@@ -147,6 +147,10 @@ class EpisodeWrite(RequestModel):
 
 
 class EpisodeQuery(RequestModel):
+    live: bool = False
+    snapshot: str | None = Field(default=None, max_length=64)
+    include_native: bool = False
+    search_content: bool = False
     run_id: str | None = None
     run_ids: list[str] | None = Field(default=None, min_length=1, max_length=2000)
     step: int | None = Field(default=None, ge=0, strict=True)
@@ -155,7 +159,7 @@ class EpisodeQuery(RequestModel):
     sample_id: str | None = None
     split: str | None = None
     sampling_group: str | None = None
-    status: Literal["normal", "error", "timeout", "truncated"] | None = None
+    status: Literal["normal", "error", "timeout", "truncated", "unknown"] | None = None
     reward_min: StrictFloat | None = None
     reward_max: StrictFloat | None = None
     search: str | None = Field(default=None, max_length=500)
@@ -167,6 +171,9 @@ class EpisodeQuery(RequestModel):
 
 
 class TableQuery(RequestModel):
+    live: bool = False
+    snapshot: str | None = Field(default=None, max_length=64)
+    compact: bool = False
     run_ids: list[str] | None = Field(default=None, min_length=1, max_length=2000)
     keys: list[str] | None = Field(default=None, min_length=1, max_length=100)
     step: int | None = Field(default=None, ge=0, strict=True)

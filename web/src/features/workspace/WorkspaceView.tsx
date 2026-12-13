@@ -32,6 +32,7 @@ interface WorkspaceViewProps {
   revision: number;
   metricsRevision?: number;
   episodesRevision?: number;
+  samplesRevision?: number;
   artifactsRevision?: number;
   liveRunRevisions?: ReadonlyMap<string, number>;
   theme: 'light' | 'dark';
@@ -66,6 +67,7 @@ export function WorkspaceView({
   revision,
   metricsRevision = 0,
   episodesRevision = 0,
+  samplesRevision = 0,
   artifactsRevision = 0,
   liveRunRevisions,
   theme,
@@ -510,6 +512,7 @@ export function WorkspaceView({
               onSyncLayout={onSyncRunsLayout}
               revision={revision}
               metricsRevision={metricsRevision}
+              samplesRevision={samplesRevision}
               liveRunRevisions={liveRunRevisions}
               theme={theme}
               activeGroupId={activeGroupId}
@@ -550,6 +553,7 @@ export function WorkspaceView({
               catalog={catalog}
               revision={revision}
               episodesRevision={episodesRevision}
+              samplesRevision={samplesRevision}
               theme={theme}
               activeGroupId={activeGroupId}
               workingSetIds={workingSetIds}

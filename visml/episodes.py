@@ -16,22 +16,60 @@ No viewer, training-framework integration, or success judgement is provided.
 
 from __future__ import annotations
 
+import base64
+import fcntl
 import json
 import math
+import os
 import sqlite3
+import stat
+import sys
+import tempfile
 import time
+import uuid
+import zlib
+from array import array
+from pathlib import Path
 
-from visml import read_guard
-from visml.storage import db, digest, dumps
+import orjson
 
-MAX_BYTES = 2_000_000
-MAX_TOKENS = 100_000
+from visml import read_guard, rollout_index, trace_index
+from visml.storage import StaleWrite, data_root, db, digest, dumps
+
+MAX_BYTES = 16_000_000
+MAX_BATCH_BYTES = 64 * 1024 * 1024
+MAX_BATCH_EPISODES = 256
+MAX_TOKENS = 131_072
 MAX_STREAMS = 64
 MAX_EVENTS = 10_000
 MAX_CONTENT_PARTS = 64
 MAX_PAGE_SIZE = 500
+_STREAM_PACK_MIN_TOKENS = 256
 STATUSES = ("normal", "error", "timeout", "truncated")
 MEDIA_KINDS = ("image", "audio", "video")
+
+
+def _pack_streams(streams: dict[str, list[float]]) -> dict[str, str]:
+    """Deterministically pack numeric token streams as lossless zlib-compressed float64."""
+    packed: dict[str, str] = {}
+    for name in sorted(streams):
+        arr = array("d", streams[name])
+        if sys.byteorder != "little":
+            arr.byteswap()
+        packed[name] = base64.b64encode(zlib.compress(arr.tobytes(), 1)).decode("ascii")
+    return packed
+
+
+def _unpack_streams(packed: dict[str, str]) -> dict[str, list[float]]:
+    out: dict[str, list[float]] = {}
+    for name, encoded_val in packed.items():
+        raw = zlib.decompress(base64.b64decode(encoded_val))
+        arr = array("d")
+        arr.frombytes(raw)
+        if sys.byteorder != "little":
+            arr.byteswap()
+        out[name] = arr.tolist()
+    return out
 
 
 class Conflict(ValueError):
@@ -210,8 +248,7 @@ def _normalize_scores(scores) -> dict[str, float | bool | str] | None:
     return normalized
 
 
-def record_episode(
-    project,
+def _prepare_episode(
     run_id,
     *,
     step,
@@ -231,7 +268,7 @@ def record_episode(
     tokens=None,
     streams=None,
 ):
-    """Atomically persist one bounded immutable record; return its full detail.
+    """Validate and encode one immutable episode before taking the writer lock.
 
     Null reward means unscored (e.g. SFT), never success. Counts may summarize
     omitted detail; when detail is supplied they must match it. Turn IDs are
@@ -307,9 +344,55 @@ def record_episode(
     )
     if normalized_scores is not None:
         payload["scores"] = normalized_scores
-    encoded = dumps(payload)
+    if normalized_streams and len(tokens) >= _STREAM_PACK_MIN_TOKENS:
+        storage_payload = dict(
+            payload, streams={}, _packed_streams=_pack_streams(normalized_streams)
+        )
+        encoded = dumps(storage_payload)
+    else:
+        encoded = dumps(payload)
     if len(encoded.encode()) > MAX_BYTES:
         raise ValueError(f"Episode exceeds {MAX_BYTES} bytes")
+    return payload, encoded, identity
+
+
+def record_episode(project, run_id, **fields):
+    return record_episodes(project, run_id, [fields])[0]
+
+
+def record_episodes(project, run_id, records, *, writer_token=None):
+    """Commit a producer microbatch as one transaction, including idempotent retries."""
+    return commit_episodes(
+        project, run_id, prepare_episodes(run_id, records), writer_token=writer_token
+    )
+
+
+def prepare_episodes(run_id, records, *, summaries_only=False):
+    """Freeze validated data before enqueueing or acquiring a database lock."""
+    prepared: list[tuple[dict, str, str]] = []
+    size = 0
+    for record in records:
+        if len(prepared) >= MAX_BATCH_EPISODES:
+            raise ValueError(f"At most {MAX_BATCH_EPISODES} episodes per batch")
+        entry = _prepare_episode(run_id, **record)
+        size += len(entry[1].encode())
+        if size > MAX_BATCH_BYTES:
+            raise ValueError(
+                f"Episode batch exceeds {MAX_BATCH_BYTES // (1024 * 1024)} MiB"
+            )
+        if summaries_only:
+            # The queued write needs only the serialized detail and scalar SQL bindings.
+            for field in ("messages", "tool_events", "tokens", "streams", "scores"):
+                entry[0].pop(field, None)
+        prepared.append(entry)
+    return prepared
+
+
+def commit_episodes(project, run_id, prepared, *, writer_token):
+    from visml.storage import validate_writer
+
+    if not prepared:
+        return []
     with db(project) as conn:
         # Serialize run-existence validation and insertion with other writers.
         # A migration may already have opened a write transaction.
@@ -320,67 +403,219 @@ def record_episode(
             row[0]
             for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
         }
-        if (
-            "vis_object_redirects" in tables
-            and conn.execute(
-                "SELECT 1 FROM vis_object_redirects WHERE kind='episode' AND object_id=?",
-                (episode_id,),
-            ).fetchone()
-        ):
-            raise Conflict("Episode ID moved to another project and cannot be reused")
-        if "vis_object_reservations" in tables:
-            reserved = conn.execute(
-                "SELECT owner_run_id FROM vis_object_reservations WHERE kind='episode' AND object_id=?",
-                (episode_id,),
-            ).fetchone()
-            if reserved and (
-                reserved[0] != run_id
-                or not conn.execute(
-                    "SELECT 1 FROM vis_episodes WHERE id=?", (episode_id,)
-                ).fetchone()
-            ):
-                raise Conflict("Episode ID is reserved by historical move aliases")
+        if writer_token is not None:
+            validate_writer(conn, run_id, writer_token)
         # Trackio runs can exist without metrics; configs records their identity.
         if not conn.execute(
             "SELECT 1 FROM configs WHERE run_id=? UNION ALL SELECT 1 FROM metrics WHERE run_id=? LIMIT 1",
             (run_id, run_id),
         ).fetchone():
             raise FileNotFoundError(f"Run not found: {run_id}")
-        conn.execute(
-            """INSERT INTO vis_episodes
+        return [_insert_episode(conn, tables, run_id, *entry) for entry in prepared]
+
+
+def _insert_episode(conn, tables, run_id, payload, encoded, identity):
+    episode_id = payload["id"]
+    if (
+        "vis_object_redirects" in tables
+        and conn.execute(
+            "SELECT 1 FROM vis_object_redirects WHERE kind='episode' AND object_id=?",
+            (episode_id,),
+        ).fetchone()
+    ):
+        raise Conflict("Episode ID moved to another project and cannot be reused")
+    if "vis_object_reservations" in tables:
+        reserved = conn.execute(
+            "SELECT owner_run_id FROM vis_object_reservations WHERE kind='episode' AND object_id=?",
+            (episode_id,),
+        ).fetchone()
+        if reserved and (
+            reserved[0] != run_id
+            or not conn.execute(
+                "SELECT 1 FROM vis_episodes WHERE id=?", (episode_id,)
+            ).fetchone()
+        ):
+            raise Conflict("Episode ID is reserved by historical move aliases")
+    created_at = time.time()
+    result = conn.execute(
+        """INSERT INTO vis_episodes
             (id,run_id,step,split,sample_id,sampling_group,sample_index,identity,
              reward,reward_components,status,num_turns,num_tokens,payload,created_at)
-            VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING""",
-            (
-                episode_id,
-                run_id,
-                step,
-                split,
-                sample_id,
-                sampling_group,
-                sample_index,
-                identity,
-                reward,
-                dumps(components),
-                status,
-                num_turns,
-                num_tokens,
-                encoded,
-                time.time(),
-            ),
+            VALUES(:id,:run_id,:step,:split,:sample_id,:sampling_group,:sample_index,:identity,
+              :reward,:components,:status,:num_turns,:num_tokens,:encoded,:created_at)
+            ON CONFLICT DO NOTHING""",
+        dict(
+            payload,
+            identity=identity,
+            components=dumps(payload["reward_components"]),
+            encoded=encoded,
+            created_at=created_at,
+        ),
+    )
+    if result.rowcount:
+        return dict(payload, created_at=created_at)
+    existing = conn.execute(
+        "SELECT payload,created_at FROM vis_episodes WHERE id=?", (episode_id,)
+    ).fetchone()
+    if existing is None or existing["payload"] != encoded:
+        raise Conflict(
+            "Episode ID or sampling identity already has different content/ownership"
         )
-        row = conn.execute(
-            "SELECT * FROM vis_episodes WHERE id=?", (episode_id,)
-        ).fetchone()
-        if row is None or row["payload"] != encoded:
-            raise Conflict(
-                "Episode ID or sampling identity already has different content/ownership"
-            )
-        return _detail(row)
+    return dict(payload, created_at=existing["created_at"])
 
 
 def _detail(row):
-    return {**json.loads(row["payload"]), "created_at": row["created_at"]}
+    data = orjson.loads(row["payload"])
+    packed = data.pop("_packed_streams", None)
+    if isinstance(packed, dict):
+        data["streams"] = _unpack_streams(packed)
+    data["created_at"] = row["created_at"]
+    return data
+
+
+def episode_spool_dir(data_dir: Path | None = None) -> Path:
+    """Return the local durable spool directory for unconfirmed async episode batches."""
+    root = data_root() if data_dir is None else Path(data_dir)
+    return root / "inbox" / "episodes"
+
+
+def write_episode_spool(
+    project: str,
+    run_id: str,
+    prepared: list[tuple[dict, str, str]],
+    *,
+    writer_token: str = "",
+    data_dir: Path | None = None,
+    fsync: bool = False,
+) -> Path:
+    """Atomically spool a validated microbatch to local disk before background SQLite commit."""
+    spool_dir = episode_spool_dir(data_dir)
+    spool_dir.mkdir(parents=True, exist_ok=True)
+    envelope = {
+        "format": 1,
+        "project": project,
+        "run_id": run_id,
+        "writer_token": writer_token,
+        "entries": [
+            [payload, encoded, identity] for payload, encoded, identity in prepared
+        ],
+    }
+    raw = zlib.compress(orjson.dumps(envelope), 1)
+    target = (
+        spool_dir / f"{time.time_ns():020d}-{os.getpid()}-{uuid.uuid4().hex}.epbatch"
+    )
+    fd, tmp_name = tempfile.mkstemp(prefix=".tmp-", suffix=".epbatch", dir=spool_dir)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            fd = -1
+            handle.write(raw)
+            handle.flush()
+            if fsync:
+                os.fsync(handle.fileno())
+        os.replace(tmp_name, target)
+    except BaseException:
+        if fd >= 0:
+            os.close(fd)
+        Path(tmp_name).unlink(missing_ok=True)
+        raise
+    return target
+
+
+def remove_episode_spool(path: Path | None) -> None:
+    if path is None:
+        return
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def quarantine_episode_spool(path: Path | None) -> None:
+    if path is None or not path.exists():
+        return
+    qdir = path.parent / "quarantine"
+    try:
+        qdir.mkdir(parents=True, exist_ok=True)
+        os.replace(path, qdir / path.name)
+    except OSError:
+        pass
+
+
+def replay_episode_spool(data_dir: Path | None = None) -> dict[str, int]:
+    """Idempotently replay spooled episode microbatches into SQLite; quarantine invalid ones."""
+    spool_dir = episode_spool_dir(data_dir)
+    stats = {"replayed_batches": 0, "replayed_episodes": 0, "quarantined": 0}
+    if not spool_dir.is_dir() or spool_dir.is_symlink():
+        return stats
+    try:
+        dir_fd = os.open(spool_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        return stats
+    try:
+        names = sorted(
+            name
+            for name in os.listdir(spool_dir)
+            if name.endswith(".epbatch") and not name.startswith(".")
+        )
+        for name in names:
+            path = spool_dir / name
+            try:
+                fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=dir_fd)
+            except OSError:
+                continue
+            try:
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode):
+                    continue
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    continue
+                with os.fdopen(fd, "rb") as handle:
+                    fd = -1
+                    raw = handle.read(MAX_BATCH_BYTES + 1)
+                    if len(raw) > MAX_BATCH_BYTES:
+                        quarantine_episode_spool(path)
+                        stats["quarantined"] += 1
+                        continue
+                    envelope = orjson.loads(zlib.decompress(raw))
+                    if not isinstance(envelope, dict) or envelope.get("format") != 1:
+                        raise ValueError("Unsupported episode spool format")
+                    project = envelope["project"]
+                    run_id = envelope["run_id"]
+                    writer_token = envelope.get("writer_token", "")
+                    entries = envelope["entries"]
+                    if not isinstance(entries, list):
+                        raise ValueError("Invalid episode spool entries")
+                    prepared = [
+                        (dict(item[0]), str(item[1]), str(item[2])) for item in entries
+                    ]
+                    committed = commit_episodes(
+                        project, run_id, prepared, writer_token=writer_token
+                    )
+                    remove_episode_spool(path)
+                    stats["replayed_batches"] += 1
+                    stats["replayed_episodes"] += len(committed)
+            except (
+                Conflict,
+                StaleWrite,
+                FileNotFoundError,
+                ValueError,
+                KeyError,
+                TypeError,
+                zlib.error,
+            ):
+                quarantine_episode_spool(path)
+                stats["quarantined"] += 1
+            except (sqlite3.OperationalError, OSError):
+                # Transient DB lock or I/O error: keep spool file intact for the next retry.
+                continue
+            finally:
+                if fd >= 0:
+                    os.close(fd)
+    finally:
+        os.close(dir_fd)
+    return stats
 
 
 def get_episode(project, episode_id, *, run_id=None):
@@ -396,9 +631,25 @@ def get_episode(project, episode_id, *, run_id=None):
         row = conn.execute(
             "SELECT * FROM vis_episodes WHERE id=?", (episode_id,)
         ).fetchone()
-        if row is None or (run_id is not None and row["run_id"] != run_id):
-            raise FileNotFoundError(f"Episode not found: {episode_id}")
-        return _detail(row)
+        if row is not None and (run_id is None or row["run_id"] == run_id):
+            return _detail(row)
+    if episode_id.startswith("trackio-"):
+        with rollout_index.snapshot(
+            project, "traces", db, trace_index.populate
+        ) as index:
+            native = index.execute(
+                "SELECT native_id FROM vis_episodes WHERE id=? AND native_id IS NOT NULL",
+                (episode_id,),
+            ).fetchone()
+        if native:
+            with db(project, readonly=True) as conn:
+                row = conn.execute(
+                    "SELECT *,json_array_length(messages) AS turns FROM traces WHERE id=?",
+                    (native[0],),
+                ).fetchone()
+                if row and (run_id is None or row["run_id"] == run_id):
+                    return dict(trace_index.native_detail(row), id=episode_id)
+    raise FileNotFoundError(f"Episode not found: {episode_id}")
 
 
 _EPISODE_SQL_SORT_KEYS = frozenset(
@@ -554,12 +805,16 @@ def list_episodes(
     descending=False,
     limit=100,
     offset=0,
+    include_native=False,
+    search_content=False,
+    live=False,
+    snapshot=None,
 ):
     """Return {items: summaries, total, limit, offset}; deterministic ID tie-break.
 
     reward bounds exclude unscored episodes; reward sorting places nulls last in
     both directions. sort_by supports core columns plus reward_components.* / scores.*.
-    Offset pagination is deterministic for an unchanged dataset, not a snapshot.
+    Pass live=True and reuse the returned snapshot on subsequent pages.
     """
     if not _valid_episode_sort_key(sort_by):
         raise ValueError("Invalid episode sort key")
@@ -603,7 +858,11 @@ def list_episodes(
     ).items():
         if value is not None:
             _text(value, key)
-            if key == "status" and value not in STATUSES:
+            if (
+                key == "status"
+                and value not in STATUSES
+                and not (include_native and value == "unknown")
+            ):
                 raise ValueError("Invalid episode status")
             clauses.append(f"{key}=?")
             args.append(value)
@@ -675,24 +934,38 @@ def list_episodes(
             "COALESCE(sampling_group, '') || ' ' || status || ' ' || CAST(step AS TEXT)), ?) > 0"
         )
         sql_args.append(needle)
+        if search_content:
+            sql_clauses[-1] = (
+                "("
+                + sql_clauses[-1]
+                + " OR seq IN (SELECT seq FROM conversation_text WHERE instr(body,?)>0))"
+            )
+            sql_args.append(needle)
 
-    sql_where = " WHERE " + " AND ".join(sql_clauses) if sql_clauses else ""
-    select_cols = (
-        "id,run_id,step,split,sample_id,sampling_group,sample_index,"
-        "reward,reward_components,status,num_turns,num_tokens,created_at,"
-        "json_extract(payload, '$.scores') AS scores_json"
-    )
     use_sql_fast_path = not remaining_filters and sort_by in _EPISODE_SQL_SORT_KEYS
-    with db(project, readonly=True) as conn:
-        # Read-only snapshot avoids write-lock contention under live training and
-        # installs read_guard cancellation so aborted queries stop SQLite mid-scan.
-        conn.execute("BEGIN")
-        if not conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='vis_episodes'"
-        ).fetchone():
-            return dict(items=[], total=0, limit=limit, offset=offset)
+    populate = (
+        trace_index.populate_search
+        if search_content and needle
+        else trace_index.populate
+    )
+    with rollout_index.snapshot(project, "traces", db, populate) as conn:
+        select_cols = trace_index.COLUMNS
+        if not include_native:
+            sql_clauses.append("native_id IS NULL")
+        else:
+            select_cols += (
+                ",CASE WHEN native_id IS NULL THEN 'visml' ELSE 'trackio' END AS source"
+            )
+        high, token = rollout_index.window(conn, "vis_episodes", "seq", snapshot)
+        extra = {"snapshot": token} if live or snapshot else {}
+        if snapshot:
+            sql_clauses.append("seq<=?")
+            sql_args.append(high)
+        sql_where = " WHERE " + " AND ".join(sql_clauses) if sql_clauses else ""
         if use_sql_fast_path:
             order = f"{sort_by} {'DESC' if descending else 'ASC'},id ASC"
+            if live and sort_by == "step":
+                order = f"step {'DESC' if descending else 'ASC'},seq DESC"
             if sort_by == "reward":
                 order = "reward IS NULL ASC," + order
             total = conn.execute(
@@ -708,39 +981,44 @@ def list_episodes(
                 [*sql_args, limit, offset],
             ).fetchall()
             items = [_summary_from_row(row) for row in rows]
-            return dict(items=items, total=total, limit=limit, offset=offset)
+            return dict(items=items, total=total, limit=limit, offset=offset, **extra)
 
-        rows = conn.execute(
-            f"SELECT {select_cols} FROM vis_episodes" + sql_where + " ORDER BY id ASC",
-            sql_args,
-        ).fetchall()
+        def matches(after):
+            where = sql_where
+            args = list(sql_args)
+            if after is not None:
+                where += (" AND " if where else " WHERE ") + "seq>?"
+                args.append(after)
+            # seq aliases rowid. On delta queries avoid the planner's full id
+            # index walk to satisfy the tie-break order.
+            access = " NOT INDEXED" if after is not None else ""
+            rows = conn.execute(
+                f"SELECT {select_cols} FROM vis_episodes{access}"
+                + where
+                + " ORDER BY id ASC",
+                args,
+            )
+            for row in rows:
+                read_guard.check_cancelled()
+                item = _summary_from_row(row)
+                if all(
+                    _episode_matches_filter(item, field, op, value)
+                    for field, op, value in remaining_filters
+                ):
+                    yield item
 
-    matched: list[dict] = []
-    for row in rows:
-        read_guard.check_cancelled()
-        item = _summary_from_row(row)
-        if remaining_filters and not all(
-            _episode_matches_filter(item, field, op, value_target)
-            for field, op, value_target in remaining_filters
-        ):
-            continue
-        matched.append(item)
-
-    non_null: list[dict] = []
-    null_items: list[dict] = []
-    for item in matched:
-        if _episode_field_value(item, sort_by) is None:
-            null_items.append(item)
-        else:
-            non_null.append(item)
-    non_null.sort(
-        key=lambda item: _episode_sort_key(_episode_field_value(item, sort_by)),
-        reverse=descending,
-    )
-    ordered = non_null + null_items
-    total = len(ordered)
-    page = ordered[offset : offset + limit]
-    return dict(items=page, total=total, limit=limit, offset=offset)
+        page, total = rollout_index.ranked_page(
+            matches,
+            lambda item: _episode_field_value(item, sort_by),
+            _episode_sort_key,
+            descending,
+            offset,
+            limit,
+            token=token if live and not snapshot else None,
+            query=[select_cols, sql_where, sql_args, remaining_filters, sort_by],
+            tie=lambda item: item["id"],
+        )
+        return dict(items=page, total=total, limit=limit, offset=offset, **extra)
 
 
 def compare_episodes(
@@ -781,4 +1059,7 @@ def episode_count(project: str) -> int:
         ).fetchone()
         if not ep_row or not ep_row["n"]:
             return 0
-        return int(conn.execute("SELECT COUNT(*) FROM vis_episodes").fetchone()[0])
+        total = int(conn.execute("SELECT COUNT(*) FROM vis_episodes").fetchone()[0])
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE name='traces'").fetchone():
+            total += int(conn.execute("SELECT COUNT(*) FROM traces").fetchone()[0])
+        return total

@@ -263,6 +263,8 @@ def materialize_cached_series(
         }
         if pt[5] is not None:
             item["nonfinite"] = pt[5]
+        if len(pt) >= 7 and pt[6] is not None:
+            item["producer_id"] = pt[6]
         out_points.append(item)
     downsampled = len(out_points) < original_count
     return {
@@ -294,6 +296,7 @@ def extract_run_series_cache(
     requested: frozenset[str] | None = None,
     cursors: dict[str, int] | None = None,
     chunk_size: int = 2048,
+    include_producers: bool = False,
 ) -> dict[str, tuple[int, int, float | None, float | None, float, list[list[Any]]]]:
     """Extract a complete run or one explicitly scoped set of scalar keys."""
     is_step = x_axis == "step"
@@ -311,7 +314,25 @@ def extract_run_series_cache(
     loads = orjson.loads
     nonfinite_strs = _NONFINITE_STRS
 
-    if not cursors:
+    if include_producers:
+        ordered_by_id = True
+        if not cursors:
+            cursor = conn.execute(
+                "SELECT m.id,m.step,m.timestamp,m.metrics,p.producer_id "
+                "FROM metrics AS m LEFT JOIN vis_metric_producers AS p "
+                "ON p.log_id=m.log_id AND p.run_id=m.run_id "
+                "WHERE m.run_id=? ORDER BY m.id",
+                (rid,),
+            )
+        else:
+            cursor = conn.execute(
+                "SELECT m.id,m.step,m.timestamp,m.metrics,p.producer_id "
+                "FROM metrics AS m LEFT JOIN vis_metric_producers AS p "
+                "ON p.log_id=m.log_id AND p.run_id=m.run_id "
+                "WHERE m.run_id=? AND m.id>? ORDER BY m.id",
+                (rid, min(cursors.values())),
+            )
+    elif not cursors:
         sql, prefix_params, ordered_by_id = scan_run_rows_sql(bounds)
         cursor = conn.execute(sql, (*prefix_params, rid))
     else:
@@ -330,7 +351,12 @@ def extract_run_series_cache(
         if not batch:
             break
         read_guard.check_cancelled()
-        for rec_id, rec_step, rec_ts, raw_metrics in batch:
+        for row in batch:
+            if include_producers:
+                rec_id, rec_step, rec_ts, raw_metrics, rec_prod = row
+            else:
+                rec_id, rec_step, rec_ts, raw_metrics = row
+                rec_prod = None
             rows_seen += 1
             if not ordered_by_id:
                 if rec_id < prev_id:
@@ -403,22 +429,23 @@ def extract_run_series_cache(
                     elif type(x) is not int:
                         continue
 
+                pt = (
+                    (x, val, rec_step, rec_id, rec_ts, nonfinite, rec_prod)
+                    if rec_prod is not None
+                    else (x, val, rec_step, rec_id, rec_ts, nonfinite)
+                )
                 if not use_streaming:
                     b = buckets.get(key)
                     if b is None:
-                        buckets[key] = [(x, val, rec_step, rec_id, rec_ts, nonfinite)]
+                        buckets[key] = [pt]
                     else:
-                        b.append((x, val, rec_step, rec_id, rec_ts, nonfinite))
+                        b.append(pt)
                 else:
                     acc = accs.get(key)
                     if acc is None:
                         acc = StreamingSeriesAccumulator()
                         accs[key] = acc
-                    acc.add(
-                        (x, val, rec_step, rec_id, rec_ts, nonfinite),
-                        rows_seen,
-                        est_rows,
-                    )
+                    acc.add(pt, rows_seen, est_rows)
 
     extracted: dict[
         str, tuple[int, int, float | None, float | None, float, list[list[Any]]]
@@ -442,14 +469,14 @@ def extract_run_series_cache(
                     if smax is None or y > smax:
                         smax = y
             sampled = minmax_sample_tuples(pts, SERIES_CACHE_MAX_POINTS)
-            compact = [[t[0], t[1], t[2], t[3], t[4], t[5]] for t in sampled]
+            compact = [list(t) for t in sampled]
             extracted[key] = (orig, sc, smin, smax, ssum, compact)
     else:
         for key, acc in accs.items():
             orig, sc, smin, smax, ssum, sampled = acc.finalize(
                 SERIES_CACHE_MAX_POINTS, need_sort=need_sort
             )
-            compact = [[t[0], t[1], t[2], t[3], t[4], t[5]] for t in sampled]
+            compact = [list(t) for t in sampled]
             extracted[key] = (orig, sc, smin, smax, ssum, compact)
     return extracted
 
@@ -473,7 +500,18 @@ def _merge(prefix, tail):
 
 
 def _build_missing(
-    conn, rid, axis, run_defs, rev, keys, hits, bounds, extract_fn, chunk_size
+    conn,
+    rid,
+    axis,
+    run_defs,
+    rev,
+    keys,
+    hits,
+    bounds,
+    extract_fn,
+    chunk_size,
+    *,
+    include_producers: bool = False,
 ):
     # A revision can advance by more than the number of new rows (other runs
     # share the clock). Only a stable mutation sequence proves append-only.
@@ -494,13 +532,18 @@ def _build_missing(
             bounds = {"n": n, "min_id": first, "max_id": last}
         last_id = bounds["max_id"] or 0
         scoped = bounds["n"] >= _SCOPED_MIN_ROWS
+        extra_kwargs: dict[str, Any] = {}
+        if scoped:
+            extra_kwargs["requested"] = frozenset(cold)
+        if include_producers:
+            extra_kwargs["include_producers"] = True
         changed = extract_fn(
             conn,
             rid,
             x_axis=axis,
             run_defs=run_defs,
             bounds=bounds,
-            **({"requested": frozenset(cold)} if scoped else {}),
+            **extra_kwargs,
         )
         for key in cold:
             changed.setdefault(key, _EMPTY)
@@ -528,6 +571,7 @@ def _build_missing(
             requested=frozenset(cursors),
             cursors=cursors,
             chunk_size=chunk_size,
+            include_producers=include_producers,
         )
         for key in cursors:
             changed[key] = _merge(
@@ -554,20 +598,22 @@ def get_or_build_run_series(
     incremental_max_delta: int = SERIES_INCREMENTAL_MAX_DELTA,
     source: facts.SeriesSource | None,
     publish_budget: series_cache.PublishBudget,
+    include_producers: bool = False,
 ) -> dict[str, dict[str, Any]]:
     scope = None
     if source and db_id[1]:
-        scope = digest(
-            (
-                SERIES_PROJECTION_GENERATION,
-                SERIES_CACHE_MAX_POINTS,
-                db_id,
-                rid,
-                source,
-                x_axis,
-                run_defs,
-            )
+        scope_parts: tuple[Any, ...] = (
+            SERIES_PROJECTION_GENERATION,
+            SERIES_CACHE_MAX_POINTS,
+            db_id,
+            rid,
+            source,
+            x_axis,
+            run_defs,
         )
+        if include_producers:
+            scope_parts = (*scope_parts, "producers")
+        scope = digest(scope_parts)
     root = Path(db_id[0]).parent
     keys = set(metric_keys)
     flight = (scope, rev)
@@ -585,6 +631,7 @@ def get_or_build_run_series(
                 bounds,
                 extract_fn,
                 incremental_max_delta,
+                include_producers=include_producers,
             )
             break
         # Elect before reading so a finishing leader cannot slip between
@@ -622,6 +669,7 @@ def get_or_build_run_series(
                 bounds,
                 extract_fn,
                 incremental_max_delta,
+                include_producers=include_producers,
             )
             read_guard.check_cancelled()
             hits.update(changed)

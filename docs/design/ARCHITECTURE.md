@@ -106,7 +106,7 @@ Vis-ML 采用**单进程本机服务 + 本地 SQLite/Markdown 双源存储 + Rea
 | `vis_run_agg_meta` | `tracking.py` | Per-run 聚合元数据缓存（行数、最后 step/timestamp 等），支持复用旧 `runs_agg` 缓存并按单 run 增量更新，避免全表扫描 |
 | `vis_run_catalog_meta` / `vis_run_catalog_keys` | `tracking.py` | Per-run 指标目录缓存；目录命中时直接返回，不再全扫 `metrics` 表 |
 | `vis_series_proj_v2_runs` / `vis_series_proj_v2_points` | `projections.py` | 旧版项目表。删除 run 时仍清理，v3 不读写旧缓存。 |
-| `vis_run_table_meta` / `vis_run_table_catalog` / `vis_table_summary_runs` / `vis_table_rows` / `vis_table_key_columns` | `tables.py` | 将 `trackio.Table` 与独立媒体按 run 增量展开并维护独立只读摘要（`read_table_summary` 三态：`current` / `stale` / `unknown`），纯标量追加不触发表扫描 |
+| `vis_run_table_meta` / `vis_table_rows` / `vis_table_key_columns` / `sample_steps` | `tables.py` | 存在独立的 Samples 索引文件中。按 run 同步行、列、步数和目录。训练库中的旧缓存仅保留清理兼容性。 |
 | `vis_committed_summaries` | `committed_summary.py` | 保留用户手工覆盖、删除标记和可重建的自动统计。快照读取会补算 SDK 尚未归并的已提交事实。 |
 | `vis_db_instance` / `vis_run_instances` | `storage.py` & `projections.py` | 项目数据库实例标识（恢复备份时强制轮换）与 per-run 重建代次，由静态声明清单 `projections.py` 驱动冷启动统一清理 |
 | `vis_episodes` | `episodes.py` (v6) | 原生轨迹主表；查询路径采用 `readonly=True` 与服务端过滤/排序/分页，不在只读请求路径做写迁移 |
@@ -151,6 +151,24 @@ Vis-ML 采用**单进程本机服务 + 本地 SQLite/Markdown 双源存储 + Rea
 回归依据见 [本地恢复与性能测试](../../tests/visml/test_local_recovery.py)、[独立性测试](../../tests/visml/test_architecture_decoupling.py) 和 [布局测试](../../web/tests/notebook-layout.test.cjs)。B5 需要另外在已打开的浏览器图表上测量从 `run.log()` 到目标点绘制的延迟。
 
 ---
+
+#### Rollouts 的局部设计矩阵
+
+沿用上表符号。以已提交数据为输入，分别验证写入、两条读取路径、实时调度和详情交互。
+
+| 功能 | 批次事务和身份 | 轨迹摘要 | 样本行索引 | 版本通知与可见性 | 分页与排序 | 详情渲染 |
+|---|---|---|---|---|---|---|
+| 生产者确认、冲突和重试 | X | | | | | |
+| Trackio 与 Vis-ML 轨迹合并 | ↓ | X | | | | |
+| 表格、媒体、目录与摘要一致 | ↓ | | X | | | |
+| 选择待刷新的视图 | ↓ | | | X | | |
+| 固定页面、查询与持续追踪 | | ↓ | ↓ | ↓ | X | |
+| 展开对话、工具、token 与样本 | ↓ | △ | △ | | ↓ | X |
+
+- 写入事务只维护事实、身份与变更计数。训练进程不打开 rollout 索引。两个索引独立维护，查询在索引发布后释放源库读事务，再进行页面筛选和排序。
+- `vis_trace_clock` 驱动轨迹摘要，`vis_table_revisions` 驱动样本目录。工作区按两类版本分别刷新。标量追加不会唤醒已打开的 rollout 页面。经筛选的可见 run 集合发生变化时会重新查询。
+- `useRolloutPage` 对同一视图保留在途结果，期间到达的多次更新只补查一次。切换查询条件、离开视口或卸载会取消旧请求。快照限制追加水位，历史改写使旧水位失效。
+- 两条路径仍共享 CPU、磁盘、SQLite 写锁和重查询并发预算。首次全量构建、正文检索和深分页有额外成本。具体接口和边界见[Rollouts 规范](TABLES_AND_MULTIMODAL_ROLLOUTS.md)。
 
 ## 4. 并发、实时同步与前端调度模型
 

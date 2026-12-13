@@ -1,3 +1,4 @@
+import { useRolloutPage } from '../../lib/useRolloutPage';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDown, ArrowUp, Columns3, GalleryThumbnails, GitCompare,
@@ -33,6 +34,7 @@ interface RolloutsViewProps {
   catalog: Metric[];
   revision: number;
   episodesRevision?: number;
+  samplesRevision?: number;
   theme: 'light' | 'dark';
   activeGroupId: string | null;
   workingSetIds?: Set<string> | null;
@@ -92,6 +94,7 @@ export function RolloutsView({
   catalog,
   revision,
   episodesRevision = 0,
+  samplesRevision = 0,
   theme,
   activeGroupId,
   workingSetIds = null,
@@ -124,6 +127,7 @@ export function RolloutsView({
 
   const statusLabel = (status: string) => {
     if (!zh) return status;
+    if (status === 'unknown') return '未记录';
     if (status === 'normal') return '正常';
     if (status === 'error') return '错误';
     if (status === 'timeout') return '超时';
@@ -180,7 +184,7 @@ export function RolloutsView({
   // Traces Data state
   const [items, setItems] = useState<EpisodeSummary[]>([]);
   const [total, setTotal] = useState(0);
-  const [loading, setLoading] = useState(false);
+  const [traceReady, setTraceReady] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   // Direct Modal Trace Viewer (clicking a trace row opens full dialog directly)
@@ -261,19 +265,15 @@ export function RolloutsView({
   }, [runs, selectedRunIds, sidebarMatchedRunIds, workingSetIds]);
   const effectiveRunIdSet = useMemo(() => new Set(selectedRunList), [selectedRunList]);
 
-  // Load Table & Media catalog
-  useEffect(() => {
-    const ctrl = new AbortController();
-    api
-      .tableCatalog(projectId, ctrl.signal)
-      .then(list => {
-        if (!ctrl.signal.aborted) setTableCatalog(list);
-      })
-      .catch(() => {
-        if (!ctrl.signal.aborted) setTableCatalog([]);
-      });
-    return () => ctrl.abort();
-  }, [api, projectId, revision]);
+  const catalogPage = useRolloutPage({
+    identity: projectId,
+    enabled: rolloutTab === 'samples' || (traceReady && total === 0 && !userChoseTab.current),
+    revision: samplesRevision,
+    offset: 0,
+    first: () => {},
+    load: signal => api.tableCatalog(projectId, signal, true),
+    accept: list => setTableCatalog(list),
+  });
 
   const matchingTableEntries = useMemo(() => {
     const filtered = tableCatalog.filter(
@@ -327,13 +327,13 @@ export function RolloutsView({
     if (
       !userChoseTab.current
       && !initialEpisodeId
-      && !loading
+      && traceReady
       && total === 0
       && matchingTableEntries.length > 0
     ) {
       setRolloutTab('samples');
     }
-  }, [initialEpisodeId, loading, total, matchingTableEntries.length]);
+  }, [initialEpisodeId, traceReady, total, matchingTableEntries.length]);
 
   const cacheDetail = useCallback(
     (ep: EpisodeDetail) => {
@@ -346,63 +346,49 @@ export function RolloutsView({
 
   // Query Traces (POST /episodes/query) only while the Traces sub-tab is active
   const serializedTraceFilters = useMemo(() => serializeFilterRules(traceFilters), [traceFilters]);
-  const traceFiltersKey = JSON.stringify(serializedTraceFilters);
-
+  const noRuns = runs.length > 0 && selectedRunList.length === 0;
+  const episodeRunIds = selectedRunList.length > 0 && selectedRunList.length < runs.length
+    ? [...selectedRunList].sort() : null;
+  const tracePage = useRolloutPage({
+    identity: JSON.stringify([projectId, episodeRunIds, noRuns, debouncedSearch, serializedTraceFilters, traceSortBy, traceDescending]),
+    enabled: rolloutTab === 'traces' && !noRuns,
+    revision: episodesRevision,
+    offset,
+    first: () => setOffset(0),
+    load: (signal, snapshot) => api.queryEpisodes(projectId, {
+      run_ids: episodeRunIds,
+      search: debouncedSearch || null,
+      filters: serializedTraceFilters,
+      sort_by: traceSortBy,
+      descending: traceDescending,
+      limit: PAGE_SIZE, offset, snapshot, live: true, include_native: true, search_content: true,
+    }, signal),
+    anchor: page => page.snapshot,
+    accept: page => {
+      setItems(page.items);
+      setTotal(page.total);
+      setTraceReady(true);
+    },
+  });
+  const { loading } = tracePage;
   useEffect(() => {
-    if (rolloutTab !== 'traces') return;
-    if (runs.length > 0 && selectedRunList.length === 0) {
+    if (noRuns) {
       setItems([]);
       setTotal(0);
-      setLoading(false);
-      setError(null);
-      return;
     }
-    const ctrl = new AbortController();
-    setLoading(true);
-    setError(null);
-
-    const episodeRunIds =
-      selectedRunList.length > 0 && selectedRunList.length < runs.length
-        ? selectedRunList.slice(0, 2000)
-        : null;
-    api
-      .queryEpisodes(
-        projectId,
-        {
-          run_ids: episodeRunIds,
-          search: debouncedSearch || null,
-          filters: serializedTraceFilters,
-          sort_by: traceSortBy,
-          descending: traceDescending,
-          limit: PAGE_SIZE,
-          offset,
-        },
-        ctrl.signal,
-      )
-      .then(res => {
-        setItems(res.items);
-        setTotal(res.total);
-      })
-      .catch(err => {
-        if (err instanceof Error && err.name === 'AbortError') return;
-        setError(err instanceof Error ? err.message : (zhRef.current ? '加载轨迹失败' : 'Failed to load traces'));
-      })
-      .finally(() => {
-        if (!ctrl.signal.aborted) setLoading(false);
-      });
-    return () => ctrl.abort();
-  }, [api, projectId, rolloutTab, runs.length, selectedRunList, debouncedSearch, traceFiltersKey, traceSortBy, traceDescending, offset, revision, episodesRevision]);
+  }, [noRuns]);
 
   // Fetch opened trace detail on demand
   useEffect(() => {
     if (!openTraceId) return;
-    if (detailCache[openTraceId]) return;
+    if (Object.hasOwn(detailCache, openTraceId)) return;
+    setError(null);
     const ctrl = new AbortController();
     setDetailLoadingId(openTraceId);
     api
       .getEpisode(projectId, openTraceId, ctrl.signal)
       .then(ep => {
-        cacheDetail(ep);
+        if (!ctrl.signal.aborted) cacheDetail(ep);
       })
       .catch(err => {
         if (err instanceof Error && err.name === 'AbortError') return;
@@ -620,7 +606,7 @@ export function RolloutsView({
   };
 
   const pickedCount = rolloutTab === 'traces' ? pickedTraceList.length : pickedSampleRowList.length;
-  const openedDetail = openTraceId ? detailCache[openTraceId] ?? null : null;
+  const openedDetail = openTraceId && Object.hasOwn(detailCache, openTraceId) ? detailCache[openTraceId] ?? null : null;
   const pageCount = Math.max(1, Math.ceil(total / PAGE_SIZE));
   const currentPage = Math.floor(offset / PAGE_SIZE) + 1;
 
@@ -908,8 +894,12 @@ export function RolloutsView({
               )}
             </div>
 
-            {/* Right Status Count + Overflow Menu (Traces only) */}
             <div className="flex shrink-0 items-center gap-2">
+              {rolloutTab === 'traces' && (
+                <Button size="sm" variant="outline" onClick={tracePage.toggle}>
+                  {tracePage.pinned ? (zh ? '回到最新' : 'Jump to latest') : (zh ? '暂停跟随' : 'Pause live')}
+                </Button>
+              )}
               <span className="font-mono-num text-[11px] text-[var(--ink-muted)]">
                 {rolloutTab === 'traces'
                   ? (zh ? `共 ${total} 条轨迹` : `${total} traces`)
@@ -941,6 +931,12 @@ export function RolloutsView({
             </div>
           </div>
 
+          {(catalogPage.error || (rolloutTab === 'traces' && tracePage.error)) && (
+            <div role="alert" className="px-4 text-xs text-[var(--status-err)]">
+              {catalogPage.error || tracePage.error}
+              <Button size="sm" variant="ghost" onClick={catalogPage.error ? catalogPage.retry : tracePage.retry}>{zh ? '重试' : 'Retry'}</Button>
+            </div>
+          )}
           {/* Active Universal Filter Chips Strip */}
           <ActiveFilterChips
             filters={activeFilters}
@@ -955,6 +951,8 @@ export function RolloutsView({
                 <div className="mx-auto mt-10 max-w-lg rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-8 py-12 text-center text-sm text-[var(--ink-muted)]" style={{ boxShadow: 'var(--shadow-card)' }}>
                   {t('rollouts.selectRunHint')}
                 </div>
+              ) : catalogPage.loading && !tableCatalog.length ? (
+                <div className="p-4 text-xs">{zh ? '正在加载样本…' : 'Loading samples…'}</div>
               ) : matchingTableEntries.length === 0 ? (
                 <div className="mx-auto mt-10 max-w-lg rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-8 py-12 text-center space-y-2" style={{ boxShadow: 'var(--shadow-card)' }}>
                   <GalleryThumbnails className="mx-auto h-7 w-7 text-[var(--ink-muted)]" strokeWidth={1.5} />
@@ -1009,7 +1007,7 @@ export function RolloutsView({
                         runColorMap={runColorMap}
                         hoverRunId={hoverRunId}
                         entry={entry}
-                        revision={revision}
+                        revision={samplesRevision}
                         expanded={expandedTables[entry.key] ?? false}
                         onToggleExpanded={() =>
                           setExpandedTables(prev => ({ ...prev, [entry.key]: !(prev[entry.key] ?? false) }))
@@ -1150,6 +1148,7 @@ export function RolloutsView({
                               <td className="max-w-[260px] px-3 py-2.5">
                                 <div className="flex items-center gap-1.5">
                                   <span className="truncate font-mono-num font-medium text-[var(--ink-primary)]">{ep.sample_id}</span>
+                                  {ep.source === 'trackio' && <span className="ml-1 text-[10px] text-[var(--ink-muted)]">Trackio</span>}
                                   {ep.sampling_group && (
                                     <span className="shrink-0 rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono-num text-[10px] text-[var(--ink-muted)]">
                                       {ep.sampling_group}

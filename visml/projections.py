@@ -169,3 +169,68 @@ def ensure_mutation_tracker(conn) -> None:
         "ON CONFLICT(run_id) DO UPDATE SET mutation_seq = mutation_seq + 1; "
         "END"
     )
+
+
+def ensure_table_change_tracker(conn) -> None:
+    """Install table/media-only change counters on `metrics` without altering migrations.
+
+    Fires only on INSERT/UPDATE/DELETE touching rows whose JSON payload contains `"_type"`
+    (Trackio Tables, Images, Audio, Video), so pure scalar appends do not invalidate table caches.
+    """
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS vis_table_revisions("
+        "run_id TEXT PRIMARY KEY, revision INTEGER NOT NULL) WITHOUT ROWID"
+    )
+    conn.execute(
+        "CREATE TRIGGER IF NOT EXISTS vis_metrics_tbl_insert "
+        "AFTER INSERT ON metrics WHEN instr(NEW.metrics, '\"_type\"') > 0 BEGIN "
+        "INSERT INTO vis_table_revisions(run_id, revision) VALUES(NEW.run_id, 1) "
+        "ON CONFLICT(run_id) DO UPDATE SET revision = revision + 1; "
+        "END"
+    )
+    conn.execute(
+        "CREATE TRIGGER IF NOT EXISTS vis_metrics_tbl_update "
+        "AFTER UPDATE ON metrics WHEN instr(OLD.metrics, '\"_type\"') > 0 "
+        "OR instr(NEW.metrics, '\"_type\"') > 0 BEGIN "
+        "INSERT INTO vis_table_revisions(run_id, revision) VALUES(OLD.run_id, 1) "
+        "ON CONFLICT(run_id) DO UPDATE SET revision = revision + 1; "
+        "INSERT INTO vis_table_revisions(run_id, revision) VALUES(NEW.run_id, 1) "
+        "ON CONFLICT(run_id) DO UPDATE SET revision = revision + 1; "
+        "END"
+    )
+    conn.execute(
+        "CREATE TRIGGER IF NOT EXISTS vis_metrics_tbl_delete "
+        "AFTER DELETE ON metrics WHEN instr(OLD.metrics, '\"_type\"') > 0 BEGIN "
+        "INSERT INTO vis_table_revisions(run_id, revision) VALUES(OLD.run_id, 1) "
+        "ON CONFLICT(run_id) DO UPDATE SET revision = revision + 1; "
+        "END"
+    )
+
+
+def ensure_rollout_trackers(conn: sqlite3.Connection) -> None:
+    """Only record change counters on the writer. No payload or index publication."""
+    names = {
+        r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+    }
+    if "metrics" in names and {"run_id", "metrics"} <= {
+        r[1] for r in conn.execute("PRAGMA table_info(metrics)")
+    }:
+        ensure_table_change_tracker(conn)
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS vis_trace_clock(id INTEGER PRIMARY KEY, revision INTEGER NOT NULL, epoch INTEGER NOT NULL)"
+    )
+    conn.execute("INSERT OR IGNORE INTO vis_trace_clock VALUES(1,0,0)")
+    for table in ("traces", "vis_episodes"):
+        if table not in names:
+            continue
+        for event in ("insert", "update", "delete"):
+            # Explicit historical rowids cannot be processed by a tail cursor.
+            reset = (
+                f"EXISTS(SELECT 1 FROM {table} WHERE rowid>NEW.rowid)"
+                if event == "insert"
+                else "1"
+            )
+            conn.execute(f"""CREATE TRIGGER IF NOT EXISTS vis_watch_{table}_{event}
+                AFTER {event} ON {table} BEGIN
+                UPDATE vis_trace_clock SET revision=revision+1,epoch=epoch+({reset}) WHERE id=1;
+                END""")

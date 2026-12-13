@@ -137,6 +137,10 @@ export function TraceStreamPanel({
     window.setTimeout(() => setCopiedId(curr => (curr === id ? null : curr)), 1200);
   }
 
+  const [tokenPage, setTokenPage] = useState(0);
+  useEffect(() => setTokenPage(0), [detail.id]);
+  const tokenWindow = 1024;
+  const start = tokenWindow * tokenPage;
   if (viewMode === 'tokens' && detail.tokens.length > 0) {
     return (
       <div className="space-y-2.5">
@@ -145,6 +149,13 @@ export function TraceStreamPanel({
             {zh ? '着色流：' : 'Stream: '}
             <code className="font-mono-num font-medium text-[var(--ink-primary)]">{activeStream || '—'}</code>
           </span>
+          {detail.tokens.length > tokenWindow && (
+            <div className="flex items-center gap-2 font-mono-num">
+              <Button size="sm" variant="outline" disabled={!tokenPage} onClick={() => setTokenPage(i => i - 1)}>{zh ? '上一段' : 'Previous chunk'}</Button>
+              {start + 1}–{Math.min(start + tokenWindow, detail.tokens.length)} / {detail.tokens.length}
+              <Button size="sm" variant="outline" disabled={start + tokenWindow >= detail.tokens.length} onClick={() => setTokenPage(i => i + 1)}>{zh ? '下一段' : 'Next chunk'}</Button>
+            </div>
+          )}
           {streamStats && (
             <span className="font-mono-num">
               [{formatCompactNumber(streamStats.min, 4)}, {formatCompactNumber(streamStats.max, 4)}]
@@ -152,7 +163,8 @@ export function TraceStreamPanel({
           )}
         </div>
         <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] p-3 font-mono-num text-[12px] leading-7">
-          {detail.tokens.map((tok, idx) => {
+          {detail.tokens.slice(start, start + tokenWindow).map((tok, index) => {
+            const idx = start + index;
             const val = streamVals?.[idx];
             const bg = val !== undefined && streamStats
               ? tokenStreamBgColor(val, streamStats.min, streamStats.max)
@@ -307,6 +319,7 @@ export function TraceInspector({
 }: TraceInspectorProps) {
   const { locale } = useI18n();
   const zh = locale === 'zh-CN';
+  const [showNative, setShowNative] = useState(false);
   const [viewMode, setViewMode] = useState<'messages' | 'tokens'>('messages');
   const streamNames = useMemo(() => Object.keys(detail.streams ?? {}), [detail.streams]);
   const [activeStream, setActiveStream] = useState<string>(() => streamNames[0] ?? '');
@@ -319,6 +332,7 @@ export function TraceInspector({
 
   const statusLabel = (status: string) => {
     if (!zh) return status;
+    if (status === 'unknown') return '未记录';
     if (status === 'normal') return '正常';
     if (status === 'error') return '错误';
     if (status === 'timeout') return '超时';
@@ -486,6 +500,12 @@ export function TraceInspector({
             </div>
           )}
 
+          {detail.native && (
+            <details onToggle={event => setShowNative(event.currentTarget.open)}>
+              <summary className="cursor-pointer break-all">Trackio · {detail.native.key}</summary>
+              {showNative && <pre className="mt-2 max-h-96 overflow-auto whitespace-pre-wrap break-all">{JSON.stringify(detail.native, null, 2)}</pre>}
+            </details>
+          )}
           {streamNames.length > 0 && (
             <div className="space-y-2 border-t border-[var(--border-subtle)] pt-3">
               <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--ink-muted)]">

@@ -15,7 +15,7 @@
 | 页面 / 标签 | 承载的数据实体 | 展示与核心操作 |
 |---|---|---|
 | **Metrics** | 标量指标曲线 + **聚合/参数类小表**（不含媒体列且非样本级记录的汇总表） | 聚合小表直接作为**面板卡片**归入对应的指标 Section（如 `eval`）内（与标量图卡同级，支持 Open in tab），多 Run 默认采用纵向 **Group by Run 折叠分组**（默认只展开第 1 组，单 Run 自动退化为无分组单表）；左侧 Run Explorer 行 hover 提供眼睛显隐与 `Focus`（Solo 聚焦/恢复）；点击曲线任意 step 提供轻量快捷跳转 `Inspect samples @ step N →`。 |
-| **Rollouts → `Traces`** | 多轮 Agent / LLM / VLM 交互轨迹（`vis_episodes`） | 主视图本身就是一张交互式大表（通用搜索/Filter/Sort/Columns/行勾选对比），点击任意行直接弹出 **Prime-RL 折叠式 Trace Viewer** 完整大窗（100% 原始文本 + VLM 多模态内联）。 |
+| **Rollouts → `Traces`** | 多轮 Agent / LLM / VLM 交互轨迹（`vis_episodes` 与 Trackio `traces`） | 主视图本身就是一张交互式大表（通用搜索/Filter/Sort/Columns/行勾选对比），点击任意行直接弹出 **Prime-RL 折叠式 Trace Viewer** 完整大窗（100% 原始文本 + VLM 多模态内联）。 |
 | **Rollouts → `Samples`** | 非对话式的视觉 / 语音 / 结构化样本与媒体大表（`trackio.Table` & 独立 `Image / Audio / Video`） | 多张表按顺序**纵向排列、各自可折叠、支持上/下移动与拖拽排序、每张表独立排序、折叠态懒加载**；顶部直接展示 `Expand all · Collapse all` 控制条，与 `Traces` 共用统一顶栏与行级双模式 Compare。 |
 
 ### 1.2 聚合小表 vs 样本大表的判定规则
@@ -81,9 +81,13 @@
 
 - **显式表格（`trackio.Table`）**：每行展开为带 `{id, run_id, step, key, record_id, timestamp, row_index, cells}` 的归一化行记录。
 - **独立媒体（`trackio.Image / Audio / Video` 及其列表）**：自动映射为标准列 `["media", "caption"]`，与 `Table` 共享同一套查询、通用 Filter、Sort 与行级 Compare 能力。
-- **增量行级索引（`vis_table_rows`）**：`visml/tables.py` 按 run 增量将表格与媒体行展开写入 `vis_run_table_meta`、`vis_run_table_catalog`、`vis_table_rows` 与 `vis_table_key_columns`（感知 `vis_metrics_mutations` 历史变更并在需要时重建），使目录查询、过滤、排序与分页无需每次全扫 `metrics` 原始 JSON。`visml/episodes.py` 的查询路径采用 `readonly=True` 事务与服务端过滤/排序/分页，不在只读请求中触发写锁。
+### 2.4 索引文件与并发边界
 
----
+`rollout_index.py` 在数据目录的 `.visml-cache/` 中按项目分别维护 Traces 与 Samples 的 SQLite 文件。缓存可包含原始样本文本、媒体路径和对话片段，按训练数据同等保护。备份不包含这些文件。缓存不可写时尝试使用进程私有临时目录。重建会增加冷查询延迟和磁盘占用。停掉查看进程后可删除对应索引让下次查询重建。
+
+- `trace_index.py` 按源表游标合并摘要。Trackio 原始 ID 允许含斜杠，页面使用独立别名。未记录有效状态的原生轨迹标为 `unknown`，未评分保持 null。正文搜索首次按需构建，复用 Trackio `search_text`，Vis-ML 只抽取消息和工具事件。选择详情时按 ID 读源表。
+- `tables.py` 一次遍历更新行、列和步数。历史更新、删除、回填及 run 重建会使相关 run 失效。`read_table_summary` 只读已发布版本并报告 `current`、`stale` 或 `unknown`。媒体引用归一化由 `rollout_media.py` 共享。
+- 动态字段排序按请求前缀保留候选行。实时第一页最多缓存 32 个查询，每项编码上限 512 KiB。纯追加时仅对新增候选排序，再与已缓存的前 K 行合并。条件、方向、页大小或索引代次改变时重新计算。任意文本包含查询和深分页仍可能扫描大量行。
 
 ## 3. 后端 HTTP API 契约
 
@@ -91,11 +95,17 @@
 
 | 方法与路径 | 说明 |
 |---|---|
-| `GET /projects/{p}/tables/catalog` | 经增量索引（`vis_run_table_catalog`）返回所有 Table / Media 键目录：`key`, `section`, `kind` (`"table" \| "media"`), `category` (`"sample" \| "summary"`), `media_kinds`, `runs`, `count`, `columns`, `steps_by_run`；隔离在 `heavy_read_slots` 并支持断连取消。 |
+| `GET /projects/{p}/tables/catalog` | 经增量索引（`vis_run_table_meta`）返回所有 Table / Media 键目录：`key`, `section`, `kind` (`"table" \| "media"`), `category` (`"sample" \| "summary"`), `media_kinds`, `runs`, `count`, `columns`, `steps_by_run`；隔离在 `heavy_read_slots` 并支持断连取消。 |
 | `POST /projects/{p}/tables/query` | 经 `vis_table_rows` 索引支持 `run_ids`（上限 2,000）, `keys`（上限 100）, `step` / `step_min` / `step_max`, `search`, **`filters: list[{field, op, value}]`**, **`sort_by`**, **`descending`**, `limit`（上限 500）, `offset`，返回 `{items, total, columns, steps, limit, offset}`。 |
 | `POST /projects/{p}/episodes/query` | 以 `readonly=True` 只读连接执行，保留原有字段并向后兼容扩展 **`search`**、**`filters: list[{field, op, value}]`**（支持 `step`, `status`, `split`, `sample_id`, `sampling_group`, `reward`, `num_turns`, `num_tokens`, `reward_components.*`, `scores.*`）以及动态 **`sort_by`**（含 `sample_id`, `status`, `reward_components.*`, `scores.*`），在摘要中返回 `scores`；受 `heavy_read_slots` 保护与断连取消。 |
 | `GET /projects/{p}/media?path=...` | 受安全边界保护的项目媒体字节读取端点。 |
 | `POST /projects/{p}/runs/{r}/episodes` | 支持多模态 `ContentPart[]` 与可选 `scores`。 |
+
+**实时查询扩展**
+
+- 两类查询可传 `live=true` 获得 `snapshot`，后续页同时传回该值及原条件。快照冻结追加水位，不持有跨请求数据库事务。历史改写或重建会使快照过期。客户端遇到 `Rollout snapshot expired` 时回到第一页。默认按 step 排序，同 step 的实时查询优先展示索引中新追加的记录。
+- `episodes/query` 默认只展示 Vis-ML 记录。传 `include_native=true` 后同时返回 Trackio Trace 和来源标记，`search_content=true` 扩大搜索范围。详情含原始 `native` 对象。
+- `tables/catalog?compact=1` 省略每个 run 的步数列表并提供每个 key 的 `revision`。`tables/query` 传 `compact=true` 时 `steps` 为空数组。默认接口继续返回完整步数。
 
 ### 通用 Filter 规则契约
 

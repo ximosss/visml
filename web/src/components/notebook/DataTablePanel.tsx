@@ -1,3 +1,4 @@
+import { useRolloutPage } from '../../lib/useRolloutPage';
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDown, ArrowUp, ChevronDown, ChevronRight, Columns3, GitCompare, GripVertical, Layers, Maximize2,
@@ -197,12 +198,12 @@ export function CollapsibleTableSection({
   const [rows, setRows] = useState<TableRowRecord[]>([]);
   const [total, setTotal] = useState<number | null>(null);
   const [columns, setColumns] = useState<string[]>(() => entry.columns);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+
+
   const [inspectRow, setInspectRow] = useState<TableRowRecord | null>(null);
   const sectionRef = useRef<HTMLElement | null>(null);
   const [isNearViewport, setIsNearViewport] = useState(() => typeof IntersectionObserver === 'undefined');
-  const loadedQuerySigRef = useRef('');
+
 
   useEffect(() => {
     if (typeof IntersectionObserver === 'undefined') {
@@ -241,67 +242,34 @@ export function CollapsibleTableSection({
     return allowed.has(effectiveSortBy) ? effectiveSortBy : 'step';
   }, [effectiveSortBy, entry.columns, columns]);
 
-  const filtersKey = JSON.stringify(applicableFilters);
-  const availableRunsKey = availableRunIds.join('\0');
-
+  const noRuns = runs.length > 0 && !availableRunIds.length;
+  const tableRunIds = availableRunIds.length && availableRunIds.length < entry.runs.length
+    ? [...availableRunIds].sort() : null;
+  const page = useRolloutPage({
+    identity: JSON.stringify([projectId, entry.key, tableRunIds, noRuns, search.trim(), applicableFilters, querySortBy, effectiveDescending]),
+    enabled: expanded && isNearViewport && !noRuns,
+    revision: entry.revision ?? revision, offset,
+    first: () => setOffset(0),
+    load: (signal, snapshot) => api.queryTables(projectId, {
+      run_ids: tableRunIds, keys: [entry.key], search: search.trim() || null,
+      filters: applicableFilters, sort_by: querySortBy, descending: effectiveDescending,
+      limit: PAGE_SIZE, offset, snapshot, live: true, compact: true,
+    }, signal),
+    anchor: result => result.snapshot,
+    accept: result => {
+      setRows(result.items);
+      setTotal(result.total);
+      if (result.columns.length > 0) setColumns(result.columns);
+      onRowsSnapshotRef.current?.(entry.key, result.items, result.total);
+    },
+  });
+  const { loading, error } = page;
   useEffect(() => {
-    setOffset(0);
-  }, [entry.key, search, filtersKey, availableRunsKey, querySortBy, effectiveDescending]);
-
-  const querySig = `${projectId}\0${entry.key}\0${availableRunsKey}\0${search.trim()}\0${filtersKey}\0${querySortBy}\0${effectiveDescending}\0${offset}\0${revision}`;
-
-  useEffect(() => {
-    if (!expanded || !isNearViewport) return;
-    if (runs.length > 0 && availableRunIds.length === 0) {
-      loadedQuerySigRef.current = querySig;
-      setRows([]);
-      setTotal(0);
-      setLoading(false);
-      onRowsSnapshotRef.current?.(entry.key, [], 0);
-      return;
-    }
-    if (loadedQuerySigRef.current === querySig) return;
-    const ctrl = new AbortController();
-    setLoading(true);
-    setError(null);
-
-    const tableRunIds =
-      availableRunIds.length > 0 && availableRunIds.length < entry.runs.length
-        ? availableRunIds.slice(0, 2000)
-        : null;
-    api
-      .queryTables(
-        projectId,
-        {
-          run_ids: tableRunIds,
-          keys: [entry.key],
-          search: search.trim() || null,
-          filters: applicableFilters,
-          sort_by: querySortBy,
-          descending: effectiveDescending,
-          limit: PAGE_SIZE,
-          offset,
-        },
-        ctrl.signal,
-      )
-      .then(res => {
-        if (ctrl.signal.aborted) return;
-        loadedQuerySigRef.current = querySig;
-        setRows(res.items);
-        setTotal(res.total);
-        if (res.columns.length > 0) setColumns(res.columns);
-        onRowsSnapshotRef.current?.(entry.key, res.items, res.total);
-      })
-      .catch(err => {
-        if (err instanceof Error && err.name === 'AbortError') return;
-        setError(err instanceof Error ? err.message : 'Failed to load table rows');
-      })
-      .finally(() => {
-        if (!ctrl.signal.aborted) setLoading(false);
-      });
-
-    return () => ctrl.abort();
-  }, [api, projectId, entry.key, expanded, isNearViewport, querySig, availableRunsKey, runs.length, search, filtersKey, querySortBy, effectiveDescending, offset, revision]);
+    if (!noRuns) return;
+    setRows([]);
+    setTotal(0);
+    onRowsSnapshotRef.current?.(entry.key, [], 0);
+  }, [entry.key, noRuns]);
 
   const runMetaMap = useMemo(() => {
     const map = new Map<string, { label: string; color: string }>();
@@ -513,6 +481,11 @@ export function CollapsibleTableSection({
             />
           )}
           {headerActionsExtra}
+          {expanded && !asCard && (
+            <Button size="sm" variant="ghost" onClick={event => { event.stopPropagation(); page.toggle(); }}>
+              {page.pinned ? (zh ? '回到最新' : 'Jump to latest') : (zh ? '暂停跟随' : 'Pause live')}
+            </Button>
+          )}
           {(onMoveUp || onMoveDown) && (
             <div className="flex items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100">
               {onMoveUp && (
@@ -618,7 +591,7 @@ export function CollapsibleTableSection({
         >
           {error && (
             <div className="px-4 py-2.5 text-xs" style={{ background: 'var(--status-err-soft)', color: 'var(--status-err)' }}>
-              {error}
+              {error}<Button size="sm" variant="ghost" onClick={page.retry}>{zh ? '重试' : 'Retry'}</Button>
             </div>
           )}
 

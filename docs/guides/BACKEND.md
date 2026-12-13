@@ -158,6 +158,34 @@ log_episode(
 ```
 
 - `log_episode` 是显式、同步、有界的本地 SQLite API，不改变 scalar `log()` 的后台队列；默认失败告警并递增 `write_failures`，传 `strict=True` 可传播异常。记录不可变、同采样身份精确重试幂等、不同内容报冲突；支持纯文本或多模态 `ContentPart[]`（`text` / `media`）、工具事件、`reward_components`、`scores`、文本 `tokens` 与任意同长度有限数值 `streams`。
+### 训练中查看 Rollouts
+
+在训练机上使用本地 SQLite 数据目录。用 SSH 转发 Notebook 端口，媒体和 SQLite 文件留在训练机。每个进程单独初始化 Trackio Run。共享 run 时按现有 shared 模式设置不同的 `x_label`，用稳定的 `sampling_group` 和 `sample_index` 区分同题的多次采样。同一采样重试要复用原始身份和内容。
+
+```python
+from visml import EpisodeWriter
+
+# run 已由当前进程初始化。先排空 writer，再调用 run.finish()。
+with EpisodeWriter(run=run, max_pending=4) as writer:
+    for step, responses in enumerate(rollouts):
+        batch = [
+            dict(
+                step=step, sample_id=r.prompt_id, sampling_group=actor_id,
+                sample_index=i, reward=r.reward, scores={"exact": r.exact},
+                tokens=r.text_tokens, streams={"advantage": r.advantages},
+            )
+            for i, r in enumerate(responses)
+        ]
+        receipt = writer.submit(batch)
+    writer.flush()
+```
+
+- `submit` 在调用线程校验并编码，默认同时将微批原子落盘到 `<data_root>/inbox/episodes/` 持久缓冲（`durable=True`，可选 `fsync=True`），后台线程按提交顺序写 SQLite 并在提交确认后删除缓冲文件；即便进程 OOM 或被强杀，服务后台轮询或 `visml.replay_episode_spool()` 会按身份幂等回放并隔离过期/冲突批次。调用 `receipt.result()` 可得到这一批已提交的 ID。队列满时提交会等待。校验错误直接抛出，后台错误在读取回执、后续提交、`flush()` 或退出上下文时抛出。
+- 同步调用可用 `visml.log_episodes(batch, run=run, strict=True)` 获得完整详情。每批最多 256 条、编码合计最多 64 MiB，单条最多 16,000,000 字节、131,072 个 token、64 路数值流；长上下文数值流（≥256 token）自动无损压缩存储，读取详情透明解包。超过任一上限需在调用前分批。单批发生冲突整体回滚。默认非严格模式沿用 `log_episode` 告警行为。
+- 多进程 shared run 的实时曲线查询与普通 run 共享 `.visml-cache/series-v3.sqlite` 按键增量缓存并保留 `producer_id`；媒体端点 `/api/vis/v1/projects/{p}/media` 支持 `GET`/`HEAD`、`Accept-Ranges: bytes`、`206 Partial Content` 分段流式读取（音视频最高 2 GiB、不整文件读入内存），以及面向 SSH 低带宽预览的图片缩略图（`?max_width=`）与视频首帧海报（`?preview=poster`）。
+- 已有 `run.log({"eval/dialog": trackio.Trace(...)})` 直接出现在 Traces。用 metadata 传入 `sample_id`、`sampling_group`、`reward`、`scores` 等。原生消息、metadata 和 spans 可在详情展开。视觉评估样本继续使用 `trackio.Table` 和媒体对象；同一条轨迹只需选一种写入方式。
+- 命令行示例为 `vis episode list my-project --include-native --search-content --search timeout --descending --live`。查询后续页时保持过滤与排序不变，附带 `--snapshot TOKEN --offset 100`。`vis table query` 同样支持 `--live` 和 `--snapshot`。历史编辑或索引重建后从第一页重新取快照。
+
 - 表格与媒体契约见[表格与多模态 Rollout 规范](../design/TABLES_AND_MULTIMODAL_ROLLOUTS.md)。媒体字节由 `GET /api/vis/v1/projects/{p}/media?path=...` 提供，严格限制目录边界、`O_NOFOLLOW` 防符号链接逃逸与扩展名白名单。
 - 原始模型/数据集引用、版本、别名和血缘沿用 Trackio Artifact/Registry；Vis-ML API 提供只读目录，不托管外部 checkpoint 副本。
 

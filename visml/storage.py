@@ -18,7 +18,11 @@ from visml.admission import (
     admission,
     assert_no_pending_run_moves,
 )
-from visml.projections import cleanup_run_tables, ensure_mutation_tracker
+from visml.projections import (
+    cleanup_run_tables,
+    ensure_mutation_tracker,
+    ensure_rollout_trackers,
+)
 
 __all__ = [
     "Conflict",
@@ -249,6 +253,8 @@ _RUNTIME_SCHEMA = frozenset(
         "vis_metrics_mut_delete",
         "vis_metrics_mut_backfill",
         "idx_metrics_run_id_cursor",
+        "vis_trace_clock",
+        "vis_metrics_tbl_insert",
     }
 )
 
@@ -268,6 +274,7 @@ def _ensure_runtime_schema(conn: sqlite3.Connection) -> None:
         "run_id TEXT PRIMARY KEY, generation INTEGER NOT NULL DEFAULT 0)"
     )
     ensure_mutation_tracker(conn)
+    ensure_rollout_trackers(conn)
     if any(col[1] == "run_id" for col in conn.execute("PRAGMA table_info(metrics)")):
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_metrics_run_id_cursor "

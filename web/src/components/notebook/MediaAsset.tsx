@@ -1,65 +1,8 @@
 import { useEffect, useState } from 'react';
-import { Film, Image as ImageIcon, Maximize2, Volume2 } from 'lucide-react';
+import { Film, Image as ImageIcon, Maximize2, Play, Volume2 } from 'lucide-react';
 import type { Api, MediaRef } from '../../lib/api';
 import { cn } from '../../lib/cn';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '../ui/dialog';
-
-const MAX_BLOB_CACHE = 160;
-const blobUrlCache = new Map<string, string>();
-const inflightLoads = new Map<string, Promise<string>>();
-
-function cacheKey(projectId: string, runId: string | undefined, media: MediaRef): string {
-  if (media.path) return `media:${projectId}:${media.path}`;
-  return `res:${projectId}:${runId ?? ''}:${media.resource_id ?? ''}`;
-}
-
-async function loadMediaObjectUrl(
-  api: Api,
-  projectId: string,
-  runId: string | undefined,
-  media: MediaRef,
-): Promise<string> {
-  const key = cacheKey(projectId, runId, media);
-  const cached = blobUrlCache.get(key);
-  if (cached) {
-    // Refresh LRU order
-    blobUrlCache.delete(key);
-    blobUrlCache.set(key, cached);
-    return cached;
-  }
-
-  const pending = inflightLoads.get(key);
-  if (pending) return pending;
-
-  const task = (async () => {
-    let blob: Blob;
-    if (media.path) {
-      blob = await api.fetchProjectMedia(projectId, media.path);
-    } else if (media.resource_id && runId) {
-      blob = await api.fetchRunResource(projectId, runId, media.resource_id);
-    } else {
-      throw new Error('Missing media location');
-    }
-    const url = URL.createObjectURL(blob);
-    blobUrlCache.set(key, url);
-    if (blobUrlCache.size > MAX_BLOB_CACHE) {
-      const oldestKey = blobUrlCache.keys().next().value;
-      if (oldestKey) {
-        const oldUrl = blobUrlCache.get(oldestKey);
-        blobUrlCache.delete(oldestKey);
-        if (oldUrl) URL.revokeObjectURL(oldUrl);
-      }
-    }
-    return url;
-  })();
-
-  inflightLoads.set(key, task);
-  try {
-    return await task;
-  } finally {
-    inflightLoads.delete(key);
-  }
-}
 
 interface MediaAssetProps {
   api: Api;
@@ -78,42 +21,39 @@ export function MediaAsset({
   compact = false,
   className,
 }: MediaAssetProps) {
-  const [url, setUrl] = useState<string | null>(() => {
-    const existing = blobUrlCache.get(cacheKey(projectId, runId, media));
-    return existing ?? null;
-  });
   const [error, setError] = useState<string | null>(null);
   const [lightboxOpen, setLightboxOpen] = useState(false);
+  const [inlinePlaying, setInlinePlaying] = useState(false);
+  const [posterFailed, setPosterFailed] = useState(false);
 
-  const key = cacheKey(projectId, runId, media);
+  const directUrl = media.path
+    ? api.projectMediaUrl(projectId, media.path)
+    : media.resource_id && runId
+      ? api.runResourceContentUrl(projectId, runId, media.resource_id)
+      : null;
+
+  const compactImageUrl = media.kind === 'image' && compact && media.path
+    ? api.projectMediaUrl(projectId, media.path, { maxWidth: 320 })
+    : directUrl;
+
+  const posterUrl = media.kind === 'video' && media.path
+    ? api.projectMediaUrl(projectId, media.path, { preview: 'poster', maxWidth: 480 })
+    : null;
 
   useEffect(() => {
-    let cancelled = false;
     setError(null);
-    const cached = blobUrlCache.get(key);
-    if (cached) {
-      setUrl(cached);
-      return;
-    }
-    setUrl(null);
-    loadMediaObjectUrl(api, projectId, runId, media)
-      .then(nextUrl => {
-        if (!cancelled) setUrl(nextUrl);
-      })
-      .catch(err => {
-        if (!cancelled) setError(err instanceof Error ? err.message : 'Failed to load media');
-      });
-    return () => { cancelled = true; };
-  }, [api, projectId, runId, key, media]);
+    setInlinePlaying(false);
+    setPosterFailed(false);
+  }, [projectId, runId, media.path, media.resource_id, media.kind]);
 
-  if (error) {
+  if (!directUrl || error) {
     return (
       <div
         className={cn(
           'inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-2.5 py-1.5 text-[11px] text-[var(--ink-muted)]',
           className,
         )}
-        title={error}
+        title={error || 'Missing media location'}
       >
         {media.kind === 'audio'
           ? <Volume2 className="h-3.5 w-3.5 shrink-0" />
@@ -125,22 +65,16 @@ export function MediaAsset({
     );
   }
 
-  if (!url) {
-    return (
-      <div
-        className={cn(
-          'animate-pulse rounded-lg bg-[var(--bg-subtle)]',
-          media.kind === 'audio' ? 'h-9 w-48' : compact ? 'h-20 w-24' : 'h-36 w-48',
-          className,
-        )}
-      />
-    );
-  }
-
   if (media.kind === 'audio') {
     return (
       <div className={cn('space-y-1', compact ? 'min-w-[200px] max-w-[240px]' : 'min-w-[240px] max-w-md', className)}>
-        <audio controls preload="metadata" src={url} className="h-8 w-full" />
+        <audio
+          controls
+          preload="metadata"
+          src={directUrl}
+          onError={() => setError('Failed to load audio')}
+          className="h-8 w-full"
+        />
         {media.caption && (
           <div className="truncate text-[11px] text-[var(--ink-muted)]" title={media.caption}>
             {media.caption}
@@ -154,15 +88,48 @@ export function MediaAsset({
     return (
       <>
         <div className={cn('group relative inline-block overflow-hidden rounded-lg border border-[var(--border-subtle)] bg-black/5', className)}>
-          <video
-            src={url}
-            controls
-            loop
-            muted
-            playsInline
-            preload="metadata"
-            className={cn('block bg-black/80 object-contain', compact ? 'max-h-28 max-w-[190px]' : 'max-h-64 max-w-full')}
-          />
+          {compact && !inlinePlaying ? (
+            <button
+              type="button"
+              onClick={() => setInlinePlaying(true)}
+              className="relative flex h-24 w-40 items-center justify-center bg-black/85 text-white cursor-pointer"
+              title="Stream video preview"
+              aria-label="Stream video preview"
+            >
+              {posterUrl && !posterFailed ? (
+                <img
+                  src={posterUrl}
+                  alt={media.caption || media.path || 'video poster'}
+                  loading="lazy"
+                  onError={() => setPosterFailed(true)}
+                  className="h-full w-full object-cover opacity-90 transition-opacity group-hover:opacity-100"
+                />
+              ) : (
+                <div className="flex flex-col items-center gap-1 px-2 text-[10px] text-white/70">
+                  <Film className="h-5 w-5 opacity-80" />
+                  <span className="max-w-[136px] truncate font-mono-num">
+                    {media.caption || media.path?.split('/').pop() || 'Video'}
+                  </span>
+                </div>
+              )}
+              <span className="absolute inline-flex h-8 w-8 items-center justify-center rounded-full bg-black/65 text-white shadow-sm ring-1 ring-white/25 transition-transform group-hover:scale-105">
+                <Play className="h-4 w-4 fill-current pl-0.5" />
+              </span>
+            </button>
+          ) : (
+            <video
+              src={directUrl}
+              poster={posterUrl && !posterFailed ? posterUrl : undefined}
+              controls
+              autoPlay={compact && inlinePlaying}
+              loop
+              muted
+              playsInline
+              preload="metadata"
+              onError={() => setError('Failed to stream video')}
+              className={cn('block bg-black/80 object-contain', compact ? 'max-h-28 max-w-[190px]' : 'max-h-64 max-w-full')}
+            />
+          )}
           <button
             type="button"
             onClick={() => setLightboxOpen(true)}
@@ -186,7 +153,15 @@ export function MediaAsset({
               <DialogDescription>{media.mime || 'video'}</DialogDescription>
             </DialogHeader>
             <div className="flex flex-col items-center bg-black/95 p-4">
-              <video src={url} controls autoPlay loop playsInline className="max-h-[75vh] max-w-full rounded-lg" />
+              <video
+                src={directUrl}
+                controls
+                autoPlay
+                loop
+                playsInline
+                preload="metadata"
+                className="max-h-[75vh] max-w-full rounded-lg"
+              />
             </div>
             {(media.caption || media.path) && (
               <div className="border-t border-[var(--border-subtle)] bg-[var(--bg-surface)] px-5 py-3 text-xs text-[var(--ink-secondary)]">
@@ -210,8 +185,10 @@ export function MediaAsset({
           title={media.caption || media.path || 'Inspect image'}
         >
           <img
-            src={url}
+            src={compactImageUrl ?? directUrl}
             alt={media.caption || media.path || 'media'}
+            loading="lazy"
+            onError={() => setError('Failed to load image')}
             className={cn(
               'block object-contain',
               compact ? 'max-h-24 max-w-[160px]' : 'max-h-72 max-w-full',
@@ -232,7 +209,7 @@ export function MediaAsset({
             <DialogDescription>{media.mime || 'image'}</DialogDescription>
           </DialogHeader>
           <div className="flex items-center justify-center bg-[var(--bg-canvas)] p-6">
-            <img src={url} alt={media.caption || media.path || 'media'} className="max-h-[74vh] max-w-full rounded-lg object-contain" />
+            <img src={directUrl} alt={media.caption || media.path || 'media'} className="max-h-[74vh] max-w-full rounded-lg object-contain" />
           </div>
           {(media.caption || media.path) && (
             <div className="border-t border-[var(--border-subtle)] bg-[var(--bg-surface)] px-5 py-3 text-xs text-[var(--ink-secondary)]">

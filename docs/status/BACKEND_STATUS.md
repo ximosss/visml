@@ -21,11 +21,11 @@
 
 | 领域 | 已实现 | 仍有边界 |
 |---|---|---|
-| SDK | `init/log/finish`、resume/config/summary/reducer、disabled/退出码；本机 shared scalar/Table/媒体/Trace；显式 `log_episode` API | 兼容子集；shared 不支持远端、显式 SDK step 或重新开放已关闭 ID；Episode 同步写入且仅支持本地 SQLite |
+| SDK | `init/log/finish`、resume/config/summary/reducer、disabled/退出码；本机 shared scalar/Table/媒体/Trace；显式 `log_episode`、`log_episodes` 与有界 `EpisodeWriter` | 兼容子集；shared 不支持远端、显式 SDK step 或重新开放已关闭 ID；Episode 仅支持本地 SQLite，后台写入器须在 run.finish 前排空 |
 | 本地记录 | 复用 Trackio 后台写入与 `BEGIN IMMEDIATE` 事务，服务离线可记录；flush/失败计数/持久步数；SQLite 失败尝试 JSONL inbox | SIGKILL、断电、磁盘满不是零丢失保证；元数据扩展主要支持本地 SQLite |
 | 来源 | 命令、commit、dirty、有限 diff、log 调用位置、追加式 resume 来源记录、shared producer 来源 | 未跟踪文件/子模块不是完整快照；混合代码来源的 run 不假装定义一致 |
 | 查询与增量缓存 | config/summary 排序过滤分组、per-run 增量目录与 `vis_run_agg_meta`、原始分页、精确统计、EMA、保极值降采样、源定义横轴、producer 筛选、mutation-safe 紧凑序列缓存、`read_guard` 并发隔离（metric=4 / heavy=2）与断连取消 | 跨版本并发写回缓存存在竞态风险需优先加固；`max_points > 512` / range / raw / smooth / producer 绕开紧凑缓存；单 run 首次冷扫描与大积压回退成本仍明显 |
-| 表格、媒体与 Rollouts | `trackio.Table` 与独立媒体归一化为 `MediaRef`、`vis_table_rows` 增量行级索引、`tables/catalog` 与 `tables/query` 通用过滤/排序、只读 `episodes/query`（多模态 `ContentPart[]`、`reward_components`、`scores`、文本 `tokens`、数值 `streams`）、安全媒体读取 | 暂不为尚无通用标准的 UMM 引入张量/交错 token 协议；媒体受 64 MB 与扩展名白名单限制 |
+| 表格、媒体与 Rollouts | `trackio.Table` 与独立媒体归一化为 `MediaRef`、独立的增量行级索引、Trackio Trace 适配与追加快照分页、`tables/catalog` 与 `tables/query` 通用过滤/排序、只读 `episodes/query`（多模态 `ContentPart[]`、`reward_components`、`scores`、文本 `tokens`、数值 `streams`）、安全媒体读取 | 暂不为尚无通用标准的 UMM 引入张量/交错 token 协议；媒体受 64 MB 与扩展名白名单限制 |
 | run 组/对比/布局 | 多对多成员、批量增删、目标方向、replicate_key、SDK 自动入组；原始点种子聚合、样本标准差与 run config/代码/指标对比；Runs 布局与自定义面板/分组/隐藏/颜色覆盖 CAS 持久化 | 聚合要求可信同口径、不同种子及一致非种子配置；仅精确公共 x，不插值，不证明显著性；参数敏感度未做 |
 | 实时同步 | 数据库单调时钟/per-run revision、`workspace.changed` 内容摘要、WS 15 秒 `ping` 心跳、SSH 隧道与远程客户端细分超时/瞬态重试、前端退避与按 run 增量刷新 | WS 仅为通知机制；每个连接独立轮询尚未合并为项目级单轮询；大规模高并发实时压测未完成 |
 | 笔记、Idea 与 Agent 边界 | `<data_dir>/notes/` 纯 Markdown 直接读写/重命名/删除（自动 Git 提交、可选 CAS）；多看板 Thought Blocks（Board/List/Lineage）、孤立 run 谱系与 `related_cards`/`related_notes` 关联；外部 Agent 通过 `vis` CLI（HTTP/`--offline`）与同步的 `SKILL.md` 协作 | 已移除进程内 ACP、嵌入式研究页、指标卡提案与审批流；搜索读取时构建，无常驻 watcher |

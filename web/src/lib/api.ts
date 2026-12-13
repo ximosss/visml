@@ -238,17 +238,32 @@ export class Api {
     return this.request(`${projectPath(project)}/metrics/query`, signal, query);
   }
 
-  tableCatalog(project: string, signal?: AbortSignal): Promise<TableCatalogEntry[]> {
-    return this.request(`${projectPath(project)}/tables/catalog`, signal);
+  tableCatalog(project: string, signal?: AbortSignal, compact = false): Promise<TableCatalogEntry[]> {
+    return this.request(`${projectPath(project)}/tables/catalog` + (compact ? '?compact=1' : ''), signal);
   }
 
   queryTables(project: string, query: TableQueryRequest, signal?: AbortSignal): Promise<TableQueryResult> {
     return this.request(`${projectPath(project)}/tables/query`, signal, query, 'POST');
   }
 
+  projectMediaUrl(
+    project: string,
+    relativePath: string,
+    opts?: { preview?: 'poster'; maxWidth?: number },
+  ): string {
+    const params = new URLSearchParams({ path: relativePath });
+    if (opts?.preview) params.set('preview', opts.preview);
+    if (opts?.maxWidth) params.set('max_width', String(opts.maxWidth));
+    return `${base}${projectPath(project)}/media?${params.toString()}`;
+  }
+
+  runResourceContentUrl(project: string, runId: string, resourceId: string): string {
+    return `${base}${projectPath(project)}/runs/${encodeURIComponent(runId)}/resources/${encodeURIComponent(resourceId)}/content`;
+  }
+
   async fetchProjectMedia(project: string, relativePath: string, signal?: AbortSignal): Promise<Blob> {
     const response = await fetch(
-      `${base}${projectPath(project)}/media?path=${encodeURIComponent(relativePath)}`,
+      this.projectMediaUrl(project, relativePath),
       { signal },
     );
     if (!response.ok) {

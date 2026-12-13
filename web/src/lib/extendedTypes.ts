@@ -278,7 +278,7 @@ export interface ContextSearchResult {
   total_is_lower_bound: boolean;
 }
 
-export type EpisodeStatus = 'normal' | 'error' | 'timeout' | 'truncated';
+export type EpisodeStatus = 'unknown' | 'normal' | 'error' | 'timeout' | 'truncated';
 
 export type MediaKind = 'image' | 'audio' | 'video';
 
@@ -309,6 +309,7 @@ export interface StructuredFilterRule {
 }
 
 export interface EpisodeSummary {
+  source?: 'visml' | 'trackio';
   id: string;
   run_id: string;
   step: number;
@@ -349,6 +350,7 @@ export interface EpisodeToolEvent {
 }
 
 export interface EpisodeDetail extends EpisodeSummary {
+  native?: { key: string; id: string; metadata: JsonValue; messages: JsonValue; spans: JsonValue };
   scores?: Record<string, number | boolean | string>;
   messages: EpisodeMessage[];
   tool_events: EpisodeToolEvent[];
@@ -357,6 +359,10 @@ export interface EpisodeDetail extends EpisodeSummary {
 }
 
 export interface EpisodeQueryRequest {
+  live?: boolean;
+  snapshot?: string;
+  include_native?: boolean;
+  search_content?: boolean;
   run_id?: string | null;
   run_ids?: string[] | null;
   step?: number | null;
@@ -377,6 +383,7 @@ export interface EpisodeQueryRequest {
 }
 
 export interface EpisodeQueryResult {
+  snapshot?: string;
   items: EpisodeSummary[];
   total: number;
   limit: number;
@@ -414,6 +421,7 @@ export interface TableCatalogEntry {
   count: number;
   columns: string[];
   steps_by_run: Record<string, number[]>;
+  revision?: string;
 }
 
 export interface TableRowRecord {
@@ -428,6 +436,9 @@ export interface TableRowRecord {
 }
 
 export interface TableQueryRequest {
+  live?: boolean;
+  snapshot?: string;
+  compact?: boolean;
   run_ids?: string[] | null;
   keys?: string[] | null;
   step?: number | null;
@@ -442,6 +453,7 @@ export interface TableQueryRequest {
 }
 
 export interface TableQueryResult {
+  snapshot?: string;
   items: TableRowRecord[];
   total: number;
   columns: string[];

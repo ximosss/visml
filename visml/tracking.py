@@ -1213,6 +1213,7 @@ def _extract_run_series_cache(
     run_defs: dict[str, Any],
     bounds: dict[str, Any] | None,
     requested: frozenset[str] | None = None,
+    include_producers: bool = False,
 ) -> dict[str, tuple[int, int, float | None, float | None, float, list[list[Any]]]]:
     return metric_projection.extract_run_series_cache(
         conn,
@@ -1222,6 +1223,7 @@ def _extract_run_series_cache(
         bounds=bounds,
         requested=requested,
         streaming_run_threshold=_STREAMING_RUN_THRESHOLD,
+        include_producers=include_producers,
     )
 
 
@@ -1238,6 +1240,7 @@ def _get_or_build_run_series(
     *,
     source: facts.SeriesSource | None,
     publish_budget: series_cache.PublishBudget,
+    include_producers: bool = False,
 ) -> dict[str, dict[str, Any]]:
     return metric_projection.get_or_build_run_series(
         db_id,
@@ -1253,6 +1256,7 @@ def _get_or_build_run_series(
         extract_fn=_extract_run_series_cache,
         incremental_max_delta=_SERIES_INCREMENTAL_MAX_DELTA,
         publish_budget=publish_budget,
+        include_producers=include_producers,
     )
 
 
@@ -1406,51 +1410,51 @@ def metric_query(
                     run_ids,
                 )
             }
-            if not producers_runs:
-                sources = facts.series_sources(conn, schema, run_ids)
-                publish_budget = series_cache.PublishBudget()
-                series: list[dict[str, Any]] = []
-                for rid in run_ids:
-                    read_guard.check_cancelled()
-                    rev = revisions.get(rid, 0)
-                    if rid in run_to_keys and not run_to_keys[rid]:
-                        for key in metric_keys:
-                            series.append(_empty_series(rid, key, rev))
-                        continue
-                    run_defs = definitions.get(rid, {}) if x_axis == "defined" else {}
-                    run_series = _get_or_build_run_series(
-                        db_identity,
-                        conn,
-                        rid,
-                        x_axis,
-                        rev,
-                        run_defs,
-                        run_to_keys.get(rid, metric_keys),
-                        max_points,
-                        cached_bounds.get(rid),
-                        source=sources.get(rid),
-                        publish_budget=publish_budget,
-                    )
+            sources = facts.series_sources(conn, schema, run_ids)
+            publish_budget = series_cache.PublishBudget()
+            series: list[dict[str, Any]] = []
+            for rid in run_ids:
+                read_guard.check_cancelled()
+                rev = revisions.get(rid, 0)
+                if rid in run_to_keys and not run_to_keys[rid]:
                     for key in metric_keys:
-                        item = run_series.get(key)
-                        series.append(
-                            item if item is not None else _empty_series(rid, key, rev)
-                        )
+                        series.append(_empty_series(rid, key, rev))
+                    continue
+                run_defs = definitions.get(rid, {}) if x_axis == "defined" else {}
+                run_series = _get_or_build_run_series(
+                    db_identity,
+                    conn,
+                    rid,
+                    x_axis,
+                    rev,
+                    run_defs,
+                    run_to_keys.get(rid, metric_keys),
+                    max_points,
+                    cached_bounds.get(rid),
+                    source=sources.get(rid),
+                    publish_budget=publish_budget,
+                    include_producers=rid in producers_runs,
+                )
+                for key in metric_keys:
+                    item = run_series.get(key)
+                    series.append(
+                        item if item is not None else _empty_series(rid, key, rev)
+                    )
 
-                return {
-                    "series": series,
-                    "watermark": {rid: revisions.get(rid, 0) for rid in run_ids},
-                    "x_axis": x_axis,
-                    "axis_definitions": {
-                        rid: {key: axis_cache[(rid, key)] for key in metric_keys}
-                        for rid in run_ids
-                    }
-                    if x_axis == "defined"
-                    else None,
-                    "producer_ids": producer_ids,
-                    "smooth": smooth,
-                    "read_at": time.time(),
+            return {
+                "series": series,
+                "watermark": {rid: revisions.get(rid, 0) for rid in run_ids},
+                "x_axis": x_axis,
+                "axis_definitions": {
+                    rid: {key: axis_cache[(rid, key)] for key in metric_keys}
+                    for rid in run_ids
                 }
+                if x_axis == "defined"
+                else None,
+                "producer_ids": producer_ids,
+                "smooth": smooth,
+                "read_at": time.time(),
+            }
 
         # Non-standard path (range filter, raw cursor pagination, or producer-scoped runs).
         cache_key = "metrics:" + digest(

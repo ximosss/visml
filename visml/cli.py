@@ -158,6 +158,12 @@ def parser():
     s.add_argument("--descending", action="store_true")
     s.add_argument("--limit", type=int, default=50)
     s.add_argument("--offset", type=int, default=0)
+    s.add_argument(
+        "--live",
+        action="store_true",
+        help="Return an append-stable pagination snapshot",
+    )
+    s.add_argument("--snapshot", help="Reuse the first page snapshot with --offset")
     s.add_argument("--offline", action="store_true")
 
     s = sub.add_parser("episode", help="List, show, compare, or record rollout traces")
@@ -166,6 +172,12 @@ def parser():
     s.add_argument("--run")
     s.add_argument("--id")
     s.add_argument("--sample")
+    s.add_argument(
+        "--include-native", action="store_true", help="Include Trackio Trace records"
+    )
+    s.add_argument(
+        "--search-content", action="store_true", help="Search conversation content"
+    )
     s.add_argument("--runs")
     s.add_argument("--search")
     s.add_argument("--filters", type=json.loads)
@@ -174,6 +186,12 @@ def parser():
     s.add_argument("--file", type=Path)
     s.add_argument("--limit", type=int, default=100)
     s.add_argument("--offset", type=int, default=0)
+    s.add_argument(
+        "--live",
+        action="store_true",
+        help="Return an append-stable pagination snapshot",
+    )
+    s.add_argument("--snapshot", help="Reuse the first page snapshot with --offset")
     s.add_argument("--offline", action="store_true")
 
     s = sub.add_parser("console", help="Read captured stderr/stdout logs for a run")
@@ -649,8 +667,16 @@ def execute(a):
         )
         if a.run:
             query["run_id"] = a.run
+        if a.include_native:
+            query["include_native"] = True
+        if a.search_content:
+            query["search_content"] = True
         if a.sample:
             query["sample_id"] = a.sample
+        if a.live:
+            query["live"] = True
+        if a.snapshot:
+            query["snapshot"] = a.snapshot
         if a.runs:
             query["run_ids"] = a.runs.split(",")
         if a.search:
@@ -680,6 +706,10 @@ def execute(a):
         }
         if a.key:
             query["keys"] = [k for k in a.key.split(",") if k]
+        if a.live:
+            query["live"] = True
+        if a.snapshot:
+            query["snapshot"] = a.snapshot
         if a.runs:
             query["run_ids"] = [r for r in a.runs.split(",") if r]
         if a.search:

@@ -56,6 +56,8 @@ VISML_API_TARGET=http://127.0.0.1:18641 make dev-web PORT=18642
 
 - 与 `Metrics` 共用同一份左侧 `RunExplorerSidebar` 与 4 层 Working Set 状态。
 - 统一单行顶栏切换 **`Traces`**（多轮 LLM/VLM Agent 轨迹）与 **`Samples`**（`trackio.Table` 与独立图像/GIF/音频/视频），共享 `Search`、`Filter`、`Sort`、`Compare`（已选行 / 当前筛选结果双模式行级对比）与 `Columns`。
+- Traces 汇合 Vis-ML Episode 与 Trackio Trace，搜索可匹配消息和工具内容。首次搜索按需生成文本索引。原生 Trace 未声明可识别状态时显示“未记录”。长 token 流每次渲染 1,024 个，编号、颜色范围及统计保持整条轨迹的尺度。
+- 默认第一页按所选排序跟随新记录。点击“暂停跟随”或翻页会固定当前数据范围。点击“回到最新”恢复第一页。每张 Samples 表独立控制。筛选条件改变或原快照失效时重新取页。断线重连后自动刷新，暂停全局自动刷新期间积累的事件会在恢复后合并处理。
 - 点击任意 Trace 行弹出 **Prime-RL 风格折叠式 Trace Viewer**（100% 原始等宽文本直出，内联 VLM 多模态媒体，有 token 流时可切换 Tokens 视图）；`Samples` 多表按顺序纵向折叠并按需懒加载。详见[表格与多模态 Rollout 规范](../design/TABLES_AND_MULTIMODAL_ROLLOUTS.md)。
 
 ### 5. Workspace：`Artifacts`（`#/p/{p}/workspace/artifacts/{model|dataset|lineage}`）

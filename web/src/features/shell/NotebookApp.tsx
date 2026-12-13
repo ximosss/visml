@@ -82,6 +82,7 @@ export function NotebookApp() {
     groups: false,
     ideas: false,
     episodes: false,
+    samples: false,
     artifacts: false,
   });
   const lastMetricsRevKeyRef = useRef<string | null>(null);
@@ -115,6 +116,7 @@ export function NotebookApp() {
   const [customRunColors, setCustomRunColors] = useState<Record<string, string>>({});
   const [revision, setRevision] = useState(0);
   const [metricsRevision, setMetricsRevision] = useState(0);
+  const [samplesRevision, setSamplesRevision] = useState(0);
   const [episodesRevision, setEpisodesRevision] = useState(0);
   const [artifactsRevision, setArtifactsRevision] = useState(0);
   const [liveRunRevisions, setLiveRunRevisions] = useState<Map<string, number>>(() => new Map());
@@ -414,6 +416,7 @@ export function NotebookApp() {
       groups: false,
       ideas: false,
       episodes: false,
+      samples: false,
       artifacts: false,
     };
     lastMetricsRevKeyRef.current = null;
@@ -430,6 +433,7 @@ export function NotebookApp() {
         && !flags.runs
         && !flags.groups
         && !flags.ideas
+        && !flags.samples
         && !flags.episodes
         && !flags.artifacts
       ) return;
@@ -442,12 +446,14 @@ export function NotebookApp() {
         groups: false,
         ideas: false,
         episodes: false,
+        samples: false,
         artifacts: false,
       };
       if (snap.fullMetrics) {
         // Full resync after WS/tunnel reconnect or explicit reset
         void loadProjectData(projectId, { bumpMetricsRevision: true });
         setEpisodesRevision(v => v + 1);
+        setSamplesRevision(v => v + 1);
         setArtifactsRevision(v => v + 1);
       } else if (snap.metrics) {
         // Live incremental update: refresh runs/catalog metadata without wiping unrelated runs' chart caches
@@ -459,6 +465,7 @@ export function NotebookApp() {
       } else if (snap.runs || snap.groups) {
         void loadProjectData(projectId, { onlyGroupsAndRuns: true });
       }
+      if (snap.samples) setSamplesRevision(v => v + 1);
       if (snap.episodes) {
         setEpisodesRevision(v => v + 1);
       }
@@ -519,6 +526,18 @@ export function NotebookApp() {
         const nextSections = event.sections ?? {};
         const prevSections = lastWsSectionsRef.current;
         lastWsSectionsRef.current = nextSections;
+        // Rollout streams advance independently of metric catalog and run requests.
+        // Revalidate the initial snapshot to close the HTTP / WS handshake race.
+        const tracesChanged = nextSections.episodes !== prevSections?.episodes;
+        const samplesChanged = nextSections.samples !== prevSections?.samples;
+        if (autoRefreshRef.current) {
+          if (tracesChanged) setEpisodesRevision(v => v + 1);
+          if (samplesChanged) setSamplesRevision(v => v + 1);
+        } else {
+          if (tracesChanged) dirtyFlagsRef.current.episodes = true;
+          if (samplesChanged) dirtyFlagsRef.current.samples = true;
+          if (tracesChanged || samplesChanged) setPendingUpdates(true);
+        }
         if (prevSections === null) {
           // Establish baseline without triggering redundant reload right after initial loadProjectData
           return;
@@ -532,10 +551,6 @@ export function NotebookApp() {
         }
         if (nextSections.groups !== prevSections.groups) {
           dirtyFlagsRef.current.groups = true;
-          hasRelevantChange = true;
-        }
-        if (nextSections.episodes !== prevSections.episodes) {
-          dirtyFlagsRef.current.episodes = true;
           hasRelevantChange = true;
         }
         if (nextSections.resources !== prevSections.resources) {
@@ -790,6 +805,7 @@ export function NotebookApp() {
                     || flags.runs
                     || flags.groups
                     || flags.ideas
+                    || flags.samples
                     || flags.episodes
                     || flags.artifacts
                   )
@@ -804,9 +820,11 @@ export function NotebookApp() {
                     groups: false,
                     ideas: false,
                     episodes: false,
+                    samples: false,
                     artifacts: false,
                   };
                   setLiveRunRevisions(new Map(Object.entries(lastMetricsRevsRef.current)));
+                  if (flags.samples || needFull) setSamplesRevision(v => v + 1);
                   if (needEpisodes) setEpisodesRevision(v => v + 1);
                   if (needArtifacts) setArtifactsRevision(v => v + 1);
                   void loadProjectData(route.project, { bumpMetricsRevision: needFull });
@@ -893,6 +911,7 @@ export function NotebookApp() {
                     revision={revision}
                     metricsRevision={metricsRevision}
                     episodesRevision={episodesRevision}
+                    samplesRevision={samplesRevision}
                     artifactsRevision={artifactsRevision}
                     liveRunRevisions={liveRunRevisions}
                     theme={theme}

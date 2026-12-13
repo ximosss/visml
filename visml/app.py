@@ -16,7 +16,7 @@ import anyio
 import orjson
 from pydantic import ValidationError
 from starlette.concurrency import run_in_threadpool
-from starlette.responses import JSONResponse, Response
+from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import BaseRoute, Route, WebSocketRoute
 from starlette.websockets import WebSocketDisconnect, WebSocketState
 
@@ -103,6 +103,15 @@ def create_app(*, token=None, lock=True, allowed_hosts=None):
                 with os.scandir(inbox) as it:
                     if any(it):
                         import_inbox_dir()
+            ep_spool = episodes.episode_spool_dir()
+            if ep_spool.is_dir() and not ep_spool.is_symlink():
+                with os.scandir(ep_spool) as it:
+                    if any(
+                        entry.name.endswith(".epbatch")
+                        and not entry.name.startswith(".")
+                        for entry in it
+                    ):
+                        episodes.replay_episode_spool()
             from visml.shared import reconcile
 
             for project in tracking.projects():
@@ -449,7 +458,9 @@ def create_app(*, token=None, lock=True, allowed_hosts=None):
     route(
         "/projects/{p}/tables/catalog",
         "GET",
-        lambda req, p: tables.table_catalog(p),
+        lambda req, p: tables.table_catalog(
+            p, compact=req.query_params.get("compact") == "1"
+        ),
         bounded_read=True,
     )
     route(
@@ -461,14 +472,134 @@ def create_app(*, token=None, lock=True, allowed_hosts=None):
     )
 
     def serve_media(req, p):
-        data, mime = tables.read_media(p, req.query_params.get("path", ""))
-        return Response(
-            data,
+        rel_path = req.query_params.get("path", "")
+        preview = req.query_params.get("preview")
+        raw_max_width = req.query_params.get("max_width")
+        max_width: int | None = None
+        if raw_max_width is not None:
+            try:
+                max_width = int(raw_max_width)
+            except ValueError as exc:
+                raise ValueError("max_width must be an integer") from exc
+
+        if preview == "poster":
+            rendered = tables.read_media_preview(
+                p, rel_path, preview="poster", max_width=max_width
+            )
+            if rendered is None:
+                return Response(
+                    status_code=204,
+                    headers={
+                        "Cache-Control": "private, max-age=60",
+                        "X-Content-Type-Options": "nosniff",
+                    },
+                )
+            data, mime = rendered
+            return Response(
+                data,
+                media_type=mime,
+                headers={
+                    "Cache-Control": "private, max-age=3600",
+                    "X-Content-Type-Options": "nosniff",
+                },
+            )
+
+        if max_width is not None and not req.headers.get("range"):
+            rendered = tables.read_media_preview(p, rel_path, max_width=max_width)
+            if rendered is not None:
+                data, mime = rendered
+                return Response(
+                    data,
+                    media_type=mime,
+                    headers={
+                        "Cache-Control": "private, max-age=3600",
+                        "X-Content-Type-Options": "nosniff",
+                    },
+                )
+
+        file_fd, size, mime, mtime_ns, _safe_path = tables.open_media_file(p, rel_path)
+        etag = f'"{size:x}-{mtime_ns:x}"'
+        base_headers = {
+            "Accept-Ranges": "bytes",
+            "ETag": etag,
+            "Cache-Control": "private, max-age=300",
+            "X-Content-Type-Options": "nosniff",
+        }
+        try:
+            byte_range = tables.parse_byte_range(req.headers.get("range"), size)
+        except tables.RangeNotSatisfiable:
+            os.close(file_fd)
+            return Response(
+                status_code=416,
+                headers={
+                    **base_headers,
+                    "Content-Range": f"bytes */{size}",
+                },
+            )
+
+        if req.method == "HEAD":
+            os.close(file_fd)
+            if byte_range is not None:
+                start, end = byte_range
+                return Response(
+                    status_code=206,
+                    media_type=mime,
+                    headers={
+                        **base_headers,
+                        "Content-Range": f"bytes {start}-{end}/{size}",
+                        "Content-Length": str(end - start + 1),
+                    },
+                )
+            return Response(
+                status_code=200,
+                media_type=mime,
+                headers={
+                    **base_headers,
+                    "Content-Length": str(size),
+                },
+            )
+
+        if byte_range is not None:
+            start, end = byte_range
+            length = end - start + 1
+            status_code = 206
+            headers = {
+                **base_headers,
+                "Content-Range": f"bytes {start}-{end}/{size}",
+                "Content-Length": str(length),
+            }
+        else:
+            start = 0
+            length = size
+            status_code = 200
+            headers = {
+                **base_headers,
+                "Content-Length": str(length),
+            }
+
+        def _stream(fd: int, offset: int, remaining: int):
+            try:
+                with os.fdopen(fd, "rb") as handle:
+                    fd = -1
+                    if offset:
+                        handle.seek(offset)
+                    while remaining > 0:
+                        chunk = handle.read(
+                            min(tables.MEDIA_STREAM_CHUNK_BYTES, remaining)
+                        )
+                        if not chunk:
+                            break
+                        remaining -= len(chunk)
+                        yield chunk
+            finally:
+                if fd >= 0:
+                    os.close(fd)
+
+        return StreamingResponse(
+            _stream(file_fd, start, length),
+            status_code=status_code,
             media_type=mime,
-            headers={
-                "Cache-Control": "private, max-age=300",
-                "X-Content-Type-Options": "nosniff",
-            },
+            headers=headers,
         )
 
     route("/projects/{p}/media", "GET", serve_media)
