@@ -88,6 +88,7 @@ def test_visml_module_import_graph_is_strict_dag():
     assert all_edges["storage"].issubset({"admission", "projections", "read_guard"})
     assert all_edges["projections"] == set()
     assert all_edges["series_cache"] == set()
+    assert all_edges["query_cache"] == set()
     assert "tracking" not in all_edges["tables"]
     assert "tracking" not in all_edges["comparison"]
     assert "ideas" not in all_edges["notes"]
@@ -805,3 +806,139 @@ def test_a5_cold_delete_and_restore_instance_rotation(isolated_storage, tmp_path
         )
     s2 = t.metric_query(p, ["r1"], ["loss"], max_points=50)
     assert s2["series"][0]["statistics"]["mean"] == pytest.approx(99.0)
+
+
+def test_read_paths_never_contend_on_project_sqlite_write_lock(
+    isolated_storage, monkeypatch
+):
+    """Catalog, runs, summary checkpoints, and metric queries must publish exclusively
+    to `.visml-cache/query-v1-*.sqlite` and succeed even while a training writer holds
+    `BEGIN IMMEDIATE` on `<project>.db`."""
+    import contextlib
+
+    import trackio
+    from trackio.sqlite_storage import SQLiteStorage
+    from visml import committed_summary, query_cache, storage
+
+    p = "zero-lock-contention"
+    run = trackio.init(project=p, name="writer-run")
+    run.log({"loss": 4.0, "acc": 0.5}, step=0)
+    run.summary["note"] = "manual-keep"
+    run.finish()
+
+    # Append an uncheckpointed tail row (simulating live training ahead of summary flush).
+    SQLiteStorage.bulk_log(
+        p,
+        "writer-run",
+        [{"loss": 1.5, "acc": 0.9}],
+        steps=[1],
+        run_id=run.id,
+        writer_token=run._vis_writer_token,
+    )
+
+    # Hold an exclusive write transaction on <project>.db simulating an active training flush.
+    writer_conn = sqlite3.connect(project_path(p), timeout=0.05)
+    try:
+        writer_conn.execute("BEGIN IMMEDIATE")
+
+        # All read paths must complete immediately without waiting on or writing <project>.db.
+        runs_res = t.runs(p)
+        item = next(r for r in runs_res if r["id"] == run.id)
+        assert item["row_count"] == 2
+        assert item["summary"]["loss"] == pytest.approx(1.5)
+        assert item["summary"]["note"] == "manual-keep"
+
+        cat_res = t.catalog(p)
+        cat_keys = {entry["key"]: entry for entry in cat_res}
+        assert cat_keys["loss"]["count"] == 2
+        assert cat_keys["acc"]["count"] == 2
+
+        q_v3 = t.metric_query(p, [run.id], ["loss"], max_points=250)
+        assert q_v3["series"][0]["statistics"]["count"] == 2
+
+        q_nonstd = t.metric_query(p, [run.id], ["loss"], max_points=1000, smooth=0.5)
+        assert len(q_nonstd["series"][0]["points"]) == 2
+
+        # Clear in-memory caches and verify disk sidecar serves repeat reads with 0 metrics scans
+        # and 0 summary tail folds while the training write lock is STILL held.
+        with t._QUERY_MEM_LOCK:
+            t._QUERY_MEM_CACHE.clear()
+
+        traced_sql: list[str] = []
+        orig_db = storage.db
+
+        @contextlib.contextmanager
+        def tracing_db(project: str, *, readonly: bool = False):
+            assert readonly is True, "Read path must never open project DB for writing"
+            with orig_db(project, readonly=readonly) as conn:
+                conn.set_trace_callback(traced_sql.append)
+                try:
+                    yield conn
+                finally:
+                    conn.set_trace_callback(None)
+
+        monkeypatch.setattr(t, "db", tracing_db)
+        with patch.object(
+            committed_summary,
+            "_fold_payload",
+            side_effect=AssertionError("unexpected repeated summary fold"),
+        ):
+            runs_res2 = t.runs(p)
+            assert next(r for r in runs_res2 if r["id"] == run.id)["summary"][
+                "loss"
+            ] == pytest.approx(1.5)
+            cat_res2 = t.catalog(p)
+            assert {entry["key"] for entry in cat_res2} == {"loss", "acc"}
+            q_nonstd2 = t.metric_query(
+                p, [run.id], ["loss"], max_points=1000, smooth=0.5
+            )
+            assert len(q_nonstd2["series"][0]["points"]) == 2
+        monkeypatch.setattr(t, "db", orig_db)
+
+        metric_scans = [sql for sql in traced_sql if "FROM metrics" in sql]
+        assert metric_scans == [], (
+            f"Unexpected metrics scan on sidecar hit: {metric_scans}"
+        )
+    finally:
+        writer_conn.rollback()
+        writer_conn.close()
+
+    # Project DB must never have created legacy cache tables or populated vis_query_cache.
+    with db(p, readonly=True) as conn:
+        tables_present = {
+            r[0]
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        }
+        assert "vis_run_agg_meta" not in tables_present
+        assert "vis_run_catalog_meta" not in tables_present
+        assert "vis_run_catalog_keys" not in tables_present
+        assert conn.execute("SELECT COUNT(*) FROM vis_query_cache").fetchone()[0] == 0
+
+    # Sidecar cache file exists under .visml-cache and degrades gracefully if unwritable.
+    sidecar = query_cache.cache_path(project_path(p).parent, p, create=False)
+    assert sidecar.is_file()
+
+
+def test_query_cache_degrades_gracefully_when_cache_dir_unwritable(isolated_storage):
+    """A blocked/unwritable `.visml-cache` must never break `runs`, `catalog`, or `metric_query`."""
+    p = "unwritable-cache"
+    t.create_project(p)
+    with db(p) as conn:
+        conn.execute(
+            "INSERT INTO configs(run_id,run_name,config,created_at) VALUES('r1','r1','{}','2026-12-11T00:00:00')"
+        )
+        conn.execute(
+            "INSERT INTO metrics(run_id,run_name,timestamp,step,metrics) VALUES('r1','r1','2026-12-11T00:00:00',0,'{\"loss\":2.5}')"
+        )
+    # Block `.visml-cache` by placing a regular file at that path.
+    blocker = project_path(p).parent / ".visml-cache"
+    if blocker.exists():
+        import shutil
+
+        shutil.rmtree(blocker)
+    blocker.write_text("not a directory", encoding="utf-8")
+
+    assert t.runs(p)[0]["summary"]["loss"] == pytest.approx(2.5)
+    assert [m["key"] for m in t.catalog(p)] == ["loss"]
+    res = t.metric_query(p, ["r1"], ["loss"], max_points=1000, smooth=0.2)
+    assert len(res["series"][0]["points"]) == 1

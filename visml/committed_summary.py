@@ -153,6 +153,9 @@ def _load_or_advance(
     merge_manual: bool = False,
     persist: bool = True,
     legacy: dict[str, Any] | None = None,
+    external_checkpoint: dict[str, Any] | None = None,
+    run_revision: int = 0,
+    run_generation: int = 0,
 ):
     """Fold one snapshot. The cursor and accumulator are a single checkpoint.
 
@@ -180,6 +183,7 @@ def _load_or_advance(
     auto_summary: dict[str, Any] = {}
     stats: dict[str, dict[str, Any]] = {}
     reused_checkpoint = False
+    used_external = False
     if (
         tracker_ok
         and existing
@@ -191,26 +195,50 @@ def _load_or_advance(
         auto_summary = json.loads(existing["auto_summary"])
         stats = json.loads(existing["stats"])
         reused_checkpoint = True
+    exact_external = False
+    if (
+        not persist
+        and tracker_ok
+        and external_checkpoint is not None
+        and external_checkpoint.get("generation") == run_generation
+        and external_checkpoint.get("mutation_seq") == seq
+        and external_checkpoint.get("defs_hash") == defs_hash
+        and int(external_checkpoint.get("revision", -1)) <= run_revision
+        and (
+            not reused_checkpoint
+            or int(external_checkpoint.get("last_rowid", 0)) > last_rowid
+        )
+    ):
+        last_rowid = int(external_checkpoint["last_rowid"])
+        auto_summary = dict(external_checkpoint["auto_summary"])
+        stats = {k: dict(v) for k, v in external_checkpoint["stats"].items()}
+        reused_checkpoint = True
+        used_external = True
+        exact_external = (
+            run_revision > 0
+            and int(external_checkpoint.get("revision", -1)) == run_revision
+        )
     compiled_defs = compile_definitions(metric_defs)
     rows_folded = 0
-    for row_id, raw in conn.execute(
-        "SELECT id,metrics FROM metrics WHERE run_id=? AND id>? ORDER BY id",
-        (run_id, last_rowid),
-    ):
-        last_rowid = int(row_id)
-        rows_folded += 1
-        try:
-            payload = orjson.loads(raw)
-        except orjson.JSONDecodeError:
-            continue
-        if isinstance(payload, dict):
-            _fold_payload(
-                payload,
-                compiled_defs=compiled_defs,
-                is_shared=is_shared,
-                auto_summary=auto_summary,
-                stats=stats,
-            )
+    if not exact_external:
+        for row_id, raw in conn.execute(
+            "SELECT id,metrics FROM metrics WHERE run_id=? AND id>? ORDER BY id",
+            (run_id, last_rowid),
+        ):
+            last_rowid = int(row_id)
+            rows_folded += 1
+            try:
+                payload = orjson.loads(raw)
+            except orjson.JSONDecodeError:
+                continue
+            if isinstance(payload, dict):
+                _fold_payload(
+                    payload,
+                    compiled_defs=compiled_defs,
+                    is_shared=is_shared,
+                    auto_summary=auto_summary,
+                    stats=stats,
+                )
     if existing is None and legacy:
         # Old databases lack key provenance. Preserve custom values, including
         # overrides distinct from their reconstructed automatic values.
@@ -266,9 +294,12 @@ def _load_or_advance(
         and tracker_ok
         and existing is not None
         and (rows_folded > 0 or not reused_checkpoint)
+        and (rows_folded > 0 or not used_external)
     ):
         checkpoint = {
             "run_id": run_id,
+            "generation": run_generation,
+            "revision": run_revision,
             "last_rowid": last_rowid,
             "defs_hash": defs_hash,
             "auto_summary": auto_summary,
@@ -299,9 +330,14 @@ def resume_summary(conn, previous):
 
 
 def summary_at_snapshot_with_checkpoint(
-    conn, state
+    conn,
+    state,
+    *,
+    external_checkpoint: dict[str, Any] | None = None,
+    run_revision: int = 0,
+    run_generation: int = 0,
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
-    """Read summary at the caller's pinned snapshot and return an optional CAS checkpoint."""
+    """Read summary at the caller's pinned snapshot and return an optional sidecar checkpoint."""
     if (
         state.get("source") not in ("sdk", "sdk-shared")
         or not conn.execute(
@@ -320,6 +356,9 @@ def summary_at_snapshot_with_checkpoint(
         metric_defs=orjson.loads(raw_defs),
         is_shared=state["source"] == "sdk-shared",
         persist=False,
+        external_checkpoint=external_checkpoint,
+        run_revision=run_revision,
+        run_generation=run_generation,
     )
     if checkpoint is not None:
         checkpoint["raw_metric_defs"] = raw_defs

@@ -63,16 +63,16 @@ DERIVED_PROJECTIONS: tuple[ProjectionSpec, ...] = (
     ProjectionSpec(
         "vis_series_proj_v2_runs", owner="metric_projection", generation=2, legacy=True
     ),
-    # Run catalog & aggregation projections
-    ProjectionSpec("vis_run_catalog_meta", owner="tracking", generation=1),
-    ProjectionSpec("vis_run_catalog_keys", owner="tracking", generation=1),
-    ProjectionSpec("vis_run_agg_meta", owner="tracking", generation=1),
-    # Table projections & A3 read-only table summary projection
-    ProjectionSpec("vis_run_table_catalog", owner="tables", generation=1),
-    ProjectionSpec("vis_run_table_meta", owner="tables", generation=1),
-    ProjectionSpec("vis_table_rows", owner="tables", generation=1),
-    ProjectionSpec("vis_table_key_columns", owner="tables", generation=1),
-    ProjectionSpec("vis_table_summary_runs", owner="tables", generation=1),
+    # Legacy project-DB run catalog & aggregation projections (moved to .visml-cache/query-v1-*.sqlite)
+    ProjectionSpec("vis_run_catalog_meta", owner="tracking", generation=1, legacy=True),
+    ProjectionSpec("vis_run_catalog_keys", owner="tracking", generation=1, legacy=True),
+    ProjectionSpec("vis_run_agg_meta", owner="tracking", generation=1, legacy=True),
+    # Legacy project-DB table projections (moved to .visml-cache/samples-v1-*.sqlite)
+    ProjectionSpec("vis_run_table_catalog", owner="tables", generation=1, legacy=True),
+    ProjectionSpec("vis_run_table_meta", owner="tables", generation=1, legacy=True),
+    ProjectionSpec("vis_table_rows", owner="tables", generation=1, legacy=True),
+    ProjectionSpec("vis_table_key_columns", owner="tables", generation=1, legacy=True),
+    ProjectionSpec("vis_table_summary_runs", owner="tables", generation=1, legacy=True),
 )
 
 # Project-level derived caches cleared whenever a run is deleted.

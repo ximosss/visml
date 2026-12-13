@@ -62,6 +62,7 @@ Vis-ML 采用**单进程本机服务 + 本地 SQLite/Markdown 双源存储 + Rea
 | `storage.py` | `vis_migrations`（v1–v7，校验 v1 checksum，自包含 DDL 不反向导入领域模块）、项目 DB 上下文管理（SQLite PRAGMA 调优、只读连接隔离、`section="cache"` 派生写隔离与短 busy timeout）、`register_commit_hook` / `register_run_cleanup` 注册机制与安全的 `delete_run_extensions` / `delete_run_files`（`O_NOFOLLOW`） |
 | `metric_projection.py` | T06 曲线计算。使用调用方固定的事实快照，按键复用可信前缀，合并同一次追加扫描并限制采样点数。 |
 | `series_cache.py` | T06 本机缓存。只接收来源标识与不可变的检查点，负责有界内存、独立 SQLite 文件和异步发布，不持有项目连接。 |
+| `query_cache.py` | 读路径派生缓存侧车（`.visml-cache/query-v1-<hash>.sqlite`）。隔离目录索引、run 聚合、非标查询缓存与读侧自动摘要检查点，使全部读路径对项目 `.db` 严格只读、与训练零写锁竞争。 |
 | `app.py` | Starlette ASGI 组装、`Security`（Host/Origin 校验）、单 worker `service.lock`、`poll_inbox`（带文件签名跳过空闲项目）、`/api/vis/v1/*` HTTP 路由、`/api/vis/v1/events` WebSocket（独立 `metrics_producer` / `workspace_producer` / `heartbeat_producer` 共用单路串行发送器，故障隔离与 15s `ping` 心跳）与 `orjson` 响应序列化 |
 | `contracts.py` | 全部请求体 Pydantic 契约（`extra="forbid"`），含规模上限（如 `MetricQuery` 最多 200 run × 200 key、`RunQuery`/`TableQuery`/`EpisodeQuery` 单页上限 500） |
 | `read_guard.py` | 重读/指标读的并发信号量（`metric_read_slots=4`、`heavy_read_slots=2`）与客户端断连监听；通过 SQLite `set_progress_handler` 在断连时及时中断长查询并返回 `499` |
@@ -103,11 +104,10 @@ Vis-ML 采用**单进程本机服务 + 本地 SQLite/Markdown 双源存储 + Rea
 |---|---|---|
 | `vis_revision_clock` / `vis_data_revisions` | `storage.py` (v4) | 触发器维护项目单调时钟与 per-run 数据版本号，避免删除重建同 ID 命中旧缓存 |
 | `vis_metrics_mutations` | `projections.py`、`facts.py` | 记录历史改写、删除和显式 ID 回填。追加路径只补齐已验证游标之后的数据。 |
-| `vis_run_agg_meta` | `tracking.py` | Per-run 聚合元数据缓存（行数、最后 step/timestamp 等），支持复用旧 `runs_agg` 缓存并按单 run 增量更新，避免全表扫描 |
-| `vis_run_catalog_meta` / `vis_run_catalog_keys` | `tracking.py` | Per-run 指标目录缓存；目录命中时直接返回，不再全扫 `metrics` 表 |
+| `vis_run_agg_meta` / `vis_run_catalog_*` | `query_cache.py` / `tracking.py` | 已迁移至独立侧车 `.visml-cache/query-v1-<hash>.sqlite`（带库实例、run 代次与 `mutation_seq` 校验）；训练库中的旧同名表仅保留删除 run 时的清理兼容。 |
 | `vis_series_proj_v2_runs` / `vis_series_proj_v2_points` | `projections.py` | 旧版项目表。删除 run 时仍清理，v3 不读写旧缓存。 |
 | `vis_run_table_meta` / `vis_table_rows` / `vis_table_key_columns` / `sample_steps` | `tables.py` | 存在独立的 Samples 索引文件中。按 run 同步行、列、步数和目录。训练库中的旧缓存仅保留清理兼容性。 |
-| `vis_committed_summaries` | `committed_summary.py` | 保留用户手工覆盖、删除标记和可重建的自动统计。快照读取会补算 SDK 尚未归并的已提交事实。 |
+| `vis_committed_summaries` | `committed_summary.py` | 项目库仅由写路径（SDK/移动）维护权威手工覆盖、删除标记和写侧检查点；读路径推算的自动摘要检查点落在 `.visml-cache/query-v1-<hash>.sqlite`，不抢占项目库写锁。 |
 | `vis_db_instance` / `vis_run_instances` | `storage.py` & `projections.py` | 项目数据库实例标识（恢复备份时强制轮换）与 per-run 重建代次，由静态声明清单 `projections.py` 驱动冷启动统一清理 |
 | `vis_episodes` | `episodes.py` (v6) | 原生轨迹主表；查询路径采用 `readonly=True` 与服务端过滤/排序/分页，不在只读请求路径做写迁移 |
 
@@ -145,7 +145,7 @@ Vis-ML 采用**单进程本机服务 + 本地 SQLite/Markdown 双源存储 + Rea
 - `facts.series_sources` 在同一读事务批量查所选 run 的库实例、重建代次与变更序号。曲线查询只查这些 run 的版本与可信索引，不反序列化整个项目的目录和摘要。目录在可证明只追加时直接扫描游标之后的行。
 - 短历史冷建时记录完整键清单，能证明原本不存在的键可从空前缀追赶。达到 10,000 行的冷查询只提取请求的键。翻页与重新组合键可复用交集。不同游标从最早需要的位置合扫一次，每键只接纳自身游标之后的数据，每批最多 2,000 行。自定义轴读取同一行的轴字段。稀疏键保留原始统计，绘图仍为有损采样。
 - `<数据目录>/.visml-cache/series-v3.sqlite` 只存可重建曲线，整目录备份排除该缓存目录。作用域包括来源路径和 inode、实例、run、代次、历史变更序号、轴、定义和投影格式。相同作用域内检查点按指标键和版本更新。旧快照拒绝未来版本，历史改写或恢复后旧条目不可复用。失效条目随容量淘汰，删除 run 不保证立即擦除缓存字节。
-- 内存上限为 8,192 条或 64 MiB 序列化载荷。单写线程最多排队 16 个作用域，只保留待写键，淘汰后允许跳过。SQLite 主文件上限 65,536 页，默认 4 KiB 页时约 256 MiB，另计 WAL。缓存缺失、锁忙、只读或损坏时回到内存或事实计算。同步调用的写锁等待单次最多 25 ms，共享 250 ms 预算，首次遇忙后停止该请求的其余落盘。训练写入不获取该文件写锁。目录、表格和 run 摘要仍可能在项目库发布。
+- 内存上限为 8,192 条或 64 MiB 序列化载荷。单写线程最多排队 16 个作用域，只保留待写键，淘汰后允许跳过。SQLite 主文件上限 65,536 页，默认 4 KiB 页时约 256 MiB，另计 WAL。缓存缺失、锁忙、只读或损坏时回到内存或事实计算。同步调用的写锁等待单次最多 25 ms，共享 250 ms 预算，首次遇忙后停止该请求的其余落盘。训练写入不获取该文件写锁；目录、run 聚合、查询缓存与读侧摘要检查点同样隔离在 `.visml-cache/query-v1-<hash>.sqlite`，表格/轨迹索引隔离在 `.visml-cache/{samples,traces}-v1-<hash>.sqlite`。
 - `layoutCommit.ts` 统一同项目布局队列、回执核验与一次冲突重试。`useRunsLayout.ts` 管理草稿版本、防抖、取消和冲突冻结。相同字段冲突保留两份内容，等待用户选择。没有新编辑时，写失败后等待重试，避免循环保存。
 
 回归依据见 [本地恢复与性能测试](../../tests/visml/test_local_recovery.py)、[独立性测试](../../tests/visml/test_architecture_decoupling.py) 和 [布局测试](../../web/tests/notebook-layout.test.cjs)。B5 需要另外在已打开的浏览器图表上测量从 `run.log()` 到目标点绘制的延迟。
