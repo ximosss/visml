@@ -607,6 +607,15 @@ def test_long_context_rl_opd_packed_streams_roundtrip_and_idempotent():
             assert resp.headers.get("content-encoding") == "gzip"
             assert resp.headers.get("vary") == "Accept-Encoding"
             assert resp.json()["num_tokens"] == n
+
+            # Explicit gzip;q=0 must NOT receive gzip-compressed payload.
+            refused = client.get(
+                f"{API}/projects/{p}/episodes/{saved['id']}",
+                headers={"Accept-Encoding": "gzip;q=0, identity"},
+            )
+            assert refused.status_code == 200
+            assert "content-encoding" not in refused.headers
+            assert refused.json()["num_tokens"] == n
     finally:
         run.finish()
 
@@ -634,6 +643,7 @@ def test_cross_format_episode_retry_is_idempotent_and_detects_mutation(producer)
         sampling_group="g0",
         sample_index=0,
         reward=0.5,
+        scores={"exact": True},
         tokens=tokens,
         streams=streams,
     )
@@ -666,6 +676,11 @@ def test_cross_format_episode_retry_is_idempotent_and_detects_mutation(producer)
     mutated = dict(rec, streams={"adv": [999.0] + streams["adv"][1:]})
     with pytest.raises(episodes.Conflict):
         visml.log_episode(run=producer, strict=True, **mutated)
+
+    # Type changes like True vs 1.0 in scores must NOT pass Python dict equality.
+    type_changed = dict(rec, scores={"exact": 1.0})
+    with pytest.raises(episodes.Conflict):
+        visml.log_episode(run=producer, strict=True, **type_changed)
 
 
 def test_move_run_refuses_pending_episode_spool_but_allows_quarantined():

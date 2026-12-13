@@ -183,6 +183,24 @@ def create_app(*, token=None, lock=True, allowed_hosts=None):
     metric_read_slots = asyncio.Semaphore(4)
     heavy_read_slots = asyncio.Semaphore(2)
 
+    def _accepts_gzip(accept_encoding: str) -> bool:
+        import math
+
+        for item in accept_encoding.split(","):
+            parts = [part.strip().lower() for part in item.split(";") if part.strip()]
+            if not parts or parts[0] != "gzip":
+                continue
+            q = 1.0
+            for param in parts[1:]:
+                if param.startswith("q="):
+                    try:
+                        q = float(param[2:].strip())
+                    except ValueError:
+                        q = 0.0
+            if math.isfinite(q) and q > 0.0:
+                return True
+        return False
+
     def encode_response(result, request_id: str, accept_encoding: str = "") -> Response:
         if isinstance(result, Response):
             result.headers.setdefault("X-Request-ID", request_id)
@@ -190,10 +208,11 @@ def create_app(*, token=None, lock=True, allowed_hosts=None):
         cleaned = tracking.clean(result)
         raw_json = orjson.dumps(cleaned)
         headers = {"X-Request-ID": request_id}
-        if len(raw_json) >= 8192 and "gzip" in accept_encoding.lower():
-            raw_json = gzip.compress(raw_json, compresslevel=1)
-            headers["Content-Encoding"] = "gzip"
+        if len(raw_json) >= 8192:
             headers["Vary"] = "Accept-Encoding"
+            if _accepts_gzip(accept_encoding):
+                raw_json = gzip.compress(raw_json, compresslevel=1)
+                headers["Content-Encoding"] = "gzip"
         return Response(
             content=raw_json,
             media_type="application/json",

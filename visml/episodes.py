@@ -465,7 +465,7 @@ def _insert_episode(conn, tables, run_id, payload, encoded, identity):
     if stored != encoded:
         if (
             "_packed_streams" not in stored and "_packed_streams" not in encoded
-        ) or _decode_payload(stored) != _decode_payload(encoded):
+        ) or dumps(_decode_payload(stored)) != dumps(_decode_payload(encoded)):
             raise Conflict(
                 "Episode ID or sampling identity already has different content/ownership"
             )
