@@ -33,3 +33,5 @@ examples/files/object3d/
 .ruff_cache/
 .mypy_cache/
 .local/
+.hypothesis/
+.benchmarks/

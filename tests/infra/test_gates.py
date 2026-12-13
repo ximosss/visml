@@ -342,3 +342,20 @@ def test_pre_commit_routes_workflow_and_node_version_changes(
     assert module.main() == 0
     for command in expected:
         assert command in calls
+
+
+def test_benchmark_is_opt_in_and_uses_isolated_runner(monkeypatch):
+    dev = load("dev")
+    calls = []
+    monkeypatch.setattr(dev, "tests", calls.append)
+    monkeypatch.setattr(sys, "argv", ["dev.py", "benchmark"])
+    monkeypatch.delenv("BENCH_COMPARE", raising=False)
+    monkeypatch.setenv("BENCH_FAIL", "median:20%")
+    assert dev.main() == 1 and not calls
+    monkeypatch.setenv("BENCH_COMPARE", "0001")
+    assert dev.main() == 0
+    assert "--benchmark-compare=0001" in calls[0]
+    assert "--benchmark-compare-fail=median:20%" in calls[0]
+    assert "--benchmark-only" in calls[0]
+    assert (REPO / calls[0][0]).is_file()
+    assert not Path(calls[0][0]).name.startswith("test_")

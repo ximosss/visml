@@ -312,6 +312,7 @@ def main() -> int:
             "check-web",
             "test",
             "test-backend",
+            "benchmark",
             "test-web",
             "build-web",
             "format",
@@ -342,6 +343,22 @@ def main() -> int:
             tests(REGRESSION_TESTS)
         elif args.command == "test-backend":
             tests(["tests/visml", "tests/infra"])
+        elif args.command == "benchmark":
+            options = [
+                "tests/visml/bench_tracking.py",
+                "--benchmark-only",
+                "--benchmark-storage=.local/benchmarks",
+                "--benchmark-save=tracking-v1",
+                "--benchmark-save-data",
+            ]
+            baseline = os.environ.get("BENCH_COMPARE")
+            if baseline:
+                options.append(f"--benchmark-compare={baseline}")
+            if limit := os.environ.get("BENCH_FAIL"):
+                if not baseline:
+                    raise ValueError("BENCH_FAIL requires BENCH_COMPARE")
+                options.append(f"--benchmark-compare-fail={limit}")
+            tests(options)
         elif args.command == "test-web":
             web("test")
         elif args.command == "build-web":

@@ -71,6 +71,7 @@ make dev-web             # Notebook 工作区前端，另开终端；代理同 w
 | `make check` | 上述两类静态检查 |
 | `make test` | Python 全量离线回归：Vis-ML、基础设施、选定上游 SDK/SQLite/Trace/Artifact/Registry/console/安全/fragments 回归（不含前端；前端测试用 `make test-web` 或 `make ci`） |
 | `make test-backend` | 仅 Vis-ML 与基础设施，较快反馈 |
+| `make benchmark` | [离线 SDK 与查询性能基准](BENCHMARKS.md)，保存本机报告，可选跨版本比较 |
 | `make test-web` | 编译真实 TS 纯函数并用 Node test runner 回归，不拿 typecheck 充当单测 |
 | `make build-web` | TypeScript + Vite 生产构建 |
 | `make ci` | 后端 check/test + web check/test/build；与 CI jobs 使用同一底层入口 |

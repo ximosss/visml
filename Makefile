@@ -5,10 +5,10 @@ BASE ?= main
 PART ?= patch
 export BRANCH BASE PART PORT DATA_DIR
 
-.PHONY: help install install-backend install-web hooks dev dev-web check check-backend check-web test test-backend test-web build-web ci format worktree-new worktree-list worktree-check worktree-remove worktree-finish version version-bump clean check-docs
+.PHONY: help install install-backend install-web hooks dev dev-web check check-backend check-web test test-backend benchmark test-web build-web ci format worktree-new worktree-list worktree-check worktree-remove worktree-finish version version-bump clean check-docs
 
 help:
-	@printf '%s\n' 'make install       Locked Python + web dependencies; install Git hooks' 'make hooks         Install repository-local Git hooks only' 'make dev           Backend (PORT/DATA_DIR optional); make dev-web for web UI' 'make check         Format, lint, Python/TypeScript checkers, lock/version/doc-link checks' 'make check-docs    Offline local Markdown target check for owned docs' 'make test          Offline Python regression (Vis-ML + infra + selected upstream)' 'make test-backend  Fast Vis-ML + infra tests; make test-web for web pure-function tests' 'make build-web     TypeScript + Vite production build' 'make ci            Same checks/tests/web build as CI, after make install' 'make format        Format owned Python code (does not stage changes)' 'make clean         Remove regenerable venv/node_modules/build/caches (keeps .local)' 'make worktree-new BRANCH=feat/name [BASE=main]' 'make worktree-list | worktree-check | worktree-remove BRANCH=feat/name' 'make worktree-finish BRANCH=feat/name   Clean, fast-forward-only integration' 'make version | version-bump PART=patch   Local fork version; never publishes'
+	@printf '%s\n' 'make install       Locked Python + web dependencies; install Git hooks' 'make hooks         Install repository-local Git hooks only' 'make dev           Backend (PORT/DATA_DIR optional); make dev-web for web UI' 'make check         Format, lint, Python/TypeScript checkers, lock/version/doc-link checks' 'make check-docs    Offline local Markdown target check for owned docs' 'make test          Offline Python regression (Vis-ML + infra + selected upstream)' 'make test-backend  Fast Vis-ML + infra tests; make test-web for web pure-function tests' 'make benchmark     Offline SDK and query timings; optional BENCH_COMPARE=0001' 'make build-web     TypeScript + Vite production build' 'make ci            Same checks/tests/web build as CI, after make install' 'make format        Format owned Python code (does not stage changes)' 'make clean         Remove regenerable venv/node_modules/build/caches (keeps .local)' 'make worktree-new BRANCH=feat/name [BASE=main]' 'make worktree-list | worktree-check | worktree-remove BRANCH=feat/name' 'make worktree-finish BRANCH=feat/name   Clean, fast-forward-only integration' 'make version | version-bump PART=patch   Local fork version; never publishes'
 
 install: install-backend install-web hooks
 install-backend:
@@ -34,6 +34,8 @@ test:
 	$(PYTHON) scripts/dev.py test
 test-backend:
 	$(PYTHON) scripts/dev.py test-backend
+benchmark:
+	$(PYTHON) scripts/dev.py benchmark
 test-web:
 	$(PYTHON) scripts/dev.py test-web
 build-web:

@@ -16,6 +16,7 @@
 | 使用 | [前端指南](guides/WEB.md) | Notebook 工作区操作、Working Set、面板编辑器、实时同步与验证 |
 | Agent | [Vis-ML Agent Skill](../.agents/skills/visml/SKILL.md) | 外部 coding agent 通过 `vis` CLI 查询实验与读写笔记/Idea 的权威入口（同步于 `visml/skill/SKILL.md`） |
 | 开发 | [开发指南](development/DEVELOPMENT.md) | 固定入口、环境、worktree、门禁与 CI |
+| 开发 | [正确性与性能基准](development/BENCHMARKS.md) | 公开题型、离线负载、报告与基线比较 |
 | 开发 | [版本与发布](development/RELEASE.md) | 唯一版本源、bump 与禁止自动发布 |
 | 维护 | [上游集成记录](development/UPSTREAM.md) | Trackio 基线、扩展点和迁移约束 |
 
