@@ -67,12 +67,12 @@ def test_series_cache_streaming_dense_and_sparse_accuracy(experiment, monkeypatc
     assert sparse["downsampled"] is False
     assert [p["step"] for p in sparse["points"]] == sparse_steps
 
-    # Verify vis_series_cache stores per-metric rows and serves subsequent queries cleanly
+    # Verify v2 series projection stores per-metric rows and serves subsequent queries cleanly
     with db("test-project", readonly=True) as conn:
         cached_keys = {
             r[0]
             for r in conn.execute(
-                "SELECT metric_key FROM vis_series_cache WHERE run_id='stream-r1' AND x_axis='step'"
+                "SELECT metric_key FROM vis_series_proj_v2_points WHERE run_id='stream-r1' AND x_axis='step'"
             )
         }
     assert {"train/loss", "eval/acc"} <= cached_keys

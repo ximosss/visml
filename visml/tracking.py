@@ -1250,7 +1250,7 @@ def _persist_run_series_cache(
     read_tracker_ready: bool = False,
     read_mut_seq: int = 0,
 ) -> bool:
-    return metric_projection.persist_run_series_cache(
+    published, _ = metric_projection.persist_run_series_cache(
         project,
         db_id,
         rid,
@@ -1264,6 +1264,7 @@ def _persist_run_series_cache(
         read_mut_seq=read_mut_seq,
         db_fn=db,
     )
+    return published
 
 
 def _try_incremental_series_update(
@@ -1307,6 +1308,8 @@ def _get_or_build_run_series(
     metric_keys: list[str],
     max_points: int,
     bounds: dict[str, Any] | None,
+    *,
+    publish_budget: metric_projection.PublishBudget | None = None,
 ) -> dict[str, dict[str, Any]]:
     return metric_projection.get_or_build_run_series(
         project,
@@ -1322,6 +1325,7 @@ def _get_or_build_run_series(
         db_fn=db,
         extract_fn=_extract_run_series_cache,
         incremental_max_delta=_SERIES_INCREMENTAL_MAX_DELTA,
+        publish_budget=publish_budget,
     )
 
 
@@ -1469,6 +1473,7 @@ def metric_query(
                 )
             }
             if not producers_runs:
+                publish_budget = metric_projection.PublishBudget()
                 series: list[dict[str, Any]] = []
                 for rid in run_ids:
                     read_guard.check_cancelled()
@@ -1489,6 +1494,7 @@ def metric_query(
                         metric_keys,
                         max_points,
                         cached_bounds.get(rid),
+                        publish_budget=publish_budget,
                     )
                     for key in metric_keys:
                         item = run_series.get(key)

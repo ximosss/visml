@@ -583,7 +583,7 @@ class SQLiteStorage:
         ],
     }
 
-    from visml.run_moves import admitted_connection as _move_admitted_connection
+    from visml.admission import admitted_connection as _move_admitted_connection
 
     @staticmethod
     @_move_admitted_connection
@@ -634,49 +634,24 @@ class SQLiteStorage:
     @staticmethod
     def get_project_db_filename(project: str) -> str:
         """Get the database filename for a specific project."""
-        return f"{canonical_project_name(project)}{DB_EXT}"
+        from trackio.project_rules import get_project_db_filename as _db_filename
+
+        return _db_filename(project)
 
     @staticmethod
     def get_project_db_path(project: str) -> Path:
         """Get the database path for a specific project."""
-        filename = SQLiteStorage.get_project_db_filename(project)
-        return TRACKIO_DIR / filename
+        from trackio.project_rules import get_project_db_path as _db_path
+
+        return _db_path(project, data_dir=TRACKIO_DIR)
 
     @staticmethod
     def validate_project_name(project: str) -> None:
         """Reject project names whose canonical on-disk identity would collide
-        with another project's files: the ``registry-`` prefix is reserved for
-        registry databases (see `Api.create_registry`), and a name ending
-        with a reserved suffix would share a parquet sidecar file with another
-        project's metrics/artifact tables (e.g. a project ``model_artifacts``
-        shares the file ``model_artifacts.parquet`` with project ``model``'s
-        artifacts sidecar)."""
-        canonical = canonical_project_name(project)
-        if canonical.startswith(REGISTRY_PROJECT_PREFIX):
-            raise ValueError(
-                f"Project name {project!r} is not allowed: names beginning "
-                f"with {REGISTRY_PROJECT_PREFIX!r} are reserved for trackio "
-                "registries (see trackio.Api().create_registry and "
-                "Run.link_artifact)."
-            )
-        reserved = tuple(
-            f"_{table}"
-            for table in (
-                "system",
-                "configs",
-                "traces",
-                *SQLiteStorage._ARTIFACT_PARQUET_TABLES,
-            )
-        )
-        for suffix in reserved:
-            if len(canonical) > len(suffix) and canonical.endswith(suffix):
-                sibling = canonical[: -len(suffix)]
-                raise ValueError(
-                    f"Project name {project!r} is not allowed: its on-disk name "
-                    f"{canonical!r} ends with the reserved suffix {suffix!r}, which "
-                    f"collides with the parquet sidecar files trackio writes for a "
-                    f"project named {sibling!r}. Choose a different project name."
-                )
+        with another project's files."""
+        from trackio.project_rules import validate_project_name as _validate
+
+        _validate(project)
 
     @staticmethod
     def init_db(project: str) -> Path:
@@ -684,7 +659,7 @@ class SQLiteStorage:
         Initialize the SQLite database with required tables.
         Returns the database path.
         """
-        from visml.run_moves import assert_no_pending_run_moves
+        from visml.admission import assert_no_pending_run_moves
 
         assert_no_pending_run_moves(data_dir=TRACKIO_DIR)
         SQLiteStorage._ensure_hub_loaded()
@@ -2065,136 +2040,254 @@ class SQLiteStorage:
         db_path = SQLiteStorage.init_db(project)
         with SQLiteStorage._get_process_lock(project):
             with SQLiteStorage._get_connection(db_path) as conn:
-                cursor = conn.cursor()
-                cursor.execute("BEGIN IMMEDIATE")
-                supports_run_ids = SQLiteStorage._supports_run_ids(conn)
-                resolved_run_id = run_id or run
-                if producer_ids:
-                    ids=set(pid for pid in producer_ids if pid)
-                    known={row[0] for row in cursor.execute('SELECT id FROM vis_run_producers WHERE run_id=?',(resolved_run_id,))}
-                    if ids-known:
-                        raise ValueError('Unknown/deleted shared producer; refusing to resurrect its run')
-
-                if steps is None:
-                    steps = list(range(len(metrics_list)))
-                elif any(s is None for s in steps):
-                    run_col = "run_id" if supports_run_ids else "run_name"
-                    cursor.execute(
-                        f"SELECT MAX(step) FROM metrics WHERE {run_col} = ?",
-                        (resolved_run_id if supports_run_ids else run,),
-                    )
-                    last_step = cursor.fetchone()[0]
-                    current_step = 0 if last_step is None else last_step + 1
-                    processed_steps = []
-                    for step in steps:
-                        if step is None:
-                            processed_steps.append(current_step)
-                            current_step += 1
-                        else:
-                            processed_steps.append(step)
-                    steps = processed_steps
-
-                if len(metrics_list) != len(steps) or len(metrics_list) != len(
-                    timestamps
-                ):
-                    raise ValueError(
-                        "metrics_list, steps, and timestamps must have the same length"
-                    )
-
-                data = []
-                trace_rows = []
-                for i, metrics in enumerate(metrics_list):
-                    lid = log_ids[i] if log_ids else None
-                    clean_metrics, rows = SQLiteStorage._split_trace_metrics(
-                        metrics,
-                        run=run,
-                        run_id=resolved_run_id,
-                        step=steps[i],
-                        timestamp=timestamps[i],
-                        log_id=lid,
-                        space_id=space_id,
-                    )
-                    trace_rows.extend(rows)
-                    if supports_run_ids:
-                        data.append(
-                            (
-                                timestamps[i],
-                                resolved_run_id,
-                                run,
-                                steps[i],
-                                orjson.dumps(serialize_values(clean_metrics)),
-                                lid,
-                                space_id,
-                            )
-                        )
-                    else:
-                        data.append(
-                            (
-                                timestamps[i],
-                                run,
-                                steps[i],
-                                orjson.dumps(serialize_values(clean_metrics)),
-                                lid,
-                                space_id,
-                            )
-                        )
-
-                if supports_run_ids:
-                    cursor.executemany(
-                        """
-                        INSERT OR IGNORE INTO metrics
-                        (timestamp, run_id, run_name, step, metrics, log_id, space_id)
-                        VALUES (?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        data,
-                    )
-                else:
-                    cursor.executemany(
-                        """
-                        INSERT OR IGNORE INTO metrics
-                        (timestamp, run_name, step, metrics, log_id, space_id)
-                        VALUES (?, ?, ?, ?, ?, ?)
-                        """,
-                        data,
-                    )
-
-                if producer_ids and log_ids:
-                    cursor.executemany('INSERT OR IGNORE INTO vis_metric_producers(log_id,run_id,producer_id) SELECT ?,?,? WHERE EXISTS(SELECT 1 FROM metrics WHERE log_id=? AND run_id=?)',
-                        [(lid,resolved_run_id,pid,lid,resolved_run_id) for lid,pid in zip(log_ids,producer_ids) if lid and pid])
-                SQLiteStorage._insert_trace_rows(cursor, trace_rows)
-
-                if config:
-                    current_timestamp = datetime.now(timezone.utc).isoformat()
-                    if "run_id" in SQLiteStorage._table_columns(conn, "configs"):
-                        cursor.execute(
-                            """
-                            INSERT OR REPLACE INTO configs
-                            (run_id, run_name, config, created_at)
-                            VALUES (?, ?, ?, ?)
-                            """,
-                            (
-                                resolved_run_id,
-                                run,
-                                orjson.dumps(serialize_values(config)),
-                                current_timestamp,
-                            ),
-                        )
-                    else:
-                        cursor.execute(
-                            """
-                            INSERT OR REPLACE INTO configs
-                            (run_name, config, created_at)
-                            VALUES (?, ?, ?)
-                            """,
-                            (
-                                run,
-                                orjson.dumps(serialize_values(config)),
-                                current_timestamp,
-                            ),
-                        )
-
+                conn.execute("BEGIN IMMEDIATE")
+                receipt = SQLiteStorage._insert_metric_rows(
+                    conn,
+                    project=project,
+                    run=run,
+                    run_id=run_id,
+                    metrics_list=metrics_list,
+                    steps=steps,
+                    timestamps=timestamps,
+                    config=config,
+                    log_ids=log_ids,
+                    space_id=space_id,
+                    producer_ids=producer_ids,
+                    ignore_duplicates=True,
+                    split_traces=True,
+                    update_summary=True,
+                )
                 conn.commit()
+        trace_rows = receipt.pop("trace_rows", [])
         SQLiteStorage.write_trace_sessions(project, trace_rows)
+        return receipt
+
+    @staticmethod
+    def _insert_metric_rows(
+        conn: sqlite3.Connection,
+        *,
+        project: str,
+        run: str,
+        metrics_list: list[dict],
+        steps: list[int | None] | None = None,
+        timestamps: list[str] | None = None,
+        config: dict | None = None,
+        log_ids: list[str | None] | None = None,
+        space_id: str | None = None,
+        run_id: str | None = None,
+        producer_ids: list[str | None] | None = None,
+        ignore_duplicates: bool = True,
+        split_traces: bool = True,
+        update_summary: bool = True,
+        prebuilt_json: list[str | bytes] | None = None,
+    ) -> dict:
+        """Insert native metric rows strictly inside the caller's open transaction.
+
+        Never calls ``BEGIN`` or ``commit()`` so both Trackio ``bulk_log``/fragments
+        and Vis-ML checkpointed historical imports share one atomic row-write primitive.
+        """
+        cursor = conn.cursor()
+        supports_run_ids = SQLiteStorage._supports_run_ids(conn)
+        resolved_run_id = run_id or run
+        if producer_ids:
+            ids = {pid for pid in producer_ids if pid}
+            known = {
+                row[0]
+                for row in cursor.execute(
+                    "SELECT id FROM vis_run_producers WHERE run_id=?",
+                    (resolved_run_id,),
+                )
+            }
+            if ids - known:
+                raise ValueError(
+                    "Unknown/deleted shared producer; refusing to resurrect its run"
+                )
+
+        if timestamps is None:
+            timestamps = [datetime.now(timezone.utc).isoformat()] * len(metrics_list)
+
+        if steps is None:
+            steps = list(range(len(metrics_list)))
+        elif any(s is None for s in steps):
+            run_col = "run_id" if supports_run_ids else "run_name"
+            cursor.execute(
+                f"SELECT MAX(step) FROM metrics WHERE {run_col} = ?",
+                (resolved_run_id if supports_run_ids else run,),
+            )
+            last_step = cursor.fetchone()[0]
+            current_step = 0 if last_step is None else last_step + 1
+            processed_steps = []
+            for step in steps:
+                if step is None:
+                    processed_steps.append(current_step)
+                    current_step += 1
+                else:
+                    processed_steps.append(step)
+            steps = processed_steps
+
+        if len(metrics_list) != len(steps) or len(metrics_list) != len(timestamps):
+            raise ValueError(
+                "metrics_list, steps, and timestamps must have the same length"
+            )
+
+        before_max_id = 0
+        if supports_run_ids and metrics_list:
+            row_max = cursor.execute(
+                "SELECT COALESCE(MAX(id), 0) FROM metrics WHERE run_id = ?",
+                (resolved_run_id,),
+            ).fetchone()
+            before_max_id = int(row_max[0]) if row_max else 0
+
+        data = []
+        trace_rows = []
+        for i, metrics in enumerate(metrics_list):
+            lid = log_ids[i] if log_ids else None
+            if split_traces:
+                clean_metrics, rows = SQLiteStorage._split_trace_metrics(
+                    metrics,
+                    run=run,
+                    run_id=resolved_run_id,
+                    step=steps[i],
+                    timestamp=timestamps[i],
+                    log_id=lid,
+                    space_id=space_id,
+                )
+                trace_rows.extend(rows)
+            else:
+                clean_metrics = metrics
+            payload_blob = (
+                prebuilt_json[i]
+                if prebuilt_json is not None
+                else orjson.dumps(serialize_values(clean_metrics))
+            )
+            if supports_run_ids:
+                data.append(
+                    (
+                        timestamps[i],
+                        resolved_run_id,
+                        run,
+                        steps[i],
+                        payload_blob,
+                        lid,
+                        space_id,
+                    )
+                )
+            else:
+                data.append(
+                    (
+                        timestamps[i],
+                        run,
+                        steps[i],
+                        payload_blob,
+                        lid,
+                        space_id,
+                    )
+                )
+
+        insert_verb = "INSERT OR IGNORE INTO" if ignore_duplicates else "INSERT INTO"
+        if supports_run_ids:
+            cursor.executemany(
+                f"""
+                {insert_verb} metrics
+                (timestamp, run_id, run_name, step, metrics, log_id, space_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                data,
+            )
+        else:
+            cursor.executemany(
+                f"""
+                {insert_verb} metrics
+                (timestamp, run_name, step, metrics, log_id, space_id)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                data,
+            )
+
+        if producer_ids and log_ids:
+            cursor.executemany(
+                "INSERT OR IGNORE INTO vis_metric_producers(log_id,run_id,producer_id) "
+                "SELECT ?,?,? WHERE EXISTS(SELECT 1 FROM metrics WHERE log_id=? AND run_id=?)",
+                [
+                    (lid, resolved_run_id, pid, lid, resolved_run_id)
+                    for lid, pid in zip(log_ids, producer_ids)
+                    if lid and pid
+                ],
+            )
+        if trace_rows:
+            SQLiteStorage._insert_trace_rows(cursor, trace_rows)
+
+        if config:
+            current_timestamp = datetime.now(timezone.utc).isoformat()
+            if "run_id" in SQLiteStorage._table_columns(conn, "configs"):
+                cursor.execute(
+                    """
+                    INSERT OR REPLACE INTO configs
+                    (run_id, run_name, config, created_at)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (
+                        resolved_run_id,
+                        run,
+                        orjson.dumps(serialize_values(config)),
+                        current_timestamp,
+                    ),
+                )
+            else:
+                cursor.execute(
+                    """
+                    INSERT OR REPLACE INTO configs
+                    (run_name, config, created_at)
+                    VALUES (?, ?, ?)
+                    """,
+                    (
+                        run,
+                        orjson.dumps(serialize_values(config)),
+                        current_timestamp,
+                    ),
+                )
+
+        inserted_rows: list[tuple[int, object]] = []
+        if supports_run_ids and metrics_list:
+            inserted_rows = [
+                (int(r[0]), r[1])
+                for r in cursor.execute(
+                    "SELECT id, metrics FROM metrics WHERE run_id = ? AND id > ? ORDER BY id",
+                    (resolved_run_id, before_max_id),
+                ).fetchall()
+            ]
+            if update_summary and inserted_rows:
+                from visml.committed_summary import apply_committed_rows
+
+                apply_committed_rows(conn, resolved_run_id, inserted_rows)
+
+        inserted_count = len(inserted_rows) if supports_run_ids else len(metrics_list)
+        first_rowid = inserted_rows[0][0] if inserted_rows else None
+        last_rowid = inserted_rows[-1][0] if inserted_rows else None
+        revision = 0
+        if supports_run_ids:
+            rev_table = cursor.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='vis_data_revisions'"
+            ).fetchone()
+            if rev_table:
+                rev_row = cursor.execute(
+                    "SELECT revision FROM vis_data_revisions WHERE run_id = ?",
+                    (resolved_run_id,),
+                ).fetchone()
+                if rev_row:
+                    revision = int(rev_row[0])
+
+        return {
+            "run_id": resolved_run_id,
+            "attempted_count": len(metrics_list),
+            "inserted_count": inserted_count,
+            "duplicate_count": max(0, len(metrics_list) - inserted_count),
+            "first_rowid": first_rowid,
+            "last_rowid": last_rowid,
+            "revision": revision,
+            "steps": steps,
+            "trace_rows": trace_rows,
+        }
 
     @staticmethod
     def bulk_log_system(

@@ -18,6 +18,7 @@ from visml.admission import (
     admission,
     assert_no_pending_run_moves,
 )
+from visml.projections import cleanup_run_tables
 
 __all__ = [
     "Conflict",
@@ -28,10 +29,14 @@ __all__ = [
     "delete_run_files",
     "digest",
     "dumps",
+    "ensure_db_instance",
     "migrate",
     "project_path",
+    "read_db_instance",
+    "read_run_instance_generations",
     "register_commit_hook",
     "register_run_cleanup",
+    "rotate_db_instance",
     "uid",
 ]
 
@@ -42,38 +47,7 @@ _MIGRATED_DBS_MAX = 512
 _HOOKS_LOCK = threading.Lock()
 _COMMIT_HOOKS: list[Callable[[str, str | None], None]] = []
 _RUN_CLEANUP_HOOKS: list[Callable[[sqlite3.Cursor, str, set[str]], None]] = []
-_RUN_EXTENSION_TABLES: list[str] = [
-    # Core factual / domain tables owned by storage migrations v1-v7:
-    "vis_group_runs",
-    "vis_metric_origins",
-    "vis_run_state",
-    "vis_data_revisions",
-    "vis_run_attempts",
-    "vis_imports",
-    "vis_shared_state",
-    "vis_run_producers",
-    "vis_metric_producers",
-    "vis_episodes",
-    "vis_import_jobs",
-    "vis_resource_imports",
-    "vis_resources",
-    # Fact change trackers:
-    "vis_metrics_mutations",
-    "vis_table_revisions",
-]
-# Derived projection tables registered by owning modules; also listed here as fallback
-# so offline delete_run never leaves orphan rows even before projection modules are imported.
-_DEFAULT_PROJECTION_TABLES: tuple[str, ...] = (
-    "vis_series_cache",
-    "vis_series_cache_runs",
-    "vis_run_catalog_meta",
-    "vis_run_catalog_keys",
-    "vis_run_table_catalog",
-    "vis_run_table_meta",
-    "vis_table_rows",
-    "vis_table_key_columns",
-    "vis_run_agg_meta",
-)
+_EXTRA_RUN_CLEANUP_TABLES: list[str] = []
 
 
 def register_commit_hook(hook: Callable[[str, str | None], None]) -> None:
@@ -86,13 +60,77 @@ def register_commit_hook(hook: Callable[[str, str | None], None]) -> None:
 def register_run_cleanup(
     cleanup: str | Callable[[sqlite3.Cursor, str, set[str]], None],
 ) -> None:
-    """Register a derived table name (with run_id column) or cleanup callback for delete_run."""
+    """Register an extra derived table name (with run_id column) or cleanup callback."""
     with _HOOKS_LOCK:
         if isinstance(cleanup, str):
-            if cleanup not in _RUN_EXTENSION_TABLES:
-                _RUN_EXTENSION_TABLES.append(cleanup)
+            if cleanup not in _EXTRA_RUN_CLEANUP_TABLES:
+                _EXTRA_RUN_CLEANUP_TABLES.append(cleanup)
         elif cleanup not in _RUN_CLEANUP_HOOKS:
             _RUN_CLEANUP_HOOKS.append(cleanup)
+
+
+def read_db_instance(conn: sqlite3.Connection) -> str:
+    """Read the persistent DB instance identifier without mutating a readonly connection."""
+    has_table = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='vis_db_instance'"
+    ).fetchone()
+    if not has_table:
+        return ""
+    row = conn.execute("SELECT instance_id FROM vis_db_instance WHERE id=1").fetchone()
+    return str(row[0]) if row and row[0] else ""
+
+
+def ensure_db_instance(conn: sqlite3.Connection) -> str:
+    """Ensure this project DB has a persistent instance identifier and return it."""
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS vis_db_instance("
+        "id INTEGER PRIMARY KEY CHECK(id=1), instance_id TEXT NOT NULL, rotated_at REAL NOT NULL)"
+    )
+    row = conn.execute("SELECT instance_id FROM vis_db_instance WHERE id=1").fetchone()
+    if row and row[0]:
+        return str(row[0])
+    instance_id = uid("dbinst")
+    conn.execute(
+        "INSERT OR IGNORE INTO vis_db_instance(id, instance_id, rotated_at) VALUES(1, ?, ?)",
+        (instance_id, time.time()),
+    )
+    row = conn.execute("SELECT instance_id FROM vis_db_instance WHERE id=1").fetchone()
+    return str(row[0]) if row and row[0] else instance_id
+
+
+def rotate_db_instance(conn: sqlite3.Connection) -> str:
+    """Assign a brand-new persistent instance identifier (e.g. after backup restore)."""
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS vis_db_instance("
+        "id INTEGER PRIMARY KEY CHECK(id=1), instance_id TEXT NOT NULL, rotated_at REAL NOT NULL)"
+    )
+    instance_id = uid("dbinst")
+    conn.execute(
+        "INSERT INTO vis_db_instance(id, instance_id, rotated_at) VALUES(1, ?, ?) "
+        "ON CONFLICT(id) DO UPDATE SET instance_id=excluded.instance_id, rotated_at=excluded.rotated_at",
+        (instance_id, time.time()),
+    )
+    return instance_id
+
+
+def read_run_instance_generations(
+    conn: sqlite3.Connection, run_ids: list[str] | tuple[str, ...]
+) -> dict[str, int]:
+    """Read per-run recreation generations (0 if never deleted/recreated)."""
+    if not run_ids:
+        return {}
+    has_table = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='vis_run_instances'"
+    ).fetchone()
+    if not has_table:
+        return {rid: 0 for rid in run_ids}
+    placeholders = ",".join("?" for _ in run_ids)
+    rows = conn.execute(
+        f"SELECT run_id, generation FROM vis_run_instances WHERE run_id IN ({placeholders})",
+        tuple(run_ids),
+    ).fetchall()
+    found = {str(r[0]): int(r[1]) for r in rows}
+    return {rid: found.get(rid, 0) for rid in run_ids}
 
 
 SCHEMA = """
@@ -307,9 +345,33 @@ def migrate(conn: sqlite3.Connection):
                 "INSERT INTO vis_migrations VALUES(7,?,?)",
                 ("layouts-resource-catalog-v1", time.time()),
             )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS vis_db_instance("
+            "id INTEGER PRIMARY KEY CHECK(id=1), instance_id TEXT NOT NULL, rotated_at REAL NOT NULL)"
+        )
+        conn.execute(
+            "INSERT OR IGNORE INTO vis_db_instance(id, instance_id, rotated_at) VALUES(1, ?, ?)",
+            (uid("dbinst"), time.time()),
+        )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS vis_run_instances("
+            "run_id TEXT PRIMARY KEY, generation INTEGER NOT NULL DEFAULT 0)"
+        )
         conn.execute("RELEASE vis_migrate")
     except BaseException:
         conn.execute("ROLLBACK TO vis_migrate")
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS vis_db_instance("
+            "id INTEGER PRIMARY KEY CHECK(id=1), instance_id TEXT NOT NULL, rotated_at REAL NOT NULL)"
+        )
+        conn.execute(
+            "INSERT OR IGNORE INTO vis_db_instance(id, instance_id, rotated_at) VALUES(1, ?, ?)",
+            (uid("dbinst"), time.time()),
+        )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS vis_run_instances("
+            "run_id TEXT PRIMARY KEY, generation INTEGER NOT NULL DEFAULT 0)"
+        )
         conn.execute("RELEASE vis_migrate")
         raise
 
@@ -321,9 +383,9 @@ def data_root() -> Path:
 
 
 def project_path(project: str, *, must_exist=True) -> Path:
-    from trackio.sqlite_storage import SQLiteStorage
+    from trackio.project_rules import get_project_db_path, validate_project_name
 
-    SQLiteStorage.validate_project_name(project)
+    validate_project_name(project)
     # Avoid upstream canonicalization collisions: Vis-ML uses canonical project IDs.
     import re
 
@@ -332,7 +394,7 @@ def project_path(project: str, *, must_exist=True) -> Path:
             "Project ID must be 1–120 ASCII letters, digits, _ or -, starting with a letter/digit"
         )
     assert_no_pending_run_moves(data_dir=data_root())
-    path = SQLiteStorage.get_project_db_path(project)
+    path = get_project_db_path(project, data_dir=data_root())
     if must_exist and not path.is_file():
         raise FileNotFoundError(f"Project not found: {project}")
     return path
@@ -406,23 +468,10 @@ def db(
 
 
 def delete_run_extensions(cursor, run_id: str):
-    existing = {
-        row[0]
-        for row in cursor.execute("SELECT name FROM sqlite_master WHERE type='table'")
-    }
     with _HOOKS_LOCK:
-        tables = list(_RUN_EXTENSION_TABLES)
+        extra_tables = tuple(_EXTRA_RUN_CLEANUP_TABLES)
         hooks = tuple(_RUN_CLEANUP_HOOKS)
-    for table in _DEFAULT_PROJECTION_TABLES:
-        if table not in tables:
-            tables.append(table)
-    for table in tables:
-        if table in existing:
-            cursor.execute(f"DELETE FROM {table} WHERE run_id=?", (run_id,))
-    for hook in hooks:
-        hook(cursor, run_id, existing)
-    if "vis_query_cache" in existing:
-        cursor.execute("DELETE FROM vis_query_cache")
+    cleanup_run_tables(cursor, run_id, extra_tables=extra_tables, hooks=hooks)
 
 
 def delete_run_files(project, run_id):

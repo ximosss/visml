@@ -3,7 +3,8 @@ import {
   ChevronsLeft, ChevronsRight, GitBranch, GitCompare, LineChart,
   MessageSquareText, Package, Plus, Sparkles,
 } from 'lucide-react';
-import type { Api, LayoutRecord, Metric, Project, Run, RunGroup } from '../../lib/api';
+import { ApiError, type Api, type LayoutRecord, type Metric, type Project, type Run, type RunGroup } from '../../lib/api';
+import { reconcileLayoutConflict, serializeProjectLayoutWrite } from '../../lib/notebookLayout';
 import type { ArtifactSubTab, ViewTarget, WorkspaceTab } from '../../lib/liveRoute';
 import { buildGroupColorMap, buildRunColorMap } from '../../lib/colors';
 import { groupExplorerRuns } from '../../lib/runExplorer';
@@ -285,17 +286,67 @@ export function WorkspaceView({
   const persistSidebarPatch = useCallback(
     async (patch: { run_colors?: Record<string, string>; pinned_runs?: string[]; group_by?: string }) => {
       try {
-        const record = await api.getLayout(project.id, 'runs');
-        const saved = await api.saveLayout(project.id, 'runs', {
-          expected_revision: record.revision,
-          payload: { ...record.payload, ...patch },
+        await serializeProjectLayoutWrite(`${project.id}:runs`, async () => {
+          const readBase = async (): Promise<LayoutRecord | null> => {
+            const raw = await api.getSavedLayout(project.id, 'runs');
+            if (raw.payload) {
+              return {
+                id: raw.id,
+                revision: raw.revision,
+                updated_at: raw.updated_at,
+                generated: raw.generated,
+                payload: raw.payload,
+                new_metrics: initialRunsLayout?.new_metrics ?? [],
+                missing_metrics: initialRunsLayout?.missing_metrics ?? [],
+              };
+            }
+            return api.getLayout(project.id, 'runs');
+          };
+          const base = await readBase();
+          if (!base) return;
+          const nextPayload: LayoutRecord['payload'] = { ...base.payload, ...patch };
+          let expected = base.revision;
+          let candidate = nextPayload;
+          for (let attempt = 0; attempt < 2; attempt++) {
+            try {
+              const receipt = await api.commitLayout(project.id, 'runs', {
+                expected_revision: expected,
+                payload: candidate,
+              });
+              onSyncRunsLayout?.({
+                ...base,
+                revision: receipt.revision,
+                updated_at: receipt.updated_at,
+                generated: receipt.generated,
+                payload: receipt.payload,
+              });
+              return;
+            } catch (err) {
+              if (err instanceof ApiError && err.status === 409 && attempt === 0) {
+                const latest = await readBase();
+                if (!latest) return;
+                const resolution = reconcileLayoutConflict(base.payload, candidate, latest.payload);
+                if (resolution.status === 'already_committed') {
+                  onSyncRunsLayout?.(latest);
+                  return;
+                }
+                if (resolution.status === 'merged') {
+                  expected = latest.revision;
+                  candidate = resolution.payload;
+                  continue;
+                }
+                // Same-field conflict from sidebar edit: abort without clobbering remote edits.
+                return;
+              }
+              throw err;
+            }
+          }
         });
-        onSyncRunsLayout?.(saved);
       } catch {
         // Best-effort sync when edited from Rollouts tab
       }
     },
-    [api, project.id, onSyncRunsLayout],
+    [api, project.id, initialRunsLayout, onSyncRunsLayout],
   );
 
   const handleChangeWorkingSetIds = useCallback(

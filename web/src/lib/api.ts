@@ -391,8 +391,30 @@ export class Api {
     return this.request(`${projectPath(project)}/layouts/${encodeURIComponent(name)}`, signal);
   }
 
+  getSavedLayout(
+    project: string,
+    name = 'runs',
+    signal?: AbortSignal,
+  ): Promise<Omit<LayoutRecord, 'payload' | 'new_metrics' | 'missing_metrics'> & { payload: LayoutRecord['payload'] | null }> {
+    return this.request(`${projectPath(project)}/layouts/${encodeURIComponent(name)}?include_catalog=false`, signal);
+  }
+
   saveLayout(project: string, name: string, body: LayoutSaveRequest, signal?: AbortSignal): Promise<LayoutRecord> {
     return this.request(`${projectPath(project)}/layouts/${encodeURIComponent(name)}`, signal, body, 'PUT');
+  }
+
+  commitLayout(
+    project: string,
+    name: string,
+    body: LayoutSaveRequest,
+    signal?: AbortSignal,
+  ): Promise<Omit<LayoutRecord, 'new_metrics' | 'missing_metrics'>> {
+    return this.request(
+      `${projectPath(project)}/layouts/${encodeURIComponent(name)}?include_catalog=false`,
+      signal,
+      body,
+      'PUT',
+    );
   }
 
   resolve(body: ResolveRequest, signal?: AbortSignal): Promise<ResolveResult> {

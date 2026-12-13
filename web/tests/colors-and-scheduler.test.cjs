@@ -24,7 +24,11 @@ const {
   selectLookaheadSections,
 } = require('../.test-build/lib/metricScheduler.js');
 
-const { reconcileLayoutConflict } = require('../.test-build/lib/notebookLayout.js');
+const {
+  isSameLayoutPayload,
+  reconcileLayoutConflict,
+  serializeProjectLayoutWrite,
+} = require('../.test-build/lib/notebookLayout.js');
 
 test('SwanLab light and dark palettes have 16 distinct matte swatches and 10 Tier-1 hues', () => {
   assert.equal(PRIMARY_PALETTE_COUNT, 10);
@@ -277,6 +281,21 @@ test('mergeMonotonicMetricSeries enforces actual server watermarks and rejects s
   assert.deepEqual(catchup.catchupRunIds, ['r1']);
   assert.equal(loadedRevs.get('r1'), 103);
   assert.equal(catchup.nextRows[0].value, 'v103');
+
+  // Missing server watermark -> MUST NOT fabricate targetRev or overwrite verified revision 103
+  const missing = mergeMonotonicMetricSeries({
+    existingRows: catchup.nextRows,
+    returnedRows: [{ run_id: 'r1', revision: 105, value: 'v-unverified' }],
+    requestedRunIds: ['r1'],
+    targetRevs: new Map([['r1', 105]]),
+    serverWatermarks: {},
+    loadedRevs,
+  });
+  assert.deepEqual(missing.acceptedRunIds, []);
+  assert.deepEqual(missing.discardedRunIds, ['r1']);
+  assert.deepEqual(missing.catchupRunIds, ['r1']);
+  assert.equal(loadedRevs.get('r1'), 103);
+  assert.equal(missing.nextRows[0].value, 'v103');
 });
 
 test('reconcileLayoutConflict handles idempotent commits, disjoint 3-way merges, and real conflicts', () => {
@@ -285,6 +304,7 @@ test('reconcileLayoutConflict handles idempotent commits, disjoint 3-way merges,
   assert.deepEqual(reconcileLayoutConflict(base, localSame, base), {
     status: 'already_committed',
   });
+  assert.equal(isSameLayoutPayload(base, localSame), true);
 
   // Disjoint edits: local changed collapsed_sections, remote changed grid_cols -> clean merge
   const localEdit = { panels: [], collapsed_sections: ['a', 'b'], grid_cols: 3 };
@@ -300,4 +320,21 @@ test('reconcileLayoutConflict handles idempotent commits, disjoint 3-way merges,
     status: 'conflict',
     conflictingFields: ['collapsed_sections'],
   });
+});
+
+test('serializeProjectLayoutWrite runs same-key mutations sequentially without races', async () => {
+  const order = [];
+  const p1 = serializeProjectLayoutWrite('proj:runs', async () => {
+    order.push('start-1');
+    await new Promise(r => setTimeout(r, 15));
+    order.push('end-1');
+    return 1;
+  });
+  const p2 = serializeProjectLayoutWrite('proj:runs', async () => {
+    order.push('start-2');
+    order.push('end-2');
+    return 2;
+  });
+  assert.deepEqual(await Promise.all([p1, p2]), [1, 2]);
+  assert.deepEqual(order, ['start-1', 'end-1', 'start-2', 'end-2']);
 });

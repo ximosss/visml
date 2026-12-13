@@ -82,6 +82,45 @@ export type LayoutConflictResolution =
   | { status: 'merged'; payload: LayoutRecord['payload'] }
   | { status: 'conflict'; conflictingFields: string[] };
 
+export interface LayoutConflictState {
+  baseRevision: number;
+  basePayload: LayoutRecord['payload'] | null;
+  remoteRevision: number;
+  remotePayload: LayoutRecord['payload'];
+  localPayload: LayoutRecord['payload'];
+  conflictingFields: string[];
+}
+
+export function isSameLayoutPayload(
+  a: LayoutRecord['payload'] | null | undefined,
+  b: LayoutRecord['payload'] | null | undefined,
+): boolean {
+  if (!a || !b) return false;
+  return stableStringify(a) === stableStringify(b);
+}
+
+const projectLayoutQueues = new Map<string, Promise<void>>();
+
+/**
+ * Serialize same-window layout mutations per `(projectId, layoutName)` so
+ * RunsView autosave and WorkspaceView sidebar patches never race each other.
+ */
+export function serializeProjectLayoutWrite<T>(
+  key: string,
+  task: () => Promise<T>,
+): Promise<T> {
+  const prev = projectLayoutQueues.get(key) ?? Promise.resolve();
+  const next = prev.catch(() => undefined).then(task);
+  const cleanup = next.then(() => undefined, () => undefined);
+  projectLayoutQueues.set(key, cleanup);
+  cleanup.finally(() => {
+    if (projectLayoutQueues.get(key) === cleanup) {
+      projectLayoutQueues.delete(key);
+    }
+  });
+  return next;
+}
+
 /**
  * Three-way layout conflict check (F13 <- D14):
  * - If normalized `local` already equals `remote`, confirms an idempotent prior commit.

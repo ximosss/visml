@@ -110,13 +110,13 @@ def _regular(path: Path) -> Path:
 
 
 def _project(value) -> None:
-    from trackio.sqlite_storage import SQLiteStorage
+    from trackio.project_rules import validate_project_name
 
     if not isinstance(value, str) or not re.fullmatch(
         r"[A-Za-z0-9][A-Za-z0-9_-]{0,119}", value
     ):
         raise RunMoveError("Canonical project ID required")
-    SQLiteStorage.validate_project_name(value)
+    validate_project_name(value)
 
 
 def _tables(conn) -> set[str]:

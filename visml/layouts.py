@@ -430,6 +430,40 @@ def _build_layout_view(
     }
 
 
+def get_saved_layout(project, name="runs"):
+    """Read only the persisted layout revision and payload without touching metric catalog (A4).
+
+    Never synthesizes a fake empty default layout or empty catalog diff arrays.
+    """
+    _name(name)
+    facts.project_info(project)
+    with db(project, readonly=True) as conn:
+        try:
+            row = conn.execute(
+                "SELECT * FROM vis_layouts WHERE id=?", (name,)
+            ).fetchone()
+        except Exception as exc:
+            if "no such table" in str(exc).lower():
+                row = None
+            else:
+                raise
+    if row:
+        return {
+            "id": name,
+            "revision": row["revision"],
+            "updated_at": row["updated_at"],
+            "generated": False,
+            "payload": json.loads(row["payload"]),
+        }
+    return {
+        "id": name,
+        "revision": 0,
+        "updated_at": None,
+        "generated": False,
+        "payload": None,
+    }
+
+
 def get_layout(project, name="runs"):
     _name(name)
     catalog = tracking.catalog(project)

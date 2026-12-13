@@ -267,8 +267,49 @@ def _compute_notes_digest(project: str, notes_sig: tuple[Any, ...]) -> str:
     return val
 
 
+def _snapshot_referenced_projects(
+    project: str, snap: dict[str, Any]
+) -> tuple[str, ...]:
+    linked: set[str] = set(ideas.referenced_projects(project))
+    for card in snap.get("cards") or ():
+        src = card.get("source_project")
+        if isinstance(src, str) and src and src != project:
+            linked.add(src)
+        for ref in card.get("references") or ():
+            ref_proj = ref.get("project")
+            if isinstance(ref_proj, str) and ref_proj and ref_proj != project:
+                linked.add(ref_proj)
+    return tuple(sorted(linked))
+
+
+def _project_runs_groups_digest(project: str) -> tuple[str, str] | None:
+    """Read factual `(runs_digest, groups_digest)` without mutating caches."""
+    try:
+        with db(project, readonly=True) as conn:
+            runs_hash = _runs_digest(conn)
+            group_rows = [
+                dict(r)
+                for r in conn.execute("SELECT * FROM vis_groups ORDER BY created_at")
+            ]
+            members_by_group: dict[str, list[str]] = {}
+            for gid, rid in conn.execute(
+                "SELECT group_id,run_id FROM vis_group_runs ORDER BY group_id,run_id"
+            ):
+                members_by_group.setdefault(gid, []).append(rid)
+            for row in group_rows:
+                row["runs"] = members_by_group.get(row["id"], [])
+                row["meta"] = json.loads(row["meta"])
+                row["source"] = facts.group_source(row)
+            return (runs_hash, digest(group_rows))
+    except (FileNotFoundError, ValueError):
+        return None
+
+
 def _compute_ideas_digest(
-    project: str, notes_sig: tuple[Any, ...], db_sections: dict[str, str]
+    project: str,
+    notes_sig: tuple[Any, ...],
+    db_sig: tuple[Any, ...],
+    db_sections: dict[str, str],
 ) -> str:
     with _STATE_LOCK:
         cached = _IDEAS_STATE_CACHE.get(project)
@@ -279,15 +320,47 @@ def _compute_ideas_digest(
         if cur_key == cached_key:
             return cached_rev
 
+    # Double-check local & cross-project factual inputs BEFORE and AFTER computing
+    # `ideas.snapshot(project)` (A3): if any external DB or Markdown file changed
+    # factually mid-flight, return uncached so the very next stable poll catches up.
+    before_ext = ideas.referenced_projects(project)
+    before_ext_sigs = tuple(_optional_db_file_sig(p) for p in before_ext)
+    before_ext_facts = {p: _project_runs_groups_digest(p) for p in before_ext}
+
     snap = ideas.snapshot(project)
     val = snap["revision"]
-    ext_projects = ideas.referenced_projects(project)
-    ext_sigs = tuple(_optional_db_file_sig(p) for p in ext_projects)
-    full_key = (notes_sig, db_sections["runs"], db_sections["groups"], ext_sigs)
+
+    after_ext = _snapshot_referenced_projects(project, snap)
+    after_notes = _notes_dir_sig(project)
+    after_db = _db_file_sig(project)
+    after_ext_sigs = tuple(_optional_db_file_sig(p) for p in after_ext)
+
+    local_facts_stable = after_db == db_sig or _project_runs_groups_digest(project) == (
+        db_sections["runs"],
+        db_sections["groups"],
+    )
+    ext_facts_stable = after_ext == before_ext
+    if ext_facts_stable:
+        for ext_p, b_sig, a_sig in zip(after_ext, before_ext_sigs, after_ext_sigs):
+            if b_sig != a_sig:
+                if _project_runs_groups_digest(ext_p) != before_ext_facts.get(ext_p):
+                    ext_facts_stable = False
+                    break
+
+    stable = after_notes == notes_sig and local_facts_stable and ext_facts_stable
     with _STATE_LOCK:
-        if len(_IDEAS_STATE_CACHE) > 64:
-            _IDEAS_STATE_CACHE.clear()
-        _IDEAS_STATE_CACHE[project] = (full_key, ext_projects, val)
+        if stable:
+            full_key = (
+                notes_sig,
+                db_sections["runs"],
+                db_sections["groups"],
+                after_ext_sigs,
+            )
+            if len(_IDEAS_STATE_CACHE) > 64:
+                _IDEAS_STATE_CACHE.clear()
+            _IDEAS_STATE_CACHE[project] = (full_key, after_ext, val)
+        else:
+            _IDEAS_STATE_CACHE.pop(project, None)
     return val
 
 
@@ -320,7 +393,9 @@ def state(
             sections["notes"] = last_known["notes"]
 
     try:
-        sections["ideas"] = _compute_ideas_digest(project, notes_sig, db_sections)
+        sections["ideas"] = _compute_ideas_digest(
+            project, notes_sig, db_sig, db_sections
+        )
     except Exception:
         if not tolerate_section_errors:
             raise

@@ -460,28 +460,52 @@ def _load_or_build_table_catalog(project: str) -> list[dict[str, Any]]:
                 conn.execute(
                     "ALTER TABLE vis_run_table_catalog ADD COLUMN table_rev INTEGER NOT NULL DEFAULT -1"
                 )
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS vis_table_summary_runs("
+                "run_id TEXT PRIMARY KEY, revision INTEGER NOT NULL, "
+                "table_rev INTEGER NOT NULL DEFAULT -1, payload TEXT NOT NULL) WITHOUT ROWID"
+            )
             if deleted_runs:
                 conn.executemany(
                     "DELETE FROM vis_run_table_catalog WHERE run_id=?",
                     [(rid,) for rid in deleted_runs],
                 )
+                conn.executemany(
+                    "DELETE FROM vis_table_summary_runs WHERE run_id=?",
+                    [(rid,) for rid in deleted_runs],
+                )
             if updated_runs:
-                rows_to_store = [
-                    (
-                        rid,
-                        rev,
-                        dumps(pl),
-                        facts.resolve_write_table_rev(
-                            conn, rid, rev, tbl_tracker_ready, tbl_rev
-                        ),
+                rows_to_store = []
+                summary_rows_to_store = []
+                for rid, (rev, tbl_rev, pl) in updated_runs.items():
+                    resolved_tr = facts.resolve_write_table_rev(
+                        conn, rid, rev, tbl_tracker_ready, tbl_rev
                     )
-                    for rid, (rev, tbl_rev, pl) in updated_runs.items()
-                ]
+                    rows_to_store.append((rid, rev, dumps(pl), resolved_tr))
+                    compact_pl = {
+                        k: {
+                            "kind": v["kind"],
+                            "media_kinds": list(v.get("media_kinds") or []),
+                            "count": v["count"],
+                            "columns": list(v.get("columns") or [])[:12],
+                            "steps": [],
+                        }
+                        for k, v in pl.items()
+                    }
+                    summary_rows_to_store.append(
+                        (rid, rev, resolved_tr, dumps(compact_pl))
+                    )
                 conn.executemany(
                     "INSERT INTO vis_run_table_catalog(run_id,revision,payload,table_rev) VALUES(?,?,?,?) "
                     "ON CONFLICT(run_id) DO UPDATE SET revision=excluded.revision,"
                     "payload=excluded.payload,table_rev=excluded.table_rev",
                     rows_to_store,
+                )
+                conn.executemany(
+                    "INSERT INTO vis_table_summary_runs(run_id,revision,table_rev,payload) VALUES(?,?,?,?) "
+                    "ON CONFLICT(run_id) DO UPDATE SET revision=excluded.revision,"
+                    "table_rev=excluded.table_rev,payload=excluded.payload",
+                    summary_rows_to_store,
                 )
             if not tbl_tracker_ready and not updated_runs and revisions:
                 for rid, rev in revisions.items():
@@ -491,6 +515,10 @@ def _load_or_build_table_catalog(project: str) -> list[dict[str, Any]]:
                     if resolved_tr >= 0:
                         conn.execute(
                             "UPDATE vis_run_table_catalog SET table_rev=? WHERE run_id=? AND revision=?",
+                            (resolved_tr, rid, rev),
+                        )
+                        conn.execute(
+                            "UPDATE vis_table_summary_runs SET table_rev=? WHERE run_id=? AND revision=?",
                             (resolved_tr, rid, rev),
                         )
             conn.execute(
@@ -526,17 +554,145 @@ def table_catalog(
     return _load_or_build_table_catalog(project)
 
 
-def table_summary(project: str) -> list[dict[str, Any]]:
-    """Lightweight versioned table summary port for Overview (decoupled from table_catalog)."""
+def _compact_table_summary_items(
+    entries: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
     return [
         {
             "key": entry["key"],
             "category": entry["category"],
             "count": entry["count"],
-            "columns": entry["columns"][:12],
+            "columns": list(entry.get("columns") or [])[:12],
         }
-        for entry in _load_or_build_table_catalog(project)
+        for entry in entries
     ]
+
+
+def read_table_summary(project: str) -> dict[str, Any]:
+    """Pure read-only table summary accessor (A3).
+
+    Reads only persisted per-run table summaries (`vis_table_summary_runs` or
+    `vis_run_table_catalog`) and NEVER triggers online `_scan_run_tables`.
+    Returns one of three explicit states:
+    - ``current``: all non-empty runs match current version (exact deduplicated summary).
+    - ``stale``: at least one persisted run summary exists, but some runs are behind/missing.
+    - ``unknown``: cold DB with runs/metrics and zero persisted summaries (``total=None``,
+      ``items=None`` — never falsely reporting 0 tables).
+    """
+    facts.project_info(project)
+    with db(project, readonly=True) as conn:
+        conn.execute("BEGIN")
+        revisions = facts.run_data_revisions(conn)
+        if not revisions:
+            return {
+                "status": "current",
+                "items": [],
+                "total": 0,
+                "source_revisions": {},
+                "stale_runs": [],
+                "missing_runs": [],
+            }
+        tbl_tracker_ready, tbl_revs = facts.read_table_revisions(conn)
+        existing_tables = {
+            r[0]
+            for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' "
+                "AND name IN ('vis_table_summary_runs','vis_run_table_catalog')"
+            )
+        }
+        persisted: dict[str, tuple[int, int, dict[str, dict[str, Any]]]] = {}
+        if "vis_table_summary_runs" in existing_tables:
+            for row in conn.execute(
+                "SELECT run_id, revision, table_rev, payload FROM vis_table_summary_runs"
+            ):
+                persisted[row["run_id"]] = (
+                    int(row["revision"]),
+                    int(row["table_rev"]),
+                    orjson.loads(row["payload"]),
+                )
+        if "vis_run_table_catalog" in existing_tables:
+            cat_cols = {
+                r["name"]
+                for r in conn.execute("PRAGMA table_info(vis_run_table_catalog)")
+            }
+            q_cat = (
+                "SELECT run_id, revision, table_rev, payload FROM vis_run_table_catalog"
+                if "table_rev" in cat_cols
+                else "SELECT run_id, revision, -1 AS table_rev, payload FROM vis_run_table_catalog"
+            )
+            for row in conn.execute(q_cat):
+                rid = row["run_id"]
+                if rid not in persisted:
+                    persisted[rid] = (
+                        int(row["revision"]),
+                        int(row["table_rev"]),
+                        orjson.loads(row["payload"]),
+                    )
+
+        run_payloads: dict[str, dict[str, dict[str, Any]]] = {}
+        source_revisions: dict[str, int] = {}
+        stale_runs: list[str] = []
+        missing_runs: list[str] = []
+
+        for rid, rev in sorted(revisions.items()):
+            hit = persisted.get(rid)
+            cur_tbl_rev = tbl_revs.get(rid, 0)
+            if hit is None:
+                missing_runs.append(rid)
+                continue
+            hit_rev, hit_tbl_rev, payload = hit
+            run_payloads[rid] = payload
+            source_revisions[rid] = hit_rev
+            is_current = (rev > 0 and hit_rev == rev) or (
+                tbl_tracker_ready and hit_tbl_rev >= 0 and hit_tbl_rev == cur_tbl_rev
+            )
+            if not is_current:
+                stale_runs.append(rid)
+
+        if not missing_runs and not stale_runs:
+            items = _compact_table_summary_items(_merge_run_table_entries(run_payloads))
+            return {
+                "status": "current",
+                "items": items,
+                "total": len(items),
+                "source_revisions": source_revisions,
+                "stale_runs": [],
+                "missing_runs": [],
+            }
+        if run_payloads:
+            items = _compact_table_summary_items(_merge_run_table_entries(run_payloads))
+            return {
+                "status": "stale",
+                "items": items,
+                "total": len(items),
+                "source_revisions": source_revisions,
+                "stale_runs": stale_runs,
+                "missing_runs": missing_runs,
+            }
+        return {
+            "status": "unknown",
+            "items": None,
+            "total": None,
+            "source_revisions": {},
+            "stale_runs": [],
+            "missing_runs": missing_runs,
+        }
+
+
+def table_summary(project: str, *, allow_scan: bool = True) -> list[dict[str, Any]]:
+    """Versioned table summary port for Overview (A3).
+
+    Uses pure read-only persisted summaries when current (zero `_scan_run_tables` calls);
+    only falls back to `_load_or_build_table_catalog` on cold/stale DBs when `allow_scan=True`.
+    """
+    snap = read_table_summary(project)
+    if snap["status"] == "current" and snap["items"] is not None:
+        return snap["items"]
+    if not allow_scan:
+        raise LookupError(
+            f"Table summary is {snap['status']} and online detail scanning is disabled"
+        )
+    return _compact_table_summary_items(_load_or_build_table_catalog(project))
 
 
 _FILTER_OPS = frozenset({"eq", "ne", "gt", "gte", "lt", "lte", "contains"})

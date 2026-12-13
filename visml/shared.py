@@ -18,28 +18,14 @@ from visml.admission import (
     check_run_not_redirected,
 )
 from visml.admission import process_identity as identity
-from visml.definitions import persist_config, resolve_definition
+from visml.committed_summary import filter_summary_values as summary_values
+from visml.committed_summary import sync_committed_summary
+from visml.definitions import persist_config
 from visml.storage import db, digest, dumps, uid
 
 
 class RunNotReadyError(RuntimeError):
     pass
-
-
-def summary_values(values):
-    """Keep rich native payloads out of scalar summaries and reducer state."""
-
-    def rich(value):
-        if isinstance(value, dict):
-            kind = value.get("_type")
-            return (isinstance(kind, str) and kind.startswith("trackio.")) or any(
-                rich(item) for item in value.values()
-            )
-        if isinstance(value, (list, tuple)):
-            return any(rich(item) for item in value)
-        return False
-
-    return {key: value for key, value in values.items() if not rich(value)}
 
 
 def spec(settings):
@@ -307,11 +293,15 @@ def _persist(run, exit_code=None):
 
     with run._vis_log_lock:
         summary = summary_values(serialize_values(copy.deepcopy(dict(run.summary))))
+        manual_summary = (
+            summary_values(serialize_values(copy.deepcopy(run.summary.manual_items())))
+            if hasattr(run.summary, "manual_items")
+            else {}
+        )
         stats = copy.deepcopy(run._vis_summary_stats)
         versions = dict(run._vis_summary_versions)
         config = copy.deepcopy(dict(run.config))
         origins = dict(run._vis_origins)
-        definitions = copy.deepcopy(run._vis_metric_defs)
     with db(run.project) as conn:
         conn.execute("BEGIN IMMEDIATE")
         producer = conn.execute(
@@ -325,43 +315,25 @@ def _persist(run, exit_code=None):
         # No metadata resurrecting or status reversal after finish.
         if producer[0] != "running":
             return
-        global_summary = summary_values(json.loads(state["summary"]))
-        global_stats = json.loads(state["reducer_state"])
-        for key, value in summary.items():
-            if (
-                key in run._vis_shared_summary_baseline
-                and run._vis_shared_summary_baseline[key] == value
-                and versions.get(key) == run._vis_shared_versions_baseline.get(key)
-            ):
-                continue
-            reducer = resolve_definition(definitions, key).get("summary") or "last"
-            if (
-                reducer in ("min", "max")
-                and isinstance(value, (int, float))
-                and isinstance(global_summary.get(key), (int, float))
-            ):
-                value = (
-                    min(value, global_summary[key])
-                    if reducer == "min"
-                    else max(value, global_summary[key])
-                )
-            global_summary[key] = value
-        for key, current in stats.items():
-            baseline = run._vis_shared_stats_baseline.get(key, {"count": 0, "sum": 0})
-            delta_n = current["count"] - baseline["count"]
-            delta_sum = current["sum"] - baseline["sum"]
-            if not delta_n:
-                continue
-            aggregate = global_stats.setdefault(key, {"count": 0, "sum": 0})
-            aggregate["count"] += delta_n
-            aggregate["sum"] += delta_sum
-            if resolve_definition(definitions, key).get("summary") == "mean":
-                global_summary[key] = aggregate["sum"] / aggregate["count"]
+        db_definitions = (
+            json.loads(state["metric_defs"]) if state["metric_defs"] else {}
+        )
         if run._vis_shared_summary_baseline.keys() - summary.keys():
             run._warn_once(
                 "shared-summary-delete",
                 "Deleting shared summary keys is not supported; retaining global values to avoid removing another producer's data.",
             )
+        # Committed auto-summary is derived strictly from committed metrics rows;
+        # manual overrides from each producer merge additively without overwriting
+        # another producer's manual keys.
+        global_summary, global_stats = sync_committed_summary(
+            conn,
+            run.id,
+            metric_defs=db_definitions,
+            is_shared=True,
+            manual_summary=manual_summary,
+            merge_manual=True,
+        )
         tags = sorted(set(json.loads(state["tags"])) | set(run.tags))
         conn.execute(
             "UPDATE vis_run_state SET summary=?,reducer_state=?,tags=? WHERE run_id=?",

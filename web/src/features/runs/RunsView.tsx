@@ -15,8 +15,9 @@ import type {
   GroupAggMode, GroupShadingMode, PanelGroupAggMode, PointAggregationMethod, SmoothMethod, TooltipMode,
 } from '../../lib/extendedTypes';
 import {
-  hasExplicitPanelEdits, notebookMetricSearch, notebookPanelsForSave,
-  reconcileLayoutConflict, splitNotebookPanels,
+  hasExplicitPanelEdits, isSameLayoutPayload, notebookMetricSearch, notebookPanelsForSave,
+  reconcileLayoutConflict, serializeProjectLayoutWrite, splitNotebookPanels,
+  type LayoutConflictState,
 } from '../../lib/notebookLayout';
 import { groupExplorerRuns, orderMetricSections, reorderItems } from '../../lib/runExplorer';
 import { isSummaryTableEntry } from '../../lib/tables';
@@ -333,6 +334,8 @@ export function RunsView({
   );
   const [reloadLayout, setReloadLayout] = useState(0);
   const [layoutError, setLayoutError] = useState<string | null>(null);
+  const [layoutConflict, setLayoutConflict] = useState<LayoutConflictState | null>(null);
+  const layoutConflictRef = useRef<LayoutConflictState | null>(null);
   const editRevision = useRef(0);
   const savedEditRevision = useRef(0);
   const saveDelayRef = useRef(1000);
@@ -377,6 +380,9 @@ export function RunsView({
     setLayoutRecord(record);
     layoutRevisionRef.current = record.revision;
     committedLayoutPayloadRef.current = record.payload;
+    layoutConflictRef.current = null;
+    setLayoutConflict(null);
+    setLayoutError(null);
     editRevision.current = 0;
     savedEditRevision.current = 0;
     setSaveSeq(0);
@@ -2124,14 +2130,18 @@ export function RunsView({
     summaryTableOrder,
   };
 
-  async function persistLayoutNow() {
+  async function persistLayoutNow(opts?: { forceOverrideRemoteRevision?: number }) {
     const snap = latestLayoutStateRef.current;
     if (!snap.layoutRecord || layoutSavingRef.current) return;
-    if (editRevision.current <= savedEditRevision.current) return;
+    const forceRev = opts?.forceOverrideRemoteRevision;
+    const conflictBox = typeof layoutConflictRef !== 'undefined' ? layoutConflictRef : null;
+    if (conflictBox?.current && forceRev === undefined) return;
+    if (forceRev === undefined && editRevision.current <= savedEditRevision.current) return;
     if (snap.customPanels.length + editedMetricPanels > 500) return;
 
     const beforeSave = editRevision.current;
     layoutSavingRef.current = true;
+    let conflictDetected = false;
     setLayoutError(null);
     // Only show "Saving…" if the save takes > 400ms (prevents jarring flicker on fast local SQLite writes)
     const indicatorTimer = window.setTimeout(() => setShowSavingIndicator(true), 400);
@@ -2191,56 +2201,129 @@ export function RunsView({
 
     const controller = new AbortController();
     layoutWrite.current = controller;
-    try {
-      let expected = layoutRevisionRef.current;
-      let payloadToSave: LayoutRecord['payload'] = buildPayload();
-      let saved: LayoutRecord | null = null;
-      for (let attempt = 0; attempt < 2; attempt++) {
-        try {
-          saved = await api.saveLayout(
-            projectId,
-            'runs',
-            { expected_revision: expected, payload: payloadToSave },
-            controller.signal,
-          );
-          break;
-        } catch (err) {
-          if (controller.signal.aborted) return;
-          if (err instanceof ApiError && err.status === 409 && attempt === 0) {
-            const fresh = await api.getLayout(projectId, 'runs', controller.signal);
-            const resolution = reconcileLayoutConflict(
-              committedLayoutPayloadRef.current,
-              payloadToSave,
-              fresh.payload,
-            );
-            if (resolution.status === 'already_committed') {
-              saved = fresh;
-              break;
-            }
-            if (resolution.status === 'merged') {
-              expected = fresh.revision;
-              layoutRevisionRef.current = fresh.revision;
-              committedLayoutPayloadRef.current = fresh.payload;
-              payloadToSave = resolution.payload;
-              continue;
-            }
-            // True concurrent conflict: preserve local draft without clobbering remote edits.
-            layoutRevisionRef.current = fresh.revision;
-            committedLayoutPayloadRef.current = fresh.payload;
-            setLayoutError(
-              `Layout changed concurrently (${resolution.conflictingFields.join(', ')}); reload to reconcile`,
-            );
-            return;
-          }
-          throw err;
+    const readRemoteLayout = async (): Promise<LayoutRecord | null> => {
+      if (typeof api.getSavedLayout === 'function') {
+        const raw = await api.getSavedLayout(projectId, 'runs', controller.signal);
+        if (raw.payload) {
+          return {
+            ...snap.layoutRecord!,
+            id: raw.id,
+            revision: raw.revision,
+            updated_at: raw.updated_at,
+            generated: raw.generated,
+            payload: raw.payload,
+          };
         }
       }
-      if (controller.signal.aborted || !saved) return;
-      layoutRevisionRef.current = saved.revision;
-      committedLayoutPayloadRef.current = saved.payload;
+      return api.getLayout(projectId, 'runs', controller.signal);
+    };
+    const commitRemoteLayout = async (
+      expectedRevision: number,
+      payload: LayoutRecord['payload'],
+    ): Promise<LayoutRecord> => {
+      if (typeof api.commitLayout === 'function') {
+        const receipt = await api.commitLayout(
+          projectId,
+          'runs',
+          { expected_revision: expectedRevision, payload },
+          controller.signal,
+        );
+        return {
+          ...snap.layoutRecord!,
+          id: receipt.id,
+          revision: receipt.revision,
+          updated_at: receipt.updated_at,
+          generated: receipt.generated,
+          payload: receipt.payload,
+        };
+      }
+      return api.saveLayout(
+        projectId,
+        'runs',
+        { expected_revision: expectedRevision, payload },
+        controller.signal,
+      );
+    };
+    const runSerialized = <T,>(fn: () => Promise<T>) =>
+      typeof serializeProjectLayoutWrite === 'function'
+        ? serializeProjectLayoutWrite(`${projectId}:runs`, fn)
+        : fn();
+
+    try {
+      let expected = forceRev ?? layoutRevisionRef.current;
+      let payloadToSave: LayoutRecord['payload'] = buildPayload();
+      let saved: LayoutRecord | null = null;
+      await runSerialized(async () => {
+        for (let attempt = 0; attempt < 2; attempt++) {
+          try {
+            saved = await commitRemoteLayout(expected, payloadToSave);
+            break;
+          } catch (err) {
+            if (controller.signal.aborted) return;
+            if (err instanceof ApiError && err.status === 409 && attempt === 0) {
+              const fresh = await readRemoteLayout();
+              if (!fresh) throw err;
+              const resolution = reconcileLayoutConflict(
+                committedLayoutPayloadRef.current,
+                payloadToSave,
+                fresh.payload,
+              );
+              if (resolution.status === 'already_committed') {
+                saved = fresh;
+                break;
+              }
+              if (resolution.status === 'merged') {
+                expected = fresh.revision;
+                payloadToSave = resolution.payload;
+                continue;
+              }
+              // True concurrent conflict (A4): NEVER advance base revision or base payload,
+              // freeze autosave/tab-flush/retries, and preserve both local draft & remote state.
+              conflictDetected = true;
+              const conflictState: LayoutConflictState = {
+                baseRevision: layoutRevisionRef.current,
+                basePayload: committedLayoutPayloadRef.current,
+                remoteRevision: fresh.revision,
+                remotePayload: fresh.payload,
+                localPayload: payloadToSave,
+                conflictingFields: resolution.conflictingFields,
+              };
+              if (conflictBox) conflictBox.current = conflictState;
+              if (typeof setLayoutConflict === 'function') setLayoutConflict(conflictState);
+              setLayoutError(
+                `Layout changed concurrently (${resolution.conflictingFields.join(', ')}); reload to reconcile`,
+              );
+              return;
+            }
+            // Receipt-loss recovery (A4): if transport failed after server committed, verify saved payload.
+            if (!(err instanceof ApiError)) {
+              try {
+                const verify = await readRemoteLayout();
+                if (
+                  verify &&
+                  verify.revision > expected &&
+                  isSameLayoutPayload(payloadToSave, verify.payload)
+                ) {
+                  saved = verify;
+                  break;
+                }
+              } catch {
+                // Fall through and surface original transport error.
+              }
+            }
+            throw err;
+          }
+        }
+      });
+      if (controller.signal.aborted || !saved || conflictDetected) return;
+      const confirmed: LayoutRecord = saved;
+      layoutRevisionRef.current = confirmed.revision;
+      committedLayoutPayloadRef.current = confirmed.payload;
+      if (conflictBox) conflictBox.current = null;
+      if (typeof setLayoutConflict === 'function') setLayoutConflict(null);
       savedEditRevision.current = Math.max(savedEditRevision.current, beforeSave);
-      setLayoutRecord(saved);
-      onSyncLayout?.(saved);
+      setLayoutRecord(confirmed);
+      onSyncLayout?.(confirmed);
     } catch (err) {
       if (controller.signal.aborted) return;
       setLayoutError(err instanceof Error ? err.message : 'Failed to save layout');
@@ -2249,7 +2332,8 @@ export function RunsView({
       layoutSavingRef.current = false;
       if (!controller.signal.aborted) {
         setShowSavingIndicator(false);
-        if (editRevision.current > savedEditRevision.current) {
+        const isFrozen = conflictDetected || Boolean(conflictBox?.current);
+        if (!isFrozen && editRevision.current > savedEditRevision.current) {
           setSaveSeq(v => v + 1);
         }
       }
@@ -2259,6 +2343,7 @@ export function RunsView({
   // Standard trailing-debounce auto-save: NEVER depends on layoutRecord object identity (no save loops!)
   useEffect(() => {
     if (!layoutLoaded || saveSeq === 0) return;
+    if (typeof layoutConflictRef !== 'undefined' && layoutConflictRef.current) return;
     if (editRevision.current <= savedEditRevision.current) return;
     const timer = window.setTimeout(() => {
       void persistLayoutNow();
@@ -2269,7 +2354,11 @@ export function RunsView({
   // Flush pending dirty edits when switching away from the tab
   useEffect(() => {
     const onVisibility = () => {
-      if (document.visibilityState === 'hidden' && editRevision.current > savedEditRevision.current) {
+      if (
+        document.visibilityState === 'hidden' &&
+        !layoutConflictRef.current &&
+        editRevision.current > savedEditRevision.current
+      ) {
         void persistLayoutNow();
       }
     };
@@ -3019,16 +3108,43 @@ export function RunsView({
             {layoutError && (
               <div role="alert" className="mb-3 flex flex-wrap items-center gap-2 text-xs text-[var(--status-err)]">
                 <span>{layoutError}</span>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  onClick={() => {
-                    if (!layoutRecord) setReloadLayout(value => value + 1);
-                    else void persistLayoutNow();
-                  }}
-                >
-                  {t('common.retry')}
-                </Button>
+                {layoutConflict ? (
+                  <>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={() => {
+                        layoutConflictRef.current = null;
+                        setLayoutConflict(null);
+                        setLayoutError(null);
+                        setReloadLayout(value => value + 1);
+                      }}
+                    >
+                      Reload remote
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={() => {
+                        const remoteRev = layoutConflict.remoteRevision;
+                        void persistLayoutNow({ forceOverrideRemoteRevision: remoteRev });
+                      }}
+                    >
+                      Keep local
+                    </Button>
+                  </>
+                ) : (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => {
+                      if (!layoutRecord) setReloadLayout(value => value + 1);
+                      else void persistLayoutNow();
+                    }}
+                  >
+                    {t('common.retry')}
+                  </Button>
+                )}
               </div>
             )}
             {metricError && (

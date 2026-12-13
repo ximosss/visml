@@ -358,23 +358,29 @@ def import_export(project, value, *, dry_run=False):
                 run.get("created_at") or now,
             ),
         )
-        for ordinal, row in enumerate(history):
-            stamp = row.get("_timestamp")
-            timestamp = (
-                datetime.fromtimestamp(stamp, timezone.utc).isoformat()
-                if isinstance(stamp, (int, float))
+        if history:
+            timestamps = [
+                datetime.fromtimestamp(row["_timestamp"], timezone.utc).isoformat()
+                if isinstance(row.get("_timestamp"), (int, float))
                 else now
-            )
-            conn.execute(
-                "INSERT INTO metrics(timestamp,run_id,run_name,step,metrics,log_id) VALUES(?,?,?,?,?,?)",
-                (
-                    timestamp,
-                    run["id"],
-                    run["name"],
-                    row["_step"],
-                    dumps(row),
-                    "wandb:" + digest([source_key, ordinal]),
-                ),
+                for row in history
+            ]
+            SQLiteStorage._insert_metric_rows(
+                conn,
+                project=project,
+                run=run["name"],
+                run_id=run["id"],
+                metrics_list=history,
+                steps=[row["_step"] for row in history],
+                timestamps=timestamps,
+                log_ids=[
+                    "wandb:" + digest([source_key, ordinal])
+                    for ordinal in range(len(history))
+                ],
+                ignore_duplicates=False,
+                split_traces=False,
+                update_summary=False,
+                prebuilt_json=[dumps(row) for row in history],
             )
         state = {
             "finished": "finished",

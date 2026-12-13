@@ -16,6 +16,7 @@ from visml.admission import (
     check_reserved_identity,
     check_run_not_redirected,
 )
+from visml.committed_summary import sync_committed_summary
 from visml.definitions import (
     compile_definitions,
     persist_config,
@@ -29,6 +30,7 @@ __all__ = [
     "DisabledRun",
     "RunModeError",
     "Settings",
+    "TrackedSummary",
     "check_nonshared_run",
     "compile_definitions",
     "defined_axis",
@@ -95,6 +97,74 @@ class Config(dict):
 
     def update(self, *args, allow_val_change=None, **kwargs):
         super().update(*args, **kwargs)
+
+
+class TrackedSummary(Config):
+    """Training-side instant summary that distinguishes manual overrides from auto-logged values."""
+
+    def __init__(self, *args, **kwargs):
+        object.__setattr__(self, "_vis_manual_keys", set())
+        object.__setattr__(self, "_vis_deleted_keys", set())
+        super().__init__()
+        if args or kwargs:
+            self.update(*args, **kwargs)
+
+    def __setitem__(self, key, value):
+        super().__setitem__(key, value)
+        object.__getattribute__(self, "_vis_manual_keys").add(key)
+        object.__getattribute__(self, "_vis_deleted_keys").discard(key)
+
+    def __setattr__(self, key, value):
+        if key in ("_vis_manual_keys", "_vis_deleted_keys"):
+            object.__setattr__(self, key, value)
+            return
+        self[key] = value
+
+    def __delitem__(self, key):
+        super().__delitem__(key)
+        object.__getattribute__(self, "_vis_manual_keys").discard(key)
+        object.__getattribute__(self, "_vis_deleted_keys").add(key)
+
+    def pop(self, key, *args):
+        existed = key in self
+        result = super().pop(key, *args)
+        if existed:
+            object.__getattribute__(self, "_vis_manual_keys").discard(key)
+            object.__getattribute__(self, "_vis_deleted_keys").add(key)
+        return result
+
+    def clear(self):
+        deleted = object.__getattribute__(self, "_vis_deleted_keys")
+        deleted.update(self.keys())
+        object.__getattribute__(self, "_vis_manual_keys").clear()
+        super().clear()
+
+    def update(self, *args, allow_val_change=None, **kwargs):
+        items = dict(*args, **kwargs)
+        for key, value in items.items():
+            self[key] = value
+
+    def _set_auto(self, key, value):
+        super().__setitem__(key, value)
+        object.__getattribute__(self, "_vis_manual_keys").discard(key)
+        object.__getattribute__(self, "_vis_deleted_keys").discard(key)
+
+    def _pop_auto(self, key):
+        super().pop(key, None)
+        object.__getattribute__(self, "_vis_manual_keys").discard(key)
+
+    def _load_persisted(self, values, manual_keys=(), deleted_keys=()):
+        super().clear()
+        super().update(values)
+        object.__setattr__(self, "_vis_manual_keys", set(manual_keys))
+        object.__setattr__(self, "_vis_deleted_keys", set(deleted_keys))
+
+    def manual_items(self) -> dict:
+        manual_keys = object.__getattribute__(self, "_vis_manual_keys")
+        return {k: self[k] for k in manual_keys if k in self}
+
+    def deleted_keys(self) -> set[str]:
+        return set(object.__getattribute__(self, "_vis_deleted_keys"))
 
 
 class DisabledRun:
@@ -246,7 +316,29 @@ def register_run(run):
             "SELECT * FROM vis_run_state WHERE run_id=?", (run.id,)
         ).fetchone()
         if previous:
-            run.summary.update(json.loads(previous["summary"]))
+            loaded_summary = json.loads(previous["summary"])
+            manual_keys: set[str] = set()
+            deleted_keys: set[str] = set()
+            has_committed_table = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='vis_committed_summaries'"
+            ).fetchone()
+            if has_committed_table:
+                cs_row = conn.execute(
+                    "SELECT manual_summary, deleted_keys FROM vis_committed_summaries WHERE run_id=?",
+                    (run.id,),
+                ).fetchone()
+                if cs_row:
+                    manual_keys = set(json.loads(cs_row[0]).keys())
+                    deleted_keys = set(json.loads(cs_row[1]))
+            else:
+                # Upgraded DB without vis_committed_summaries: treat persisted keys
+                # absent from reducer_state as manual so resume preserves custom summaries.
+                prev_reducers = json.loads(previous["reducer_state"])
+                manual_keys = set(loaded_summary.keys()) - set(prev_reducers.keys())
+            if hasattr(run.summary, "_load_persisted"):
+                run.summary._load_persisted(loaded_summary, manual_keys, deleted_keys)
+            else:
+                run.summary.update(loaded_summary)
             run.tags = json.loads(previous["tags"])
             run.notes = previous["notes"]
             run._vis_metric_defs = json.loads(previous["metric_defs"])
@@ -301,6 +393,38 @@ def register_run(run):
                 "INSERT OR IGNORE INTO vis_group_runs VALUES(?,?)", (gid, run.id)
             )
     run._vis_registered = True
+    run._vis_last_persisted_fingerprint = _state_fingerprint(run)
+
+
+def _extract_manual_summary(run) -> tuple[dict, set[str]]:
+    from trackio.utils import serialize_values
+
+    if hasattr(run.summary, "manual_items"):
+        manual = serialize_values(run.summary.manual_items())
+        deleted = run.summary.deleted_keys()
+        return manual, deleted
+    return serialize_values(dict(run.summary)), set()
+
+
+def _state_fingerprint(run) -> str:
+    from trackio.utils import serialize_values
+
+    manual_summary, deleted_keys = _extract_manual_summary(run)
+    return digest(
+        {
+            "manual_summary": manual_summary,
+            "deleted_keys": sorted(deleted_keys),
+            "metric_defs": run._vis_metric_defs,
+            "tags": list(run.tags),
+            "notes": run.notes,
+            "config": serialize_values(dict(run.config)),
+            "origins": sorted(
+                (k, list(v)) for k, v in getattr(run, "_vis_origins", {}).items()
+            ),
+            "write_failures": run.write_failures,
+            "last_persisted_step": run.last_persisted_step,
+        }
+    )
 
 
 def persist_state(run, exit_code=None):
@@ -309,33 +433,54 @@ def persist_state(run, exit_code=None):
 
     if run._vis_data_dir != data_root().resolve():
         return  # A Run cannot migrate to a different storage root after construction.
-    try:
-        project_path(run.project)
-    except FileNotFoundError:
-        return  # Do not recreate a project deleted while the producer was idle.
     if run._vis_shared:
+        try:
+            project_path(run.project)
+        except FileNotFoundError:
+            return  # Do not recreate a project deleted while the producer was idle.
         if run._vis_owner_pid != os.getpid():
             return
         from visml.shared import persist
 
         persist(run, exit_code=exit_code)
         return
-    from trackio.utils import serialize_values
 
+    fingerprint = _state_fingerprint(run)
+    if (
+        exit_code is None
+        and getattr(run, "_vis_last_persisted_fingerprint", None) == fingerprint
+    ):
+        return  # Skip idle SQLite write transactions when non-metric state is unchanged.
+
+    try:
+        project_path(run.project)
+    except FileNotFoundError:
+        return  # Do not recreate a project deleted while the producer was idle.
+
+    manual_summary, deleted_keys = _extract_manual_summary(run)
     with db(run.project) as conn:
         conn.execute("BEGIN IMMEDIATE")
         if not conn.execute(
             "SELECT 1 FROM vis_run_state WHERE run_id=?", (run.id,)
         ).fetchone():
             return  # Do not resurrect a deleted run from an idle background flush.
+        merged_summary, projected_stats = sync_committed_summary(
+            conn,
+            run.id,
+            metric_defs=run._vis_metric_defs,
+            is_shared=False,
+            manual_summary=manual_summary,
+            deleted_keys=deleted_keys,
+            merge_manual=False,
+        )
         conn.execute(
             "UPDATE vis_run_state SET summary=?,metric_defs=?,tags=?,notes=?,reducer_state=? WHERE run_id=?",
             (
-                dumps(serialize_values(dict(run.summary))),
+                dumps(merged_summary),
                 dumps(run._vis_metric_defs),
                 dumps(run.tags),
                 run.notes,
-                dumps(run._vis_summary_stats),
+                dumps(projected_stats),
                 run.id,
             ),
         )
@@ -358,6 +503,7 @@ def persist_state(run, exit_code=None):
             "INSERT OR IGNORE INTO vis_metric_origins VALUES(?,?,?,?)",
             [(run.id, key, loc[0], loc[1]) for key, loc in run._vis_origins.items()],
         )
+    run._vis_last_persisted_fingerprint = fingerprint
 
 
 def record_origins(run, metrics):

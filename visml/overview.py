@@ -41,23 +41,51 @@ def _head_commit(repo: str | None) -> str | None:
     return proc.stdout.strip() if proc.returncode == 0 else None
 
 
-def project_overview(project: str) -> dict[str, Any]:
-    """Return a concise, agent-friendly snapshot of a project's runs, metrics, tables, episodes, ideas, and notes."""
+def project_overview(project: str, *, allow_partial: bool = False) -> dict[str, Any]:
+    """Return a concise, agent-friendly snapshot of a project's runs, metrics, tables, episodes, ideas, and notes.
+
+    When ``allow_partial=False`` (default strict mode), uses persisted current table summaries
+    with zero online scans and falls back to exact table summary evaluation on cold/stale DBs.
+    When ``allow_partial=True``, never triggers online table detail scanning; unavailable or
+    cold table summaries are reported explicitly as ``None`` / ``table_summary_status`` (never 0).
+    """
     info = tracking.project_info(project)
     runs = tracking.runs(project)
     groups = tracking.groups(project)
     catalog = tracking.catalog(project)
-    table_summaries = tables.table_summary(project)
     idea_cards = ideas.card_summaries(project)
     note_list = notes.list_notes(project)
     episode_count = episodes.episode_count(project)
+
+    table_summary_status = "current"
+    table_summary_revisions: dict[str, int] | None = None
+    table_count: int | None
+    table_preview: list[dict[str, Any]] | None
+    if allow_partial:
+        try:
+            snap = tables.read_table_summary(project)
+            table_summary_status = str(snap["status"])
+            table_count = snap["total"]
+            table_preview = (
+                snap["items"][:20] if isinstance(snap["items"], list) else None
+            )
+            if snap["source_revisions"]:
+                table_summary_revisions = snap["source_revisions"]
+        except Exception:
+            table_summary_status = "unavailable"
+            table_count = None
+            table_preview = None
+    else:
+        table_summaries = tables.table_summary(project)
+        table_count = len(table_summaries)
+        table_preview = table_summaries[:20]
 
     status_counts: dict[str, int] = {}
     for r in runs:
         st = str(r.get("status") or "unknown")
         status_counts[st] = status_counts.get(st, 0) + 1
 
-    return {
+    result: dict[str, Any] = {
         "project": info,
         "head_commit": _head_commit(info.get("repo")),
         "counts": {
@@ -65,7 +93,7 @@ def project_overview(project: str) -> dict[str, Any]:
             "runs_by_status": status_counts,
             "groups": len(groups),
             "metrics": len(catalog),
-            "tables": len(table_summaries),
+            "tables": table_count,
             "episodes": episode_count,
             "ideas": len(idea_cards),
             "notes": len(note_list),
@@ -110,5 +138,10 @@ def project_overview(project: str) -> dict[str, Any]:
             }
             for n in note_list[:30]
         ],
-        "tables": table_summaries[:20],
+        "tables": table_preview,
     }
+    if allow_partial:
+        result["table_summary_status"] = table_summary_status
+        if table_summary_revisions is not None:
+            result["table_summary_revisions"] = table_summary_revisions
+    return result

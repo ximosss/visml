@@ -104,8 +104,10 @@ Vis-ML 采用**单进程本机服务 + 本地 SQLite/Markdown 双源存储 + Rea
 | `vis_metrics_mutations` + `vis_metrics_mut_update/delete` 触发器 | `tracking.py` | 追踪针对 `metrics` 表的历史 `UPDATE`/`DELETE` 变更计数，保证增量缓存不会在原地修改或删除历史点后产生静默漂移（mutation-safe） |
 | `vis_run_agg_meta` | `tracking.py` | Per-run 聚合元数据缓存（行数、最后 step/timestamp 等），支持复用旧 `runs_agg` 缓存并按单 run 增量更新，避免全表扫描 |
 | `vis_run_catalog_meta` / `vis_run_catalog_keys` | `tracking.py` | Per-run 指标目录缓存；目录命中时直接返回，不再全扫 `metrics` 表 |
-| `vis_series_cache` / `vis_series_cache_runs` | `tracking.py` | Per-run × axis 的紧凑降采样序列缓存（`max_points <= 512`、无 range/raw/smooth/producer 过滤时走缓存，追加行数在阈值内走增量合并，超过阈值或检测到历史 mutation 时重建） |
-| `vis_run_table_meta` / `vis_run_table_catalog` / `vis_table_rows` / `vis_table_key_columns` | `tables.py` | 将 `trackio.Table` 与独立媒体按 run 增量展开并索引到 `vis_table_rows`，使 `tables/catalog` 与带通用 Filter/Sort/Search 的 `tables/query` 无需反复全扫 `metrics` JSON |
+| `vis_series_proj_v2_runs` / `vis_series_proj_v2_points` | `metric_projection.py` | 代际隔离（generation=2 + `db_instance_id` + `run_generation`）的 per-run × axis 紧凑序列投影，支持超 2,000 行分块增量追赶与整请求共享写锁预算（`PublishBudget`）；永不复用无代际的历史 v1 `vis_series_cache*` 表 |
+| `vis_run_table_meta` / `vis_run_table_catalog` / `vis_table_summary_runs` / `vis_table_rows` / `vis_table_key_columns` | `tables.py` | 将 `trackio.Table` 与独立媒体按 run 增量展开并维护独立只读摘要（`read_table_summary` 三态：`current` / `stale` / `unknown`），纯标量追加不触发表扫描 |
+| `vis_committed_summaries` | `committed_summary.py` | A0 已提交事实自动摘要与用户显式手工摘要账本：按实际插入行（含 `log_id` 去重）同事务增量归并，与训练端即时 `run.summary` 解耦 |
+| `vis_db_instance` / `vis_run_instances` | `storage.py` & `projections.py` | 项目数据库实例标识（恢复备份时强制轮换）与 per-run 重建代次，由静态声明清单 `projections.py` 驱动冷启动统一清理 |
 | `vis_episodes` | `episodes.py` (v6) | 原生轨迹主表；查询路径采用 `readonly=True` 与服务端过滤/排序/分页，不在只读请求路径做写迁移 |
 
 ---
@@ -169,8 +171,13 @@ Metrics 与 Rollouts 共享同一份左侧 `RunExplorerSidebar` 与 4 层筛选�
 
 以下边界基于当前实现与测试事实明确记录，便于后续迭代优先处理：
 
-1. **模块依赖与并发发布边界已解耦（Axiomatic Design 架构整理）**：`visml/` 全部 34 个顶层模块（含函数内导入）现已为严格无环 DAG（0 个多节点强连通分量）；紧凑序列缓存已拆入 `metric_projection.py` 并具备严格的读快照隔离与 `BEGIN IMMEDIATE` CAS 原子发布保护；前端 `metricScheduler.ts` / `useWorkspaceMetrics.ts` 已合并同 `(scope, key, run)` 在途请求并按服务端实际水位单调提交（拒绝乱序旧响应、不伪造更高版本），`RunsView.tsx` 布局 409 冲突已升级为幂等核对 + 三方无冲突合并/冲突保护。
-2. **冷启动宽表扫描与积压回退拐点**：紧凑序列缓存仅覆盖 `max_points <= 512`、无 range/raw/smooth/producer 的默认路径；单 run 首次冷提取需扫描所有数值键，追加积压超过阈值时会回退全量重建；高频持续追加场景下后续可按需进一步引入不可变分块历史前缀与字节预算约束。
+1. **A0–A5 完整解耦架构边界（Axiomatic Design 架构重整）**：
+   - **依赖图严格无环（A5）**：`visml/` 包内与 `trackio/` ↔ `visml/` 跨包均实现 **0 个多节点强连通分量**（项目命名与路径规则下沉至无存储依赖的 `trackio/project_rules.py`，所有运行期派生投影表统一静态声明于 `visml/projections.py`，冷进程删除与恢复实例轮换无需预加载业务模块）。
+   - **提交边界与三态进度分离（A0）**：`SQLiteStorage._insert_metric_rows` 提供调用方事务内复用的原生行写入原语（供 `bulk_log`、`fragments`、`imports`、`import_jobs` 共享）；`visml/committed_summary.py` 严格按实际插入行同事务归并自动摘要并与 `TrackedSummary` 显式用户摘要分离，空转普通 run 跳过无效写事务。
+   - **代际投影与有界追赶（A1 + A2）**：`vis_series_proj_v2_*` 按代际/DB 实例/run 代次隔离，彻底杜绝历史旧缓存污染；可信纯追加按 2,000 行分块追赶消除 2,001 行全量重扫拐点；整次查询共享 `PublishBudget`（默认 250ms）避免多 run 写锁等待线性叠加；前端 `mergeMonotonicMetricSeries` 缺失服务端水位时拒绝伪造目标版本。
+   - **只读摘要与跨项目双检（A3）**：`tables.read_table_summary` 提供 `current / stale / unknown` 三态纯只读摘要（绝不将未知伪装成 0），`overview` 支持 `allow_partial` / `?partial=true`；`subscriptions` 在 `ideas.snapshot` 前后双检本地与跨项目签名避免并发窗口污染缓存，并通过 WS 透出 `degraded` 分区。
+   - **布局冲突冻结与轻量提交回执（A4）**：`GET/PUT /layouts/{name}?include_catalog=false` 支持不依赖目录的纯布局读写；`RunsView` 遇到同字段 409 冲突时保留原始共同基准并冻结自动保存、切页刷新与自动重试，直到用户显式选择 Reload Remote 或 Keep Local，且与 `WorkspaceView` 侧栏共享按项目串行化的写队列与回执丢失恢复。
+2. **冷启动宽表扫描**：紧凑序列投影覆盖默认 `max_points <= 512` 路径；冷库首次提取仍需扫描该 run 原始行，可信基线建立后的纯追加已改为分块增量追赶。
 3. **本机单用户安全边界**：已移除本机 `service.token`，仅依赖 loopback 绑定与 `Host`/`Origin` 校验。严禁直接暴露到不可信网络；远程使用须通过 SSH 隧道或在受保护反向代理前加鉴权层。
 4. **前端组件体量与持续演进**：`web/src/features/runs/RunsView.tsx` 仍承载较多 UI 装配逻辑，后续可按意图/草稿/渲染进一步拆分细粒度子模块。
 5. **非目标与长期留白**：仍不做超参搜索、多租户云托管、第三方训练框架专用适配层，也不以离线单测冒充高并发多 writer 长时间 soak 或真实 GPU 训练验收。

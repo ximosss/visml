@@ -536,6 +536,21 @@ def restore_backup(bundle, destination) -> Path:
                                 0
                             ] != entry.get("sqlite_user_version"):
                                 raise BackupError("SQLite version mismatch")
+                            has_vis_migrations = (
+                                conn.execute(
+                                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='vis_migrations'"
+                                ).fetchone()
+                                is not None
+                            )
+                        if has_vis_migrations:
+                            # Rotate DB instance identity on restore (even when restored to the
+                            # same filesystem path) while leaving zero WAL/SHM sidecar files.
+                            with contextlib.closing(sqlite3.connect(target)) as wconn:
+                                wconn.execute("PRAGMA journal_mode=DELETE")
+                                from visml.storage import rotate_db_instance
+
+                                rotate_db_instance(wconn)
+                                wconn.commit()
                     elif "sqlite_user_version" in entry:
                         raise BackupError("Expected SQLite database")
             if seen != expected.keys():

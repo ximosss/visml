@@ -198,7 +198,7 @@ def import_records(records: list[dict]) -> int:
             continue
         config = next((r["config"] for r in reversed(group) if r.get("config")), None)
         has_timestamps = all(r.get("timestamp") for r in group)
-        SQLiteStorage.bulk_log(
+        receipt = SQLiteStorage.bulk_log(
             project=project,
             run=run,
             run_id=run_id,
@@ -209,7 +209,11 @@ def import_records(records: list[dict]) -> int:
             log_ids=[r.get("log_id") for r in group],
             **({'producer_ids':[r.get('vis_producer_id') for r in group]} if any(r.get('vis_producer_id') for r in group) else {}),
         )
-        imported += len(group)
+        imported += (
+            int(receipt["inserted_count"])
+            if isinstance(receipt, dict) and "inserted_count" in receipt
+            else len(group)
+        )
 
     for (project, run, run_id), group in _group_by_run(system_records).items():
         if not project or not run:

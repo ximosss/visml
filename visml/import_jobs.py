@@ -436,9 +436,21 @@ def run_import_job(project, job_id, *, batch_size=1000, max_batches=None):
                         )
                         ordinal += 1
                     if batch_rows:
-                        conn.executemany(
-                            "INSERT INTO metrics(timestamp,run_id,run_name,step,metrics,log_id) VALUES(?,?,?,?,?,?)",
-                            batch_rows,
+                        from trackio.sqlite_storage import SQLiteStorage
+
+                        SQLiteStorage._insert_metric_rows(
+                            conn,
+                            project=project,
+                            run=run["name"],
+                            run_id=run["id"],
+                            metrics_list=[{} for _ in batch_rows],
+                            steps=[r[3] for r in batch_rows],
+                            timestamps=[r[0] for r in batch_rows],
+                            log_ids=[r[5] for r in batch_rows],
+                            ignore_duplicates=False,
+                            split_traces=False,
+                            update_summary=False,
+                            prebuilt_json=[r[4] for r in batch_rows],
                         )
                     offset = handle.tell()
                     if complete:

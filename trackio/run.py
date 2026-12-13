@@ -177,14 +177,15 @@ class Run:
         if command is not None:
             self.config["_Command"] = command
 
-        from visml.sdk import Config
+        from visml.sdk import Config, TrackedSummary
         self.config = Config(self.config)
-        self.summary = Config()
+        self.summary = TrackedSummary()
         self.tags = []
         self.notes = ''
         self._vis_metric_defs = {}
         self._vis_summary_stats = {}
         self._vis_summary_versions = {}
+        self._vis_last_persisted_fingerprint = None
         self._vis_origins = {}
         self._vis_pending = {}
         self._vis_finished = False
@@ -1426,16 +1427,26 @@ class Run:
                     self._vis_summary_versions[metric_key] = self._vis_summary_versions.get(metric_key, 0) + 1
                 reducer = defined_axis(self, metric_key).get('summary') or 'last'
                 if reducer == 'none':
-                    self.summary.pop(metric_key, None)
-                elif reducer in ('min', 'max', 'mean') and isinstance(value, (int, float)):
+                    if hasattr(self.summary, '_pop_auto'):
+                        self.summary._pop_auto(metric_key)
+                    else:
+                        self.summary.pop(metric_key, None)
+                elif reducer in ('min', 'max', 'mean') and isinstance(value, (int, float)) and not isinstance(value, bool):
                     stats = self._vis_summary_stats.setdefault(metric_key, {'count': 0, 'sum': 0, 'min': value, 'max': value})
                     stats['count'] += 1
                     stats['sum'] += value
                     stats['min'] = min(stats['min'], value)
                     stats['max'] = max(stats['max'], value)
-                    self.summary[metric_key] = stats['sum'] / stats['count'] if reducer == 'mean' else stats[reducer]
+                    auto_val = stats['sum'] / stats['count'] if reducer == 'mean' else stats[reducer]
+                    if hasattr(self.summary, '_set_auto'):
+                        self.summary._set_auto(metric_key, auto_val)
+                    else:
+                        self.summary[metric_key] = auto_val
                 else:
-                    self.summary[metric_key] = value
+                    if hasattr(self.summary, '_set_auto'):
+                        self.summary._set_auto(metric_key, value)
+                    else:
+                        self.summary[metric_key] = value
 
             if step is None:
                 step = self._next_step

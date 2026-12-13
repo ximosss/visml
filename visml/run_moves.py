@@ -94,6 +94,7 @@ from visml.admission import (
 from visml.admission import (
     resolve_run_redirect as _resolve_run_redirect,
 )
+from visml.projections import DERIVED_PROJECTIONS
 
 _VERSION = 1
 
@@ -323,8 +324,16 @@ def _transform(source, target, source_project, run_id, target_project, move_id, 
         "SELECT 1 FROM configs WHERE run_id=? OR run_name=?", (run_id, name)
     ).fetchone():
         raise RunMoveError("Target run ID/display-name collision")
+    derived_move_tables = {
+        *(spec.table for spec in DERIVED_PROJECTIONS),
+        "vis_metrics_mutations",
+        "vis_table_revisions",
+        "vis_run_instances",
+        "vis_committed_summaries",
+    }
     handled = {
         *_RUN_TABLES,
+        *derived_move_tables,
         "vis_data_revisions",
         "vis_group_runs",
         "run_artifact_links",
@@ -410,6 +419,38 @@ def _transform(source, target, source_project, run_id, target_project, move_id, 
             new_id = _insert(target, table, row, ("id",) if table in _AUTO_IDS else ())
             if table == "metrics":
                 record_ids[row["id"]] = new_id
+    # Preserve manual summary ledger across moves (with last_rowid=0 so target
+    # recomputes rowid bounds cleanly), then purge derived/tracker rows on source.
+    if "vis_committed_summaries" in tables:
+        cs_row = source.execute(
+            "SELECT defs_hash, auto_summary, stats, manual_summary, deleted_keys "
+            "FROM vis_committed_summaries WHERE run_id=?",
+            (run_id,),
+        ).fetchone()
+        if cs_row:
+            from visml.committed_summary import ensure_committed_summary_table
+
+            ensure_committed_summary_table(target)
+            target.execute(
+                "INSERT INTO vis_committed_summaries("
+                "run_id, last_rowid, defs_hash, auto_summary, stats, manual_summary, deleted_keys"
+                ") VALUES(?, 0, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(run_id) DO UPDATE SET "
+                "last_rowid=0, defs_hash=excluded.defs_hash, auto_summary=excluded.auto_summary,"
+                "stats=excluded.stats, manual_summary=excluded.manual_summary,"
+                "deleted_keys=excluded.deleted_keys",
+                (
+                    run_id,
+                    cs_row["defs_hash"],
+                    cs_row["auto_summary"],
+                    cs_row["stats"],
+                    cs_row["manual_summary"],
+                    cs_row["deleted_keys"],
+                ),
+            )
+    for table in sorted(derived_move_tables):
+        if table in tables:
+            source.execute(f'DELETE FROM "{table}" WHERE run_id=?', (run_id,))
     # Copy all children before deleting any parents. In particular deleting a
     # resource import cascades to its resources when foreign keys are enabled.
     for table in reversed(_RUN_TABLES):

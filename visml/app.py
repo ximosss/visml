@@ -354,7 +354,11 @@ def create_app(*, token=None, lock=True, allowed_hosts=None):
     route(
         "/projects/{p}/overview",
         "GET",
-        lambda req, p: overview.project_overview(p),
+        lambda req, p: overview.project_overview(
+            p,
+            allow_partial=req.query_params.get("partial", "").lower()
+            in ("1", "true", "yes"),
+        ),
         bounded_read=True,
     )
     route("/projects/{p}/state", "GET", lambda req, p: subscriptions.state(p))
@@ -390,12 +394,22 @@ def create_app(*, token=None, lock=True, allowed_hosts=None):
     route(
         "/projects/{p}/layouts/{name}",
         "GET",
-        lambda req, p, name: layouts.get_layout(p, name),
+        lambda req, p, name: (
+            layouts.get_saved_layout(p, name)
+            if req.query_params.get("include_catalog", "").lower()
+            in ("0", "false", "no")
+            else layouts.get_layout(p, name)
+        ),
     )
     route(
         "/projects/{p}/layouts/{name}",
         "PUT",
-        lambda req, p, name, **kw: layouts.save_layout(p, name=name, **kw),
+        lambda req, p, name, **kw: (
+            layouts.commit_layout(p, name=name, **kw)
+            if req.query_params.get("include_catalog", "").lower()
+            in ("0", "false", "no")
+            else layouts.save_layout(p, name=name, **kw)
+        ),
         c.LayoutSave,
     )
     route(
@@ -702,6 +716,7 @@ def create_app(*, token=None, lock=True, allowed_hosts=None):
                 """
                 await initial_metrics_sent.wait()
                 workspace_revision = None
+                last_degraded: tuple[str, ...] = ()
                 last_sections: dict[str, str] | None = None
                 backoff = 1.0
                 while True:
@@ -715,16 +730,22 @@ def create_app(*, token=None, lock=True, allowed_hosts=None):
                         continue
                     backoff = 1.0
                     last_sections = workspace["sections"]
-                    if workspace_revision != workspace["revision"]:
-                        await send(
-                            {
-                                "type": "workspace.changed",
-                                "project": workspace["project"],
-                                "revision": workspace["revision"],
-                                "sections": workspace["sections"],
-                            }
-                        )
+                    cur_degraded = tuple(workspace.get("degraded") or ())
+                    if (
+                        workspace_revision != workspace["revision"]
+                        or cur_degraded != last_degraded
+                    ):
+                        ws_payload: dict[str, object] = {
+                            "type": "workspace.changed",
+                            "project": workspace["project"],
+                            "revision": workspace["revision"],
+                            "sections": workspace["sections"],
+                        }
+                        if cur_degraded:
+                            ws_payload["degraded"] = list(cur_degraded)
+                        await send(ws_payload)
                         workspace_revision = workspace["revision"]
+                        last_degraded = cur_degraded
                     await asyncio.sleep(1)
 
             async def heartbeat_producer():

@@ -425,8 +425,16 @@ export function mergeMonotonicMetricSeries<TSeries extends { run_id: string }>(o
   for (const rid of requestedRunIds) {
     const targetRev = targetRevs.get(rid) ?? 0;
     const serverRev = serverWatermarks?.[rid];
-    const actualRev = typeof serverRev === 'number' ? serverRev : targetRev;
     const prevLoadedRev = loadedRevs.get(rid);
+    if (typeof serverRev !== 'number' || !Number.isFinite(serverRev)) {
+      // Missing server watermark: never fabricate `targetRev` or overwrite a verified revision.
+      discardedRunIds.push(rid);
+      if (prevLoadedRev === undefined || targetRev > prevLoadedRev) {
+        catchupRunIds.push(rid);
+      }
+      continue;
+    }
+    const actualRev = serverRev;
     if (prevLoadedRev !== undefined && actualRev < prevLoadedRev) {
       discardedRunIds.push(rid);
       continue;

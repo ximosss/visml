@@ -85,7 +85,8 @@ def test_visml_module_import_graph_is_strict_dag():
     assert _multi_node_sccs(all_edges) == []
 
     # Key architectural boundaries from target design matrix:
-    assert all_edges["storage"].issubset({"admission", "read_guard"})
+    assert all_edges["storage"].issubset({"admission", "projections", "read_guard"})
+    assert all_edges["projections"] == set()
     assert "tracking" not in all_edges["tables"]
     assert "tracking" not in all_edges["comparison"]
     assert "ideas" not in all_edges["notes"]
@@ -381,3 +382,426 @@ def test_guarded_independences_comparison_and_plain_notes(experiment):
     with patch.object(t, "runs", side_effect=RuntimeError("runs blocked")):
         assert notes.read_note(f"projects/{p}/plain.md")["text"] == "# Plain Note\n"
         assert isinstance(overview.project_overview, object)
+
+
+# ---------------------------------------------------------------------------
+# A0–A5 Complete Decoupling Acceptance Gates (G01–G13)
+# ---------------------------------------------------------------------------
+
+
+def test_cross_package_trackio_visml_has_zero_sccs():
+    """A5: No cross-package dependency cycles between `trackio` and `visml`."""
+    root = Path(__file__).resolve().parents[2]
+    src: dict[str, ast.AST] = {}
+    for pkg in ("visml", "trackio"):
+        for path in sorted((root / pkg).glob("*.py")):
+            if path.name == "__init__.py":
+                continue
+            src[f"{pkg}.{path.stem}"] = ast.parse(path.read_text(encoding="utf-8"))
+
+    edges: dict[str, set[str]] = {k: set() for k in src}
+    for mod, tree in src.items():
+        pkg = mod.split(".")[0]
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom):
+                base = (pkg + "." if node.level == 1 else "") + (node.module or "")
+                edges[mod].add(base)
+                for alias in node.names:
+                    edges[mod].add(base.rstrip(".") + "." + alias.name)
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    edges[mod].add(alias.name)
+        edges[mod].intersection_update(src)
+        edges[mod].discard(mod)
+
+    all_sccs = _multi_node_sccs(edges)
+    cross_sccs = [
+        grp
+        for grp in all_sccs
+        if any(m.startswith("visml.") for m in grp)
+        and any(m.startswith("trackio.") for m in grp)
+    ]
+    assert cross_sccs == []
+
+
+def test_a0_commit_boundary_failed_write_replay_idempotency_and_idle_skip(
+    isolated_storage,
+):
+    """G01 / A0: Uncommitted values stay in training-side summary only; replay is idempotent; idle ticks skip DB writes."""
+    import trackio
+    from trackio import fragments
+    from trackio.sqlite_storage import SQLiteStorage
+    from visml import sdk
+
+    p = "a0-commit"
+    run = trackio.init(
+        project=p,
+        id="r1",
+        auto_log_cpu=False,
+        auto_log_gpu=False,
+        settings=trackio.Settings(disable_git=True),
+    )
+    # Visible before first data point
+    assert any(r["id"] == "r1" and r["status"] == "running" for r in t.runs(p))
+
+    run.define_metric("loss", summary="mean")
+    run.summary["custom_note"] = "keep-me"
+    run.log({"loss": 1.0}, step=0)
+    assert run.flush() is True
+
+    # Idle persist_state ticks with no state changes must execute 0 DB write transactions.
+    with patch.object(sdk, "db", wraps=sdk.db) as db_spy:
+        sdk.persist_state(run)
+        sdk.persist_state(run)
+        assert db_spy.call_count == 0
+
+    # Nested config mutation MUST be detected and persisted.
+    run.config["nested"] = {"lr": 0.01}
+    with patch.object(sdk, "db", wraps=sdk.db) as db_spy:
+        sdk.persist_state(run)
+        assert db_spy.call_count == 1
+
+    # Simulate SQLite write failure for loss=9: falls back to local JSONL inbox.
+    with patch.object(
+        SQLiteStorage, "bulk_log", side_effect=OSError("simulated outage")
+    ):
+        run.log({"loss": 9.0}, step=1)
+        run.flush()
+
+    # Instant training-side summary sees mean(1, 9) = 5.0 immediately.
+    assert run.summary["loss"] == pytest.approx(5.0)
+    # Committed fact query and committed auto-summary MUST still reflect only loss=1.0,
+    # while explicit manual override ("custom_note") is preserved.
+    committed_run = next(r for r in t.runs(p) if r["id"] == "r1")
+    assert committed_run["summary"]["loss"] == pytest.approx(1.0)
+    assert committed_run["summary"]["custom_note"] == "keep-me"
+    q_before = t.metric_query(p, ["r1"], ["loss"], max_points=50)["series"][0]
+    assert q_before["statistics"]["count"] == 1
+    assert q_before["statistics"]["mean"] == pytest.approx(1.0)
+
+    # Capture fragment bytes so we can replay the exact same record twice.
+    inbox_files = list(fragments.local_inbox_dir().rglob("*.jsonl"))
+    assert len(inbox_files) >= 1
+    saved_records = []
+    for fpath in inbox_files:
+        saved_records.extend(fragments.parse_fragment_bytes(fpath.read_bytes()))
+    assert len(saved_records) == 1
+
+    # Replay 1: inserts loss=9, advances committed auto-summary to mean(1, 9) = 5.0.
+    assert fragments.import_inbox_dir() == 1
+    committed_after = next(r for r in t.runs(p) if r["id"] == "r1")
+    assert committed_after["summary"]["loss"] == pytest.approx(5.0)
+    assert committed_after["summary"]["custom_note"] == "keep-me"
+
+    # Replay 2 (duplicate log_id): 0 new inserts, still 2 rows, mean stays 5.0!
+    assert fragments.import_records(saved_records) == 0
+    committed_dup = next(r for r in t.runs(p) if r["id"] == "r1")
+    assert committed_dup["summary"]["loss"] == pytest.approx(5.0)
+    q_after = t.metric_query(p, ["r1"], ["loss"], max_points=50)["series"][0]
+    assert q_after["statistics"]["count"] == 2
+    assert q_after["statistics"]["mean"] == pytest.approx(5.0)
+    run.finish()
+
+
+def test_a1_legacy_poisoned_v1_series_cache_is_never_trusted(isolated_storage):
+    """G05 / A1: Legacy poisoned vis_series_cache* rows are ignored; v2 rebuilds exact stats."""
+    import zlib
+
+    import orjson
+
+    p = "a1-upgrade"
+    t.create_project(p)
+    with db(p) as conn:
+        for i in range(100):
+            payload = {"a": float(i), "b": 1.0} if i == 0 else {"a": float(i)}
+            conn.execute(
+                "INSERT INTO metrics(run_id,run_name,timestamp,step,metrics) VALUES('r','r','2026-12-11T00:00:00',?,?)",
+                (i, json.dumps(payload)),
+            )
+        conn.execute(
+            "INSERT INTO metrics(run_id,run_name,timestamp,step,metrics) VALUES('r','r','2026-12-11T00:00:00',100,'{\"a\":100}')"
+        )
+        conn.execute(
+            "INSERT INTO metrics(run_id,run_name,timestamp,step,metrics) VALUES('r','r','2026-12-11T00:00:00',101,'{\"b\":9}')"
+        )
+        conn.execute(
+            "INSERT INTO metrics(run_id,run_name,timestamp,step,metrics) VALUES('r','r','2026-12-11T00:00:00',102,'{\"a\":102}')"
+        )
+        # Inject poisoned legacy v1 cache tables matching exact rev=103 with duplicate b point (mean 6.33)
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS vis_series_cache_runs("
+            "run_id TEXT NOT NULL, x_axis TEXT NOT NULL, revision INTEGER NOT NULL,"
+            " defs_hash TEXT NOT NULL, max_points INTEGER NOT NULL,"
+            " last_metric_id INTEGER NOT NULL DEFAULT 0,"
+            " cached_row_count INTEGER NOT NULL DEFAULT 0,"
+            " mutation_seq INTEGER NOT NULL DEFAULT -1,"
+            " PRIMARY KEY(run_id, x_axis)) WITHOUT ROWID"
+        )
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS vis_series_cache("
+            "run_id TEXT NOT NULL, x_axis TEXT NOT NULL, metric_key TEXT NOT NULL,"
+            " original_count INTEGER NOT NULL, stat_count INTEGER NOT NULL,"
+            " stat_min REAL, stat_max REAL, stat_sum REAL NOT NULL, points BLOB NOT NULL,"
+            " PRIMARY KEY(run_id, x_axis, metric_key)) WITHOUT ROWID"
+        )
+        rev = conn.execute(
+            "SELECT revision FROM vis_data_revisions WHERE run_id='r'"
+        ).fetchone()[0]
+        poisoned_pts = zlib.compress(
+            orjson.dumps(
+                [
+                    [0, 1.0, 0, 1, "2026-12-11T00:00:00", None],
+                    [101, 9.0, 101, 102, "2026-12-11T00:00:00", None],
+                    [101, 9.0, 101, 102, "2026-12-11T00:00:00", None],
+                ]
+            ),
+            level=1,
+        )
+        conn.execute(
+            "INSERT INTO vis_series_cache_runs VALUES('r','step',?,'',512,103,103,0)",
+            (rev,),
+        )
+        conn.execute(
+            "INSERT INTO vis_series_cache VALUES('r','step','b',3,3,1.0,9.0,19.0,?)",
+            (poisoned_pts,),
+        )
+
+    for budget in (250, 1000):
+        res = t.metric_query(p, ["r"], ["a", "b"], max_points=budget)
+        b_series = next(s for s in res["series"] if s["metric_key"] == "b")
+        assert [pt["step"] for pt in b_series["points"]] == [0, 101]
+        assert b_series["statistics"]["count"] == 2
+        assert b_series["statistics"]["mean"] == pytest.approx(5.0)
+
+    # Append unrelated scalar and confirm v2 stays exact (never falls back to v1).
+    with db(p) as conn:
+        conn.execute(
+            "INSERT INTO metrics(run_id,run_name,timestamp,step,metrics) VALUES('r','r','2026-12-11T00:00:00',103,'{\"a\":103}')"
+        )
+    res_after = t.metric_query(p, ["r"], ["a", "b"], max_points=250)
+    b_after = next(s for s in res_after["series"] if s["metric_key"] == "b")
+    assert [pt["step"] for pt in b_after["points"]] == [0, 101]
+    assert b_after["statistics"]["mean"] == pytest.approx(5.0)
+
+
+def test_a2_chunked_delta_above_2000_and_shared_lock_budget(isolated_storage):
+    """G06 / A2: Appending >2000 rows uses chunked delta (0 full rescans); held write lock has bounded total wait."""
+    import time
+
+    from visml import metric_projection
+    from visml.storage import project_path
+
+    p = "a2-scale"
+    t.create_project(p)
+    runs = [f"r{i}" for i in range(12)]
+    with db(p) as conn:
+        conn.executemany(
+            "INSERT INTO metrics(run_id,run_name,timestamp,step,metrics) VALUES(?,?,'2026-12-11T00:00:00',?,?)",
+            [
+                (r, r, i, json.dumps({"loss": float(i)}))
+                for r in runs
+                for i in range(20)
+            ],
+        )
+
+    # Warm v2 projection for all 12 runs
+    baseline = t.metric_query(p, runs, ["loss"], max_points=250)
+    assert len(baseline["series"]) == 12
+
+    # Append 2,005 rows (> 2,000 chunk size) to r0 -> MUST use chunked delta with 0 full extractions!
+    with db(p) as conn:
+        conn.executemany(
+            "INSERT INTO metrics(run_id,run_name,timestamp,step,metrics) VALUES('r0','r0','2026-12-11T00:00:00',?,?)",
+            [(20 + i, json.dumps({"loss": float(20 + i)})) for i in range(2005)],
+        )
+    with patch.object(
+        t, "_extract_run_series_cache", wraps=t._extract_run_series_cache
+    ) as full_spy:
+        res_2005 = t.metric_query(p, ["r0"], ["loss"], max_points=250)
+        assert full_spy.call_count == 0
+    s0 = res_2005["series"][0]
+    assert s0["original_count"] == 2025
+    assert s0["statistics"]["count"] == 2025
+    assert s0["statistics"]["min"] == pytest.approx(0.0)
+    assert s0["statistics"]["max"] == pytest.approx(2024.0)
+    assert s0["statistics"]["mean"] == pytest.approx(1012.0)
+
+    # Disabling cache publication MUST return identical series & watermarks.
+    with patch.object(metric_projection, "CACHE_PUBLISH_ENABLED", False):
+        res_nopub = t.metric_query(p, ["r0"], ["loss"], max_points=250)
+    assert res_nopub["watermark"] == res_2005["watermark"]
+    assert res_nopub["series"][0]["statistics"] == s0["statistics"]
+
+    # Append 1 row to all 12 runs, hold external BEGIN IMMEDIATE write lock, and verify
+    # shared PublishBudget caps total wait (~250ms, NOT 12 * 250ms = 3s).
+    with db(p) as conn:
+        conn.executemany(
+            "INSERT INTO metrics(run_id,run_name,timestamp,step,metrics) VALUES(?,?,'2026-12-11T00:00:00',9999,'{\"loss\":9.0}')",
+            [(r, r) for r in runs],
+        )
+    holder = sqlite3.connect(project_path(p))
+    try:
+        holder.execute("BEGIN IMMEDIATE")
+        t0 = time.monotonic()
+        res_locked = t.metric_query(p, runs, ["loss"], max_points=250)
+        elapsed = time.monotonic() - t0
+    finally:
+        holder.rollback()
+        holder.close()
+    assert len(res_locked["series"]) == 12
+    assert elapsed < 1.0
+
+
+def test_a3_readonly_table_summary_and_cross_project_idea_double_check(
+    isolated_storage,
+):
+    """G07 & G09 / A3: Cold read_table_summary never fakes 0 or scans; cross-project interleaving converges."""
+    from visml.storage import project_path
+
+    for proj in ("outer", "inner"):
+        t.create_project(proj)
+
+    def ext_append(proj: str, step: int, payload: dict) -> None:
+        conn = sqlite3.connect(project_path(proj))
+        try:
+            with conn:
+                conn.execute(
+                    "INSERT INTO metrics(run_id,run_name,timestamp,step,metrics) "
+                    "VALUES('r','r','2026-12-11T00:00:00',?,?)",
+                    (step, json.dumps(payload)),
+                )
+        finally:
+            conn.close()
+
+    ext_append("inner", 1, {"loss": 1.0})
+
+    # Cold DB: read_table_summary returns status='unknown', total=None (never 0) with 0 scans.
+    with patch.object(
+        tables, "_scan_run_tables", side_effect=AssertionError("must not scan")
+    ):
+        cold = tables.read_table_summary("inner")
+        assert cold["status"] == "unknown"
+        assert cold["total"] is None
+        assert cold["items"] is None
+        partial_ov = overview.project_overview("inner", allow_partial=True)
+        assert partial_ov["table_summary_status"] == "unknown"
+        assert partial_ov["counts"]["tables"] is None
+        assert partial_ov["counts"]["runs"] == 1
+
+    # Warm summary, append pure scalar -> even strict overview makes 0 calls to _scan_run_tables.
+    assert tables.table_summary("inner") == []
+    ext_append("inner", 2, {"loss": 2.0})
+    with patch.object(
+        tables, "_scan_run_tables", side_effect=sqlite3.OperationalError("blocked")
+    ):
+        warm = tables.read_table_summary("inner")
+        assert warm["status"] == "current"
+        assert warm["total"] == 0
+        strict_ov = overview.project_overview("inner")
+        assert strict_ov["counts"]["tables"] == 0
+
+    # Cross-project Idea snapshot interleaving (outer -> inner):
+    ideas.create_card("outer", "Cross", runs=["vis://inner/run/r"])
+    orig_snapshot = ideas.snapshot
+    subscriptions.invalidate_cache()
+
+    def interleaved_snapshot(proj: str):
+        snap = orig_snapshot(proj)
+        ext_append("inner", 7, {"loss": 7.0})
+        return snap
+
+    with patch.object(ideas, "snapshot", side_effect=interleaved_snapshot):
+        subscriptions.state("outer")
+
+    actual = orig_snapshot("outer")["revision"]
+    observed_after = [
+        subscriptions.state("outer")["sections"]["ideas"] for _ in range(5)
+    ]
+    assert observed_after == [actual] * 5
+
+
+def test_a4_lightweight_layout_commit_and_read_independent_of_catalog(experiment):
+    """G10 / A4: include_catalog=false commits & reads saved layout even when catalog is unavailable."""
+    p = "test-project"
+    client = TestClient(create_app(lock=False), base_url="http://localhost")
+    body = {
+        "expected_revision": 0,
+        "payload": {"panels": [], "grid_cols": 4},
+    }
+    with patch.object(t, "catalog", side_effect=sqlite3.OperationalError("down")):
+        # Strict PUT still fails cleanly pre-commit with 503.
+        strict_fail = client.put(f"{API}/projects/{p}/layouts/runs", json=body)
+        assert strict_fail.status_code == 503
+
+        # Lightweight commit receipt & saved read succeed without catalog.
+        light_put = client.put(
+            f"{API}/projects/{p}/layouts/runs?include_catalog=false", json=body
+        )
+        assert light_put.status_code == 200
+        assert light_put.json()["revision"] == 1
+        assert light_put.json()["payload"]["grid_cols"] == 4
+
+        light_get = client.get(f"{API}/projects/{p}/layouts/runs?include_catalog=false")
+        assert light_get.status_code == 200
+        assert light_get.json()["revision"] == 1
+        assert light_get.json()["payload"]["grid_cols"] == 4
+    client.close()
+
+
+def test_a5_cold_delete_and_restore_instance_rotation(isolated_storage, tmp_path):
+    """G12 / A5: Unified manifest cleans all derived projections; delete+recreate & backup restore rotate identity."""
+    from trackio.sqlite_storage import SQLiteStorage
+    from visml import backup
+    from visml.projections import DERIVED_PROJECTIONS
+    from visml.storage import read_db_instance
+
+    p = "a5-maint"
+    t.create_project(p)
+    with db(p) as conn:
+        conn.execute(
+            "INSERT INTO configs(run_id,run_name,config,created_at) VALUES('r1','r1','{}','2026-12-11T00:00:00')"
+        )
+        conn.execute(
+            "INSERT INTO metrics(run_id,run_name,timestamp,step,metrics) VALUES('r1','r1','2026-12-11T00:00:00',0,'{\"loss\":10.0}')"
+        )
+
+    # Populate v2 series projection and table summary projection.
+    s1 = t.metric_query(p, ["r1"], ["loss"], max_points=50)
+    assert s1["series"][0]["statistics"]["mean"] == pytest.approx(10.0)
+    tables.table_summary(p)
+
+    # Backup before deleting, then restore and verify DB instance rotated.
+    bundle = tmp_path / "snap.tar"
+    backup.create_backup(bundle)
+    restored = tmp_path / "restored"
+    backup.restore_backup(bundle, restored)
+    with db(p, readonly=True) as orig_conn:
+        orig_inst = read_db_instance(orig_conn)
+    with sqlite3.connect(restored / f"{p}.db") as rest_conn:
+        rest_inst = read_db_instance(rest_conn)
+    assert orig_inst and rest_inst and orig_inst != rest_inst
+
+    # Delete run via Trackio SQLiteStorage.delete_run -> ALL declared derived tables cleaned.
+    assert SQLiteStorage.delete_run(p, "r1", run_id="r1") is True
+    with db(p, readonly=True) as conn:
+        existing = {
+            r[0]
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        }
+        for spec in DERIVED_PROJECTIONS:
+            if spec.table in existing:
+                cnt = conn.execute(
+                    f"SELECT COUNT(*) FROM {spec.table} WHERE {spec.run_id_column}='r1'"
+                ).fetchone()[0]
+                assert cnt == 0, f"Orphan rows left in {spec.table}"
+
+    # Recreate run with the exact same ID 'r1' and different metric value -> never reuses old projection!
+    with db(p) as conn:
+        conn.execute(
+            "INSERT INTO configs(run_id,run_name,config,created_at) VALUES('r1','r1','{}','2026-12-11T00:00:00')"
+        )
+        conn.execute(
+            "INSERT INTO metrics(run_id,run_name,timestamp,step,metrics) VALUES('r1','r1','2026-12-11T00:00:00',0,'{\"loss\":99.0}')"
+        )
+    s2 = t.metric_query(p, ["r1"], ["loss"], max_points=50)
+    assert s2["series"][0]["statistics"]["mean"] == pytest.approx(99.0)
