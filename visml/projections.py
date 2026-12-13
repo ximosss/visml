@@ -63,6 +63,10 @@ DERIVED_PROJECTIONS: tuple[ProjectionSpec, ...] = (
     ProjectionSpec(
         "vis_series_proj_v2_runs", owner="metric_projection", generation=2, legacy=True
     ),
+    # Write-time columnar key catalog & binary scalar chunks
+    ProjectionSpec("vis_run_columnar_meta", owner="columnar", generation=1),
+    ProjectionSpec("vis_run_metric_keys", owner="columnar", generation=1),
+    ProjectionSpec("vis_metric_chunks", owner="columnar", generation=1),
     # Legacy project-DB run catalog & aggregation projections (moved to .visml-cache/query-v1-*.sqlite)
     ProjectionSpec("vis_run_catalog_meta", owner="tracking", generation=1, legacy=True),
     ProjectionSpec("vis_run_catalog_keys", owner="tracking", generation=1, legacy=True),

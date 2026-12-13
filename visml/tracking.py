@@ -14,7 +14,14 @@ from typing import Any
 
 import orjson
 
-from visml import facts, metric_projection, query_cache, read_guard, series_cache
+from visml import (
+    columnar,
+    facts,
+    metric_projection,
+    query_cache,
+    read_guard,
+    series_cache,
+)
 from visml.definitions import compile_definitions, resolve_compiled_definition
 from visml.storage import (
     db,
@@ -968,9 +975,37 @@ def catalog(project):
                     seed_bytes=prev_bytes,
                 )
             else:
-                last_id, row_count, total_bytes, rkeys = _scan_run_catalog_rows(
-                    conn, rid
+                col_hit = (
+                    columnar.read_run_catalog(conn, rid, mut_seq=run_mut)
+                    if tracker_ready
+                    else None
                 )
+                if col_hit is not None:
+                    col_last_id, col_rows, col_bytes, col_keys = col_hit
+                    max_row = conn.execute(
+                        "SELECT MAX(id) FROM metrics WHERE run_id=?", (rid,)
+                    ).fetchone()
+                    actual_max_id = int(max_row[0] or 0) if max_row else 0
+                    if actual_max_id <= col_last_id:
+                        last_id, row_count, total_bytes, rkeys = (
+                            col_last_id,
+                            col_rows,
+                            col_bytes,
+                            col_keys,
+                        )
+                    else:
+                        last_id, row_count, total_bytes, rkeys = _scan_run_catalog_rows(
+                            conn,
+                            rid,
+                            after_id=col_last_id,
+                            seed_keys=col_keys,
+                            seed_rows=col_rows,
+                            seed_bytes=col_bytes,
+                        )
+                else:
+                    last_id, row_count, total_bytes, rkeys = _scan_run_catalog_rows(
+                        conn, rid
+                    )
             keys_by_run[rid] = rkeys
             updated_meta.append(
                 (rid, run_gen, rev, last_id, row_count, total_bytes, run_mut)
@@ -1433,54 +1468,199 @@ def metric_query(
                 ).fetchone()
                 is not None
             )
-            bounds = cached_bounds.get(rid)
-            use_pk_scan = (
-                not has_producers
-                and bounds is not None
-                and isinstance(bounds.get("min_id"), int)
-                and isinstance(bounds.get("max_id"), int)
-                and bounds["max_id"] >= bounds["min_id"]
-                and (bounds["max_id"] - bounds["min_id"] + 1)
-                <= max(bounds.get("n", 0) * 4, 10000)
-            )
-            if has_producers:
-                query = (
-                    "SELECT m.id,m.step,m.timestamp,p.producer_id,"
-                    "CASE WHEN instr(m.metrics,'null')>0 THEN m.metrics ELSE NULL END,"
-                    f"CASE WHEN instr(m.metrics,'null')>0 THEN NULL ELSE {extract_expr} END"
-                    " FROM metrics AS m LEFT JOIN vis_metric_producers AS p"
-                    " ON p.log_id=m.log_id AND p.run_id=m.run_id WHERE m.run_id=?"
-                    + (
-                        " AND p.producer_id IN (SELECT value FROM json_each(?))"
-                        if producer_ids
-                        else ""
-                    )
-                    + " ORDER BY m.id"
+            col_watermark = 0
+            if not has_producers and schema:
+                run_mut = sources[rid].mutation if rid in sources else 0
+                col_watermark = columnar.read_chunk_watermark(
+                    conn, rid, mut_seq=run_mut
                 )
-                q_args: tuple[Any, ...] = (
-                    *extract_paths,
+            if col_watermark > 0:
+                needed_col_keys: set[str] = set(run_keys)
+                if x_axis == "timestamp":
+                    needed_col_keys.add(columnar.TS_KEY)
+                elif x_axis == "defined":
+                    for k in run_keys:
+                        ax = axis_cache[(rid, k)]
+                        if ax:
+                            needed_col_keys.add(ax)
+                can_prune_step = x_axis == "step" and range is not None and not smooth
+                chunks_by_key = columnar.read_chunks_raw(
+                    conn,
                     rid,
-                    *([dumps(producer_ids)] if producer_ids else []),
+                    needed_col_keys,
+                    after_id=after if (raw and not smooth and after > 0) else 0,
+                    max_id=col_watermark,
+                    step_lo=range[0] if can_prune_step and range else None,
+                    step_hi=range[1] if can_prune_step and range else None,
                 )
-                id_ordered = True
-            elif use_pk_scan and bounds is not None:
+                aux_x_map: dict[str, dict[int, float | int]] = {}
+                aux_needed: set[str] = set()
+                if x_axis == "timestamp":
+                    aux_needed.add(columnar.TS_KEY)
+                elif x_axis == "defined":
+                    aux_needed.update(
+                        ax for k in run_keys if (ax := axis_cache[(rid, k)]) is not None
+                    )
+                for ak in aux_needed:
+                    amap: dict[int, float | int] = {}
+                    for _, _, pc, _, _, _, _, codec, payload in chunks_by_key.get(
+                        ak, ()
+                    ):
+                        read_guard.check_cancelled()
+                        c_ids, _, c_vals, c_tags = columnar.unpack_chunk(
+                            codec, payload, pc
+                        )
+                        if c_tags is None:
+                            for i, raw_id in enumerate(c_ids):
+                                amap[int(raw_id)] = float(c_vals[i])
+                        else:
+                            for i, raw_id in enumerate(c_ids):
+                                tg = c_tags[i]
+                                if tg == 0:
+                                    amap[int(raw_id)] = float(c_vals[i])
+                                elif tg == 1:
+                                    amap[int(raw_id)] = int(c_vals[i])
+                    aux_x_map[ak] = amap
+                for key in run_keys:
+                    read_guard.check_cancelled()
+                    bucket = points[(rid, key)]
+                    ax_map: dict[int, float | int] | None = None
+                    if x_axis == "timestamp":
+                        ax_map = aux_x_map.get(columnar.TS_KEY, {})
+                    elif x_axis == "defined":
+                        ax_name = axis_cache[(rid, key)]
+                        if ax_name:
+                            ax_map = aux_x_map.get(ax_name, {})
+                    for _, _, pc, _, _, _, _, codec, payload in chunks_by_key.get(
+                        key, ()
+                    ):
+                        c_ids, c_steps, c_vals, c_tags = columnar.unpack_chunk(
+                            codec, payload, pc
+                        )
+                        if ax_map is None and c_tags is None:
+                            if x_axis == "record":
+                                for i, raw_id in enumerate(c_ids):
+                                    rec_id = int(raw_id)
+                                    bucket.append(
+                                        (
+                                            rec_id,
+                                            float(c_vals[i]),
+                                            int(c_steps[i]),
+                                            rec_id,
+                                            "",
+                                            None,
+                                            None,
+                                        )
+                                    )
+                            else:
+                                for i, raw_id in enumerate(c_ids):
+                                    rec_step = int(c_steps[i])
+                                    bucket.append(
+                                        (
+                                            rec_step,
+                                            float(c_vals[i]),
+                                            rec_step,
+                                            int(raw_id),
+                                            "",
+                                            None,
+                                            None,
+                                        )
+                                    )
+                        else:
+                            for i, raw_id in enumerate(c_ids):
+                                rec_id = int(raw_id)
+                                rec_step = int(c_steps[i])
+                                if ax_map is not None:
+                                    xv = ax_map.get(rec_id)
+                                    if xv is None:
+                                        continue
+                                    x_out: Any = xv
+                                elif x_axis == "record":
+                                    x_out = rec_id
+                                else:
+                                    x_out = rec_step
+                                if c_tags is None:
+                                    v_out: Any = float(c_vals[i])
+                                    nf_out: str | None = None
+                                else:
+                                    v_out, nf_out = columnar.decode_point_value(
+                                        c_vals[i], c_tags[i]
+                                    )
+                                bucket.append(
+                                    (
+                                        x_out,
+                                        v_out,
+                                        rec_step,
+                                        rec_id,
+                                        "",
+                                        nf_out,
+                                        None,
+                                    )
+                                )
+                max_row = conn.execute(
+                    "SELECT MAX(id) FROM metrics WHERE run_id=?", (rid,)
+                ).fetchone()
+                actual_max_id = int(max_row[0] or 0) if max_row else 0
+                if actual_max_id <= col_watermark:
+                    continue
+                # Only scan the small unchunked tail above col_watermark.
                 query = (
                     "SELECT m.id,m.step,m.timestamp,NULL,"
                     "CASE WHEN instr(m.metrics,'null')>0 THEN m.metrics ELSE NULL END,"
                     f"CASE WHEN instr(m.metrics,'null')>0 THEN NULL ELSE {extract_expr} END"
-                    " FROM metrics AS m NOT INDEXED WHERE m.id BETWEEN ? AND ? AND m.run_id=? ORDER BY m.id"
+                    " FROM metrics AS m WHERE m.run_id=? AND m.id>? ORDER BY m.id"
                 )
-                q_args = (*extract_paths, bounds["min_id"], bounds["max_id"], rid)
+                q_args = (*extract_paths, rid, col_watermark)
                 id_ordered = True
             else:
-                query = (
-                    "SELECT m.id,m.step,m.timestamp,NULL,"
-                    "CASE WHEN instr(m.metrics,'null')>0 THEN m.metrics ELSE NULL END,"
-                    f"CASE WHEN instr(m.metrics,'null')>0 THEN NULL ELSE {extract_expr} END"
-                    " FROM metrics AS m WHERE m.run_id=? ORDER BY m.step"
+                bounds = cached_bounds.get(rid)
+                use_pk_scan = (
+                    not has_producers
+                    and bounds is not None
+                    and isinstance(bounds.get("min_id"), int)
+                    and isinstance(bounds.get("max_id"), int)
+                    and bounds["max_id"] >= bounds["min_id"]
+                    and (bounds["max_id"] - bounds["min_id"] + 1)
+                    <= max(bounds.get("n", 0) * 4, 10000)
                 )
-                q_args = (*extract_paths, rid)
-                id_ordered = False
+                if has_producers:
+                    query = (
+                        "SELECT m.id,m.step,m.timestamp,p.producer_id,"
+                        "CASE WHEN instr(m.metrics,'null')>0 THEN m.metrics ELSE NULL END,"
+                        f"CASE WHEN instr(m.metrics,'null')>0 THEN NULL ELSE {extract_expr} END"
+                        " FROM metrics AS m LEFT JOIN vis_metric_producers AS p"
+                        " ON p.log_id=m.log_id AND p.run_id=m.run_id WHERE m.run_id=?"
+                        + (
+                            " AND p.producer_id IN (SELECT value FROM json_each(?))"
+                            if producer_ids
+                            else ""
+                        )
+                        + " ORDER BY m.id"
+                    )
+                    q_args = (
+                        *extract_paths,
+                        rid,
+                        *([dumps(producer_ids)] if producer_ids else []),
+                    )
+                    id_ordered = True
+                elif use_pk_scan and bounds is not None:
+                    query = (
+                        "SELECT m.id,m.step,m.timestamp,NULL,"
+                        "CASE WHEN instr(m.metrics,'null')>0 THEN m.metrics ELSE NULL END,"
+                        f"CASE WHEN instr(m.metrics,'null')>0 THEN NULL ELSE {extract_expr} END"
+                        " FROM metrics AS m NOT INDEXED WHERE m.id BETWEEN ? AND ? AND m.run_id=? ORDER BY m.id"
+                    )
+                    q_args = (*extract_paths, bounds["min_id"], bounds["max_id"], rid)
+                    id_ordered = True
+                else:
+                    query = (
+                        "SELECT m.id,m.step,m.timestamp,NULL,"
+                        "CASE WHEN instr(m.metrics,'null')>0 THEN m.metrics ELSE NULL END,"
+                        f"CASE WHEN instr(m.metrics,'null')>0 THEN NULL ELSE {extract_expr} END"
+                        " FROM metrics AS m WHERE m.run_id=? ORDER BY m.step"
+                    )
+                    q_args = (*extract_paths, rid)
+                    id_ordered = False
 
             last_id = -1
             cursor = conn.execute(query, q_args)
@@ -1601,26 +1781,38 @@ def metric_query(
                                     rec_prod,
                                 )
                             )
-    range_lo = range[0] if range else None
-    range_hi = range[1] if range else None
-    series = []
-    for (rid, key), source in points.items():
-        if rid in runs_need_sort and source:
-            source.sort(key=lambda t: t[3])
-        series.append(
-            _finalize_series_tuples(
-                rid,
-                key,
-                revisions.get(rid, 0),
-                source,
-                range_lo=range_lo,
-                range_hi=range_hi,
-                max_points=max_points,
-                smooth=smooth,
-                after=after,
-                raw=raw,
+        range_lo = range[0] if range else None
+        range_hi = range[1] if range else None
+        series = []
+        for (rid, key), source in points.items():
+            if rid in runs_need_sort and source:
+                source.sort(key=lambda t: t[3])
+            series.append(
+                _finalize_series_tuples(
+                    rid,
+                    key,
+                    revisions.get(rid, 0),
+                    source,
+                    range_lo=range_lo,
+                    range_hi=range_hi,
+                    max_points=max_points,
+                    smooth=smooth,
+                    after=after,
+                    raw=raw,
+                )
             )
-        )
+        missing_ts_ids = [
+            int(pt["record_id"])
+            for s_item in series
+            for pt in s_item["points"]
+            if not pt["timestamp"]
+        ]
+        if missing_ts_ids:
+            ts_lookup = columnar.lookup_timestamps(conn, missing_ts_ids)
+            for s_item in series:
+                for pt in s_item["points"]:
+                    if not pt["timestamp"]:
+                        pt["timestamp"] = ts_lookup.get(int(pt["record_id"]), "")
     result = {
         "series": series,
         "watermark": {rid: revisions.get(rid, 0) for rid in run_ids},

@@ -63,6 +63,7 @@ Vis-ML 采用**单进程本机服务 + 本地 SQLite/Markdown 双源存储 + Rea
 | `metric_projection.py` | T06 曲线计算。使用调用方固定的事实快照，按键复用可信前缀，合并同一次追加扫描并限制采样点数。 |
 | `series_cache.py` | T06 本机缓存。只接收来源标识与不可变的检查点，负责有界内存、独立 SQLite 文件和异步发布，不持有项目连接。 |
 | `query_cache.py` | 读路径派生缓存侧车（`.visml-cache/query-v1-<hash>.sqlite`）。隔离目录索引、run 聚合、非标查询缓存与读侧自动摘要检查点，使全部读路径对项目 `.db` 严格只读、与训练零写锁竞争。 |
+| `columnar.py` | 写入期按 key 目录（`vis_run_metric_keys`）与紧凑二进制列式分块（`vis_metric_chunks`），在 `SQLiteStorage._insert_metric_rows` 事务内通过 `SAVEPOINT` 原子追加。使冷启动目录、曲线及 `smooth`/`range` 查询无需解析完整历史 JSON，并按 `mutation_seq` 与水位在历史改写或原始 SQL 写入时自动回退。 |
 | `app.py` | Starlette ASGI 组装、`Security`（Host/Origin 校验）、单 worker `service.lock`、`poll_inbox`（带文件签名跳过空闲项目）、`/api/vis/v1/*` HTTP 路由、`/api/vis/v1/events` WebSocket（独立 `metrics_producer` / `workspace_producer` / `heartbeat_producer` 共用单路串行发送器，故障隔离与 15s `ping` 心跳）与 `orjson` 响应序列化 |
 | `contracts.py` | 全部请求体 Pydantic 契约（`extra="forbid"`），含规模上限（如 `MetricQuery` 最多 200 run × 200 key、`RunQuery`/`TableQuery`/`EpisodeQuery` 单页上限 500） |
 | `read_guard.py` | 重读/指标读的并发信号量（`metric_read_slots=4`、`heavy_read_slots=2`）与客户端断连监听；通过 SQLite `set_progress_handler` 在断连时及时中断长查询并返回 `499` |
@@ -104,6 +105,7 @@ Vis-ML 采用**单进程本机服务 + 本地 SQLite/Markdown 双源存储 + Rea
 |---|---|---|
 | `vis_revision_clock` / `vis_data_revisions` | `storage.py` (v4) | 触发器维护项目单调时钟与 per-run 数据版本号，避免删除重建同 ID 命中旧缓存 |
 | `vis_metrics_mutations` | `projections.py`、`facts.py` | 记录历史改写、删除和显式 ID 回填。追加路径只补齐已验证游标之后的数据。 |
+| `vis_run_columnar_meta` / `vis_run_metric_keys` / `vis_metric_chunks` | `columnar.py` | 写入期按 key 统计与二进制列式标量分块（含分块级精确 min/max/sum/count 与 step 范围），冷启动按需只读目标 key，零历史 JSON 解析；历史改写使 `mutation_seq` 失配并自动回退，删除 run 统一清理。 |
 | `vis_run_agg_meta` / `vis_run_catalog_*` | `query_cache.py` / `tracking.py` | 已迁移至独立侧车 `.visml-cache/query-v1-<hash>.sqlite`（带库实例、run 代次与 `mutation_seq` 校验）；训练库中的旧同名表仅保留删除 run 时的清理兼容。 |
 | `vis_series_proj_v2_runs` / `vis_series_proj_v2_points` | `projections.py` | 旧版项目表。删除 run 时仍清理，v3 不读写旧缓存。 |
 | `vis_run_table_meta` / `vis_table_rows` / `vis_table_key_columns` / `sample_steps` | `tables.py` | 存在独立的 Samples 索引文件中。按 run 同步行、列、步数和目录。训练库中的旧缓存仅保留清理兼容性。 |

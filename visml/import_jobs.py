@@ -417,6 +417,7 @@ def run_import_job(project, job_id, *, batch_size=1000, max_batches=None):
                                 scalar["_step"],
                                 dumps(scalar),
                                 "wandb:" + digest([saved["source"], ordinal]),
+                                scalar,
                             )
                         )
                         counts.update(scalar.keys())
@@ -443,7 +444,7 @@ def run_import_job(project, job_id, *, batch_size=1000, max_batches=None):
                             project=project,
                             run=run["name"],
                             run_id=run["id"],
-                            metrics_list=[{} for _ in batch_rows],
+                            metrics_list=[r[6] for r in batch_rows],
                             steps=[r[3] for r in batch_rows],
                             timestamps=[r[0] for r in batch_rows],
                             log_ids=[r[5] for r in batch_rows],

@@ -89,6 +89,7 @@ def test_visml_module_import_graph_is_strict_dag():
     assert all_edges["projections"] == set()
     assert all_edges["series_cache"] == set()
     assert all_edges["query_cache"] == set()
+    assert all_edges["columnar"] == set()
     assert "tracking" not in all_edges["tables"]
     assert "tracking" not in all_edges["comparison"]
     assert "ideas" not in all_edges["notes"]
@@ -942,3 +943,160 @@ def test_query_cache_degrades_gracefully_when_cache_dir_unwritable(isolated_stor
     assert [m["key"] for m in t.catalog(p)] == ["loss"]
     res = t.metric_query(p, ["r1"], ["loss"], max_points=1000, smooth=0.2)
     assert len(res["series"][0]["points"]) == 1
+
+
+def test_cold_start_catalog_and_queries_skip_full_history_json_and_handle_mutations(
+    isolated_storage, monkeypatch
+):
+    """Cold start (empty `.visml-cache`) must serve catalog and metric queries from
+    write-time columnar tables without full-history JSON parsing, while still staying
+    exact across raw-SQL tail appends, historical mutations, and run deletion."""
+    import shutil
+
+    from trackio.sqlite_storage import SQLiteStorage
+    from visml import columnar
+
+    p = "cold-columnar"
+    t.create_project(p)
+    bigint = (1 << 56) + 7
+    rows = []
+    for step in range(40):
+        row: dict[str, object] = {
+            "loss": 10.0 - step * 0.1,
+            "global_step": step * 4,
+            "big_id": bigint + step,
+            "flag": step % 2 == 0,
+            "label": f"s{step}",
+        }
+        if step == 5:
+            row["sparse"] = None
+        elif step == 10:
+            row["sparse"] = float("nan")
+        elif step == 15:
+            row["sparse"] = 3.5
+        rows.append(row)
+    SQLiteStorage.bulk_log(p, "r1", rows, steps=list(range(40)), run_id="r1")
+
+    # Save a defined step_metric for `loss` on `global_step`
+    with db(p) as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO vis_run_state(run_id,status,summary,tags,notes,started_at,provenance,source,metric_defs) "
+            "VALUES('r1','finished','{}','[]','',0,'{}','sdk',?)",
+            (json.dumps({"loss": {"step_metric": "global_step"}}),),
+        )
+
+    # True cold start: wipe `.visml-cache` and in-memory query caches completely.
+    cache_dir = project_path(p).parent / ".visml-cache"
+    if cache_dir.exists():
+        shutil.rmtree(cache_dir)
+    with t._QUERY_MEM_LOCK:
+        t._QUERY_MEM_CACHE.clear()
+
+    # 1. Cold catalog must NOT invoke `_scan_run_catalog_rows`.
+    with patch.object(
+        t,
+        "_scan_run_catalog_rows",
+        side_effect=AssertionError("cold catalog should use write-time columnar keys"),
+    ):
+        cat = {m["key"]: m for m in t.catalog(p)}
+    assert cat["loss"]["count"] == 40 and cat["loss"]["numeric"] is True
+    assert cat["big_id"]["count"] == 40 and cat["big_id"]["numeric"] is True
+    assert cat["flag"]["numeric"] is False
+    assert cat["label"]["numeric"] is False
+    assert cat["sparse"]["count"] == 3 and cat["sparse"]["numeric"] is True
+
+    # 2. Cold metric queries (step, defined, timestamp, bigint, sparse, smooth+range)
+    # must serve from binary chunks without scanning full metrics JSON blobs.
+    import contextlib
+
+    from visml import storage
+
+    traced_sql: list[str] = []
+    orig_db = storage.db
+
+    @contextlib.contextmanager
+    def tracing_db(project: str, *, readonly: bool = False):
+        with orig_db(project, readonly=readonly) as conn:
+            conn.set_trace_callback(traced_sql.append)
+            try:
+                yield conn
+            finally:
+                conn.set_trace_callback(None)
+
+    monkeypatch.setattr(t, "db", tracing_db)
+    try:
+        q_step = t.metric_query(p, ["r1"], ["loss", "big_id", "sparse"], max_points=100)
+        by_key = {s["metric_key"]: s for s in q_step["series"]}
+        assert by_key["loss"]["original_count"] == 40
+        assert by_key["loss"]["statistics"]["min"] == pytest.approx(6.1)
+        assert by_key["big_id"]["points"][-1]["y"] == bigint + 39
+        assert [
+            (pt["step"], pt["y"], pt.get("nonfinite"))
+            for pt in by_key["sparse"]["points"]
+        ] == [(5, None, None), (10, None, "NaN"), (15, 3.5, None)]
+        assert all(pt["timestamp"] for pt in by_key["loss"]["points"])
+
+        q_def = t.metric_query(p, ["r1"], ["loss"], x_axis="defined", max_points=100)
+        assert q_def["series"][0]["points"][-1]["x"] == 39 * 4
+
+        q_ts = t.metric_query(p, ["r1"], ["loss"], x_axis="timestamp", max_points=100)
+        assert q_ts["series"][0]["original_count"] == 40
+
+        q_smooth = t.metric_query(
+            p, ["r1"], ["loss"], range=[10, 20], smooth=0.5, max_points=100
+        )
+        assert q_smooth["series"][0]["original_count"] == 11
+        assert q_smooth["series"][0]["points"][0]["step"] == 10
+        assert q_smooth["series"][0]["points"][-1]["step"] == 20
+        assert all(pt["timestamp"] for pt in q_smooth["series"][0]["points"])
+    finally:
+        monkeypatch.setattr(t, "db", orig_db)
+
+    json_blob_scans = [
+        sql
+        for sql in traced_sql
+        if "FROM metrics" in sql
+        and ("metrics FROM metrics" in sql or "m.metrics" in sql)
+    ]
+    assert json_blob_scans == [], (
+        f"Unexpected full-history JSON scan on cold start: {json_blob_scans}"
+    )
+
+    # 3. Direct raw-SQL append (bypassing _insert_metric_rows) merges tail cleanly.
+    with db(p) as conn:
+        conn.execute(
+            "INSERT INTO metrics(run_id,run_name,timestamp,step,metrics) "
+            "VALUES('r1','r1','2026-12-12T00:00:00',40,'{\"loss\":0.5,\"tail_only\":9.0}')"
+        )
+    cat_after_tail = {m["key"]: m for m in t.catalog(p)}
+    assert cat_after_tail["loss"]["count"] == 41
+    assert cat_after_tail["tail_only"]["count"] == 1
+    q_tail = t.metric_query(p, ["r1"], ["loss", "tail_only"], max_points=100)
+    by_tail = {s["metric_key"]: s for s in q_tail["series"]}
+    assert by_tail["loss"]["original_count"] == 41
+    assert by_tail["loss"]["points"][-1]["y"] == pytest.approx(0.5)
+    assert by_tail["tail_only"]["points"][0]["y"] == pytest.approx(9.0)
+
+    # 4. Historical UPDATE invalidates columnar index and falls back to authoritative metrics.
+    with db(p) as conn:
+        conn.execute(
+            "UPDATE metrics SET metrics='{\"loss\":999.0}' WHERE run_id='r1' AND step=0"
+        )
+    q_mut = t.metric_query(p, ["r1"], ["loss"], max_points=100)
+    assert q_mut["series"][0]["statistics"]["max"] == pytest.approx(999.0)
+
+    # 5. Deleting run cleans all columnar tables.
+    assert SQLiteStorage.delete_run(p, "r1", run_id="r1") is True
+    with db(p, readonly=True) as conn:
+        assert columnar.read_chunk_watermark(conn, "r1", mut_seq=0) == 0
+        for tbl in (
+            "vis_run_columnar_meta",
+            "vis_run_metric_keys",
+            "vis_metric_chunks",
+        ):
+            assert (
+                conn.execute(
+                    f"SELECT COUNT(*) FROM {tbl} WHERE run_id='r1'"
+                ).fetchone()[0]
+                == 0
+            )

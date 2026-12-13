@@ -2148,6 +2148,8 @@ class SQLiteStorage:
 
         data = []
         trace_rows = []
+        indexed_metrics = []
+        payload_sizes = []
         for i, metrics in enumerate(metrics_list):
             lid = log_ids[i] if log_ids else None
             if split_traces:
@@ -2163,11 +2165,14 @@ class SQLiteStorage:
                 trace_rows.extend(rows)
             else:
                 clean_metrics = metrics
-            payload_blob = (
-                prebuilt_json[i]
-                if prebuilt_json is not None
-                else orjson.dumps(serialize_values(clean_metrics))
-            )
+            if prebuilt_json is not None:
+                payload_blob = prebuilt_json[i]
+                serialized_metrics = clean_metrics
+            else:
+                serialized_metrics = serialize_values(clean_metrics)
+                payload_blob = orjson.dumps(serialized_metrics)
+            indexed_metrics.append(serialized_metrics)
+            payload_sizes.append(len(payload_blob))
             if supports_run_ids:
                 data.append(
                     (
@@ -2263,6 +2268,69 @@ class SQLiteStorage:
                 "SELECT COUNT(*), MIN(id), MAX(id) FROM metrics WHERE run_id=? AND id>?",
                 (resolved_run_id, before_max_id),
             ).fetchone()
+            if inserted_count and first_rowid is not None and last_rowid is not None:
+                try:
+                    from visml import columnar as _vis_columnar
+
+                    cursor.execute("SAVEPOINT vis_columnar")
+                    try:
+                        if (
+                            inserted_count == len(metrics_list)
+                            and (last_rowid - first_rowid + 1) == inserted_count
+                        ):
+                            _vis_columnar.append_batch(
+                                cursor,
+                                resolved_run_id,
+                                before_max_id=before_max_id,
+                                row_ids=range(first_rowid, last_rowid + 1),
+                                steps=steps,
+                                timestamps=timestamps,
+                                metrics_list=indexed_metrics,
+                                payload_sizes=payload_sizes,
+                            )
+                        elif log_ids:
+                            by_lid = {
+                                lid: (indexed_metrics[idx], payload_sizes[idx])
+                                for idx, lid in enumerate(log_ids)
+                                if lid is not None
+                            }
+                            r_ids: list[int] = []
+                            r_steps: list[int] = []
+                            r_ts: list[str] = []
+                            r_metrics: list[dict] = []
+                            r_sizes: list[int] = []
+                            matched = True
+                            for rec in cursor.execute(
+                                "SELECT id, step, timestamp, log_id FROM metrics "
+                                "WHERE run_id=? AND id>? ORDER BY id",
+                                (resolved_run_id, before_max_id),
+                            ):
+                                hit = by_lid.get(rec[3])
+                                if hit is None:
+                                    matched = False
+                                    break
+                                r_ids.append(int(rec[0]))
+                                r_steps.append(int(rec[1]))
+                                r_ts.append(str(rec[2]) if rec[2] is not None else "")
+                                r_metrics.append(hit[0])
+                                r_sizes.append(hit[1])
+                            if matched and r_ids:
+                                _vis_columnar.append_batch(
+                                    cursor,
+                                    resolved_run_id,
+                                    before_max_id=before_max_id,
+                                    row_ids=r_ids,
+                                    steps=r_steps,
+                                    timestamps=r_ts,
+                                    metrics_list=r_metrics,
+                                    payload_sizes=r_sizes,
+                                )
+                        cursor.execute("RELEASE SAVEPOINT vis_columnar")
+                    except Exception:
+                        cursor.execute("ROLLBACK TO SAVEPOINT vis_columnar")
+                        cursor.execute("RELEASE SAVEPOINT vis_columnar")
+                except Exception:
+                    pass
         revision = 0
         if supports_run_ids:
             rev_table = cursor.execute(

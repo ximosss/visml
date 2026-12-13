@@ -8,7 +8,7 @@ from typing import Any
 
 import orjson
 
-from visml import facts, read_guard, series_cache
+from visml import columnar, facts, read_guard, series_cache
 from visml.definitions import compile_definitions, resolve_compiled_definition
 from visml.projections import SERIES_PROJECTION_GENERATION
 from visml.series_cache import Checkpoint
@@ -285,6 +285,389 @@ def materialize_cached_series(
     }
 
 
+def _downsample_float_arrays(
+    ids: Any,
+    steps: Any,
+    vals: Any,
+    *,
+    is_record: bool,
+    budget: int,
+) -> list[tuple[Any, ...]]:
+    """Fast minmax downsampling directly on C arrays of finite floats."""
+    n = len(ids)
+    if n == 0:
+        return []
+    if n <= budget:
+        return [
+            (
+                int(ids[i]) if is_record else int(steps[i]),
+                float(vals[i]),
+                int(steps[i]),
+                int(ids[i]),
+                "",
+                None,
+            )
+            for i in range(n)
+        ]
+    if budget < 4:
+        return [
+            (
+                int(ids[i]) if is_record else int(steps[i]),
+                float(vals[i]),
+                int(steps[i]),
+                int(ids[i]),
+                "",
+                None,
+            )
+            for i in (0, n - 1)
+        ]
+    buckets = (budget - 2) // 2
+    n_int = n - 2
+    out: list[tuple[Any, ...]] = [
+        (
+            int(ids[0]) if is_record else int(steps[0]),
+            float(vals[0]),
+            int(steps[0]),
+            int(ids[0]),
+            "",
+            None,
+        )
+    ]
+    for b in range(buckets):
+        start = 1 + (b * n_int // buckets)
+        end = 1 + ((b + 1) * n_int // buckets)
+        if start >= end:
+            continue
+        lo_i = start
+        hi_i = start
+        lo_v = vals[start]
+        hi_v = lo_v
+        for i in range(start + 1, end):
+            v = vals[i]
+            if v < lo_v:
+                lo_v = v
+                lo_i = i
+            elif v > hi_v:
+                hi_v = v
+                hi_i = i
+        if lo_i == hi_i:
+            out.append(
+                (
+                    int(ids[lo_i]) if is_record else int(steps[lo_i]),
+                    float(lo_v),
+                    int(steps[lo_i]),
+                    int(ids[lo_i]),
+                    "",
+                    None,
+                )
+            )
+        elif lo_i < hi_i:
+            out.append(
+                (
+                    int(ids[lo_i]) if is_record else int(steps[lo_i]),
+                    float(lo_v),
+                    int(steps[lo_i]),
+                    int(ids[lo_i]),
+                    "",
+                    None,
+                )
+            )
+            out.append(
+                (
+                    int(ids[hi_i]) if is_record else int(steps[hi_i]),
+                    float(hi_v),
+                    int(steps[hi_i]),
+                    int(ids[hi_i]),
+                    "",
+                    None,
+                )
+            )
+        else:
+            out.append(
+                (
+                    int(ids[hi_i]) if is_record else int(steps[hi_i]),
+                    float(hi_v),
+                    int(steps[hi_i]),
+                    int(ids[hi_i]),
+                    "",
+                    None,
+                )
+            )
+            out.append(
+                (
+                    int(ids[lo_i]) if is_record else int(steps[lo_i]),
+                    float(lo_v),
+                    int(steps[lo_i]),
+                    int(ids[lo_i]),
+                    "",
+                    None,
+                )
+            )
+    last = n - 1
+    out.append(
+        (
+            int(ids[last]) if is_record else int(steps[last]),
+            float(vals[last]),
+            int(steps[last]),
+            int(ids[last]),
+            "",
+            None,
+        )
+    )
+    return out
+
+
+def _extract_from_columnar(
+    conn,
+    rid: str,
+    *,
+    x_axis: str,
+    run_defs: dict[str, Any],
+    requested: frozenset[str] | None,
+    cursors: dict[str, int] | None,
+    chunk_last_id: int,
+    max_id: int,
+    chunk_size: int,
+) -> dict[str, tuple[int, int, float | None, float | None, float, list[list[Any]]]]:
+    """Extract requested (or all) scalar keys directly from binary columnar chunks."""
+    import array as _array
+
+    is_step = x_axis == "step"
+    is_record = x_axis == "record"
+    is_ts = x_axis == "timestamp"
+    is_defined = x_axis == "defined"
+    compiled = compile_definitions(run_defs) if is_defined else None
+    resolved_axes: dict[str, str | None] = {}
+    needed_keys: set[str] | None = None
+    if requested is not None:
+        needed_keys = set(requested)
+        if is_defined and compiled is not None:
+            for key in requested:
+                axis_name = resolve_compiled_definition(compiled, key).get(
+                    "step_metric"
+                )
+                resolved_axes[key] = axis_name
+                if axis_name:
+                    needed_keys.add(axis_name)
+        elif is_ts:
+            needed_keys.add(columnar.TS_KEY)
+
+    min_cursor = min(cursors.values()) if cursors else 0
+    chunks_by_key = columnar.read_chunks_raw(
+        conn, rid, needed_keys, after_id=min_cursor, max_id=chunk_last_id
+    )
+    target_keys: list[str] = (
+        list(requested)
+        if requested is not None
+        else [k for k in chunks_by_key if k != columnar.TS_KEY]
+    )
+    if requested is None and is_defined and compiled is not None:
+        for key in target_keys:
+            resolved_axes[key] = resolve_compiled_definition(compiled, key).get(
+                "step_metric"
+            )
+
+    # Build auxiliary rec_id -> x lookup only for timestamp / defined step_metric axes.
+    aux_x: dict[str, dict[int, float | int]] = {}
+    aux_keys: set[str] = set()
+    if is_ts:
+        aux_keys.add(columnar.TS_KEY)
+    elif is_defined:
+        aux_keys.update(a for a in resolved_axes.values() if a)
+    for ak in aux_keys:
+        mapping: dict[int, float | int] = {}
+        for _, _, pc, _, _, _, _, codec, payload in chunks_by_key.get(ak, ()):
+            read_guard.check_cancelled()
+            ids, _, vals, tags = columnar.unpack_chunk(codec, payload, pc)
+            if tags is None:
+                for i in range(pc):
+                    mapping[int(ids[i])] = float(vals[i])
+            else:
+                for i in range(pc):
+                    tag = tags[i]
+                    if tag == 0:
+                        mapping[int(ids[i])] = float(vals[i])
+                    elif tag == 1:
+                        mapping[int(ids[i])] = int(vals[i])
+        aux_x[ak] = mapping
+
+    has_tail = max_id > chunk_last_id
+    extracted: dict[
+        str, tuple[int, int, float | None, float | None, float, list[list[Any]]]
+    ] = {}
+    sampled_ids: set[int] = set()
+
+    for key in target_keys:
+        read_guard.check_cancelled()
+        key_chunks = chunks_by_key.get(key)
+        if not key_chunks:
+            continue
+        cursor_id = cursors[key] if cursors else 0
+        # Ultra-fast path: step/record axis, no cursor cutoff inside chunks, all finite floats.
+        if (is_step or is_record) and cursor_id == 0 and not has_tail:
+            all_float = True
+            total_pts = 0
+            stat_count = 0
+            stat_min: float | None = None
+            stat_max: float | None = None
+            stat_sum = 0.0
+            unpacked: list[tuple[Any, Any, Any, bytes | None]] = []
+            for _, _, pc, sc, smin, smax, ssum, codec, payload in key_chunks:
+                ids, steps, vals, tags = columnar.unpack_chunk(codec, payload, pc)
+                unpacked.append((ids, steps, vals, tags))
+                if tags is not None:
+                    all_float = False
+                total_pts += pc
+                stat_count += sc
+                stat_sum += ssum
+                if smin is not None and (stat_min is None or smin < stat_min):
+                    stat_min = smin
+                if smax is not None and (stat_max is None or smax > stat_max):
+                    stat_max = smax
+            if all_float and total_pts > 0:
+                if len(unpacked) == 1:
+                    c_ids, c_steps, c_vals, _ = unpacked[0]
+                    pts = _downsample_float_arrays(
+                        c_ids,
+                        c_steps,
+                        c_vals,
+                        is_record=is_record,
+                        budget=SERIES_CACHE_MAX_POINTS,
+                    )
+                else:
+                    # Concatenate compact C arrays in C speed then downsample once.
+                    all_ids = _array.array("q")
+                    all_steps = _array.array("q")
+                    all_vals = _array.array("d")
+                    for u_ids, u_steps, u_vals, _ in unpacked:
+                        all_ids.extend(u_ids)
+                        all_steps.extend(u_steps)
+                        all_vals.extend(u_vals)
+                    pts = _downsample_float_arrays(
+                        all_ids,
+                        all_steps,
+                        all_vals,
+                        is_record=is_record,
+                        budget=SERIES_CACHE_MAX_POINTS,
+                    )
+                for pt in pts:
+                    sampled_ids.add(int(pt[3]))
+                extracted[key] = (
+                    total_pts,
+                    stat_count,
+                    stat_min,
+                    stat_max,
+                    stat_sum,
+                    [list(pt) for pt in pts],
+                )
+                continue
+
+        # General columnar path (handles tags/None/int/nonfinite, defined/ts axis, cursors).
+        axis_map: dict[int, float | int] | None = None
+        if is_ts:
+            axis_map = aux_x.get(columnar.TS_KEY, {})
+        elif is_defined:
+            axis_name = resolved_axes.get(key)
+            if axis_name:
+                axis_map = aux_x.get(axis_name, {})
+
+        pts_list: list[tuple[Any, ...]] = []
+        sc = 0
+        smin = None
+        smax = None
+        ssum = 0.0
+        for _, last_cid, pc, _, _, _, _, codec, payload in key_chunks:
+            if cursor_id and last_cid <= cursor_id:
+                continue
+            ids, steps, vals, tags = columnar.unpack_chunk(codec, payload, pc)
+            for i in range(pc):
+                rec_id = int(ids[i])
+                if rec_id <= cursor_id:
+                    continue
+                rec_step = int(steps[i])
+                if axis_map is not None:
+                    x_val = axis_map.get(rec_id)
+                    if x_val is None:
+                        continue
+                    x: Any = x_val
+                elif is_record:
+                    x = rec_id
+                else:
+                    x = rec_step
+                if tags is None:
+                    val: Any = float(vals[i])
+                    nonfinite: str | None = None
+                else:
+                    val, nonfinite = columnar.decode_point_value(vals[i], tags[i])
+                if val is not None:
+                    sc += 1
+                    ssum += val
+                    if smin is None or val < smin:
+                        smin = val
+                    if smax is None or val > smax:
+                        smax = val
+                pts_list.append((x, val, rec_step, rec_id, "", nonfinite))
+        if pts_list:
+            sampled = minmax_sample_tuples(pts_list, SERIES_CACHE_MAX_POINTS)
+            for pt in sampled:
+                sampled_ids.add(int(pt[3]))
+            extracted[key] = (
+                len(pts_list),
+                sc,
+                smin,
+                smax,
+                ssum,
+                [list(pt) for pt in sampled],
+            )
+
+    if sampled_ids:
+        ts_map = columnar.lookup_timestamps(conn, sampled_ids)
+        for entry in extracted.values():
+            for pt_row in entry[5]:
+                pt_row[4] = ts_map.get(int(pt_row[3]), "")
+
+    # Seamlessly merge any small unchunked tail (e.g. raw SQL appends or <16-row flushes).
+    if has_tail:
+        if requested is not None:
+            tail_cursors = {
+                k: max(chunk_last_id, cursors[k] if cursors else 0) for k in requested
+            }
+            tail = extract_run_series_cache(
+                conn,
+                rid,
+                x_axis=x_axis,
+                run_defs=run_defs,
+                bounds={"n": max(1, max_id - chunk_last_id)},
+                requested=requested,
+                cursors=tail_cursors,
+                chunk_size=chunk_size,
+                include_producers=False,
+                _allow_columnar=False,
+            )
+        else:
+            # Unscoped short run with tail: fall back to full tail scan over all keys > chunk_last_id.
+            tail = extract_run_series_cache(
+                conn,
+                rid,
+                x_axis=x_axis,
+                run_defs=run_defs,
+                bounds={"n": max(1, max_id - chunk_last_id)},
+                requested=None,
+                cursors={"__tail__": chunk_last_id},
+                chunk_size=chunk_size,
+                include_producers=False,
+                _allow_columnar=False,
+            )
+        for key, tail_entry in tail.items():
+            prev = extracted.get(key)
+            if prev is None:
+                extracted[key] = tail_entry
+            else:
+                extracted[key] = _merge(prev, tail_entry)
+
+    return extracted
+
+
 def extract_run_series_cache(
     conn,
     rid: str,
@@ -297,8 +680,40 @@ def extract_run_series_cache(
     cursors: dict[str, int] | None = None,
     chunk_size: int = 2048,
     include_producers: bool = False,
+    _allow_columnar: bool = True,
 ) -> dict[str, tuple[int, int, float | None, float | None, float, list[list[Any]]]]:
     """Extract a complete run or one explicitly scoped set of scalar keys."""
+    if _allow_columnar and not include_producers:
+        if facts.tracked_schema(conn):
+            mut_row = conn.execute(
+                "SELECT mutation_seq FROM vis_metrics_mutations WHERE run_id=?",
+                (rid,),
+            ).fetchone()
+            mut_seq = int(mut_row[0]) if mut_row else 0
+            chunk_last_id = columnar.read_chunk_watermark(conn, rid, mut_seq=mut_seq)
+            if chunk_last_id > 0:
+                if bounds and isinstance(bounds.get("max_id"), int):
+                    actual_max_id = int(bounds["max_id"])
+                else:
+                    max_row = conn.execute(
+                        "SELECT MAX(id) FROM metrics WHERE run_id=?", (rid,)
+                    ).fetchone()
+                    actual_max_id = int(max_row[0] or 0) if max_row else 0
+                min_cursor = min(cursors.values()) if cursors else 0
+                if chunk_last_id > min_cursor and (
+                    requested is not None or actual_max_id <= chunk_last_id
+                ):
+                    return _extract_from_columnar(
+                        conn,
+                        rid,
+                        x_axis=x_axis,
+                        run_defs=run_defs,
+                        requested=requested,
+                        cursors=cursors,
+                        chunk_last_id=chunk_last_id,
+                        max_id=actual_max_id,
+                        chunk_size=chunk_size,
+                    )
     is_step = x_axis == "step"
     is_record = x_axis == "record"
     is_ts = x_axis == "timestamp"
@@ -512,6 +927,7 @@ def _build_missing(
     chunk_size,
     *,
     include_producers: bool = False,
+    source: facts.SeriesSource | None = None,
 ):
     # A revision can advance by more than the number of new rows (other runs
     # share the clock). Only a stable mutation sequence proves append-only.
@@ -525,13 +941,32 @@ def _build_missing(
                 cold.add(key)
     changed = {}
     if cold:
+        col_info = (
+            columnar.read_run_columnar_info(conn, rid, mut_seq=source.mutation)
+            if (not include_producers and source is not None)
+            else None
+        )
         if not bounds or "min_id" not in bounds:
-            n, first, last = conn.execute(
-                "SELECT COUNT(*),MIN(id),MAX(id) FROM metrics WHERE run_id=?", (rid,)
-            ).fetchone()
-            bounds = {"n": n, "min_id": first, "max_id": last}
+            if col_info is not None:
+                max_row = conn.execute(
+                    "SELECT MAX(id) FROM metrics WHERE run_id=?", (rid,)
+                ).fetchone()
+                bounds = {
+                    "n": col_info[1],
+                    "min_id": 0,
+                    "max_id": int(max_row[0] or 0),
+                }
+            else:
+                n, first, last = conn.execute(
+                    "SELECT COUNT(*),MIN(id),MAX(id) FROM metrics WHERE run_id=?",
+                    (rid,),
+                ).fetchone()
+                bounds = {"n": n, "min_id": first, "max_id": last}
         last_id = bounds["max_id"] or 0
-        scoped = bounds["n"] >= _SCOPED_MIN_ROWS
+        wide_columnar = (
+            col_info is not None and col_info[1] * max(1, col_info[2]) >= 50_000
+        )
+        scoped = wide_columnar or bounds["n"] >= _SCOPED_MIN_ROWS
         extra_kwargs: dict[str, Any] = {}
         if scoped:
             extra_kwargs["requested"] = frozenset(cold)
@@ -567,7 +1002,7 @@ def _build_missing(
             rid,
             x_axis=axis,
             run_defs=run_defs,
-            bounds={"n": last_id - min(cursors.values())},
+            bounds={"n": last_id - min(cursors.values()), "max_id": last_id},
             requested=frozenset(cursors),
             cursors=cursors,
             chunk_size=chunk_size,
@@ -670,6 +1105,7 @@ def get_or_build_run_series(
                 extract_fn,
                 incremental_max_delta,
                 include_producers=include_producers,
+                source=source,
             )
             read_guard.check_cancelled()
             hits.update(changed)
