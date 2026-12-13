@@ -1404,11 +1404,13 @@ def metric_query(
         )
         if use_series_cache:
             producers_runs = {
-                r[0]
-                for r in conn.execute(
-                    f"SELECT DISTINCT run_id FROM vis_metric_producers WHERE run_id IN ({run_placeholders})",
-                    run_ids,
-                )
+                rid
+                for rid in run_ids
+                if conn.execute(
+                    "SELECT 1 FROM vis_metric_producers WHERE run_id=? LIMIT 1",
+                    (rid,),
+                ).fetchone()
+                is not None
             }
             sources = facts.series_sources(conn, schema, run_ids)
             publish_budget = series_cache.PublishBudget()

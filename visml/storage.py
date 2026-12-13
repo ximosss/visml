@@ -253,6 +253,7 @@ _RUNTIME_SCHEMA = frozenset(
         "vis_metrics_mut_delete",
         "vis_metrics_mut_backfill",
         "idx_metrics_run_id_cursor",
+        "idx_vis_metric_producers_run",
         "vis_trace_clock",
         "vis_metrics_tbl_insert",
     }
@@ -279,6 +280,13 @@ def _ensure_runtime_schema(conn: sqlite3.Connection) -> None:
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_metrics_run_id_cursor "
             "ON metrics(run_id, id)"
+        )
+    if conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='vis_metric_producers'"
+    ).fetchone():
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_vis_metric_producers_run "
+            "ON vis_metric_producers(run_id)"
         )
     if conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='vis_committed_summaries'"

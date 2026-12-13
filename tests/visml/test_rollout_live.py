@@ -596,5 +596,116 @@ def test_long_context_rl_opd_packed_streams_roundtrip_and_idempotent():
         listing = episodes.list_episodes(p)
         assert listing["total"] == 1
         assert listing["items"][0]["scores"] == {"exact": True}
+
+        # Over-HTTP detail uses generic JSON gzip compression without breaking Range media.
+        with TestClient(create_app(lock=False), base_url="http://localhost") as client:
+            resp = client.get(
+                f"{API}/projects/{p}/episodes/{saved['id']}",
+                headers={"Accept-Encoding": "gzip"},
+            )
+            assert resp.status_code == 200
+            assert resp.headers.get("content-encoding") == "gzip"
+            assert resp.headers.get("vary") == "Accept-Encoding"
+            assert resp.json()["num_tokens"] == n
     finally:
         run.finish()
+
+
+def test_producer_existence_lookup_uses_covering_index_not_table_scan(producer):
+    with db("roll", readonly=True) as conn:
+        plan = " ".join(
+            row[3]
+            for row in conn.execute(
+                "EXPLAIN QUERY PLAN SELECT 1 FROM vis_metric_producers WHERE run_id=? LIMIT 1",
+                (producer.id,),
+            )
+        )
+    assert "idx_vis_metric_producers_run" in plan
+    assert "SCAN" not in plan
+
+
+def test_cross_format_episode_retry_is_idempotent_and_detects_mutation(producer):
+    n = 512
+    tokens = ["t"] * n
+    streams = {"adv": [float(i) * 0.1 for i in range(n)]}
+    rec = dict(
+        step=2,
+        sample_id="legacy-fmt",
+        sampling_group="g0",
+        sample_index=0,
+        reward=0.5,
+        tokens=tokens,
+        streams=streams,
+    )
+    # Seed a legacy pre-upgrade unpacked JSON payload directly into vis_episodes.
+    payload, _packed_encoded, identity = episodes._prepare_episode(producer.id, **rec)
+    legacy_encoded = episodes.dumps(payload)
+    assert "_packed_streams" not in legacy_encoded
+    with db("roll") as conn:
+        episodes.ensure_schema(conn)
+        conn.execute(
+            """INSERT INTO vis_episodes
+            (id,run_id,step,split,sample_id,sampling_group,sample_index,identity,
+             reward,reward_components,status,num_turns,num_tokens,payload,created_at)
+            VALUES(:id,:run_id,:step,:split,:sample_id,:sampling_group,:sample_index,:identity,
+              :reward,:components,:status,:num_turns,:num_tokens,:encoded,:created_at)""",
+            dict(
+                payload,
+                identity=identity,
+                components=episodes.dumps(payload["reward_components"]),
+                encoded=legacy_encoded,
+                created_at=1.0,
+            ),
+        )
+
+    # Retrying the exact same episode under the new packed encoder must succeed idempotently.
+    retried = visml.log_episode(run=producer, strict=True, **rec)
+    assert retried["id"] == payload["id"]
+
+    # Mutating even a single numeric stream value must still raise Conflict.
+    mutated = dict(rec, streams={"adv": [999.0] + streams["adv"][1:]})
+    with pytest.raises(episodes.Conflict):
+        visml.log_episode(run=producer, strict=True, **mutated)
+
+
+def test_move_run_refuses_pending_episode_spool_but_allows_quarantined():
+    from visml import run_moves
+    from visml.storage import data_root
+
+    r_src = trackio.init(
+        project="mv-src",
+        id="run-mv",
+        name="run-mv",
+        settings=trackio.Settings(disable_git=True),
+        auto_log_cpu=False,
+        auto_log_gpu=False,
+    )
+    r_src.log({"loss": 1.0}, step=0)
+    r_src.finish()
+
+    r_dst = trackio.init(
+        project="mv-dst",
+        id="other-run",
+        name="other-run",
+        settings=trackio.Settings(disable_git=True),
+        auto_log_cpu=False,
+        auto_log_gpu=False,
+    )
+    r_dst.log({"loss": 2.0}, step=0)
+    r_dst.finish()
+
+    batch = episodes.prepare_episodes(
+        "run-mv",
+        [dict(step=1, sample_id="pending-ep", sample_index=0)],
+        summaries_only=True,
+    )
+    spool_path = episodes.write_episode_spool(
+        "mv-src", "run-mv", batch, writer_token="", data_dir=data_root()
+    )
+    with pytest.raises(run_moves.RunMoveError, match="episode spool"):
+        run_moves.move_run("mv-src", "run-mv", "mv-dst", offline=True)
+
+    # Once moved to quarantine (not pending), move_run proceeds cleanly.
+    episodes.quarantine_episode_spool(spool_path)
+    report = run_moves.move_run("mv-src", "run-mv", "mv-dst", offline=True)
+    assert report["run_id"] == "run-mv"

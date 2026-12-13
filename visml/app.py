@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import fcntl
+import gzip
 import json
 import os
 import sqlite3
@@ -182,16 +183,21 @@ def create_app(*, token=None, lock=True, allowed_hosts=None):
     metric_read_slots = asyncio.Semaphore(4)
     heavy_read_slots = asyncio.Semaphore(2)
 
-    def encode_response(result, request_id: str) -> Response:
+    def encode_response(result, request_id: str, accept_encoding: str = "") -> Response:
         if isinstance(result, Response):
             result.headers.setdefault("X-Request-ID", request_id)
             return result
         cleaned = tracking.clean(result)
         raw_json = orjson.dumps(cleaned)
+        headers = {"X-Request-ID": request_id}
+        if len(raw_json) >= 8192 and "gzip" in accept_encoding.lower():
+            raw_json = gzip.compress(raw_json, compresslevel=1)
+            headers["Content-Encoding"] = "gzip"
+            headers["Vary"] = "Accept-Encoding"
         return Response(
             content=raw_json,
             media_type="application/json",
-            headers={"X-Request-ID": request_id},
+            headers=headers,
         )
 
     async def endpoint(
@@ -238,14 +244,15 @@ def create_app(*, token=None, lock=True, allowed_hosts=None):
                     exclude_unset=True
                 )
                 params.update(payload)
+            accept_encoding = request.headers.get("accept-encoding", "")
             if asyncio.iscoroutinefunction(fn):
                 result = await fn(request, **params)
-                return encode_response(result, request_id)
+                return encode_response(result, request_id, accept_encoding)
 
             def invoke():
                 result = fn(request, **params)
                 read_guard.check_cancelled()
-                return encode_response(result, request_id)
+                return encode_response(result, request_id, accept_encoding)
 
             if metric_read:
                 return await read_guard.run_cancellable(

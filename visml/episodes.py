@@ -457,18 +457,31 @@ def _insert_episode(conn, tables, run_id, payload, encoded, identity):
     existing = conn.execute(
         "SELECT payload,created_at FROM vis_episodes WHERE id=?", (episode_id,)
     ).fetchone()
-    if existing is None or existing["payload"] != encoded:
+    if existing is None:
         raise Conflict(
             "Episode ID or sampling identity already has different content/ownership"
         )
+    stored = existing["payload"]
+    if stored != encoded:
+        if (
+            "_packed_streams" not in stored and "_packed_streams" not in encoded
+        ) or _decode_payload(stored) != _decode_payload(encoded):
+            raise Conflict(
+                "Episode ID or sampling identity already has different content/ownership"
+            )
     return dict(payload, created_at=existing["created_at"])
 
 
-def _detail(row):
-    data = orjson.loads(row["payload"])
+def _decode_payload(raw: str) -> dict:
+    data = orjson.loads(raw)
     packed = data.pop("_packed_streams", None)
     if isinstance(packed, dict):
         data["streams"] = _unpack_streams(packed)
+    return data
+
+
+def _detail(row):
+    data = _decode_payload(row["payload"])
     data["created_at"] = row["created_at"]
     return data
 

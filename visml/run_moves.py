@@ -792,6 +792,15 @@ def move_run(source_project, run_id, target_project, *, data_dir=None, offline=F
             raise RunMoveError(
                 "Recover the local JSONL inbox before moving; pending records must not be stranded"
             )
+        ep_spool = root / "inbox" / "episodes"
+        if ep_spool.is_dir() and any(
+            p.name.endswith(".epbatch") and not p.name.startswith(".")
+            for p in ep_spool.iterdir()
+            if p.is_file()
+        ):
+            raise RunMoveError(
+                "Replay the local episode spool before moving; pending episodes must not be stranded"
+            )
         token = _bypass.set(True)
         stage = root / (JOURNAL + "-stage-" + uuid.uuid4().hex)
         published = False
