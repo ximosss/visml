@@ -196,6 +196,7 @@ class Run:
         self._vis_capture_git = capture_git
         self.write_failures = 0
         self.last_persisted_step = None
+        self._vis_committed_rows = 0
         self._vis_log_lock = threading.RLock()
         self._vis_persist_lock = threading.RLock()
         self._queued_logs: list[LogEntry] = []
@@ -502,7 +503,7 @@ class Run:
 
             for (project, run, run_id), data in logs_by_run.items():
                 has_log_ids = any(lid is not None for lid in data["log_ids"])
-                SQLiteStorage.bulk_log(
+                receipt = SQLiteStorage.bulk_log(
                     project=project,
                     run=run,
                     run_id=run_id,
@@ -513,6 +514,8 @@ class Run:
                     log_ids=data["log_ids"] if has_log_ids else None,
                     **({'producer_ids': data['producer_ids']} if self._vis_shared else {}),
                 )
+                if isinstance(receipt, dict):
+                    self._vis_committed_rows += int(receipt.get("inserted_count", 0))
                 self.last_persisted_step = SQLiteStorage.get_max_step_for_run(project,run,run_id=run_id) if self._vis_shared else max((step for step in data['steps'] if step is not None), default=self.last_persisted_step)
         except Exception as e:
             self.write_failures += 1

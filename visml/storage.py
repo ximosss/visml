@@ -273,6 +273,15 @@ def _ensure_runtime_schema(conn: sqlite3.Connection) -> None:
             "CREATE INDEX IF NOT EXISTS idx_metrics_run_id_cursor "
             "ON metrics(run_id, id)"
         )
+    if conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='vis_committed_summaries'"
+    ).fetchone() and not any(
+        col[1] == "mutation_seq"
+        for col in conn.execute("PRAGMA table_info(vis_committed_summaries)")
+    ):
+        conn.execute(
+            "ALTER TABLE vis_committed_summaries ADD COLUMN mutation_seq INTEGER NOT NULL DEFAULT -1"
+        )
 
 
 def migrate(conn: sqlite3.Connection):
@@ -492,12 +501,21 @@ def db(
                         "SELECT 1 FROM vis_migrations WHERE version=7"
                     ).fetchone()
                 )
+                needs_summary_col = (
+                    "vis_committed_summaries" in schema_names
+                    and not any(
+                        col[1] == "mutation_seq"
+                        for col in conn.execute(
+                            "PRAGMA table_info(vis_committed_summaries)"
+                        )
+                    )
+                )
                 migrated_ok = True
                 if not has_v7:
                     conn.execute("BEGIN IMMEDIATE")
                     migrate(conn)
                     conn.commit()
-                elif not (_RUNTIME_SCHEMA <= schema_names):
+                elif not (_RUNTIME_SCHEMA <= schema_names) or needs_summary_col:
                     try:
                         if readonly:
                             conn.execute("PRAGMA busy_timeout=50")

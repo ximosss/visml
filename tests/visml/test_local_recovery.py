@@ -505,3 +505,113 @@ def test_short_run_cold_scan_advances_empty_cursor_keys(monkeypatch):
                 p, ["stable"], ["loss", "ghost"], max_points=250
             )
     assert [s["statistics"]["count"] for s in res3["series"]] == [3, 0]
+
+
+def test_nonmonotonic_step_advances_sdk_summary_checkpoint():
+    p = "nonmono-summary"
+    run = trackio.init(project=p, name="r1")
+    try:
+        run.log({"loss": 10.0}, step=10)
+        run.flush()
+        with db(p, readonly=True) as c:
+            row1 = c.execute(
+                "SELECT last_rowid FROM vis_committed_summaries WHERE run_id=?",
+                (run.id,),
+            ).fetchone()
+        assert row1 is not None and row1[0] > 0
+
+        # Log a lower step (step <= last_persisted_step); checkpoint must still advance.
+        run.log({"loss": 5.0}, step=5)
+        run.flush()
+        with db(p, readonly=True) as c:
+            row2 = c.execute(
+                "SELECT last_rowid FROM vis_committed_summaries WHERE run_id=?",
+                (run.id,),
+            ).fetchone()
+            max_id = c.execute(
+                "SELECT MAX(id) FROM metrics WHERE run_id=?", (run.id,)
+            ).fetchone()[0]
+        assert row2 is not None and row2[0] == max_id
+    finally:
+        run.finish()
+    detail = tracking.run_detail(p, run.id)
+    assert detail["summary"]["loss"] == 5.0
+
+
+def test_runs_read_advances_uncheckpointed_tail_and_preserves_manual_summary():
+    p = "tail-checkpoint"
+    run = trackio.init(project=p, name="finished-run")
+    run.log({"loss": 10.0}, step=0)
+    run.summary["note"] = "keep-manual"
+    run.finish()
+
+    # Simulate an offline inbox replay appending rows after run.finish() without SDK persist_state.
+    SQLiteStorage.bulk_log(
+        p,
+        "finished-run",
+        [{"loss": 4.0}, {"loss": 2.0}],
+        steps=[1, 2],
+        run_id=run.id,
+        writer_token=run._vis_writer_token,
+    )
+
+    first = tracking.runs(p)
+    item1 = next(r for r in first if r["id"] == run.id)
+    assert item1["summary"]["loss"] == 2.0
+    assert item1["summary"]["note"] == "keep-manual"
+
+    # First read must have CAS-advanced vis_committed_summaries.last_rowid so repeat reads fold 0 rows.
+    with patch.object(
+        committed_summary,
+        "_fold_payload",
+        side_effect=AssertionError("unexpected repeated tail rescan"),
+    ):
+        second = tracking.runs(p)
+    item2 = next(r for r in second if r["id"] == run.id)
+    assert item2["summary"]["loss"] == 2.0
+    assert item2["summary"]["note"] == "keep-manual"
+
+
+def test_legacy_committed_summary_without_mutation_seq_upgrades_and_checkpoints():
+    from visml import storage
+
+    p = "legacy-summary-col"
+    run = trackio.init(project=p, name="legacy")
+    run.log({"loss": 3.0}, step=0)
+    run.log({"loss": 1.5}, step=1)
+    run.finish()
+
+    # Simulate a pre-patch 185ef9e table lacking the mutation_seq column.
+    with db(p) as c:
+        row = c.execute(
+            "SELECT run_id,last_rowid,defs_hash,auto_summary,stats,manual_summary,deleted_keys "
+            "FROM vis_committed_summaries WHERE run_id=?",
+            (run.id,),
+        ).fetchone()
+        c.execute("DROP TABLE vis_committed_summaries")
+        c.execute(
+            """CREATE TABLE vis_committed_summaries(
+                run_id TEXT PRIMARY KEY,
+                last_rowid INTEGER NOT NULL DEFAULT 0,
+                defs_hash TEXT NOT NULL DEFAULT '',
+                auto_summary TEXT NOT NULL DEFAULT '{}',
+                stats TEXT NOT NULL DEFAULT '{}',
+                manual_summary TEXT NOT NULL DEFAULT '{}',
+                deleted_keys TEXT NOT NULL DEFAULT '[]'
+            )"""
+        )
+        c.execute(
+            "INSERT INTO vis_committed_summaries VALUES(?,?,?,?,?,?,?)", tuple(row)
+        )
+    with storage._MIGRATED_LOCK:
+        storage._MIGRATED_DBS.clear()
+
+    first = tracking.runs(p)
+    assert next(r for r in first if r["id"] == run.id)["summary"]["loss"] == 1.5
+    with patch.object(
+        committed_summary,
+        "_fold_payload",
+        side_effect=AssertionError("unexpected repeated full rescan"),
+    ):
+        second = tracking.runs(p)
+    assert next(r for r in second if r["id"] == run.id)["summary"]["loss"] == 1.5

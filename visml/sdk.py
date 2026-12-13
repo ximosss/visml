@@ -418,6 +418,7 @@ def _state_fingerprint(run) -> str:
             ),
             "write_failures": run.write_failures,
             "last_persisted_step": run.last_persisted_step,
+            "committed_rows": getattr(run, "_vis_committed_rows", 0),
         }
     )
 

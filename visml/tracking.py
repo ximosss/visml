@@ -466,11 +466,18 @@ def runs(project):
         states = {
             r["run_id"]: dict(r) for r in conn.execute("SELECT * FROM vis_run_state")
         }
-        from visml.committed_summary import summary_at_snapshot
+        from visml.committed_summary import (
+            publish_summary_checkpoints,
+            summary_at_snapshot_with_checkpoint,
+        )
 
-        summaries = {
-            rid: summary_at_snapshot(conn, state) for rid, state in states.items()
-        }
+        summaries: dict[str, dict[str, Any]] = {}
+        summary_checkpoints: list[dict[str, Any]] = []
+        for rid, state in states.items():
+            merged_summary, cp = summary_at_snapshot_with_checkpoint(conn, state)
+            summaries[rid] = merged_summary
+            if cp is not None:
+                summary_checkpoints.append(cp)
         memberships: dict[str, list[str]] = {}
         for row in conn.execute("SELECT run_id,group_id FROM vis_group_runs"):
             memberships.setdefault(row[0], []).append(row[1])
@@ -496,7 +503,12 @@ def runs(project):
                 "SELECT run_id, total_bytes FROM vis_run_catalog_meta"
             ):
                 run_bytes[row["run_id"]] = int(row["total_bytes"])
-    if records_to_cache is not None or agg_meta_updates or agg_deleted_runs:
+    if (
+        records_to_cache is not None
+        or agg_meta_updates
+        or agg_deleted_runs
+        or summary_checkpoints
+    ):
         try:
             with facts.open_cache_db(
                 db,
@@ -546,6 +558,8 @@ def runs(project):
                         "ON CONFLICT(kind) DO UPDATE SET watermark=excluded.watermark,payload=excluded.payload",
                         (records_to_cache[0], dumps(records_to_cache[1])),
                     )
+                if summary_checkpoints:
+                    publish_summary_checkpoints(conn, summary_checkpoints)
         except sqlite3.OperationalError:
             pass
     result = []

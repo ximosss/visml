@@ -17,11 +17,13 @@ from typing import Any
 import orjson
 
 from visml.definitions import compile_definitions, resolve_compiled_definition
-from visml.facts import ensure_mutation_tracker
+from visml.facts import ensure_mutation_tracker, tracked_schema
 from visml.storage import digest, dumps
 
 __all__ = [
     "summary_at_snapshot",
+    "summary_at_snapshot_with_checkpoint",
+    "publish_summary_checkpoints",
     "resume_summary",
     "ensure_committed_summary_table",
     "filter_summary_values",
@@ -159,11 +161,12 @@ def _load_or_advance(
     existing = conn.execute(
         "SELECT * FROM vis_committed_summaries WHERE run_id=?", (run_id,)
     ).fetchone()
+    tracker_ok = persist or (bool(tracked_schema(conn)) and _has_sequence(conn))
     mutation = (
         conn.execute(
             "SELECT mutation_seq FROM vis_metrics_mutations WHERE run_id=?", (run_id,)
         ).fetchone()
-        if persist or _has_sequence(conn)
+        if tracker_ok
         else None
     )
     seq = int(mutation[0]) if mutation else 0
@@ -172,8 +175,10 @@ def _load_or_advance(
     last_rowid = 0
     auto_summary: dict[str, Any] = {}
     stats: dict[str, dict[str, Any]] = {}
+    reused_checkpoint = False
     if (
-        existing
+        tracker_ok
+        and existing
         and "mutation_seq" in existing.keys()
         and existing["mutation_seq"] == seq
         and existing["defs_hash"] == defs_hash
@@ -181,12 +186,15 @@ def _load_or_advance(
         last_rowid = existing["last_rowid"]
         auto_summary = json.loads(existing["auto_summary"])
         stats = json.loads(existing["stats"])
+        reused_checkpoint = True
     compiled_defs = compile_definitions(metric_defs)
+    rows_folded = 0
     for row_id, raw in conn.execute(
         "SELECT id,metrics FROM metrics WHERE run_id=? AND id>? ORDER BY id",
         (run_id, last_rowid),
     ):
         last_rowid = int(row_id)
+        rows_folded += 1
         try:
             payload = orjson.loads(raw)
         except orjson.JSONDecodeError:
@@ -248,41 +256,113 @@ def _load_or_advance(
         auto_summary, manual_summary, deleted_keys, is_shared=is_shared
     )
     projected_stats = _project_reducer_state(stats, is_shared=is_shared)
-    return merged_summary, projected_stats, set(manual_summary), deleted_keys
+    checkpoint: dict[str, Any] | None = None
+    if (
+        not persist
+        and tracker_ok
+        and existing is not None
+        and (rows_folded > 0 or not reused_checkpoint)
+    ):
+        checkpoint = {
+            "run_id": run_id,
+            "last_rowid": last_rowid,
+            "defs_hash": defs_hash,
+            "auto_summary": auto_summary,
+            "stats": stats,
+            "mutation_seq": seq,
+            "prev_last_rowid": int(existing["last_rowid"]),
+            "prev_mutation_seq": int(existing["mutation_seq"]),
+        }
+    return (
+        merged_summary,
+        projected_stats,
+        set(manual_summary),
+        deleted_keys,
+        checkpoint,
+    )
 
 
 def resume_summary(conn, previous):
     """Migrate per run, even when another run already created the ledger."""
-    return _load_or_advance(
+    merged, stats, manual_keys, deleted_keys, _ = _load_or_advance(
         conn,
         previous["run_id"],
         metric_defs=json.loads(previous["metric_defs"]),
         is_shared=previous["source"] == "sdk-shared",
         legacy=json.loads(previous["summary"]),
     )
+    return merged, stats, manual_keys, deleted_keys
 
 
-def summary_at_snapshot(conn, state):
-    """Strict catalog and comparison reads share the caller's pinned snapshot."""
+def summary_at_snapshot_with_checkpoint(
+    conn, state
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """Read summary at the caller's pinned snapshot and return an optional CAS checkpoint."""
     if (
         state.get("source") not in ("sdk", "sdk-shared")
         or not conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='vis_committed_summaries'"
         ).fetchone()
     ):
-        return orjson.loads(state.get("summary", "{}"))
+        return orjson.loads(state.get("summary", "{}")), None
     if not conn.execute(
         "SELECT 1 FROM vis_committed_summaries WHERE run_id=?", (state["run_id"],)
     ).fetchone():
-        return orjson.loads(state["summary"])
-    merged, _, _, _ = _load_or_advance(
+        return orjson.loads(state["summary"]), None
+    raw_defs = state["metric_defs"]
+    merged, _, _, _, checkpoint = _load_or_advance(
         conn,
         state["run_id"],
-        metric_defs=orjson.loads(state["metric_defs"]),
+        metric_defs=orjson.loads(raw_defs),
         is_shared=state["source"] == "sdk-shared",
         persist=False,
     )
+    if checkpoint is not None:
+        checkpoint["raw_metric_defs"] = raw_defs
+    return merged, checkpoint
+
+
+def summary_at_snapshot(conn, state):
+    """Strict catalog and comparison reads share the caller's pinned snapshot."""
+    merged, _ = summary_at_snapshot_with_checkpoint(conn, state)
     return merged
+
+
+def publish_summary_checkpoints(
+    conn: sqlite3.Connection, checkpoints: list[dict[str, Any]]
+) -> int:
+    """Advance stale auto-summary cursors with strict CAS without touching manual overrides."""
+    if not checkpoints or not tracked_schema(conn) or not _has_sequence(conn):
+        return 0
+    updated = 0
+    for cp in checkpoints:
+        cur = conn.execute(
+            """UPDATE vis_committed_summaries
+            SET last_rowid=?, defs_hash=?, auto_summary=?, stats=?, mutation_seq=?
+            WHERE run_id=?
+              AND last_rowid=?
+              AND mutation_seq=?
+              AND ? = COALESCE((SELECT mutation_seq FROM vis_metrics_mutations WHERE run_id=?), 0)
+              AND EXISTS (
+                  SELECT 1 FROM vis_run_state WHERE run_id=? AND metric_defs=?
+              )""",
+            (
+                cp["last_rowid"],
+                cp["defs_hash"],
+                dumps(cp["auto_summary"]),
+                dumps(cp["stats"]),
+                cp["mutation_seq"],
+                cp["run_id"],
+                cp["prev_last_rowid"],
+                cp["prev_mutation_seq"],
+                cp["mutation_seq"],
+                cp["run_id"],
+                cp["run_id"],
+                cp["raw_metric_defs"],
+            ),
+        )
+        updated += cur.rowcount
+    return updated
 
 
 def sync_committed_summary(
@@ -296,7 +376,7 @@ def sync_committed_summary(
     merge_manual: bool = False,
 ) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
     """Synchronize committed auto-summary with explicit manual overrides in ``vis_run_state``."""
-    merged_summary, projected_stats, _, _ = _load_or_advance(
+    merged_summary, projected_stats, _, _, _ = _load_or_advance(
         conn,
         run_id,
         metric_defs=metric_defs,
