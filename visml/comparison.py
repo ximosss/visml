@@ -18,7 +18,7 @@ import subprocess
 import threading
 from pathlib import Path
 
-from visml.sdk import resolve_definition
+from visml.definitions import resolve_definition
 from visml.storage import dumps, project_path
 
 MAX_ROWS = 100_000

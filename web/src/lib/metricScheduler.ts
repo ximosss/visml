@@ -214,6 +214,15 @@ export function pickNextMetricTasks(opts: {
   if (maxTasks <= 0 || scopesRequested.length === 0) return [];
 
   const revOf = (rid: string) => runRevisions?.get(rid) ?? 0;
+  // Coalesce concurrent requests for the same (scope, metricKey, runId) so a newer
+  // target revision waits for the active in-flight build instead of thrashing the backend.
+  const inFlightScopeRuns = new Set<string>();
+  for (const tok of inFlightRunKeys) {
+    const lastSep = tok.lastIndexOf('\u0001');
+    if (lastSep > 0) {
+      inFlightScopeRuns.add(tok.slice(0, lastSep));
+    }
+  }
   const tasks: PlannedMetricTask[] = [];
   const priorities: MetricPriority[] = allowPriority1 ? [0, 1] : [0];
 
@@ -233,7 +242,7 @@ export function pickNextMetricTasks(opts: {
           const loadedRev = loadedMap?.get(rid);
           if (loadedRev !== undefined && loadedRev >= targetRev) continue;
           const token = `${sk}\u0001${rid}\u0001${targetRev}`;
-          if (inFlightRunKeys.has(token)) continue;
+          if (inFlightRunKeys.has(token) || inFlightScopeRuns.has(`${sk}\u0001${rid}`)) continue;
           if (backoffUntil) {
             const until = backoffUntil.get(token);
             if (until !== undefined && until > nowMs) continue;
@@ -374,4 +383,70 @@ export function enforceSeriesLruCap(
     lruOrder.delete(sk);
   }
   return evicted;
+}
+
+export interface MonotonicMergeResult<TSeries extends { run_id: string }> {
+  nextRows: TSeries[];
+  acceptedRunIds: string[];
+  discardedRunIds: string[];
+  catchupRunIds: string[];
+}
+
+/**
+ * Merge a server metric response monotonically per run using the server's ACTUAL
+ * watermark (never fabricating `max(serverRev, targetRev)`).
+ *
+ * - Discards stale out-of-order responses where `actualRev < prevLoadedRev`.
+ * - Records `actualRev` in `loadedRevs` for accepted runs.
+ * - Flags runs where `actualRev < targetRev` as `catchupRunIds` so the caller can
+ *   re-schedule a catch-up fetch without pretending `targetRev` was already loaded.
+ */
+export function mergeMonotonicMetricSeries<TSeries extends { run_id: string }>(opts: {
+  existingRows: readonly TSeries[];
+  returnedRows: readonly TSeries[];
+  requestedRunIds: readonly string[];
+  targetRevs: ReadonlyMap<string, number>;
+  serverWatermarks: Readonly<Record<string, number>> | undefined;
+  loadedRevs: Map<string, number>;
+}): MonotonicMergeResult<TSeries> {
+  const {
+    existingRows,
+    returnedRows,
+    requestedRunIds,
+    targetRevs,
+    serverWatermarks,
+    loadedRevs,
+  } = opts;
+  const acceptedRunSet = new Set<string>();
+  const acceptedRunIds: string[] = [];
+  const discardedRunIds: string[] = [];
+  const catchupRunIds: string[] = [];
+
+  for (const rid of requestedRunIds) {
+    const targetRev = targetRevs.get(rid) ?? 0;
+    const serverRev = serverWatermarks?.[rid];
+    const actualRev = typeof serverRev === 'number' ? serverRev : targetRev;
+    const prevLoadedRev = loadedRevs.get(rid);
+    if (prevLoadedRev !== undefined && actualRev < prevLoadedRev) {
+      discardedRunIds.push(rid);
+      continue;
+    }
+    acceptedRunSet.add(rid);
+    acceptedRunIds.push(rid);
+    loadedRevs.set(rid, actualRev);
+    if (actualRev < targetRev) {
+      catchupRunIds.push(rid);
+    }
+  }
+
+  const keptExisting = existingRows.filter(
+    row => loadedRevs.has(row.run_id) && !acceptedRunSet.has(row.run_id),
+  );
+  const acceptedReturned = returnedRows.filter(row => acceptedRunSet.has(row.run_id));
+  return {
+    nextRows: [...keptExisting, ...acceptedReturned],
+    acceptedRunIds,
+    discardedRunIds,
+    catchupRunIds,
+  };
 }

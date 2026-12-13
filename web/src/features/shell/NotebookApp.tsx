@@ -75,10 +75,19 @@ export function NotebookApp() {
   projectScope.current = { projectId: route.project };
   const routePageRef = useRef(route.page);
   routePageRef.current = route.page;
-  const dirtyFlagsRef = useRef({ metrics: false, fullMetrics: false, runs: false, groups: false, ideas: false });
+  const dirtyFlagsRef = useRef({
+    metrics: false,
+    fullMetrics: false,
+    runs: false,
+    groups: false,
+    ideas: false,
+    episodes: false,
+    artifacts: false,
+  });
   const lastMetricsRevKeyRef = useRef<string | null>(null);
   const lastMetricsRevsRef = useRef<Record<string, number>>({});
   const lastWsSectionsRef = useRef<Record<string, string> | null>(null);
+  const lastRunIdSigRef = useRef<string>('');
   const projectCacheRef = useRef<Map<string, ProjectSnapshotCacheEntry>>(new Map());
 
   const t = useCallback(
@@ -106,6 +115,8 @@ export function NotebookApp() {
   const [customRunColors, setCustomRunColors] = useState<Record<string, string>>({});
   const [revision, setRevision] = useState(0);
   const [metricsRevision, setMetricsRevision] = useState(0);
+  const [episodesRevision, setEpisodesRevision] = useState(0);
+  const [artifactsRevision, setArtifactsRevision] = useState(0);
   const [liveRunRevisions, setLiveRunRevisions] = useState<Map<string, number>>(() => new Map());
 
   // Cross-view UI state
@@ -305,6 +316,11 @@ export function NotebookApp() {
           if (!current()) return;
           setRuns(runList);
           updateProjectCache(projectId, { runs: runList });
+          const nextSig = runList.map(r => r.id).join('\u0001');
+          if (lastRunIdSigRef.current !== '' && lastRunIdSigRef.current !== nextSig) {
+            setArtifactsRevision(v => v + 1);
+          }
+          lastRunIdSigRef.current = nextSig;
         }).catch(err => {
           if (current() && !firstErr) firstErr = err;
         }),
@@ -391,21 +407,48 @@ export function NotebookApp() {
     setConnectionError(null);
     if (!route.project) return;
     const projectId = route.project;
-    dirtyFlagsRef.current = { metrics: false, fullMetrics: false, runs: false, groups: false, ideas: false };
+    dirtyFlagsRef.current = {
+      metrics: false,
+      fullMetrics: false,
+      runs: false,
+      groups: false,
+      ideas: false,
+      episodes: false,
+      artifacts: false,
+    };
     lastMetricsRevKeyRef.current = null;
     lastMetricsRevsRef.current = {};
     lastWsSectionsRef.current = null;
+    lastRunIdSigRef.current = '';
     void loadProjectData(projectId, { includeLayout: true });
 
     const flushDirty = () => {
       const flags = dirtyFlagsRef.current;
-      if (!flags.metrics && !flags.fullMetrics && !flags.runs && !flags.groups && !flags.ideas) return;
+      if (
+        !flags.metrics
+        && !flags.fullMetrics
+        && !flags.runs
+        && !flags.groups
+        && !flags.ideas
+        && !flags.episodes
+        && !flags.artifacts
+      ) return;
       if (projectRequest.current) return;
       const snap = { ...flags };
-      dirtyFlagsRef.current = { metrics: false, fullMetrics: false, runs: false, groups: false, ideas: false };
+      dirtyFlagsRef.current = {
+        metrics: false,
+        fullMetrics: false,
+        runs: false,
+        groups: false,
+        ideas: false,
+        episodes: false,
+        artifacts: false,
+      };
       if (snap.fullMetrics) {
         // Full resync after WS/tunnel reconnect or explicit reset
         void loadProjectData(projectId, { bumpMetricsRevision: true });
+        setEpisodesRevision(v => v + 1);
+        setArtifactsRevision(v => v + 1);
       } else if (snap.metrics) {
         // Live incremental update: refresh runs/catalog metadata without wiping unrelated runs' chart caches
         // and skip refetching groups unless workspace.changed also flagged a group mutation.
@@ -415,6 +458,12 @@ export function NotebookApp() {
         });
       } else if (snap.runs || snap.groups) {
         void loadProjectData(projectId, { onlyGroupsAndRuns: true });
+      }
+      if (snap.episodes) {
+        setEpisodesRevision(v => v + 1);
+      }
+      if (snap.artifacts) {
+        setArtifactsRevision(v => v + 1);
       }
       if (snap.ideas && (routePageRef.current === 'overview' || routePageRef.current === 'idea')) {
         void loadProjectData(projectId, { onlyIdeas: true });
@@ -431,6 +480,8 @@ export function NotebookApp() {
           dirtyFlagsRef.current.runs = true;
           dirtyFlagsRef.current.groups = true;
           dirtyFlagsRef.current.fullMetrics = true;
+          dirtyFlagsRef.current.episodes = true;
+          dirtyFlagsRef.current.artifacts = true;
           if (!autoRefreshRef.current) setPendingUpdates(true);
         }
         return;
@@ -481,6 +532,14 @@ export function NotebookApp() {
         }
         if (nextSections.groups !== prevSections.groups) {
           dirtyFlagsRef.current.groups = true;
+          hasRelevantChange = true;
+        }
+        if (nextSections.episodes !== prevSections.episodes) {
+          dirtyFlagsRef.current.episodes = true;
+          hasRelevantChange = true;
+        }
+        if (nextSections.resources !== prevSections.resources) {
+          dirtyFlagsRef.current.artifacts = true;
           hasRelevantChange = true;
         }
         if (nextSections.ideas !== prevSections.ideas || nextSections.notes !== prevSections.notes) {
@@ -722,10 +781,34 @@ export function NotebookApp() {
               setAutoRefresh(prev => {
                 const next = !prev;
                 const flags = dirtyFlagsRef.current;
-                if (next && route.project && (flags.metrics || flags.fullMetrics || flags.runs || flags.groups || flags.ideas)) {
+                if (
+                  next
+                  && route.project
+                  && (
+                    flags.metrics
+                    || flags.fullMetrics
+                    || flags.runs
+                    || flags.groups
+                    || flags.ideas
+                    || flags.episodes
+                    || flags.artifacts
+                  )
+                ) {
                   const needFull = flags.fullMetrics;
-                  dirtyFlagsRef.current = { metrics: false, fullMetrics: false, runs: false, groups: false, ideas: false };
+                  const needEpisodes = flags.episodes || needFull;
+                  const needArtifacts = flags.artifacts || needFull;
+                  dirtyFlagsRef.current = {
+                    metrics: false,
+                    fullMetrics: false,
+                    runs: false,
+                    groups: false,
+                    ideas: false,
+                    episodes: false,
+                    artifacts: false,
+                  };
                   setLiveRunRevisions(new Map(Object.entries(lastMetricsRevsRef.current)));
+                  if (needEpisodes) setEpisodesRevision(v => v + 1);
+                  if (needArtifacts) setArtifactsRevision(v => v + 1);
                   void loadProjectData(route.project, { bumpMetricsRevision: needFull });
                 }
                 return next;
@@ -809,6 +892,8 @@ export function NotebookApp() {
                     onSyncRunsLayout={record => handleSyncRunsLayout(activeProject.id, record)}
                     revision={revision}
                     metricsRevision={metricsRevision}
+                    episodesRevision={episodesRevision}
+                    artifactsRevision={artifactsRevision}
                     liveRunRevisions={liveRunRevisions}
                     theme={theme}
                     activeTab={workspaceFocus ? 'metrics' : resolveWorkspaceTab(route)}

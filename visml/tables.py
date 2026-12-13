@@ -18,8 +18,15 @@ from typing import Any
 import orjson
 
 from trackio.utils import canonical_project_name
-from visml import read_guard, tracking
-from visml.storage import data_root, db, digest, dumps
+from visml import facts, read_guard
+from visml.storage import data_root, db, digest, dumps, register_run_cleanup
+
+_CACHE_WRITE_BUSY_TIMEOUT_MS = 250
+
+register_run_cleanup("vis_run_table_catalog")
+register_run_cleanup("vis_run_table_meta")
+register_run_cleanup("vis_table_rows")
+register_run_cleanup("vis_table_key_columns")
 
 MAX_PAGE_SIZE = 500
 MAX_MEDIA_BYTES = 64 * 1024 * 1024
@@ -360,15 +367,153 @@ def _merge_run_table_entries(
     return result
 
 
+def _load_or_build_table_catalog(project: str) -> list[dict[str, Any]]:
+    """Shared implementation for table_catalog and lightweight table_summary.
+
+    Uses fine-grained `vis_table_revisions` triggers so pure scalar metric appends
+    never trigger `_scan_run_tables` rescans, while mixed rows, UPDATEs, DELETEs,
+    and legacy DBs remain conservatively safe.
+    """
+    facts.project_info(project)
+    db_id = facts.db_identity(project)
+    updated_runs: dict[str, tuple[int, int, dict[str, dict[str, Any]]]] = {}
+    deleted_runs: list[str] = []
+    tbl_tracker_ready = False
+    with db(project, readonly=True) as conn:
+        conn.execute("BEGIN")
+        revisions = facts.run_data_revisions(conn)
+        tbl_tracker_ready, tbl_revs = facts.read_table_revisions(conn)
+        if tbl_tracker_ready:
+            watermark = digest(
+                ("tbl", [(rid, tbl_revs.get(rid, 0)) for rid in sorted(revisions)])
+            )
+        else:
+            watermark = digest(sorted(revisions.items()))
+        mem_hit = facts.query_mem_get(("table_catalog", db_id, watermark))
+        if mem_hit is not None:
+            return mem_hit
+        cached = conn.execute(
+            "SELECT payload FROM vis_query_cache WHERE kind='table_catalog' AND watermark=?",
+            (watermark,),
+        ).fetchone()
+        if cached:
+            parsed = orjson.loads(cached[0])
+            facts.query_mem_put(("table_catalog", db_id, watermark), parsed)
+            return parsed
+
+        has_run_cache = bool(
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='vis_run_table_catalog'"
+            ).fetchone()
+        )
+        cached_per_run: dict[str, tuple[int, int, dict[str, dict[str, Any]]]] = {}
+        if has_run_cache:
+            cat_cols = {
+                r["name"]
+                for r in conn.execute("PRAGMA table_info(vis_run_table_catalog)")
+            }
+            if "table_rev" in cat_cols:
+                q_cat = "SELECT run_id, revision, table_rev, payload FROM vis_run_table_catalog"
+            else:
+                q_cat = "SELECT run_id, revision, -1 AS table_rev, payload FROM vis_run_table_catalog"
+            for row in conn.execute(q_cat):
+                cached_per_run[row["run_id"]] = (
+                    int(row["revision"]),
+                    int(row["table_rev"]),
+                    orjson.loads(row["payload"]),
+                )
+
+        run_payloads: dict[str, dict[str, dict[str, Any]]] = {}
+        for rid, rev in revisions.items():
+            read_guard.check_cancelled()
+            hit = cached_per_run.get(rid)
+            cur_tbl_rev = tbl_revs.get(rid, 0)
+            if hit is not None and (
+                (rev > 0 and hit[0] == rev)
+                or (tbl_tracker_ready and hit[1] >= 0 and hit[1] == cur_tbl_rev)
+            ):
+                run_payloads[rid] = hit[2]
+            else:
+                scanned = _scan_run_tables(conn, rid)
+                run_payloads[rid] = scanned
+                updated_runs[rid] = (rev, cur_tbl_rev, scanned)
+        deleted_runs = [rid for rid in cached_per_run if rid not in revisions]
+
+    _result_cat = _merge_run_table_entries(run_payloads)
+    read_guard.check_cancelled()
+    try:
+        with facts.open_cache_db(
+            db, project, busy_timeout_ms=_CACHE_WRITE_BUSY_TIMEOUT_MS
+        ) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            facts.ensure_table_change_tracker(conn)
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS vis_run_table_catalog("
+                "run_id TEXT PRIMARY KEY, revision INTEGER NOT NULL, "
+                "payload TEXT NOT NULL, table_rev INTEGER NOT NULL DEFAULT -1) WITHOUT ROWID"
+            )
+            cat_cols = {
+                r["name"]
+                for r in conn.execute("PRAGMA table_info(vis_run_table_catalog)")
+            }
+            if "table_rev" not in cat_cols:
+                conn.execute(
+                    "ALTER TABLE vis_run_table_catalog ADD COLUMN table_rev INTEGER NOT NULL DEFAULT -1"
+                )
+            if deleted_runs:
+                conn.executemany(
+                    "DELETE FROM vis_run_table_catalog WHERE run_id=?",
+                    [(rid,) for rid in deleted_runs],
+                )
+            if updated_runs:
+                rows_to_store = [
+                    (
+                        rid,
+                        rev,
+                        dumps(pl),
+                        facts.resolve_write_table_rev(
+                            conn, rid, rev, tbl_tracker_ready, tbl_rev
+                        ),
+                    )
+                    for rid, (rev, tbl_rev, pl) in updated_runs.items()
+                ]
+                conn.executemany(
+                    "INSERT INTO vis_run_table_catalog(run_id,revision,payload,table_rev) VALUES(?,?,?,?) "
+                    "ON CONFLICT(run_id) DO UPDATE SET revision=excluded.revision,"
+                    "payload=excluded.payload,table_rev=excluded.table_rev",
+                    rows_to_store,
+                )
+            if not tbl_tracker_ready and not updated_runs and revisions:
+                for rid, rev in revisions.items():
+                    resolved_tr = facts.resolve_write_table_rev(
+                        conn, rid, rev, False, 0
+                    )
+                    if resolved_tr >= 0:
+                        conn.execute(
+                            "UPDATE vis_run_table_catalog SET table_rev=? WHERE run_id=? AND revision=?",
+                            (resolved_tr, rid, rev),
+                        )
+            conn.execute(
+                "INSERT INTO vis_query_cache VALUES('table_catalog',?,?) "
+                "ON CONFLICT(kind) DO UPDATE SET watermark=excluded.watermark,payload=excluded.payload",
+                (watermark, dumps(_result_cat)),
+            )
+    except Exception:
+        # Derived cache persistence is best-effort; never fail a read under write contention.
+        pass
+    facts.query_mem_put(("table_catalog", db_id, watermark), _result_cat)
+    return _result_cat
+
+
 def table_catalog(
     project: str, run_ids: list[str] | None = None
 ) -> list[dict[str, Any]]:
     """Discover all logged Table and Media keys across a project's metrics rows.
 
-    Uses per-run revision-indexed caching (`vis_run_table_catalog`) so live writes
-    to one run only scan that run instead of full-scanning the entire `metrics` table.
+    Uses per-run table-change-indexed caching (`vis_run_table_catalog` + `vis_table_revisions`)
+    so live scalar writes never rescan tables and table writes only scan the changed run.
     """
-    tracking.project_info(project)
+    facts.project_info(project)
     if run_ids is not None:
         if not isinstance(run_ids, list) or not 1 <= len(run_ids) <= 2000:
             raise ValueError("run_ids must contain 1..2000 run IDs")
@@ -378,92 +523,20 @@ def table_catalog(
                 run_payloads[rid] = _scan_run_tables(conn, rid)
         return _merge_run_table_entries(run_payloads)
 
-    db_id = tracking._db_identity(project)
-    updated_runs: dict[str, tuple[int, dict[str, dict[str, Any]]]] = {}
-    deleted_runs: list[str] = []
-    with db(project, readonly=True) as conn:
-        conn.execute("BEGIN")
-        revisions = {
-            r[0]: int(r[1])
-            for r in conn.execute(
-                "SELECT run_id,revision FROM vis_data_revisions ORDER BY run_id"
-            )
+    return _load_or_build_table_catalog(project)
+
+
+def table_summary(project: str) -> list[dict[str, Any]]:
+    """Lightweight versioned table summary port for Overview (decoupled from table_catalog)."""
+    return [
+        {
+            "key": entry["key"],
+            "category": entry["category"],
+            "count": entry["count"],
+            "columns": entry["columns"][:12],
         }
-        # Only fall back to scanning `metrics` if `vis_data_revisions` is empty
-        # (pre-trigger legacy DBs); never scan `metrics` on the hot cache-hit path.
-        if not revisions and conn.execute("SELECT 1 FROM metrics LIMIT 1").fetchone():
-            for (rid,) in conn.execute("SELECT DISTINCT run_id FROM metrics"):
-                read_guard.check_cancelled()
-                revisions.setdefault(rid, 0)
-        watermark = digest(sorted(revisions.items()))
-        mem_hit = tracking._query_mem_get(("table_catalog", db_id, watermark))
-        if mem_hit is not None:
-            return mem_hit
-        cached = conn.execute(
-            "SELECT payload FROM vis_query_cache WHERE kind='table_catalog' AND watermark=?",
-            (watermark,),
-        ).fetchone()
-        if cached:
-            parsed = orjson.loads(cached[0])
-            tracking._query_mem_put(("table_catalog", db_id, watermark), parsed)
-            return parsed
-
-        has_run_cache = bool(
-            conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='vis_run_table_catalog'"
-            ).fetchone()
-        )
-        cached_per_run: dict[str, tuple[int, dict[str, dict[str, Any]]]] = {}
-        if has_run_cache:
-            for row in conn.execute(
-                "SELECT run_id, revision, payload FROM vis_run_table_catalog"
-            ):
-                cached_per_run[row["run_id"]] = (
-                    int(row["revision"]),
-                    orjson.loads(row["payload"]),
-                )
-
-        run_payloads = {}
-        for rid, rev in revisions.items():
-            read_guard.check_cancelled()
-            hit = cached_per_run.get(rid)
-            if hit is not None and rev > 0 and hit[0] == rev:
-                run_payloads[rid] = hit[1]
-            else:
-                scanned = _scan_run_tables(conn, rid)
-                run_payloads[rid] = scanned
-                updated_runs[rid] = (rev, scanned)
-        deleted_runs = [rid for rid in cached_per_run if rid not in revisions]
-
-    _result_cat = _merge_run_table_entries(run_payloads)
-    read_guard.check_cancelled()
-    try:
-        with db(project) as conn:
-            conn.execute(
-                "CREATE TABLE IF NOT EXISTS vis_run_table_catalog("
-                "run_id TEXT PRIMARY KEY, revision INTEGER NOT NULL, payload TEXT NOT NULL) WITHOUT ROWID"
-            )
-            if deleted_runs:
-                conn.executemany(
-                    "DELETE FROM vis_run_table_catalog WHERE run_id=?",
-                    [(rid,) for rid in deleted_runs],
-                )
-            if updated_runs:
-                conn.executemany(
-                    "INSERT INTO vis_run_table_catalog VALUES(?,?,?) "
-                    "ON CONFLICT(run_id) DO UPDATE SET revision=excluded.revision,payload=excluded.payload",
-                    [(rid, rev, dumps(pl)) for rid, (rev, pl) in updated_runs.items()],
-                )
-            conn.execute(
-                "INSERT INTO vis_query_cache VALUES('table_catalog',?,?) "
-                "ON CONFLICT(kind) DO UPDATE SET watermark=excluded.watermark,payload=excluded.payload",
-                (watermark, dumps(_result_cat)),
-            )
-    except Exception:
-        # Derived cache persistence is best-effort; never fail a read under write contention.
-        pass
-    tracking._query_mem_put(("table_catalog", db_id, watermark), _result_cat)
-    return _result_cat
+        for entry in _load_or_build_table_catalog(project)
+    ]
 
 
 _FILTER_OPS = frozenset({"eq", "ne", "gt", "gte", "lt", "lte", "contains"})
@@ -588,17 +661,23 @@ def _sort_key_for_value(val: Any) -> tuple[int, float, str]:
 
 
 def _ensure_table_row_schema(conn: sqlite3.Connection) -> None:
-    tracking._ensure_mutation_tracker(conn)
+    facts.ensure_mutation_tracker(conn)
+    facts.ensure_table_change_tracker(conn)
     conn.execute(
         "CREATE TABLE IF NOT EXISTS vis_run_table_meta("
         "run_id TEXT PRIMARY KEY, revision INTEGER NOT NULL, "
         "last_metric_id INTEGER NOT NULL, row_count INTEGER NOT NULL, "
-        "mutation_seq INTEGER NOT NULL DEFAULT -1) WITHOUT ROWID"
+        "mutation_seq INTEGER NOT NULL DEFAULT -1, "
+        "table_rev INTEGER NOT NULL DEFAULT -1) WITHOUT ROWID"
     )
     cols = {r["name"] for r in conn.execute("PRAGMA table_info(vis_run_table_meta)")}
     if "mutation_seq" not in cols:
         conn.execute(
             "ALTER TABLE vis_run_table_meta ADD COLUMN mutation_seq INTEGER NOT NULL DEFAULT -1"
+        )
+    if "table_rev" not in cols:
+        conn.execute(
+            "ALTER TABLE vis_run_table_meta ADD COLUMN table_rev INTEGER NOT NULL DEFAULT -1"
         )
     conn.execute(
         "CREATE TABLE IF NOT EXISTS vis_table_key_columns("
@@ -729,17 +808,19 @@ def _sync_table_rows(project: str, run_ids: list[str] | None) -> bool:
             "vis_table_key_columns",
         }.issubset(existing_tables)
 
-        tracker_ready, mut_seqs = tracking._read_mutation_seqs(conn)
-        meta_by_run: dict[str, tuple[int, int, int, int]] = {}
+        tracker_ready, mut_seqs = facts.read_mutation_seqs(conn)
+        tbl_tracker_ready, tbl_revs = facts.read_table_revisions(conn)
+        meta_by_run: dict[str, tuple[int, int, int, int, int]] = {}
         if has_index:
             meta_cols = {
                 r["name"] for r in conn.execute("PRAGMA table_info(vis_run_table_meta)")
             }
+            mut_col = (
+                "mutation_seq" if "mutation_seq" in meta_cols else "-1 AS mutation_seq"
+            )
+            tbl_col = "table_rev" if "table_rev" in meta_cols else "-1 AS table_rev"
             q_tmeta = (
-                "SELECT run_id, revision, last_metric_id, row_count, mutation_seq "
-                "FROM vis_run_table_meta"
-                if "mutation_seq" in meta_cols
-                else "SELECT run_id, revision, last_metric_id, row_count, -1 AS mutation_seq "
+                f"SELECT run_id, revision, last_metric_id, row_count, {mut_col}, {tbl_col} "
                 "FROM vis_run_table_meta"
             )
             for row in conn.execute(q_tmeta):
@@ -748,6 +829,7 @@ def _sync_table_rows(project: str, run_ids: list[str] | None) -> bool:
                     int(row["last_metric_id"]),
                     int(row["row_count"]),
                     int(row["mutation_seq"]),
+                    int(row["table_rev"]),
                 )
 
         empty_catalog_runs: dict[str, int] = {}
@@ -767,7 +849,15 @@ def _sync_table_rows(project: str, run_ids: list[str] | None) -> bool:
             read_guard.check_cancelled()
             rev = revisions.get(rid, 0)
             meta = meta_by_run.get(rid)
-            if has_index and meta is not None and rev > 0 and meta[0] == rev:
+            cur_tbl_rev = tbl_revs.get(rid, 0)
+            if (
+                has_index
+                and meta is not None
+                and (
+                    (rev > 0 and meta[0] == rev)
+                    or (tbl_tracker_ready and meta[4] >= 0 and meta[4] == cur_tbl_rev)
+                )
+            ):
                 continue
             if rev == 0 and rid not in revisions:
                 continue
@@ -792,7 +882,7 @@ def _sync_table_rows(project: str, run_ids: list[str] | None) -> bool:
 
             can_incremental = False
             if has_index and meta is not None and tracker_ready:
-                _, prev_last_id, prev_rows, prev_mut_seq = meta
+                _, prev_last_id, prev_rows, prev_mut_seq, _ = meta
                 delta = cur_n - prev_rows
                 if (
                     prev_mut_seq >= 0
@@ -811,7 +901,7 @@ def _sync_table_rows(project: str, run_ids: list[str] | None) -> bool:
                         can_incremental = True
 
             if can_incremental and meta is not None:
-                _, prev_last_id, _, _ = meta
+                _, prev_last_id, _, _, _ = meta
                 new_rows, new_cols = _scan_run_table_rows(
                     conn, rid, after_id=prev_last_id
                 )
@@ -845,7 +935,9 @@ def _sync_table_rows(project: str, run_ids: list[str] | None) -> bool:
 
     read_guard.check_cancelled()
     try:
-        with db(project) as conn:
+        with facts.open_cache_db(
+            db, project, busy_timeout_ms=_CACHE_WRITE_BUSY_TIMEOUT_MS
+        ) as conn:
             conn.execute("BEGIN IMMEDIATE")
             _ensure_table_row_schema(conn)
             for rid in deleted_runs:
@@ -883,17 +975,21 @@ def _sync_table_rows(project: str, run_ids: list[str] | None) -> bool:
                         rev,
                         last_id,
                         rc,
-                        tracking._resolve_write_mutation_seq(
+                        facts.resolve_write_mutation_seq(
                             conn, rid, rev, tracker_ready, mut_seqs.get(rid, 0)
+                        ),
+                        facts.resolve_write_table_rev(
+                            conn, rid, rev, tbl_tracker_ready, tbl_revs.get(rid, 0)
                         ),
                     )
                     for rid, rev, last_id, rc in meta_updates
                 ]
                 conn.executemany(
-                    "INSERT INTO vis_run_table_meta VALUES(?,?,?,?,?) "
+                    "INSERT INTO vis_run_table_meta(run_id,revision,last_metric_id,row_count,mutation_seq,table_rev) VALUES(?,?,?,?,?,?) "
                     "ON CONFLICT(run_id) DO UPDATE SET "
                     "revision=excluded.revision,last_metric_id=excluded.last_metric_id,"
-                    "row_count=excluded.row_count,mutation_seq=excluded.mutation_seq",
+                    "row_count=excluded.row_count,mutation_seq=excluded.mutation_seq,"
+                    "table_rev=excluded.table_rev",
                     meta_with_mut,
                 )
         return True
@@ -1132,7 +1228,7 @@ def query_tables(
     offset: int = 0,
 ) -> dict[str, Any]:
     """Query normalized Table and Media rows across runs and steps."""
-    tracking.project_info(project)
+    facts.project_info(project)
     if type(limit) is not int or not 1 <= limit <= MAX_PAGE_SIZE:
         raise ValueError(f"limit must be 1..{MAX_PAGE_SIZE}")
     if type(offset) is not int or offset < 0:
@@ -1295,7 +1391,7 @@ def _safe_media_parts(project: str, relative_path: str) -> list[str]:
 
 def read_media(project: str, relative_path: str) -> tuple[bytes, str]:
     """Read a project-scoped Trackio media file without following symlinks outside media root."""
-    tracking.project_info(project)
+    facts.project_info(project)
     parts = _safe_media_parts(project, relative_path)
     media_root = (data_root() / "media").resolve()
     if not media_root.is_dir():

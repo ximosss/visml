@@ -375,7 +375,7 @@ def _filter_database(conn, owned_notes, project, dependencies):
 
 def export_project(project, output, *, data_dir=None) -> dict:
     """Offline portable export; never admit a half-published run move."""
-    from visml.run_moves import admission
+    from visml.admission import admission
     from visml.storage import data_root
 
     root = backup._path(data_root() if data_dir is None else data_dir)

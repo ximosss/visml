@@ -85,7 +85,7 @@ def _database(path, check_storage):
 
 def report(*, check_storage=False, max_databases=500, max_inbox_files=10000):
     """Do not inspect project images while a move is pending or publishing."""
-    from visml.run_moves import PendingRunMove, admission
+    from visml.admission import PendingRunMove, admission
 
     options = {
         "check_storage": check_storage,

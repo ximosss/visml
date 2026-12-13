@@ -6,8 +6,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from visml import ideas, notes, tables, tracking
-from visml.storage import db
+from visml import episodes, ideas, notes, tables, tracking
 
 
 def _truncate_value(value: Any, max_chars: int = 160) -> Any:
@@ -48,19 +47,10 @@ def project_overview(project: str) -> dict[str, Any]:
     runs = tracking.runs(project)
     groups = tracking.groups(project)
     catalog = tracking.catalog(project)
-    table_cat = tables.table_catalog(project)
-    idea_snap = ideas.snapshot(project)
+    table_summaries = tables.table_summary(project)
+    idea_cards = ideas.card_summaries(project)
     note_list = notes.list_notes(project)
-
-    with db(project) as conn:
-        ep_row = conn.execute(
-            "SELECT COUNT(*) AS n FROM sqlite_master WHERE name='vis_episodes'"
-        ).fetchone()
-        episode_count = (
-            int(conn.execute("SELECT COUNT(*) FROM vis_episodes").fetchone()[0])
-            if ep_row and ep_row["n"]
-            else 0
-        )
+    episode_count = episodes.episode_count(project)
 
     status_counts: dict[str, int] = {}
     for r in runs:
@@ -75,9 +65,9 @@ def project_overview(project: str) -> dict[str, Any]:
             "runs_by_status": status_counts,
             "groups": len(groups),
             "metrics": len(catalog),
-            "tables": len(table_cat),
+            "tables": len(table_summaries),
             "episodes": episode_count,
-            "ideas": len(idea_snap["cards"]),
+            "ideas": len(idea_cards),
             "notes": len(note_list),
         },
         "recent_runs": [
@@ -111,7 +101,7 @@ def project_overview(project: str) -> dict[str, Any]:
                 "hypothesis": c["frontmatter"].get("hypothesis"),
                 "conclusion": c["frontmatter"].get("conclusion"),
             }
-            for c in idea_snap["cards"][:20]
+            for c in idea_cards[:20]
         ],
         "notes": [
             {
@@ -120,13 +110,5 @@ def project_overview(project: str) -> dict[str, Any]:
             }
             for n in note_list[:30]
         ],
-        "tables": [
-            {
-                "key": t["key"],
-                "category": t["category"],
-                "count": t["count"],
-                "columns": t["columns"][:12],
-            }
-            for t in table_cat[:20]
-        ],
+        "tables": table_summaries[:20],
     }

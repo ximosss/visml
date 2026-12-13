@@ -11,39 +11,19 @@ import copy
 import json
 import os
 import time
-from pathlib import Path
 
+from visml.admission import (
+    alive,
+    check_reserved_identity,
+    check_run_not_redirected,
+)
+from visml.admission import process_identity as identity
+from visml.definitions import persist_config, resolve_definition
 from visml.storage import db, digest, dumps, uid
-
-try:
-    _BOOT_ID = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
-except OSError:
-    _BOOT_ID = "unknown"
 
 
 class RunNotReadyError(RuntimeError):
     pass
-
-
-def identity(pid):
-    try:
-        # Linux start time prevents accepting a recycled PID as the original producer.
-        stat = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
-        return "exited" if stat[0] == "Z" else "linux:" + _BOOT_ID + ":" + stat[19]
-    except (OSError, IndexError):
-        return "pid:" + str(pid)
-
-
-def alive(row):
-    if os.name != "posix":
-        return False
-    try:
-        os.kill(row["pid"], 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    return identity(row["pid"]) == row["identity"]
 
 
 def summary_values(values):
@@ -96,11 +76,7 @@ def preflight(project, run_id, settings):
     deadline = time.monotonic() + timeout
     while True:
         with db(project) as conn:
-            from visml.run_moves import check_run_not_redirected
-
             check_run_not_redirected(conn, run_id)
-            from visml.lifecycle import check_reserved_identity
-
             check_reserved_identity(conn, run_id)
             state = conn.execute(
                 "SELECT source,status FROM vis_run_state WHERE run_id=?", (run_id,)
@@ -164,16 +140,10 @@ def _finalize(conn, run_id):
 
 
 def register(run):
-    from visml.sdk import persist_config
-
     options = run._vis_shared
     with db(run.project) as conn:
-        from visml.run_moves import check_run_not_redirected
-
         conn.execute("BEGIN IMMEDIATE")
         check_run_not_redirected(conn, run.id)
-        from visml.lifecycle import check_reserved_identity
-
         check_reserved_identity(conn, run.id)
         _reap(conn, run.id)
         previous = conn.execute(
@@ -334,7 +304,6 @@ def persist(run, exit_code=None):
 
 def _persist(run, exit_code=None):
     from trackio.utils import serialize_values
-    from visml.sdk import persist_config, resolve_definition
 
     with run._vis_log_lock:
         summary = summary_values(serialize_values(copy.deepcopy(dict(run.summary))))

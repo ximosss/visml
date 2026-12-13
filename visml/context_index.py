@@ -8,9 +8,9 @@ from pathlib import Path
 from urllib.parse import quote
 
 from visml import notes, tracking
-from visml.address import metric_address, parse
 from visml.sdk import git
 from visml.storage import db, digest
+from visml.uri import metric_address, parse
 
 KINDS = {
     "run",

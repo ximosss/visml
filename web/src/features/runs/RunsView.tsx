@@ -15,7 +15,8 @@ import type {
   GroupAggMode, GroupShadingMode, PanelGroupAggMode, PointAggregationMethod, SmoothMethod, TooltipMode,
 } from '../../lib/extendedTypes';
 import {
-  hasExplicitPanelEdits, notebookMetricSearch, notebookPanelsForSave, splitNotebookPanels,
+  hasExplicitPanelEdits, notebookMetricSearch, notebookPanelsForSave,
+  reconcileLayoutConflict, splitNotebookPanels,
 } from '../../lib/notebookLayout';
 import { groupExplorerRuns, orderMetricSections, reorderItems } from '../../lib/runExplorer';
 import { isSummaryTableEntry } from '../../lib/tables';
@@ -339,6 +340,9 @@ export function RunsView({
   const layoutWrite = useRef<AbortController | null>(null);
   const layoutSavingRef = useRef(false);
   const layoutRevisionRef = useRef(initialLayout?.revision ?? 0);
+  const committedLayoutPayloadRef = useRef<LayoutRecord['payload'] | null>(
+    initialLayout?.payload ?? null,
+  );
   useEffect(() => () => layoutWrite.current?.abort(), []);
   const [customPanels, setCustomPanels] = useState<LayoutPanel[]>(() =>
     initialSplitRef.current
@@ -372,6 +376,7 @@ export function RunsView({
     const { automatic, pinned } = splitNotebookPanels(record.payload.panels);
     setLayoutRecord(record);
     layoutRevisionRef.current = record.revision;
+    committedLayoutPayloadRef.current = record.payload;
     editRevision.current = 0;
     savedEditRevision.current = 0;
     setSaveSeq(0);
@@ -2188,13 +2193,14 @@ export function RunsView({
     layoutWrite.current = controller;
     try {
       let expected = layoutRevisionRef.current;
+      let payloadToSave: LayoutRecord['payload'] = buildPayload();
       let saved: LayoutRecord | null = null;
       for (let attempt = 0; attempt < 2; attempt++) {
         try {
           saved = await api.saveLayout(
             projectId,
             'runs',
-            { expected_revision: expected, payload: buildPayload() },
+            { expected_revision: expected, payload: payloadToSave },
             controller.signal,
           );
           break;
@@ -2202,15 +2208,36 @@ export function RunsView({
           if (controller.signal.aborted) return;
           if (err instanceof ApiError && err.status === 409 && attempt === 0) {
             const fresh = await api.getLayout(projectId, 'runs', controller.signal);
-            expected = fresh.revision;
+            const resolution = reconcileLayoutConflict(
+              committedLayoutPayloadRef.current,
+              payloadToSave,
+              fresh.payload,
+            );
+            if (resolution.status === 'already_committed') {
+              saved = fresh;
+              break;
+            }
+            if (resolution.status === 'merged') {
+              expected = fresh.revision;
+              layoutRevisionRef.current = fresh.revision;
+              committedLayoutPayloadRef.current = fresh.payload;
+              payloadToSave = resolution.payload;
+              continue;
+            }
+            // True concurrent conflict: preserve local draft without clobbering remote edits.
             layoutRevisionRef.current = fresh.revision;
-            continue;
+            committedLayoutPayloadRef.current = fresh.payload;
+            setLayoutError(
+              `Layout changed concurrently (${resolution.conflictingFields.join(', ')}); reload to reconcile`,
+            );
+            return;
           }
           throw err;
         }
       }
       if (controller.signal.aborted || !saved) return;
       layoutRevisionRef.current = saved.revision;
+      committedLayoutPayloadRef.current = saved.payload;
       savedEditRevision.current = Math.max(savedEditRevision.current, beforeSave);
       setLayoutRecord(saved);
       onSyncLayout?.(saved);

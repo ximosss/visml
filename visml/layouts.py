@@ -7,8 +7,8 @@ import math
 import re
 import time
 
-from visml import tracking
-from visml.notes import Conflict
+from visml import facts, tracking
+from visml.admission import Conflict
 from visml.storage import db, digest, dumps
 
 
@@ -409,13 +409,40 @@ def _name(name):
         raise ValueError("Invalid layout ID")
 
 
+def _build_layout_view(
+    name: str,
+    payload: dict,
+    revision: int,
+    updated_at: float | None,
+    generated: bool,
+    catalog: list[dict],
+) -> dict:
+    metrics = {metric["key"] for metric in catalog}
+    assigned = {key for panel in payload["panels"] for key in panel["metric_keys"]}
+    return {
+        "id": name,
+        "revision": revision,
+        "updated_at": updated_at,
+        "generated": generated,
+        "payload": payload,
+        "new_metrics": sorted(metrics - assigned),
+        "missing_metrics": sorted(assigned - metrics),
+    }
+
+
 def get_layout(project, name="runs"):
     _name(name)
     catalog = tracking.catalog(project)
-    metrics = {metric["key"] for metric in catalog}
-    with db(project) as conn:
-        ensure_schema(conn)
-        row = conn.execute("SELECT * FROM vis_layouts WHERE id=?", (name,)).fetchone()
+    with db(project, readonly=True) as conn:
+        try:
+            row = conn.execute(
+                "SELECT * FROM vis_layouts WHERE id=?", (name,)
+            ).fetchone()
+        except Exception as exc:
+            if "no such table" in str(exc).lower():
+                row = None
+            else:
+                raise
     if row:
         payload = json.loads(row["payload"])
         revision, updated_at, generated = row["revision"], row["updated_at"], False
@@ -433,25 +460,20 @@ def get_layout(project, name="runs"):
             "filter_regex": "",
         }
         revision, updated_at, generated = 0, None, True
-    assigned = {key for panel in payload["panels"] for key in panel["metric_keys"]}
-    return {
-        "id": name,
-        "revision": revision,
-        "updated_at": updated_at,
-        "generated": generated,
-        "payload": payload,
-        "new_metrics": sorted(metrics - assigned),
-        "missing_metrics": sorted(assigned - metrics),
-    }
+    return _build_layout_view(name, payload, revision, updated_at, generated, catalog)
 
 
-def save_layout(project, payload, expected_revision, name="runs"):
+def commit_layout(project, payload, expected_revision, name="runs"):
+    """Pure CAS layout commit command (T13 Layout), independent of metric catalog health."""
     _name(name)
     _validate(payload)
     if type(expected_revision) is not int or expected_revision < 0:
         raise ValueError("Invalid expected layout revision")
-    tracking.project_info(project)
-    with db(project) as conn:
+    facts.project_info(project)
+    serialized = dumps(payload)
+    next_revision = expected_revision + 1
+    updated_at = time.time()
+    with db(project, section="layouts") as conn:
         ensure_schema(conn)
         conn.execute("BEGIN IMMEDIATE")
         row = conn.execute(
@@ -461,6 +483,32 @@ def save_layout(project, payload, expected_revision, name="runs"):
             raise Conflict("Layout changed; reload and merge")
         conn.execute(
             "INSERT INTO vis_layouts VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload,revision=excluded.revision,updated_at=excluded.updated_at",
-            (name, dumps(payload), expected_revision + 1, time.time()),
+            (name, serialized, next_revision, updated_at),
         )
-    return get_layout(project, name)
+    return {
+        "id": name,
+        "revision": next_revision,
+        "updated_at": updated_at,
+        "generated": False,
+        "payload": json.loads(serialized),
+    }
+
+
+def save_layout(project, payload, expected_revision, name="runs"):
+    """Validate, capture catalog snapshot BEFORE commit, then build v1 receipt from committed values."""
+    _name(name)
+    _validate(payload)
+    if type(expected_revision) is not int or expected_revision < 0:
+        raise ValueError("Invalid expected layout revision")
+    # Capture catalog snapshot BEFORE committing so a catalog failure fails cleanly
+    # before any write occurs (never commits revision+1 while returning 503).
+    catalog = tracking.catalog(project)
+    committed = commit_layout(project, payload, expected_revision, name=name)
+    return _build_layout_view(
+        name,
+        committed["payload"],
+        committed["revision"],
+        committed["updated_at"],
+        False,
+        catalog,
+    )

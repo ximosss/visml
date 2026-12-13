@@ -4,167 +4,55 @@ from __future__ import annotations
 
 import json
 import math
-import os
 import re
 import sqlite3
 import threading
 import time
-import zlib
-from collections import OrderedDict
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 import orjson
 
-from visml import read_guard
-from visml.storage import db, digest, dumps, project_path, uid
+from visml import facts, metric_projection, read_guard
+from visml.definitions import compile_definitions, resolve_compiled_definition
+from visml.storage import db, digest, dumps, project_path, register_run_cleanup, uid
 
-_SERIES_CACHE_MAX_POINTS = 512
-_STREAMING_RAW_THRESHOLD = 2048
-_STREAMING_RUN_THRESHOLD = 40_000
+_SERIES_CACHE_MAX_POINTS = metric_projection.SERIES_CACHE_MAX_POINTS
+_STREAMING_RAW_THRESHOLD = metric_projection.STREAMING_RAW_THRESHOLD
+_STREAMING_RUN_THRESHOLD = metric_projection.STREAMING_RUN_THRESHOLD
 _NONFINITE_STRS = frozenset(("NaN", "Infinity", "-Infinity"))
-
-_QUERY_MEM_CACHE_MAX = 64
-_QUERY_MEM_CACHE: OrderedDict[tuple[Any, ...], Any] = OrderedDict()
-_QUERY_MEM_LOCK = threading.Lock()
-
-_SERIES_MEM_CACHE_MAX = 16384
-_SERIES_MEM_CACHE: OrderedDict[tuple[Any, ...], dict[str, Any]] = OrderedDict()
-_SERIES_MEM_LOCK = threading.Lock()
 
 _PROJECT_META_LOCK = threading.Lock()
 _PROJECT_META_CACHE: dict[str, tuple[tuple[Any, ...], dict[str, Any]]] = {}
 
-_SERIES_SCHEMA_LOCK = threading.Lock()
-_SERIES_SCHEMA_READY: set[tuple[str, int]] = set()
+_CATALOG_SCHEMA_LOCK = threading.Lock()
 _CATALOG_SCHEMA_READY: set[tuple[str, int]] = set()
 
-_SERIES_INCREMENTAL_MAX_DELTA = 2000
+_SERIES_INCREMENTAL_MAX_DELTA = metric_projection.SERIES_INCREMENTAL_MAX_DELTA
 
-_EXTRACT_LOCK = threading.Lock()
-_EXTRACT_INFLIGHT: dict[tuple[Any, ...], threading.Event] = {}
+register_run_cleanup("vis_run_agg_meta")
+register_run_cleanup("vis_run_catalog_meta")
+register_run_cleanup("vis_run_catalog_keys")
 
-
-def _file_sig(path: Path) -> tuple[int, int, int]:
-    try:
-        st = os.stat(path)
-        return (st.st_ino, st.st_mtime_ns, st.st_size)
-    except OSError:
-        return (0, 0, 0)
-
-
-def _db_identity(project: str) -> tuple[str, int]:
-    db_file = project_path(project)
-    try:
-        db_ino = os.stat(db_file).st_ino
-    except OSError:
-        db_ino = 0
-    return (str(db_file), db_ino)
-
-
-def _query_mem_get(key: tuple[Any, ...]) -> Any:
-    with _QUERY_MEM_LOCK:
-        hit = _QUERY_MEM_CACHE.get(key)
-        if hit is not None:
-            _QUERY_MEM_CACHE.move_to_end(key)
-        return hit
-
-
-def _query_mem_put(key: tuple[Any, ...], value: Any) -> None:
-    with _QUERY_MEM_LOCK:
-        _QUERY_MEM_CACHE[key] = value
-        _QUERY_MEM_CACHE.move_to_end(key)
-        while len(_QUERY_MEM_CACHE) > _QUERY_MEM_CACHE_MAX:
-            _QUERY_MEM_CACHE.popitem(last=False)
-
-
-def _series_mem_get(key: tuple[Any, ...]) -> dict[str, Any] | None:
-    with _SERIES_MEM_LOCK:
-        hit = _SERIES_MEM_CACHE.get(key)
-        if hit is not None:
-            _SERIES_MEM_CACHE.move_to_end(key)
-        return hit
-
-
-def _series_mem_put(key: tuple[Any, ...], value: dict[str, Any]) -> None:
-    with _SERIES_MEM_LOCK:
-        _SERIES_MEM_CACHE[key] = value
-        _SERIES_MEM_CACHE.move_to_end(key)
-        while len(_SERIES_MEM_CACHE) > _SERIES_MEM_CACHE_MAX:
-            _SERIES_MEM_CACHE.popitem(last=False)
-
-
-def _ensure_mutation_tracker(conn) -> None:
-    """Lazily install UPDATE/DELETE mutation counters on `metrics` without altering migrations."""
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS vis_metrics_mutations("
-        "run_id TEXT PRIMARY KEY, mutation_seq INTEGER NOT NULL) WITHOUT ROWID"
-    )
-    conn.execute(
-        "CREATE TRIGGER IF NOT EXISTS vis_metrics_mut_update "
-        "AFTER UPDATE ON metrics BEGIN "
-        "INSERT INTO vis_metrics_mutations(run_id, mutation_seq) VALUES(OLD.run_id, 1) "
-        "ON CONFLICT(run_id) DO UPDATE SET mutation_seq = mutation_seq + 1; "
-        "INSERT INTO vis_metrics_mutations(run_id, mutation_seq) VALUES(NEW.run_id, 1) "
-        "ON CONFLICT(run_id) DO UPDATE SET mutation_seq = mutation_seq + 1; "
-        "END"
-    )
-    conn.execute(
-        "CREATE TRIGGER IF NOT EXISTS vis_metrics_mut_delete "
-        "AFTER DELETE ON metrics BEGIN "
-        "INSERT INTO vis_metrics_mutations(run_id, mutation_seq) VALUES(OLD.run_id, 1) "
-        "ON CONFLICT(run_id) DO UPDATE SET mutation_seq = mutation_seq + 1; "
-        "END"
-    )
-
-
-def _read_mutation_seqs(conn) -> tuple[bool, dict[str, int]]:
-    """Return `(tracker_ready, {run_id: mutation_seq})` from a readonly connection."""
-    has_table = bool(
-        conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='vis_metrics_mutations'"
-        ).fetchone()
-    )
-    if not has_table:
-        return False, {}
-    trig_count = int(
-        conn.execute(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' "
-            "AND name IN ('vis_metrics_mut_update','vis_metrics_mut_delete')"
-        ).fetchone()[0]
-    )
-    if trig_count < 2:
-        return False, {}
-    seqs = {
-        r["run_id"]: int(r["mutation_seq"])
-        for r in conn.execute("SELECT run_id, mutation_seq FROM vis_metrics_mutations")
-    }
-    return True, seqs
-
-
-def _resolve_write_mutation_seq(
-    write_conn,
-    rid: str,
-    rev: int,
-    read_tracker_ready: bool,
-    read_mut_seq: int,
-) -> int:
-    """Resolve the safe mutation_seq to persist alongside a derived cache entry."""
-    if read_tracker_ready:
-        return read_mut_seq
-    cur_rev_row = write_conn.execute(
-        "SELECT revision FROM vis_data_revisions WHERE run_id=?",
-        (rid,),
-    ).fetchone()
-    cur_rev = int(cur_rev_row[0]) if cur_rev_row else 0
-    if cur_rev != rev:
-        return -1
-    mut_row = write_conn.execute(
-        "SELECT mutation_seq FROM vis_metrics_mutations WHERE run_id=?",
-        (rid,),
-    ).fetchone()
-    return int(mut_row[0]) if mut_row else 0
+_file_sig = facts.file_sig
+_db_identity = facts.db_identity
+_QUERY_MEM_LOCK = facts._QUERY_MEM_LOCK
+_QUERY_MEM_CACHE = facts._QUERY_MEM_CACHE
+_query_mem_get = facts.query_mem_get
+_query_mem_put = facts.query_mem_put
+_series_mem_get = metric_projection.series_mem_get
+_series_mem_put = metric_projection.series_mem_put
+_ensure_mutation_tracker = facts.ensure_mutation_tracker
+_read_mutation_seqs = facts.read_mutation_seqs
+_resolve_write_mutation_seq = facts.resolve_write_mutation_seq
+_ensure_series_cache_schema = metric_projection.ensure_series_cache_schema
+_has_series_cache_tables = metric_projection.has_series_cache_tables
+_minmax_sample_tuples = metric_projection.minmax_sample_tuples
+_scan_run_rows_sql = metric_projection.scan_run_rows_sql
+_StreamingSeriesAccumulator = metric_projection.StreamingSeriesAccumulator
+_materialize_cached_series = metric_projection.materialize_cached_series
+_read_cached_series_for_run = metric_projection.read_cached_series_for_run
 
 
 def _ensure_run_agg_schema(conn) -> None:
@@ -178,49 +66,8 @@ def _ensure_run_agg_schema(conn) -> None:
     )
 
 
-def _ensure_series_cache_schema(conn, db_id: tuple[str, int]) -> None:
-    with _SERIES_SCHEMA_LOCK:
-        if db_id[1] != 0 and db_id in _SERIES_SCHEMA_READY:
-            return
-    _ensure_mutation_tracker(conn)
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS vis_series_cache_runs("
-        "run_id TEXT NOT NULL, x_axis TEXT NOT NULL, revision INTEGER NOT NULL,"
-        " defs_hash TEXT NOT NULL, max_points INTEGER NOT NULL,"
-        " last_metric_id INTEGER NOT NULL DEFAULT 0,"
-        " cached_row_count INTEGER NOT NULL DEFAULT 0,"
-        " mutation_seq INTEGER NOT NULL DEFAULT -1,"
-        " PRIMARY KEY(run_id, x_axis)) WITHOUT ROWID"
-    )
-    cols = {r["name"] for r in conn.execute("PRAGMA table_info(vis_series_cache_runs)")}
-    if "last_metric_id" not in cols:
-        conn.execute(
-            "ALTER TABLE vis_series_cache_runs ADD COLUMN last_metric_id INTEGER NOT NULL DEFAULT 0"
-        )
-    if "cached_row_count" not in cols:
-        conn.execute(
-            "ALTER TABLE vis_series_cache_runs ADD COLUMN cached_row_count INTEGER NOT NULL DEFAULT 0"
-        )
-    if "mutation_seq" not in cols:
-        conn.execute(
-            "ALTER TABLE vis_series_cache_runs ADD COLUMN mutation_seq INTEGER NOT NULL DEFAULT -1"
-        )
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS vis_series_cache("
-        "run_id TEXT NOT NULL, x_axis TEXT NOT NULL, metric_key TEXT NOT NULL,"
-        " original_count INTEGER NOT NULL, stat_count INTEGER NOT NULL,"
-        " stat_min REAL, stat_max REAL, stat_sum REAL NOT NULL, points BLOB NOT NULL,"
-        " PRIMARY KEY(run_id, x_axis, metric_key)) WITHOUT ROWID"
-    )
-    if db_id[1] != 0:
-        with _SERIES_SCHEMA_LOCK:
-            if len(_SERIES_SCHEMA_READY) >= 512:
-                _SERIES_SCHEMA_READY.clear()
-            _SERIES_SCHEMA_READY.add(db_id)
-
-
 def _ensure_run_catalog_schema(conn, db_id: tuple[str, int]) -> None:
-    with _SERIES_SCHEMA_LOCK:
+    with _CATALOG_SCHEMA_LOCK:
         if db_id[1] != 0 and db_id in _CATALOG_SCHEMA_READY:
             return
     _ensure_mutation_tracker(conn)
@@ -244,27 +91,10 @@ def _ensure_run_catalog_schema(conn, db_id: tuple[str, int]) -> None:
         " PRIMARY KEY(run_id, metric_key)) WITHOUT ROWID"
     )
     if db_id[1] != 0:
-        with _SERIES_SCHEMA_LOCK:
+        with _CATALOG_SCHEMA_LOCK:
             if len(_CATALOG_SCHEMA_READY) >= 512:
                 _CATALOG_SCHEMA_READY.clear()
             _CATALOG_SCHEMA_READY.add(db_id)
-
-
-def _has_series_cache_tables(conn, db_id: tuple[str, int]) -> bool:
-    with _SERIES_SCHEMA_LOCK:
-        if db_id[1] != 0 and db_id in _SERIES_SCHEMA_READY:
-            return True
-    exists = bool(
-        conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='vis_series_cache_runs'"
-        ).fetchone()
-    )
-    if exists and db_id[1] != 0:
-        with _SERIES_SCHEMA_LOCK:
-            if len(_SERIES_SCHEMA_READY) >= 512:
-                _SERIES_SCHEMA_READY.clear()
-            _SERIES_SCHEMA_READY.add(db_id)
-    return exists
 
 
 def clean(value):
@@ -667,7 +497,11 @@ def runs(project):
                 run_bytes[row["run_id"]] = int(row["total_bytes"])
     if records_to_cache is not None or agg_meta_updates or agg_deleted_runs:
         try:
-            with db(project) as conn:
+            with facts.open_cache_db(
+                db,
+                project,
+                busy_timeout_ms=metric_projection.CACHE_WRITE_BUSY_TIMEOUT_MS,
+            ) as conn:
                 conn.execute("BEGIN IMMEDIATE")
                 if agg_meta_updates or agg_deleted_runs:
                     _ensure_run_agg_schema(conn)
@@ -759,7 +593,7 @@ def run_detail(project, rid):
     row = next((r for r in runs(project) if r["id"] == rid), None)
     if row is None:
         raise FileNotFoundError(f"Run not found: {rid}")
-    with db(project) as conn:
+    with db(project, readonly=True) as conn:
         row["origins"] = [
             dict(r)
             for r in conn.execute(
@@ -879,12 +713,7 @@ def query_runs(
     }
 
 
-def _group_source(row: dict[str, Any]) -> str:
-    meta = row.get("meta")
-    if isinstance(meta, dict) and meta.get("source") in ("recorded", "manual"):
-        return str(meta["source"])
-    expected_recorded_id = "group-" + digest(row["name"])[:16]
-    return "recorded" if row["id"] == expected_recorded_id else "manual"
+_group_source = facts.group_source
 
 
 def _run_exists(conn, rid: str) -> bool:
@@ -903,7 +732,7 @@ def _run_exists(conn, rid: str) -> bool:
 
 
 def groups(project):
-    with db(project) as conn:
+    with db(project, readonly=True) as conn:
         result = [
             dict(r)
             for r in conn.execute("SELECT * FROM vis_groups ORDER BY created_at")
@@ -1233,7 +1062,11 @@ def catalog(project):
     # Persist derived per-run index & project catalog cache (best-effort under write contention).
     read_guard.check_cancelled()
     try:
-        with db(project) as conn:
+        with facts.open_cache_db(
+            db,
+            project,
+            busy_timeout_ms=metric_projection.CACHE_WRITE_BUSY_TIMEOUT_MS,
+        ) as conn:
             conn.execute("BEGIN IMMEDIATE")
             _ensure_run_catalog_schema(conn, db_id)
             if deleted_runs:
@@ -1383,226 +1216,6 @@ def _finalize_series_tuples(
     }
 
 
-def _scan_run_rows_sql(
-    bounds: dict[str, Any] | None,
-) -> tuple[str, tuple[Any, ...], bool]:
-    """Choose a zero-temp-B-tree scan plan for a single run's metrics rows.
-
-    When the run's primary-key span is reasonably dense (<= 4x row count), a clustered
-    PK range scan (`FROM metrics NOT INDEXED WHERE id BETWEEN ? AND ? AND run_id=? ORDER BY id`)
-    forces SQLite to walk the clustered table B-tree sequentially rather than using
-    `idx_metrics_run_step` + a disk-spilling temp B-tree. Otherwise, scanning via
-    `idx_metrics_run_step` (`ORDER BY step`) avoids the temp B-tree; callers check
-    `rec_id` monotonicity in O(1) and sort only if out of order.
-    """
-    if bounds is not None:
-        min_id = bounds.get("min_id")
-        max_id = bounds.get("max_id")
-        count = bounds.get("n", 0)
-        if (
-            isinstance(min_id, int)
-            and isinstance(max_id, int)
-            and max_id >= min_id
-            and (max_id - min_id + 1) <= max(count * 4, 10000)
-        ):
-            return (
-                "SELECT id,step,timestamp,metrics FROM metrics NOT INDEXED "
-                "WHERE id BETWEEN ? AND ? AND run_id=? ORDER BY id",
-                (min_id, max_id),
-                True,
-            )
-    return (
-        "SELECT id,step,timestamp,metrics FROM metrics WHERE run_id=? ORDER BY step",
-        (),
-        False,
-    )
-
-
-class _StreamingSeriesAccumulator:
-    """Exact for <=2048 points; O(1)-memory uniform chunk-minmax for giant dense runs."""
-
-    __slots__ = (
-        "original_count",
-        "stat_count",
-        "stat_min",
-        "stat_max",
-        "stat_sum",
-        "raw",
-        "emitted",
-        "chunk_cap",
-        "chunk_len",
-        "c_first",
-        "c_last",
-        "c_min_pt",
-        "c_max_pt",
-        "c_min_y",
-        "c_max_y",
-    )
-
-    def __init__(self) -> None:
-        self.original_count = 0
-        self.stat_count = 0
-        self.stat_min: float | None = None
-        self.stat_max: float | None = None
-        self.stat_sum = 0.0
-        self.raw: list[tuple[Any, ...]] | None = []
-        self.emitted: list[tuple[Any, ...]] = []
-        self.chunk_cap = 0
-        self.chunk_len = 0
-        self.c_first: tuple[Any, ...] | None = None
-        self.c_last: tuple[Any, ...] | None = None
-        self.c_min_pt: tuple[Any, ...] | None = None
-        self.c_max_pt: tuple[Any, ...] | None = None
-        self.c_min_y = 0.0
-        self.c_max_y = 0.0
-
-    def _flush_chunk(self) -> None:
-        if self.chunk_len == 0:
-            return
-        candidates: list[tuple[Any, ...]] = []
-        for pt in (self.c_first, self.c_min_pt, self.c_max_pt, self.c_last):
-            if pt is not None:
-                candidates.append(pt)
-        # Deduplicate by record_id (index 3) and preserve chronological order
-        by_id: dict[int, tuple[Any, ...]] = {}
-        for pt in candidates:
-            by_id[pt[3]] = pt
-        if len(by_id) == 1:
-            self.emitted.append(next(iter(by_id.values())))
-        else:
-            for rec_id in sorted(by_id):
-                self.emitted.append(by_id[rec_id])
-        self.chunk_len = 0
-        self.c_first = None
-        self.c_last = None
-        self.c_min_pt = None
-        self.c_max_pt = None
-
-    def _push_chunk_point(self, pt: tuple[Any, ...]) -> None:
-        if self.chunk_len == 0:
-            self.c_first = pt
-        self.c_last = pt
-        y = pt[1]
-        if isinstance(y, (int, float)) and math.isfinite(y):
-            if self.c_min_pt is None:
-                self.c_min_pt = self.c_max_pt = pt
-                self.c_min_y = self.c_max_y = y
-            else:
-                if y < self.c_min_y:
-                    self.c_min_y = y
-                    self.c_min_pt = pt
-                if y > self.c_max_y:
-                    self.c_max_y = y
-                    self.c_max_pt = pt
-        self.chunk_len += 1
-        if self.chunk_len >= self.chunk_cap:
-            self._flush_chunk()
-
-    def add(self, pt: tuple[Any, ...], rows_seen: int, est_total_rows: int) -> None:
-        self.original_count += 1
-        y = pt[1]
-        if isinstance(y, (int, float)) and math.isfinite(y):
-            self.stat_count += 1
-            self.stat_sum += y
-            if self.stat_min is None or y < self.stat_min:
-                self.stat_min = y
-            if self.stat_max is None or y > self.stat_max:
-                self.stat_max = y
-
-        if self.raw is not None:
-            self.raw.append(pt)
-            if len(self.raw) >= _STREAMING_RAW_THRESHOLD:
-                # Transition this dense key into O(1)-memory streaming chunk reduction.
-                est_key_points = (
-                    int(
-                        len(self.raw)
-                        * max(est_total_rows, rows_seen)
-                        / max(1, rows_seen)
-                    )
-                    if est_total_rows > rows_seen
-                    else len(self.raw) * 2
-                )
-                self.chunk_cap = max(4, est_key_points // 256)
-                buf = self.raw
-                self.raw = None
-                for item in buf:
-                    self._push_chunk_point(item)
-        else:
-            self._push_chunk_point(pt)
-
-    def finalize(
-        self, max_points: int, *, need_sort: bool
-    ) -> tuple[int, int, float | None, float | None, float, list[tuple[Any, ...]]]:
-        if self.raw is not None:
-            pts = self.raw
-            if need_sort and pts:
-                pts.sort(key=lambda t: t[3])
-            sampled = _minmax_sample_tuples(pts, max_points)
-        else:
-            self._flush_chunk()
-            pts = self.emitted
-            if need_sort and pts:
-                pts.sort(key=lambda t: t[3])
-            sampled = _minmax_sample_tuples(pts, max_points)
-        return (
-            self.original_count,
-            self.stat_count,
-            self.stat_min,
-            self.stat_max,
-            self.stat_sum,
-            sampled,
-        )
-
-
-def _materialize_cached_series(
-    rid: str,
-    key: str,
-    rev: int,
-    *,
-    original_count: int,
-    stat_count: int,
-    stat_min: float | None,
-    stat_max: float | None,
-    stat_sum: float,
-    compact_points: list[list[Any]] | list[tuple[Any, ...]],
-    max_points: int,
-) -> dict[str, Any]:
-    tuples: list[tuple[Any, ...]] = [
-        (pt[0], pt[1], pt[2], pt[3], pt[4], pt[5], None) for pt in compact_points
-    ]
-    if len(tuples) > max_points:
-        tuples = _minmax_sample_tuples(tuples, max_points)
-    shown = []
-    for x, y, step, rec_id, ts, nonfinite, _ in tuples:
-        point: dict[str, Any] = {
-            "x": x,
-            "y": y,
-            "step": step,
-            "record_id": rec_id,
-            "timestamp": ts,
-        }
-        if nonfinite:
-            point["nonfinite"] = nonfinite
-        shown.append(point)
-    downsampled = len(shown) < original_count
-    return {
-        "run_id": rid,
-        "metric_key": key,
-        "revision": rev,
-        "points": shown,
-        "original_count": original_count,
-        "downsampled": downsampled,
-        "algorithm": "minmax" if downsampled else "none",
-        "next_cursor": None,
-        "statistics": {
-            "count": stat_count,
-            "min": stat_min,
-            "max": stat_max,
-            "mean": stat_sum / stat_count if stat_count else None,
-        },
-    }
-
-
 def _extract_run_series_cache(
     conn,
     rid: str,
@@ -1611,207 +1224,14 @@ def _extract_run_series_cache(
     run_defs: dict[str, Any],
     bounds: dict[str, Any] | None,
 ) -> dict[str, tuple[int, int, float | None, float | None, float, list[list[Any]]]]:
-    """Single-pass extraction of every numeric metric for one run.
-
-    Uses a tight, allocation-minimal inner loop (hoisting row-constant x_axis checks
-    outside the per-key loop). Uses O(1)-memory streaming chunk-minmax reduction on
-    very tall runs (> _STREAMING_RUN_THRESHOLD rows) and direct tuple collection on
-    normal/wide runs so extraction stays near SQLite+orjson C speed.
-    """
-    from visml.sdk import compile_definitions, resolve_compiled_definition
-
-    is_step = x_axis == "step"
-    is_record = x_axis == "record"
-    is_ts = x_axis == "timestamp"
-    is_defined = x_axis == "defined"
-
-    compiled = compile_definitions(run_defs) if is_defined else None
-    resolved_axes: dict[str, str | None] = {}
-
-    sql, prefix_args, id_ordered = _scan_run_rows_sql(bounds)
-    est_total_rows = int(bounds.get("n", 0)) if bounds else 0
-    use_streaming = est_total_rows > _STREAMING_RUN_THRESHOLD
-
-    accs: dict[str, _StreamingSeriesAccumulator] = {}
-    buckets: dict[str, list[tuple[Any, ...]]] = {}
-
-    last_id = -1
-    need_sort = False
-    rows_seen = 0
-    isfinite = math.isfinite
-    loads = orjson.loads
-    nonfinite_strs = _NONFINITE_STRS
-    float_type = float
-    int_type = int
-    str_type = str
-
-    cursor = conn.execute(sql, (*prefix_args, rid))
-    while True:
-        read_guard.check_cancelled()
-        batch = cursor.fetchmany(2048)
-        if not batch:
-            break
-        for rec_id, rec_step, rec_ts, raw_metrics in batch:
-            rows_seen += 1
-            if not id_ordered:
-                if rec_id < last_id:
-                    need_sort = True
-                last_id = rec_id
-            values = loads(raw_metrics)
-            if type(values) is not dict:
-                continue
-
-            # Compute row-level x once per row instead of once per metric key.
-            row_x: Any = None
-            if is_step:
-                row_x = rec_step
-            elif is_record:
-                row_x = rec_id
-            elif is_ts:
-                raw_ts = values.get("_timestamp")
-                if type(raw_ts) is float:
-                    row_x = raw_ts if isfinite(raw_ts) else None
-                elif type(raw_ts) is int:
-                    row_x = raw_ts
-                else:
-                    try:
-                        row_x = datetime.fromisoformat(rec_ts).timestamp()
-                    except (TypeError, ValueError):
-                        row_x = None
-                if row_x is None:
-                    continue
-
-            if not use_streaming:
-                for key, value in values.items():
-                    vt = type(value)
-                    if vt is float_type:
-                        if isfinite(value):
-                            val: Any = value
-                            nonfinite: str | None = None
-                        else:
-                            val = None
-                            nonfinite = str(value)
-                    elif vt is int_type:
-                        val = value
-                        nonfinite = None
-                    elif value is None:
-                        val = None
-                        nonfinite = None
-                    elif vt is str_type and value in nonfinite_strs:
-                        val = None
-                        nonfinite = value
-                    else:
-                        continue
-
-                    if not is_defined:
-                        x = row_x
-                    else:
-                        axis_name = resolved_axes.get(key)
-                        if axis_name is None and key not in resolved_axes:
-                            axis_name = (
-                                resolve_compiled_definition(compiled, key).get(
-                                    "step_metric"
-                                )
-                                if compiled is not None
-                                else None
-                            )
-                            resolved_axes[key] = axis_name
-                        x = values.get(axis_name) if axis_name else rec_step
-                        if type(x) is float:
-                            if not isfinite(x):
-                                continue
-                        elif type(x) is not int:
-                            continue
-
-                    bucket = buckets.get(key)
-                    if bucket is None:
-                        buckets[key] = [(x, val, rec_step, rec_id, rec_ts, nonfinite)]
-                    else:
-                        bucket.append((x, val, rec_step, rec_id, rec_ts, nonfinite))
-            else:
-                for key, value in values.items():
-                    vt = type(value)
-                    if vt is float_type:
-                        if isfinite(value):
-                            val = value
-                            nonfinite = None
-                        else:
-                            val = None
-                            nonfinite = str(value)
-                    elif vt is int_type:
-                        val = value
-                        nonfinite = None
-                    elif value is None:
-                        val = None
-                        nonfinite = None
-                    elif vt is str_type and value in nonfinite_strs:
-                        val = None
-                        nonfinite = value
-                    else:
-                        continue
-
-                    if not is_defined:
-                        x = row_x
-                    else:
-                        axis_name = resolved_axes.get(key)
-                        if axis_name is None and key not in resolved_axes:
-                            axis_name = (
-                                resolve_compiled_definition(compiled, key).get(
-                                    "step_metric"
-                                )
-                                if compiled is not None
-                                else None
-                            )
-                            resolved_axes[key] = axis_name
-                        x = values.get(axis_name) if axis_name else rec_step
-                        if type(x) is float:
-                            if not isfinite(x):
-                                continue
-                        elif type(x) is not int:
-                            continue
-
-                    acc = accs.get(key)
-                    if acc is None:
-                        acc = _StreamingSeriesAccumulator()
-                        accs[key] = acc
-                    acc.add(
-                        (x, val, rec_step, rec_id, rec_ts, nonfinite, None),
-                        rows_seen,
-                        est_total_rows,
-                    )
-
-    extracted: dict[
-        str, tuple[int, int, float | None, float | None, float, list[list[Any]]]
-    ] = {}
-    if not use_streaming:
-        for key, pts in buckets.items():
-            if need_sort and pts:
-                pts.sort(key=lambda t: t[3])
-            orig = len(pts)
-            sc = 0
-            smin: float | None = None
-            smax: float | None = None
-            ssum = 0.0
-            for pt in pts:
-                y = pt[1]
-                if y is not None:
-                    sc += 1
-                    ssum += y
-                    if smin is None or y < smin:
-                        smin = y
-                    if smax is None or y > smax:
-                        smax = y
-            sampled = _minmax_sample_tuples(pts, _SERIES_CACHE_MAX_POINTS)
-            compact = [[t[0], t[1], t[2], t[3], t[4], t[5]] for t in sampled]
-            extracted[key] = (orig, sc, smin, smax, ssum, compact)
-    else:
-        for key, acc in accs.items():
-            orig, sc, smin, smax, ssum, sampled = acc.finalize(
-                _SERIES_CACHE_MAX_POINTS, need_sort=need_sort
-            )
-            compact = [[t[0], t[1], t[2], t[3], t[4], t[5]] for t in sampled]
-            extracted[key] = (orig, sc, smin, smax, ssum, compact)
-    return extracted
+    return metric_projection.extract_run_series_cache(
+        conn,
+        rid,
+        x_axis=x_axis,
+        run_defs=run_defs,
+        bounds=bounds,
+        streaming_run_threshold=_STREAMING_RUN_THRESHOLD,
+    )
 
 
 def _persist_run_series_cache(
@@ -1830,59 +1250,20 @@ def _persist_run_series_cache(
     read_tracker_ready: bool = False,
     read_mut_seq: int = 0,
 ) -> bool:
-    read_guard.check_cancelled()
-    rows = [
-        (
-            rid,
-            x_axis,
-            key,
-            orig,
-            sc,
-            smin,
-            smax,
-            ssum,
-            zlib.compress(orjson.dumps(compact), level=1),
-        )
-        for key, (orig, sc, smin, smax, ssum, compact) in extracted.items()
-    ]
-    try:
-        with db(project) as write_conn:
-            write_conn.execute("BEGIN IMMEDIATE")
-            _ensure_series_cache_schema(write_conn, db_id)
-            m_seq = _resolve_write_mutation_seq(
-                write_conn, rid, rev, read_tracker_ready, read_mut_seq
-            )
-            write_conn.execute(
-                "DELETE FROM vis_series_cache WHERE run_id=? AND x_axis=?",
-                (rid, x_axis),
-            )
-            if rows:
-                write_conn.executemany(
-                    "INSERT INTO vis_series_cache VALUES(?,?,?,?,?,?,?,?,?)",
-                    rows,
-                )
-            write_conn.execute(
-                "INSERT INTO vis_series_cache_runs VALUES(?,?,?,?,?,?,?,?) "
-                "ON CONFLICT(run_id, x_axis) DO UPDATE SET "
-                "revision=excluded.revision,defs_hash=excluded.defs_hash,"
-                "max_points=excluded.max_points,last_metric_id=excluded.last_metric_id,"
-                "cached_row_count=excluded.cached_row_count,"
-                "mutation_seq=excluded.mutation_seq",
-                (
-                    rid,
-                    x_axis,
-                    rev,
-                    defs_hash,
-                    _SERIES_CACHE_MAX_POINTS,
-                    last_metric_id,
-                    cached_row_count,
-                    m_seq,
-                ),
-            )
-        return True
-    except sqlite3.OperationalError:
-        # Never fail a chart read if a live training burst momentarily holds the SQLite write lock.
-        return False
+    return metric_projection.persist_run_series_cache(
+        project,
+        db_id,
+        rid,
+        x_axis,
+        rev,
+        defs_hash,
+        extracted,
+        last_metric_id=last_metric_id,
+        cached_row_count=cached_row_count,
+        read_tracker_ready=read_tracker_ready,
+        read_mut_seq=read_mut_seq,
+        db_fn=db,
+    )
 
 
 def _try_incremental_series_update(
@@ -1898,322 +1279,21 @@ def _try_incremental_series_update(
     max_points: int,
     run_bounds: dict[str, Any] | None,
 ) -> dict[str, dict[str, Any]] | None:
-    """Incrementally merge newly appended live-training rows into `vis_series_cache`.
-
-    Returns `{metric_key: series_dict}` when the update succeeds in O(delta_rows),
-    or `None` to fall back to full single-run extraction.
-    """
-    if run_bounds is None or not _has_series_cache_tables(conn, db_id):
-        return None
-    cur_n = int(run_bounds.get("n", 0))
-    cur_max_id = run_bounds.get("max_id")
-    if not isinstance(cur_max_id, int) or cur_n <= 0:
-        return None
-    try:
-        meta = conn.execute(
-            "SELECT * FROM vis_series_cache_runs WHERE run_id=? AND x_axis=?",
-            (rid, x_axis),
-        ).fetchone()
-    except sqlite3.OperationalError:
-        return None
-    if meta is None:
-        return None
-    meta_cols = set(meta.keys())
-    if (
-        "last_metric_id" not in meta_cols
-        or "cached_row_count" not in meta_cols
-        or "mutation_seq" not in meta_cols
-    ):
-        return None
-    tracker_ready, mut_seqs = _read_mutation_seqs(conn)
-    if not tracker_ready:
-        return None
-    prev_mut_seq = int(meta["mutation_seq"])
-    cur_mut_seq = mut_seqs.get(rid, 0)
-    if prev_mut_seq < 0 or cur_mut_seq != prev_mut_seq:
-        return None
-    prev_last_id = int(meta["last_metric_id"])
-    prev_row_count = int(meta["cached_row_count"])
-    if (
-        prev_last_id <= 0
-        or prev_row_count <= 0
-        or meta["defs_hash"] != defs_hash
-        or int(meta["max_points"]) < max_points
-        or int(meta["revision"]) >= rev
-    ):
-        return None
-
-    delta = cur_n - prev_row_count
-    if not (0 < delta <= _SERIES_INCREMENTAL_MAX_DELTA) or cur_max_id <= prev_last_id:
-        return None
-
-    delta_rows = conn.execute(
-        "SELECT id,step,timestamp,metrics FROM metrics WHERE run_id=? AND id>? ORDER BY id",
-        (rid, prev_last_id),
-    ).fetchall()
-    if len(delta_rows) != delta:
-        return None
-
-    from visml.sdk import compile_definitions, resolve_compiled_definition
-
-    is_step = x_axis == "step"
-    is_record = x_axis == "record"
-    is_ts = x_axis == "timestamp"
-    is_defined = x_axis == "defined"
-    compiled = compile_definitions(run_defs) if is_defined else None
-    resolved_axes: dict[str, str | None] = {}
-    isfinite = math.isfinite
-    loads = orjson.loads
-    nonfinite_strs = _NONFINITE_STRS
-
-    delta_buckets: dict[str, list[tuple[Any, ...]]] = {}
-    for rec_id, rec_step, rec_ts, raw_metrics in delta_rows:
-        read_guard.check_cancelled()
-        values = loads(raw_metrics)
-        if type(values) is not dict:
-            continue
-        row_x: Any = None
-        if is_step:
-            row_x = rec_step
-        elif is_record:
-            row_x = rec_id
-        elif is_ts:
-            raw_ts = values.get("_timestamp")
-            if type(raw_ts) is float:
-                row_x = raw_ts if isfinite(raw_ts) else None
-            elif type(raw_ts) is int:
-                row_x = raw_ts
-            else:
-                try:
-                    row_x = datetime.fromisoformat(rec_ts).timestamp()
-                except (TypeError, ValueError):
-                    row_x = None
-            if row_x is None:
-                continue
-
-        for key, value in values.items():
-            vt = type(value)
-            if vt is float:
-                if isfinite(value):
-                    val: Any = value
-                    nonfinite: str | None = None
-                else:
-                    val = None
-                    nonfinite = str(value)
-            elif vt is int:
-                val = value
-                nonfinite = None
-            elif value is None:
-                val = None
-                nonfinite = None
-            elif vt is str and value in nonfinite_strs:
-                val = None
-                nonfinite = value
-            else:
-                continue
-
-            if not is_defined:
-                x = row_x
-            else:
-                axis_name = resolved_axes.get(key)
-                if axis_name is None and key not in resolved_axes:
-                    axis_name = (
-                        resolve_compiled_definition(compiled, key).get("step_metric")
-                        if compiled is not None
-                        else None
-                    )
-                    resolved_axes[key] = axis_name
-                x = values.get(axis_name) if axis_name else rec_step
-                if type(x) is float:
-                    if not isfinite(x):
-                        continue
-                elif type(x) is not int:
-                    continue
-
-            delta_buckets.setdefault(key, []).append(
-                (x, val, rec_step, rec_id, rec_ts, nonfinite)
-            )
-
-    # Load only the existing cached series for keys touched by the delta rows.
-    touched_keys = list(delta_buckets.keys())
-    existing_by_key: dict[
-        str, tuple[int, int, float | None, float | None, float, list[list[Any]]]
-    ] = {}
-    if touched_keys:
-        ph = ",".join("?" for _ in touched_keys)
-        for row in conn.execute(
-            "SELECT metric_key,original_count,stat_count,stat_min,stat_max,stat_sum,points "
-            f"FROM vis_series_cache WHERE run_id=? AND x_axis=? AND metric_key IN ({ph})",
-            (rid, x_axis, *touched_keys),
-        ):
-            existing_by_key[row["metric_key"]] = (
-                int(row["original_count"]),
-                int(row["stat_count"]),
-                row["stat_min"],
-                row["stat_max"],
-                float(row["stat_sum"]),
-                orjson.loads(zlib.decompress(row["points"])),
-            )
-
-    upsert_rows: list[tuple[Any, ...]] = []
-    updated_entries: dict[str, dict[str, Any]] = {}
-    for mk, dpts in delta_buckets.items():
-        prev = existing_by_key.get(mk)
-        if prev is not None:
-            orig, sc, smin, smax, ssum, prev_compact = prev
-            combined: list[tuple[Any, ...]] = [
-                (pt[0], pt[1], pt[2], pt[3], pt[4], pt[5]) for pt in prev_compact
-            ]
-        else:
-            orig, sc, smin, smax, ssum = 0, 0, None, None, 0.0
-            combined = []
-        orig += len(dpts)
-        for pt in dpts:
-            y = pt[1]
-            if y is not None:
-                sc += 1
-                ssum += y
-                if smin is None or y < smin:
-                    smin = y
-                if smax is None or y > smax:
-                    smax = y
-            combined.append(pt)
-        sampled = _minmax_sample_tuples(combined, _SERIES_CACHE_MAX_POINTS)
-        compact = [[t[0], t[1], t[2], t[3], t[4], t[5]] for t in sampled]
-        upsert_rows.append(
-            (
-                rid,
-                x_axis,
-                mk,
-                orig,
-                sc,
-                smin,
-                smax,
-                ssum,
-                zlib.compress(orjson.dumps(compact), level=1),
-            )
-        )
-        updated_entries[mk] = {
-            "original_count": orig,
-            "stat_count": sc,
-            "stat_min": smin,
-            "stat_max": smax,
-            "stat_sum": ssum,
-            "compact": compact,
-        }
-
-    read_guard.check_cancelled()
-    try:
-        with db(project) as write_conn:
-            write_conn.execute("BEGIN IMMEDIATE")
-            _ensure_series_cache_schema(write_conn, db_id)
-            if upsert_rows:
-                write_conn.executemany(
-                    "INSERT INTO vis_series_cache VALUES(?,?,?,?,?,?,?,?,?) "
-                    "ON CONFLICT(run_id, x_axis, metric_key) DO UPDATE SET "
-                    "original_count=excluded.original_count,stat_count=excluded.stat_count,"
-                    "stat_min=excluded.stat_min,stat_max=excluded.stat_max,"
-                    "stat_sum=excluded.stat_sum,points=excluded.points",
-                    upsert_rows,
-                )
-            write_conn.execute(
-                "UPDATE vis_series_cache_runs SET revision=?, last_metric_id=?, cached_row_count=?, mutation_seq=? "
-                "WHERE run_id=? AND x_axis=?",
-                (rev, cur_max_id, cur_n, cur_mut_seq, rid, x_axis),
-            )
-    except sqlite3.OperationalError:
-        return None
-
-    for mk, entry in updated_entries.items():
-        _series_mem_put((db_id, rid, x_axis, rev, defs_hash, mk), entry)
-
-    with db(project, readonly=True) as fresh_conn:
-        return _read_cached_series_for_run(
-            fresh_conn, db_id, rid, x_axis, rev, defs_hash, metric_keys, max_points
-        )
-
-
-def _read_cached_series_for_run(
-    conn,
-    db_id: tuple[str, int],
-    rid: str,
-    x_axis: str,
-    rev: int,
-    defs_hash: str,
-    metric_keys: list[str],
-    max_points: int,
-) -> dict[str, dict[str, Any]] | None:
-    """Return {metric_key: series_dict} if run is cached at exact (rev, defs_hash), else None."""
-    if not _has_series_cache_tables(conn, db_id):
-        return None
-    try:
-        meta = conn.execute(
-            "SELECT revision,defs_hash,max_points FROM vis_series_cache_runs "
-            "WHERE run_id=? AND x_axis=?",
-            (rid, x_axis),
-        ).fetchone()
-    except sqlite3.OperationalError as exc:
-        if "no such table" in str(exc).lower():
-            return None
-        raise
-    if (
-        meta is None
-        or meta["revision"] != rev
-        or meta["defs_hash"] != defs_hash
-        or meta["max_points"] < max_points
-    ):
-        return None
-    out: dict[str, dict[str, Any]] = {}
-    missing_keys: list[str] = []
-    for mk in metric_keys:
-        mem_key = (db_id, rid, x_axis, rev, defs_hash, mk)
-        cached_entry = _series_mem_get(mem_key)
-        if cached_entry is not None:
-            out[mk] = _materialize_cached_series(
-                rid,
-                mk,
-                rev,
-                original_count=cached_entry["original_count"],
-                stat_count=cached_entry["stat_count"],
-                stat_min=cached_entry["stat_min"],
-                stat_max=cached_entry["stat_max"],
-                stat_sum=cached_entry["stat_sum"],
-                compact_points=cached_entry["compact"],
-                max_points=max_points,
-            )
-        else:
-            missing_keys.append(mk)
-    if missing_keys:
-        ph = ",".join("?" for _ in missing_keys)
-        for row in conn.execute(
-            "SELECT metric_key,original_count,stat_count,stat_min,stat_max,stat_sum,points "
-            f"FROM vis_series_cache WHERE run_id=? AND x_axis=? AND metric_key IN ({ph})",
-            (rid, x_axis, *missing_keys),
-        ):
-            mk = row["metric_key"]
-            compact = orjson.loads(zlib.decompress(row["points"]))
-            entry = {
-                "original_count": row["original_count"],
-                "stat_count": row["stat_count"],
-                "stat_min": row["stat_min"],
-                "stat_max": row["stat_max"],
-                "stat_sum": row["stat_sum"],
-                "compact": compact,
-            }
-            _series_mem_put((db_id, rid, x_axis, rev, defs_hash, mk), entry)
-            out[mk] = _materialize_cached_series(
-                rid,
-                mk,
-                rev,
-                original_count=entry["original_count"],
-                stat_count=entry["stat_count"],
-                stat_min=entry["stat_min"],
-                stat_max=entry["stat_max"],
-                stat_sum=entry["stat_sum"],
-                compact_points=compact,
-                max_points=max_points,
-            )
-    return out
+    return metric_projection.try_incremental_series_update(
+        project,
+        db_id,
+        conn,
+        rid,
+        x_axis,
+        rev,
+        defs_hash,
+        run_defs,
+        metric_keys,
+        max_points,
+        run_bounds,
+        incremental_max_delta=_SERIES_INCREMENTAL_MAX_DELTA,
+        db_fn=db,
+    )
 
 
 def _get_or_build_run_series(
@@ -2228,135 +1308,21 @@ def _get_or_build_run_series(
     max_points: int,
     bounds: dict[str, Any] | None,
 ) -> dict[str, dict[str, Any]]:
-    defs_hash = digest(run_defs) if run_defs else ""
-    hit = _read_cached_series_for_run(
-        conn, db_id, rid, x_axis, rev, defs_hash, metric_keys, max_points
+    return metric_projection.get_or_build_run_series(
+        project,
+        db_id,
+        conn,
+        rid,
+        x_axis,
+        rev,
+        run_defs,
+        metric_keys,
+        max_points,
+        bounds,
+        db_fn=db,
+        extract_fn=_extract_run_series_cache,
+        incremental_max_delta=_SERIES_INCREMENTAL_MAX_DELTA,
     )
-    if hit is not None:
-        return hit
-
-    # Singleflight per (db, run, axis, rev, defs) so concurrent requests never double-scan.
-    sf_key = (db_id, rid, x_axis, rev, defs_hash)
-    while True:
-        read_guard.check_cancelled()
-        with _EXTRACT_LOCK:
-            existing_event = _EXTRACT_INFLIGHT.get(sf_key)
-            if existing_event is None:
-                my_event = threading.Event()
-                _EXTRACT_INFLIGHT[sf_key] = my_event
-                leader = True
-            else:
-                my_event = existing_event
-                leader = False
-        if not leader:
-            while not my_event.wait(0.05):
-                read_guard.check_cancelled()
-            # Re-open a fresh read snapshot to see the leader's committed rows.
-            with db(project, readonly=True) as fresh_conn:
-                hit = _read_cached_series_for_run(
-                    fresh_conn,
-                    db_id,
-                    rid,
-                    x_axis,
-                    rev,
-                    defs_hash,
-                    metric_keys,
-                    max_points,
-                )
-            if hit is not None:
-                return hit
-            # Leader was cancelled or failed; retry to become leader or check again.
-            continue
-
-        try:
-            # Ensure we have bounds for clustered PK scan & incremental delta checks.
-            run_bounds = bounds
-            if run_bounds is None or "min_id" not in run_bounds:
-                bounds_key = ("run_bounds", db_id, rid, rev)
-                run_bounds = _query_mem_get(bounds_key)
-                if run_bounds is None:
-                    row = conn.execute(
-                        "SELECT COUNT(*) n,MIN(id) min_id,MAX(id) max_id FROM metrics WHERE run_id=?",
-                        (rid,),
-                    ).fetchone()
-                    if row and row["n"]:
-                        run_bounds = {
-                            "n": row["n"],
-                            "min_id": row["min_id"],
-                            "max_id": row["max_id"],
-                        }
-                        _query_mem_put(bounds_key, run_bounds)
-
-            inc_hit = _try_incremental_series_update(
-                project,
-                db_id,
-                conn,
-                rid,
-                x_axis,
-                rev,
-                defs_hash,
-                run_defs,
-                metric_keys,
-                max_points,
-                run_bounds,
-            )
-            if inc_hit is not None:
-                return inc_hit
-
-            tracker_ready, mut_seqs = _read_mutation_seqs(conn)
-            extracted = _extract_run_series_cache(
-                conn,
-                rid,
-                x_axis=x_axis,
-                run_defs=run_defs,
-                bounds=run_bounds,
-            )
-            _persist_run_series_cache(
-                project,
-                db_id,
-                rid,
-                x_axis,
-                rev,
-                defs_hash,
-                extracted,
-                last_metric_id=int(run_bounds["max_id"])
-                if run_bounds and isinstance(run_bounds.get("max_id"), int)
-                else 0,
-                cached_row_count=int(run_bounds["n"]) if run_bounds else 0,
-                read_tracker_ready=tracker_ready,
-                read_mut_seq=mut_seqs.get(rid, 0),
-            )
-            out: dict[str, dict[str, Any]] = {}
-            wanted = set(metric_keys)
-            for mk, (orig, sc, smin, smax, ssum, compact) in extracted.items():
-                if mk in wanted:
-                    entry = {
-                        "original_count": orig,
-                        "stat_count": sc,
-                        "stat_min": smin,
-                        "stat_max": smax,
-                        "stat_sum": ssum,
-                        "compact": compact,
-                    }
-                    _series_mem_put((db_id, rid, x_axis, rev, defs_hash, mk), entry)
-                    out[mk] = _materialize_cached_series(
-                        rid,
-                        mk,
-                        rev,
-                        original_count=orig,
-                        stat_count=sc,
-                        stat_min=smin,
-                        stat_max=smax,
-                        stat_sum=ssum,
-                        compact_points=compact,
-                        max_points=max_points,
-                    )
-            return out
-        finally:
-            with _EXTRACT_LOCK:
-                if _EXTRACT_INFLIGHT.get(sf_key) is my_event:
-                    del _EXTRACT_INFLIGHT[sf_key]
-                my_event.set()
 
 
 def metric_query(
@@ -2438,8 +1404,6 @@ def metric_query(
             }
             if set(producer_ids) - known_producers:
                 raise FileNotFoundError("Unknown producer IDs for the selected runs")
-
-        from visml.sdk import compile_definitions, resolve_compiled_definition
 
         axis_cache = {}
         for rid in run_ids:
@@ -2816,56 +1780,21 @@ def metric_query(
         "smooth": smooth,
         "read_at": time.time(),
     }
-    with db(project) as conn:
-        conn.execute(
-            "INSERT INTO vis_query_cache VALUES(?,?,?) ON CONFLICT(kind) DO UPDATE SET watermark=excluded.watermark,payload=excluded.payload",
-            (cache_key, watermark, dumps(result)),
-        )
-        conn.execute(
-            "DELETE FROM vis_query_cache WHERE kind LIKE 'metrics:%' AND rowid NOT IN (SELECT rowid FROM vis_query_cache WHERE kind LIKE 'metrics:%' ORDER BY rowid DESC LIMIT 64)"
-        )
-    return result
-
-
-def _minmax_sample_tuples(points, budget):
-    if len(points) <= budget:
-        return points
-    if budget < 4:
-        return [points[0], points[-1]]
-    buckets = (budget - 2) // 2
-    result = [points[0]]
-    interior = points[1:-1]
-    n_int = len(interior)
-    for i in range(buckets):
-        chunk = interior[i * n_int // buckets : (i + 1) * n_int // buckets]
-        lo_idx = -1
-        hi_idx = -1
-        lo_val = 0.0
-        hi_val = 0.0
-        for j, pt in enumerate(chunk):
-            y = pt[1]
-            if isinstance(y, (int, float)) and math.isfinite(y):
-                if lo_idx < 0:
-                    lo_idx = hi_idx = j
-                    lo_val = hi_val = y
-                else:
-                    if y < lo_val:
-                        lo_val = y
-                        lo_idx = j
-                    if y > hi_val:
-                        hi_val = y
-                        hi_idx = j
-        if lo_idx < 0:
-            result.append(chunk[0])
-        elif lo_idx == hi_idx:
-            result.append(chunk[lo_idx])
-        elif lo_idx < hi_idx:
-            result.append(chunk[lo_idx])
-            result.append(chunk[hi_idx])
-        else:
-            result.append(chunk[hi_idx])
-            result.append(chunk[lo_idx])
-    result.append(points[-1])
+    try:
+        with facts.open_cache_db(
+            db,
+            project,
+            busy_timeout_ms=metric_projection.CACHE_WRITE_BUSY_TIMEOUT_MS,
+        ) as conn:
+            conn.execute(
+                "INSERT INTO vis_query_cache VALUES(?,?,?) ON CONFLICT(kind) DO UPDATE SET watermark=excluded.watermark,payload=excluded.payload",
+                (cache_key, watermark, dumps(result)),
+            )
+            conn.execute(
+                "DELETE FROM vis_query_cache WHERE kind LIKE 'metrics:%' AND rowid NOT IN (SELECT rowid FROM vis_query_cache WHERE kind LIKE 'metrics:%' ORDER BY rowid DESC LIMIT 64)"
+            )
+    except sqlite3.OperationalError:
+        pass
     return result
 
 
@@ -2900,7 +1829,7 @@ def logs(project, rid, after=0, limit=200):
     if not 1 <= limit <= 1000:
         raise ValueError("limit must be 1..1000")
     run_detail(project, rid)
-    with db(project) as conn:
+    with db(project, readonly=True) as conn:
         rows = conn.execute(
             "SELECT id,timestamp,metrics FROM system_metrics WHERE run_id=? AND id>? ORDER BY id LIMIT ?",
             (rid, after, limit),

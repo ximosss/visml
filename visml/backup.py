@@ -33,15 +33,14 @@ import tarfile
 import tempfile
 from pathlib import Path, PurePosixPath
 
+from visml.admission import BackupError, admission, alive
+from visml.admission import safe_path as _path
+
 FORMAT_VERSION = 1
 MAX_FILES = 100_000
 MAX_BYTES = 20 * 1024**3
 MAX_MANIFEST_BYTES = 16 * 1024**2
 CHUNK = 1024 * 1024
-
-
-class BackupError(ValueError):
-    """Unsafe, inconsistent, unsupported or corrupt backup/restore input."""
 
 
 def _excluded(name: str) -> bool:
@@ -62,15 +61,6 @@ def _excluded(name: str) -> bool:
             "settings.toml",
         }
     )
-
-
-def _path(value) -> Path:
-    """Reject symlinks in every existing component, including the caller's root."""
-    path = Path(os.path.abspath(os.fspath(value)))
-    for part in [*reversed(path.parents), path]:
-        if part.is_symlink():
-            raise BackupError(f"Symlink path is not allowed: {part}")
-    return path
 
 
 def _hash(path: Path) -> str:
@@ -151,8 +141,6 @@ def _integrity(conn):
 
 
 def _writers(conn):
-    from visml.shared import alive
-
     tables = {
         r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
     }
@@ -203,7 +191,6 @@ def _fsync_tree_directories(root: Path):
 
 def create_backup(output, *, data_dir=None) -> Path:
     """Create an offline backup while excluding any concurrent/pending move."""
-    from visml.run_moves import admission
     from visml.storage import data_root
 
     root = _path(data_root() if data_dir is None else data_dir)

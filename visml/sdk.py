@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import fnmatch
 import inspect
 import os
 import shlex
@@ -12,7 +11,38 @@ import sys
 import time
 from pathlib import Path
 
+from visml.admission import (
+    RunMoveError,
+    check_reserved_identity,
+    check_run_not_redirected,
+)
+from visml.definitions import (
+    compile_definitions,
+    persist_config,
+    resolve_compiled_definition,
+    resolve_definition,
+)
 from visml.storage import data_root, db, digest, dumps, project_path
+
+__all__ = [
+    "Config",
+    "DisabledRun",
+    "RunModeError",
+    "Settings",
+    "check_nonshared_run",
+    "compile_definitions",
+    "defined_axis",
+    "git",
+    "metric_definition",
+    "persist_config",
+    "persist_state",
+    "provenance",
+    "record_origins",
+    "register_run",
+    "resolve_compiled_definition",
+    "resolve_definition",
+    "safe",
+]
 
 
 class RunModeError(ValueError):
@@ -20,11 +50,7 @@ class RunModeError(ValueError):
 
 
 def check_nonshared_run(conn, run_id):
-    from visml.run_moves import check_run_not_redirected
-
     check_run_not_redirected(conn, run_id)
-    from visml.lifecycle import check_reserved_identity
-
     check_reserved_identity(conn, run_id)
     if (
         conn.execute(
@@ -176,8 +202,6 @@ def safe(fn, *args, **kwargs):
     except RunModeError:
         raise  # Ownership violations must not degrade into an unregistered writer.
     except Exception as e:
-        from visml.run_moves import RunMoveError
-
         if fn is register_run and isinstance(e, RunMoveError):
             raise  # Never turn a move/identity violation into an unregistered writer.
         from trackio.utils import _emit_nonfatal_warning
@@ -187,13 +211,6 @@ def safe(fn, *args, **kwargs):
             RuntimeWarning,
             stacklevel=2,
         )
-
-
-def persist_config(conn, run):
-    conn.execute(
-        "INSERT INTO configs(run_id,run_name,config,created_at) VALUES(?,?,?,?) ON CONFLICT(run_id) DO UPDATE SET config=excluded.config,run_name=excluded.run_name",
-        (run.id, run.name, dumps(dict(run.config)), run.config["_Created"]),
-    )
 
 
 def register_run(run):
@@ -390,45 +407,3 @@ def metric_definition(
 def defined_axis(run, key):
     # Most specific matching definition wins; exact names override wildcard prefixes.
     return resolve_definition(run._vis_metric_defs, key)
-
-
-def compile_definitions(definitions):
-    """Split exact metric definitions from wildcard patterns while preserving precedence."""
-    exact = {}
-    wildcards = []
-    for idx, (pattern, value) in enumerate(definitions.items()):
-        if "*" in pattern or "?" in pattern or "[" in pattern:
-            wildcards.append((len(pattern), idx, pattern, value))
-        else:
-            exact[pattern] = (len(pattern), idx, value)
-    wildcards.sort()
-    return exact, wildcards
-
-
-def resolve_compiled_definition(compiled, key):
-    exact, wildcards = compiled
-    hit = exact.get(key)
-    if not wildcards:
-        if hit is None:
-            return {}
-        return {k: v for k, v in hit[2].items() if v is not None}
-    matches = [
-        (length, idx, value)
-        for length, idx, pattern, value in wildcards
-        if fnmatch.fnmatchcase(key, pattern)
-    ]
-    if hit is not None:
-        matches.append(hit)
-    if not matches:
-        return {}
-    matches.sort(key=lambda item: (item[0], item[1]))
-    result = {}
-    for _, _, definition in matches:
-        result.update({k: v for k, v in definition.items() if v is not None})
-    return result
-
-
-def resolve_definition(definitions, key):
-    if not definitions:
-        return {}
-    return resolve_compiled_definition(compile_definitions(definitions), key)

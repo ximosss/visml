@@ -17,11 +17,15 @@ from pathlib import Path
 
 import yaml
 
+from visml.admission import Conflict
 from visml.storage import data_root, db, uid
 
+_PROPOSAL_HOOKS: dict[str, tuple] = {}
 
-class Conflict(ValueError):
-    pass
+
+def register_proposal_hook(source: str, lock_factory, validator) -> None:
+    """Register legacy proposal lock & validator hooks for a specific proposal source."""
+    _PROPOSAL_HOOKS[source] = (lock_factory, validator)
 
 
 def root():
@@ -605,11 +609,12 @@ def change(identity):
 
 
 def apply(identity):
-    if change(identity)["source"] == "idea-agent":
-        from visml.ideas import _graph_lock
-
-        # Match Idea writes' lock order: graph, proposal DB, note file.
-        with _graph_lock():
+    source = change(identity)["source"]
+    hook = _PROPOSAL_HOOKS.get(source)
+    if hook is not None:
+        lock_factory, _ = hook
+        # Match domain lock order (e.g. Idea graph lock -> proposal DB -> note file).
+        with lock_factory():
             return _apply(identity)
     return _apply(identity)
 
@@ -627,10 +632,10 @@ def _apply(identity):
             raise FileNotFoundError("Note proposal not found")
         if row["status"] != "proposed":
             raise Conflict("Proposal is not pending")
-        if row["source"] == "idea-agent":
-            from visml.ideas import _validate_update_proposal
-
-            _validate_update_proposal(row)
+        hook = _PROPOSAL_HOOKS.get(row["source"])
+        if hook is not None:
+            _, validator = hook
+            validator(row)
         if row["operation"] == "delete":
             _delete_note(row)
             applied_hash = None  # Absence, not the hash of an empty Markdown file.

@@ -68,3 +68,64 @@ export function notebookMetricSearch(text: string): RegExp | null {
   try { return new RegExp(query, 'i'); }
   catch { return new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i'); }
 }
+
+function stableStringify(value: unknown): string {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return '[' + value.map(stableStringify).join(',') + ']';
+  const obj = value as Record<string, unknown>;
+  const keys = Object.keys(obj).filter(k => obj[k] !== undefined).sort();
+  return '{' + keys.map(k => JSON.stringify(k) + ':' + stableStringify(obj[k])).join(',') + '}';
+}
+
+export type LayoutConflictResolution =
+  | { status: 'already_committed' }
+  | { status: 'merged'; payload: LayoutRecord['payload'] }
+  | { status: 'conflict'; conflictingFields: string[] };
+
+/**
+ * Three-way layout conflict check (F13 <- D14):
+ * - If normalized `local` already equals `remote`, confirms an idempotent prior commit.
+ * - If `base` is known and local vs remote edited disjoint top-level fields, merges safely.
+ * - If both edited the same field differently (or base is unknown), reports conflict so
+ *   concurrent edits are never silently clobbered.
+ */
+export function reconcileLayoutConflict(
+  base: LayoutRecord['payload'] | null,
+  local: LayoutRecord['payload'],
+  remote: LayoutRecord['payload'],
+): LayoutConflictResolution {
+  if (stableStringify(local) === stableStringify(remote)) {
+    return { status: 'already_committed' };
+  }
+  if (!base) {
+    return { status: 'conflict', conflictingFields: ['payload'] };
+  }
+  const baseObj = base as unknown as Record<string, unknown>;
+  const localObj = local as unknown as Record<string, unknown>;
+  const remoteObj = remote as unknown as Record<string, unknown>;
+  const keys = new Set([
+    ...Object.keys(baseObj),
+    ...Object.keys(localObj),
+    ...Object.keys(remoteObj),
+  ]);
+  const merged: Record<string, unknown> = {};
+  const conflictingFields: string[] = [];
+  for (const key of keys) {
+    const bSig = stableStringify(baseObj[key]);
+    const lSig = stableStringify(localObj[key]);
+    const rSig = stableStringify(remoteObj[key]);
+    if (lSig === rSig) {
+      if (localObj[key] !== undefined) merged[key] = localObj[key];
+    } else if (lSig === bSig) {
+      if (remoteObj[key] !== undefined) merged[key] = remoteObj[key];
+    } else if (rSig === bSig) {
+      if (localObj[key] !== undefined) merged[key] = localObj[key];
+    } else {
+      conflictingFields.push(key);
+    }
+  }
+  if (conflictingFields.length > 0) {
+    return { status: 'conflict', conflictingFields: conflictingFields.sort() };
+  }
+  return { status: 'merged', payload: merged as unknown as LayoutRecord['payload'] };
+}

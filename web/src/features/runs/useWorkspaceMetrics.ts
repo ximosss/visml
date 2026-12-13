@@ -4,6 +4,7 @@ import {
   buildWantedScopeKeys,
   computeRetryBackoffMs,
   enforceSeriesLruCap,
+  mergeMonotonicMetricSeries,
   metricScopeKey,
   normalizePriorityPanels,
   pickNextMetricTasks,
@@ -281,7 +282,6 @@ export function useWorkspaceMetrics(
     ) => {
       const workingScopes = cloneScopes(cacheRef.current.scopes);
       const entry = workingScopes.get(task.scope) ?? { series: new Map(), axes: Object.create(null) };
-      const requestedRunSet = new Set(task.body.run_ids);
 
       const returnedByKey = new Map<string, MetricQueryResult['series']>();
       for (const item of data.series) {
@@ -290,29 +290,39 @@ export function useWorkspaceMetrics(
         returnedByKey.set(item.metric_key, list);
       }
 
+      let hasCatchup = false;
+      const now = Date.now();
       for (const mk of task.body.metric_keys) {
         const sk = scopeMetricId(task.scope, mk);
         const loadedRevs = cacheRef.current.loadedRunRevs.get(sk) ?? new Map<string, number>();
-        const prevRows = (entry.series.get(mk) ?? []).filter(
-          (row: MetricQueryResult['series'][number]) =>
-            loadedRevs.has(row.run_id) && !requestedRunSet.has(row.run_id),
-        );
-        const nextRows = [...prevRows, ...(returnedByKey.get(mk) ?? [])];
-        entry.series.set(mk, nextRows);
+        const merged = mergeMonotonicMetricSeries({
+          existingRows: entry.series.get(mk) ?? [],
+          returnedRows: returnedByKey.get(mk) ?? [],
+          requestedRunIds: task.body.run_ids,
+          targetRevs: task.targetRevs,
+          serverWatermarks: data.watermark,
+          loadedRevs,
+        });
+        entry.series.set(mk, merged.nextRows);
+        const catchupSet = new Set(merged.catchupRunIds);
         for (const rid of task.body.run_ids) {
-          const serverRev = data.watermark?.[rid];
           const targetRev = task.targetRevs.get(rid) ?? 0;
-          const committedRev =
-            typeof serverRev === 'number'
-              ? Math.max(serverRev, targetRev)
-              : targetRev;
-          loadedRevs.set(rid, committedRev);
           const tok = `${sk}\u0001${rid}\u0001${targetRev}`;
           retryAttemptsRef.current.delete(tok);
-          backoffUntilRef.current.delete(tok);
+          if (catchupSet.has(rid)) {
+            // Server returned a newer snapshot than displayed, but still below target:
+            // schedule a short catch-up cooldown instead of fabricating targetRev.
+            backoffUntilRef.current.set(tok, now + 500);
+            hasCatchup = true;
+          } else {
+            backoffUntilRef.current.delete(tok);
+          }
         }
         cacheRef.current.loadedRunRevs.set(sk, loadedRevs);
         touchLru(cacheRef.current.lruOrder, sk);
+      }
+      if (hasCatchup) {
+        scheduleNextRetry();
       }
 
       for (const [id, axes] of Object.entries(data.axis_definitions ?? {})) {

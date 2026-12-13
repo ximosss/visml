@@ -617,16 +617,24 @@ def create_app(*, token=None, lock=True, allowed_hosts=None):
     )
 
     async def websocket(ws):
+        import time
+
+        send_lock = asyncio.Lock()
+        last_sent = time.monotonic()
+
         async def send(message):
-            try:
-                await asyncio.wait_for(ws.send_json(message), 5)
-            except RuntimeError:
-                if (
-                    ws.client_state == WebSocketState.DISCONNECTED
-                    or ws.application_state == WebSocketState.DISCONNECTED
-                ):
-                    raise WebSocketDisconnect() from None
-                raise
+            nonlocal last_sent
+            async with send_lock:
+                try:
+                    await asyncio.wait_for(ws.send_json(message), 5)
+                    last_sent = time.monotonic()
+                except RuntimeError:
+                    if (
+                        ws.client_state == WebSocketState.DISCONNECTED
+                        or ws.application_state == WebSocketState.DISCONNECTED
+                    ):
+                        raise WebSocketDisconnect() from None
+                    raise
 
         async def disconnected():
             while (await ws.receive())["type"] != "websocket.disconnect":
@@ -660,15 +668,16 @@ def create_app(*, token=None, lock=True, allowed_hosts=None):
                     )
                 return sig, revs
 
-            async def poll():
-                import time
+            initial_metrics_sent = asyncio.Event()
 
+            async def metrics_producer():
+                """Independent metric revision producer (T16 MetricLive).
+
+                Never blocked by workspace/Idea summary errors or latency.
+                """
                 watermark = None
                 rev_sig = None
-                workspace_revision = None
-                last_sent = time.monotonic()
                 while True:
-                    sent_any = False
                     rev_sig, current = await asyncio.to_thread(
                         _poll_revisions, rev_sig, watermark
                     )
@@ -681,22 +690,56 @@ def create_app(*, token=None, lock=True, allowed_hosts=None):
                             }
                         )
                         watermark = current
-                        sent_any = True
-                    workspace = await asyncio.to_thread(subscriptions.state, project)
-                    if workspace_revision != workspace["revision"]:
-                        await send({"type": "workspace.changed", **workspace})
-                        workspace_revision = workspace["revision"]
-                        sent_any = True
-                    now = time.monotonic()
-                    if sent_any:
-                        last_sent = now
-                    elif now - last_sent >= 15.0:
-                        # Periodic heartbeat detects dead/half-open SSH tunnels promptly.
-                        await send({"type": "ping", "project": project})
-                        last_sent = now
+                    if not initial_metrics_sent.is_set():
+                        initial_metrics_sent.set()
                     await asyncio.sleep(1)
 
-            tasks = [asyncio.create_task(poll()), asyncio.create_task(disconnected())]
+            async def workspace_producer():
+                """Independent workspace section producer (T15 SectionVersions).
+
+                Isolates section failures with backoff so broken Idea/Note state
+                never closes the WebSocket or starves live metric notifications.
+                """
+                await initial_metrics_sent.wait()
+                workspace_revision = None
+                last_sections: dict[str, str] | None = None
+                backoff = 1.0
+                while True:
+                    try:
+                        workspace = await asyncio.to_thread(
+                            subscriptions.resilient_state, project, last_sections
+                        )
+                    except (ValueError, KeyError, FileNotFoundError, sqlite3.Error):
+                        await asyncio.sleep(backoff)
+                        backoff = min(backoff * 2.0, 15.0)
+                        continue
+                    backoff = 1.0
+                    last_sections = workspace["sections"]
+                    if workspace_revision != workspace["revision"]:
+                        await send(
+                            {
+                                "type": "workspace.changed",
+                                "project": workspace["project"],
+                                "revision": workspace["revision"],
+                                "sections": workspace["sections"],
+                            }
+                        )
+                        workspace_revision = workspace["revision"]
+                    await asyncio.sleep(1)
+
+            async def heartbeat_producer():
+                """Periodic heartbeat detects dead/half-open SSH tunnels promptly."""
+                while True:
+                    await asyncio.sleep(1)
+                    if time.monotonic() - last_sent >= 15.0:
+                        await send({"type": "ping", "project": project})
+
+            tasks = [
+                asyncio.create_task(metrics_producer()),
+                asyncio.create_task(workspace_producer()),
+                asyncio.create_task(heartbeat_producer()),
+                asyncio.create_task(disconnected()),
+            ]
             try:
                 done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
                 for task in done:

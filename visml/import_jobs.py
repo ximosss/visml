@@ -23,21 +23,30 @@ claimed as transferred. Summary/config are metadata, not migrated artifacts.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import math
 import os
-import stat
 import time
 import uuid
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
-from visml.imports import _unique_object, validate_export
+from visml.admission import check_reserved_identity, check_run_not_redirected
+from visml.import_codec import (
+    FORMAT as FORMAT,
+)
+from visml.import_codec import (
+    _hash,
+    _header,
+    _open_local,
+    _unique_object,
+)
+from visml.import_codec import (
+    validate_export as validate_export,
+)
 from visml.storage import db, digest, dumps, project_path
 
-FORMAT = "visml.wandb-export.jsonl.v1"
 DEFAULT_MAX_BYTES = 10 * 1024**3
 DEFAULT_MAX_LINE_BYTES = 4 * 1024**2
 DEFAULT_MAX_ROWS = 1_000_000
@@ -57,29 +66,6 @@ def _schema(conn):
 def _positive(value, name):
     if type(value) is not int or value < 1:
         raise ValueError(f"{name} must be a positive integer")
-
-
-def _open_local(path):
-    # No implicit sidecars, URLs, directories, devices or FIFOs. Symlinks are
-    # resolved only by the explicit CLI selection in create_import_job.
-    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
-    handle = os.fdopen(fd, "rb")
-    if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
-        handle.close()
-        raise ValueError("Import input must be a regular local file")
-    return handle
-
-
-def _hash(handle, max_bytes):
-    handle.seek(0)
-    result, size = hashlib.sha256(), 0
-    while chunk := handle.read(1024 * 1024):
-        size += len(chunk)
-        if size > max_bytes:
-            raise ValueError("Input exceeds max_bytes")
-        result.update(chunk)
-    handle.seek(0)
-    return result.hexdigest()
 
 
 def _reject_nonfinite(token):
@@ -108,29 +94,6 @@ def _line(handle, limit):
     if not isinstance(value, dict):
         raise ValueError("JSONL line must be an object")
     return value
-
-
-def _header(value):
-    if not isinstance(value, dict) or value.get("format") != FORMAT:
-        raise ValueError("Expected JSONL metadata header; convert legacy JSON first")
-    if set(value) != {"format", "source", "run"}:
-        raise ValueError("Header must contain only format, source and run")
-    validate_export({**value, "format": "visml.wandb-export.v1", "history": []})
-    run, source = value["run"], value["source"]
-    if not run["id"] or not isinstance(source.get("path"), str) or not source["path"]:
-        raise ValueError("Empty run ID or source path")
-    if (
-        not isinstance(run.get("tags", []), list)
-        or not all(isinstance(tag, str) for tag in run.get("tags", []))
-        or not isinstance(run.get("metric_defs", {}), dict)
-        or not isinstance(run.get("notes", ""), str)
-        or (run.get("group") is not None and not isinstance(run["group"], str))
-        or (
-            run.get("created_at") is not None and not isinstance(run["created_at"], str)
-        )
-    ):
-        raise ValueError("Invalid tags/metric definitions/notes/group/created_at")
-    return source["base_url"].rstrip("/") + "/" + source["path"]
 
 
 def _public(row):
@@ -225,9 +188,6 @@ def create_import_job(
     with db(project) as conn:
         _schema(conn)
         conn.execute("BEGIN IMMEDIATE")
-        from visml.lifecycle import check_reserved_identity
-        from visml.run_moves import check_run_not_redirected
-
         check_run_not_redirected(conn, run["id"])
         check_reserved_identity(conn, run["id"])
         existing = conn.execute(

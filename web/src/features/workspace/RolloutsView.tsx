@@ -32,6 +32,7 @@ interface RolloutsViewProps {
   groups: RunGroup[];
   catalog: Metric[];
   revision: number;
+  episodesRevision?: number;
   theme: 'light' | 'dark';
   activeGroupId: string | null;
   workingSetIds?: Set<string> | null;
@@ -90,6 +91,7 @@ export function RolloutsView({
   groups,
   catalog,
   revision,
+  episodesRevision = 0,
   theme,
   activeGroupId,
   workingSetIds = null,
@@ -389,7 +391,7 @@ export function RolloutsView({
         if (!ctrl.signal.aborted) setLoading(false);
       });
     return () => ctrl.abort();
-  }, [api, projectId, rolloutTab, runs.length, selectedRunList, debouncedSearch, traceFiltersKey, traceSortBy, traceDescending, offset, revision]);
+  }, [api, projectId, rolloutTab, runs.length, selectedRunList, debouncedSearch, traceFiltersKey, traceSortBy, traceDescending, offset, revision, episodesRevision]);
 
   // Fetch opened trace detail on demand
   useEffect(() => {

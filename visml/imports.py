@@ -10,9 +10,17 @@ import time
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import urlsplit
 
 from visml import tracking
+from visml.admission import check_reserved_identity, check_run_not_redirected
+from visml.import_codec import (
+    FORMAT,
+    _hash,
+    _header,
+    _open_local,
+    _unique_object,
+    validate_export,
+)
 from visml.storage import db, digest, dumps
 
 
@@ -125,15 +133,6 @@ def export_wandb(base_url, run_path, output, *, api=None, jsonl=False):
     }
 
 
-def _unique_object(pairs):
-    result = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError("Duplicate JSON object key")
-        result[key] = value
-    return result
-
-
 class _JSONStream:
     """Small stdlib-only decoder: bounded individual values, not whole histories."""
 
@@ -192,7 +191,6 @@ def iter_export_json(path, *, max_value_bytes=4 * 1024**2, max_rows=1_000_000):
         raise ValueError("max_value_bytes must be positive")
     if type(max_rows) is not int or max_rows < 1:
         raise ValueError("max_rows must be positive")
-    from visml.import_jobs import _open_local
 
     with io.TextIOWrapper(_open_local(path), encoding="utf-8") as handle:
         stream = _JSONStream(handle, max_value_bytes)
@@ -241,8 +239,6 @@ def convert_export(path, output, *, max_value_bytes=4 * 1024**2, max_rows=1_000_
     an in-memory compatibility API; large imports should convert then create a
     job. Each metadata object and history row is bounded by max_value_bytes.
     """
-    from visml.import_jobs import FORMAT, _hash, _header, _open_local
-
     path = Path(path).resolve(strict=True)
     metadata = {}
     with _open_local(path) as handle:
@@ -299,47 +295,6 @@ def load_export(path, *, definitions_path=None):
     return value
 
 
-def validate_export(value):
-    if not isinstance(value, dict) or value.get("format") != "visml.wandb-export.v1":
-        raise ValueError("Unsupported export format")
-    run = value.get("run")
-    history = value.get("history")
-    source = value.get("source")
-    if not isinstance(run, dict) or not isinstance(source, dict):
-        raise ValueError("Invalid run/source metadata")
-    if (
-        not isinstance(run.get("id"), str)
-        or not run.get("id")
-        or not isinstance(run.get("name"), str)
-        or not isinstance(run.get("config"), dict)
-        or not isinstance(run.get("summary"), dict)
-    ):
-        raise ValueError("Invalid run metadata")
-    if not isinstance(history, list) or len(history) > 1_000_000:
-        raise ValueError("Invalid/oversized history")
-    for i, row in enumerate(history):
-        if not isinstance(row, dict):
-            raise ValueError(f"History row {i} is not an object")
-        if type(row.get("_step")) is not int or row["_step"] < 0:
-            raise ValueError(f"History row {i} has no valid original _step")
-    if (
-        not isinstance(source.get("base_url"), str)
-        or not isinstance(source.get("path"), str)
-        or not source["path"]
-    ):
-        raise ValueError("Invalid source URL/path")
-    parsed = urlsplit(source["base_url"])
-    if (
-        parsed.scheme not in ("http", "https")
-        or not parsed.hostname
-        or parsed.username
-        or parsed.password
-    ):
-        raise ValueError("Source URL must be HTTP(S) and must not contain credentials")
-    dumps(value)
-    return run, history, source
-
-
 def import_export(project, value, *, dry_run=False):
     run, history, source = validate_export(value)
     source_key = source["base_url"].rstrip("/") + "/" + source["path"]
@@ -367,9 +322,6 @@ def import_export(project, value, *, dry_run=False):
     SQLiteStorage.init_db(project)
     with db(project) as conn:
         conn.execute("BEGIN IMMEDIATE")
-        from visml.lifecycle import check_reserved_identity
-        from visml.run_moves import check_run_not_redirected
-
         check_run_not_redirected(conn, run["id"])
         check_reserved_identity(conn, run["id"])
         existing = conn.execute(

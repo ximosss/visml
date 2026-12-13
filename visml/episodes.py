@@ -771,3 +771,14 @@ def compare_episodes(
         limit=limit,
         offset=offset,
     )
+
+
+def episode_count(project: str) -> int:
+    """Lightweight readonly episode count port for Overview (T09 Episodes)."""
+    with db(project, readonly=True) as conn:
+        ep_row = conn.execute(
+            "SELECT COUNT(*) AS n FROM sqlite_master WHERE name='vis_episodes'"
+        ).fetchone()
+        if not ep_row or not ep_row["n"]:
+            return 0
+        return int(conn.execute("SELECT COUNT(*) FROM vis_episodes").fetchone()[0])

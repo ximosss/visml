@@ -19,7 +19,8 @@ from urllib.parse import quote
 
 import yaml
 
-from visml import address, notes, tracking
+from visml import notes, tracking
+from visml import uri as address
 from visml.storage import db, digest, project_path, uid
 
 STATUSES = ("idea", "doing", "done", "dropped")
@@ -595,6 +596,62 @@ def _card(note, *, inventory=None):
     }
 
 
+def card_summaries(project):
+    """Lightweight Markdown-only card summaries for Overview without loading project runs."""
+    _project(project)
+    inventory = _inventory()
+    result = []
+    for note in inventory:
+        if not _is_card(note):
+            continue
+        fm = note["frontmatter"]
+        visible = fm.get("project") == project
+        for field, kind in (("groups", "group"), ("runs", "run")):
+            values = fm.get(field, [])
+            for value in values if isinstance(values, list) else []:
+                try:
+                    visible |= _reference(value, kind)["project"] == project
+                except (ValueError, TypeError):
+                    pass
+        if visible:
+            result.append(
+                {
+                    "id": fm["id"],
+                    "path": note["path"],
+                    "frontmatter": fm,
+                }
+            )
+    return result
+
+
+def referenced_projects(project) -> tuple[str, ...]:
+    """Return sorted external project IDs referenced by this project's visible Idea cards."""
+    _project(project)
+    others: set[str] = set()
+    for note in _inventory():
+        if not _is_card(note):
+            continue
+        fm = note["frontmatter"]
+        visible = fm.get("project") == project
+        linked: set[str] = set()
+        for field, kind in (("groups", "group"), ("runs", "run")):
+            values = fm.get(field, [])
+            for value in values if isinstance(values, list) else []:
+                try:
+                    ref_proj = _reference(value, kind)["project"]
+                    if ref_proj == project:
+                        visible = True
+                    else:
+                        linked.add(ref_proj)
+                except (ValueError, TypeError):
+                    pass
+        if visible:
+            if isinstance(fm.get("project"), str) and fm["project"] != project:
+                others.add(fm["project"])
+            others.update(linked)
+    return tuple(sorted(others))
+
+
 def cards(project):
     """Owned cards plus cards explicitly linking this project's groups/runs.
 
@@ -874,3 +931,6 @@ def reject_proposal(identity):
             (identity,),
         )
     return notes.change(identity)
+
+
+notes.register_proposal_hook("idea-agent", _graph_lock, _validate_update_proposal)

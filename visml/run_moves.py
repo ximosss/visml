@@ -24,129 +24,88 @@ move/recovery while holding exclusive admission and service locks.
 from __future__ import annotations
 
 import contextlib
-import contextvars
 import fcntl
-import functools
 import json
 import os
 import re
 import shutil
 import sqlite3
-import stat
 import uuid
 from pathlib import Path
-from urllib.parse import quote
 
 from visml import backup
+from visml.admission import (
+    JOURNAL as JOURNAL,
+)
+from visml.admission import (
+    LOCK as LOCK,
+)
+from visml.admission import (
+    PendingRunMove as PendingRunMove,
+)
+from visml.admission import (
+    RunIdentityMoved as RunIdentityMoved,
+)
+from visml.admission import (
+    RunMoveBusy as RunMoveBusy,
+)
+from visml.admission import (
+    RunMoveError as RunMoveError,
+)
+from visml.admission import (
+    _bypass as _bypass,
+)
+from visml.admission import (
+    _lock as _lock,
+)
+from visml.admission import (
+    _project as _project,
+)
+from visml.admission import (
+    _redirect_reader as _redirect_reader,
+)
+from visml.admission import (
+    _regular as _regular,
+)
+from visml.admission import (
+    _root as _root,
+)
+from visml.admission import (
+    _tables as _tables,
+)
+from visml.admission import (
+    admission as admission,
+)
+from visml.admission import (
+    admitted_connection as admitted_connection,
+)
+from visml.admission import (
+    assert_no_pending_run_moves as assert_no_pending_run_moves,
+)
+from visml.admission import (
+    check_reserved_identity as check_reserved_identity,
+)
+from visml.admission import (
+    check_run_not_redirected as check_run_not_redirected,
+)
+from visml.admission import (
+    resolve_object_redirect as _resolve_object_redirect,
+)
+from visml.admission import (
+    resolve_run_redirect as _resolve_run_redirect,
+)
 
-JOURNAL = ".visml-run-move"
-LOCK = ".visml-run-move.lock"
 _VERSION = 1
-_bypass = contextvars.ContextVar("visml_run_move_internal", default=False)
 
 
-class RunMoveError(ValueError):
-    pass
+def resolve_object_redirect(project, kind, object_id, *, data_dir=None):
+    return _resolve_object_redirect(
+        project, kind, object_id, data_dir=data_dir, _tables_fn=_tables
+    )
 
 
-class RunIdentityMoved(RunMoveError):
-    """Fatal producer admission failure; SDK safety wrappers must propagate."""
-
-
-class PendingRunMove(RunMoveError):
-    """Read/write admission denied; stop service/writers and explicitly recover."""
-
-
-class RunMoveBusy(PendingRunMove):
-    pass
-
-
-def _root(data_dir=None):
-    if data_dir is None:
-        from visml.storage import data_root
-
-        data_dir = data_root()
-    return backup._path(data_dir)
-
-
-def _regular(path):
-    backup._path(path)
-    info = path.lstat()
-    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-        raise RunMoveError(f"Not a private regular file: {path}")
-    return path
-
-
-@contextlib.contextmanager
-def _lock(root, exclusive=False):
-    if not root.exists():
-        raise FileNotFoundError(f"Data root not found: {root}")
-    if not root.is_dir():
-        raise RunMoveError("Data root must be a directory")
-    path = root / LOCK
-    if path.exists() or path.is_symlink():
-        _regular(path)
-    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-    try:
-        if os.fstat(fd).st_nlink != 1:
-            raise RunMoveError("Hardlinked admission lock")
-        try:
-            fcntl.flock(
-                fd, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB
-            )
-        except BlockingIOError as exc:
-            raise RunMoveBusy("Run move/admission is busy; retry offline") from exc
-        yield
-    finally:
-        os.close(fd)
-
-
-@contextlib.contextmanager
-def admission(*, data_dir=None):
-    """Hold for the WHOLE connection/operation, not merely check-then-open."""
-    if _bypass.get():
-        yield
-        return
-    root = _root(data_dir)
-    with _lock(root):
-        marker = root / JOURNAL
-        if marker.exists() or marker.is_symlink():
-            raise PendingRunMove(
-                "Pending run move; stop writers and call recover_run_moves"
-            )
-        yield
-
-
-def admitted_connection(function):
-    """Internal storage integration decorator for a connection contextmanager."""
-
-    @functools.wraps(function)
-    @contextlib.contextmanager
-    def wrapper(db_path, *args, **kwargs):
-        with admission(data_dir=Path(db_path).parent):
-            with function(db_path, *args, **kwargs) as conn:
-                yield conn
-
-    return wrapper
-
-
-def assert_no_pending_run_moves(*, data_dir=None):
-    """Startup probe only; storage uses admission for lifetime protection.
-
-    A first SDK init creates the root after this probe. Never create it here or
-    relax admission for existing roots (including the connection lifetime).
-    """
-    root = _root(data_dir)
-    if not root.exists():
-        return
-    with admission(data_dir=root):
-        pass
-
-
-def _tables(conn):
-    return {
-        r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
-    }
+def resolve_run_redirect(project, run_id, *, data_dir=None):
+    return _resolve_run_redirect(project, run_id, data_dir=data_dir, _tables_fn=_tables)
 
 
 def _redirect_schema(conn):
@@ -187,108 +146,6 @@ def _object_redirect_schema(conn):
     conn.execute("""CREATE TABLE IF NOT EXISTS vis_object_reservations(
         kind TEXT NOT NULL,object_id TEXT NOT NULL,owner_run_id TEXT NOT NULL,
         move_id TEXT NOT NULL,PRIMARY KEY(kind,object_id))""")
-
-
-@contextlib.contextmanager
-def _redirect_reader(path):
-    # Redirects are online reads, not offline backup probes. The backup helper
-    # deliberately fails fast (timeout=0), which makes even transient WAL
-    # recovery/checkpoint locks from concurrent service connections fail here.
-    # Use SQLite's normal connection busy handling, as in storage.db, while
-    # retaining mode=ro: a lookup must never create or modify a database.
-    conn = sqlite3.connect(_regular(path).as_uri() + "?mode=ro", uri=True)
-    conn.row_factory = sqlite3.Row
-    try:
-        yield conn
-    finally:
-        conn.close()
-
-
-def resolve_object_redirect(project, kind, object_id, *, data_dir=None):
-    """Resolve one committed project-scoped object hop; never creates a DB.
-
-    Callers following multiple moves must detect cycles, as for run redirects.
-    Research pages/context remain source evidence and have no redirect.
-    """
-    root = _root(data_dir)
-    _project(project)
-    if not isinstance(kind, str) or not isinstance(object_id, str):
-        raise RunMoveError("Object kind and ID must be strings")
-    with admission(data_dir=root):
-        path = root / (project + ".db")
-        if not path.exists():
-            return None
-        with _redirect_reader(path) as conn:
-            if "vis_object_redirects" not in _tables(conn):
-                return None
-            row = conn.execute(
-                "SELECT * FROM vis_object_redirects WHERE kind=? AND object_id=?",
-                (kind, object_id),
-            ).fetchone()
-            if row:
-                return {
-                    "source_project": project,
-                    "kind": kind,
-                    "source_id": object_id,
-                    "target_project": row["target_project"],
-                    "target_id": row["target_id"],
-                    "move_id": row["move_id"],
-                    "address": f"vis://{row['target_project']}/{kind}/{quote(row['target_id'], safe='')}",
-                }
-    return None
-
-
-def check_run_not_redirected(conn, run_id):
-    """SDK guard on its existing connection; never permit reuse of moved IDs."""
-    if "vis_run_redirects" in _tables(conn):
-        row = conn.execute(
-            "SELECT target_project,target_run_id FROM vis_run_redirects WHERE run_id=?",
-            (run_id,),
-        ).fetchone()
-        if row:
-            raise RunIdentityMoved(
-                f"Run moved to vis://{row[0]}/run/{row[1]}; old ID is reserved"
-            )
-
-
-def resolve_run_redirect(project, run_id, *, data_dir=None):
-    """Return one committed redirect hop (dict) or None; pending always raises.
-
-    Resolver callers may follow hops, detecting cycles. SDK callers MUST reject
-    the old identity, not silently attach a producer to the destination.
-    """
-    root = _root(data_dir)
-    _project(project)
-    with admission(data_dir=root):
-        path = root / (project + ".db")
-        if not path.exists():
-            return None
-        with _redirect_reader(path) as conn:
-            if "vis_run_redirects" not in _tables(conn):
-                return None
-            row = conn.execute(
-                "SELECT * FROM vis_run_redirects WHERE run_id=?", (run_id,)
-            ).fetchone()
-            if row:
-                return {
-                    "source_project": project,
-                    "source_run_id": run_id,
-                    "target_project": row["target_project"],
-                    "target_run_id": row["target_run_id"],
-                    "move_id": row["move_id"],
-                    "address": f"vis://{row['target_project']}/run/{row['target_run_id']}",
-                }
-    return None
-
-
-def _project(value):
-    from trackio.sqlite_storage import SQLiteStorage
-
-    if not isinstance(value, str) or not re.fullmatch(
-        r"[A-Za-z0-9][A-Za-z0-9_-]{0,119}", value
-    ):
-        raise RunMoveError("Canonical project ID required")
-    SQLiteStorage.validate_project_name(value)
 
 
 def _local():
@@ -452,8 +309,6 @@ def _transform(source, target, source_project, run_id, target_project, move_id, 
         _object_redirect_schema(conn)
     check_run_not_redirected(source, run_id)
     check_run_not_redirected(target, run_id)
-    from visml.lifecycle import check_reserved_identity
-
     check_reserved_identity(target, run_id, root=root, project=target_project)
     state = source.execute(
         "SELECT * FROM vis_run_state WHERE run_id=?", (run_id,)

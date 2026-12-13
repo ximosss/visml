@@ -15,6 +15,7 @@ const {
   buildWantedScopeKeys,
   computeRetryBackoffMs,
   enforceSeriesLruCap,
+  mergeMonotonicMetricSeries,
   metricScopeKey,
   normalizePriorityPanels,
   partitionRunChunksByWeight,
@@ -22,6 +23,8 @@ const {
   scopeMetricId,
   selectLookaheadSections,
 } = require('../.test-build/lib/metricScheduler.js');
+
+const { reconcileLayoutConflict } = require('../.test-build/lib/notebookLayout.js');
 
 test('SwanLab light and dark palettes have 16 distinct matte swatches and 10 Tier-1 hues', () => {
   assert.equal(PRIMARY_PALETTE_COUNT, 10);
@@ -200,4 +203,101 @@ test('scheduler accepts newer server revisions (>=) and enforces retry backoff',
     [1, 2, 3, 4].map(attempt => computeRetryBackoffMs(attempt)),
     [1000, 2000, 4000, null],
   );
+});
+
+test('scheduler coalesces newer targets while an older revision for the same (scope, key, run) is in flight', () => {
+  const scopesRequested = normalizePriorityPanels(
+    [{ keys: ['loss'], axis: 'step', smooth: 0, runIds: ['r1'], priority: 0 }],
+    ['r1'],
+  );
+  const sk = scopeMetricId(metricScopeKey('step', 0), 'loss');
+  const inFlight = new Set([`${sk}\u0001r1\u0001101`]);
+
+  // Same revision 101 in flight -> do not dispatch
+  assert.equal(
+    pickNextMetricTasks({
+      scopesRequested,
+      loadedRunRevs: new Map(),
+      inFlightRunKeys: inFlight,
+      runRevisions: new Map([['r1', 101]]),
+      primaryAxis: 'step',
+      range: null,
+      desiredMaxPoints: 250,
+      maxTasks: 3,
+      allowPriority1: false,
+    }).length,
+    0,
+  );
+
+  // Newer target 102 while 101 is still in flight -> coalesce instead of launching overlapping build
+  assert.equal(
+    pickNextMetricTasks({
+      scopesRequested,
+      loadedRunRevs: new Map(),
+      inFlightRunKeys: inFlight,
+      runRevisions: new Map([['r1', 102]]),
+      primaryAxis: 'step',
+      range: null,
+      desiredMaxPoints: 250,
+      maxTasks: 3,
+      allowPriority1: false,
+    }).length,
+    0,
+  );
+});
+
+test('mergeMonotonicMetricSeries enforces actual server watermarks and rejects stale out-of-order responses', () => {
+  const loadedRevs = new Map([['r1', 102]]);
+  const existingRows = [{ run_id: 'r1', revision: 102, value: 'v102' }];
+
+  // Stale response (rev 101) arrives after rev 102 -> MUST be discarded
+  const stale = mergeMonotonicMetricSeries({
+    existingRows,
+    returnedRows: [{ run_id: 'r1', revision: 101, value: 'v101' }],
+    requestedRunIds: ['r1'],
+    targetRevs: new Map([['r1', 101]]),
+    serverWatermarks: { r1: 101 },
+    loadedRevs,
+  });
+  assert.deepEqual(stale.discardedRunIds, ['r1']);
+  assert.deepEqual(stale.acceptedRunIds, []);
+  assert.equal(loadedRevs.get('r1'), 102);
+  assert.deepEqual(stale.nextRows, existingRows);
+
+  // Catch-up response: target is 105, server returns actual watermark 103 -> accept 103, do NOT fabricate 105
+  const catchup = mergeMonotonicMetricSeries({
+    existingRows,
+    returnedRows: [{ run_id: 'r1', revision: 103, value: 'v103' }],
+    requestedRunIds: ['r1'],
+    targetRevs: new Map([['r1', 105]]),
+    serverWatermarks: { r1: 103 },
+    loadedRevs,
+  });
+  assert.deepEqual(catchup.acceptedRunIds, ['r1']);
+  assert.deepEqual(catchup.catchupRunIds, ['r1']);
+  assert.equal(loadedRevs.get('r1'), 103);
+  assert.equal(catchup.nextRows[0].value, 'v103');
+});
+
+test('reconcileLayoutConflict handles idempotent commits, disjoint 3-way merges, and real conflicts', () => {
+  const base = { panels: [], collapsed_sections: ['a'], grid_cols: 3 };
+  const localSame = { panels: [], collapsed_sections: ['a'], grid_cols: 3 };
+  assert.deepEqual(reconcileLayoutConflict(base, localSame, base), {
+    status: 'already_committed',
+  });
+
+  // Disjoint edits: local changed collapsed_sections, remote changed grid_cols -> clean merge
+  const localEdit = { panels: [], collapsed_sections: ['a', 'b'], grid_cols: 3 };
+  const remoteEdit = { panels: [], collapsed_sections: ['a'], grid_cols: 2 };
+  const merged = reconcileLayoutConflict(base, localEdit, remoteEdit);
+  assert.equal(merged.status, 'merged');
+  assert.deepEqual(merged.payload, { panels: [], collapsed_sections: ['a', 'b'], grid_cols: 2 });
+
+  // Concurrent conflicting edit on the same field -> report conflict without silent clobber
+  const remoteConflict = { panels: [], collapsed_sections: ['c'], grid_cols: 3 };
+  const conflict = reconcileLayoutConflict(base, localEdit, remoteConflict);
+  assert.deepEqual(conflict, {
+    status: 'conflict',
+    conflictingFields: ['collapsed_sections'],
+  });
 });

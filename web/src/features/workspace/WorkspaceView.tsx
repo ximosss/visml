@@ -29,6 +29,8 @@ interface WorkspaceViewProps {
   onSyncRunsLayout?: (record: LayoutRecord) => void;
   revision: number;
   metricsRevision?: number;
+  episodesRevision?: number;
+  artifactsRevision?: number;
   liveRunRevisions?: ReadonlyMap<string, number>;
   theme: 'light' | 'dark';
   activeTab: WorkspaceTab;
@@ -61,6 +63,8 @@ export function WorkspaceView({
   onSyncRunsLayout,
   revision,
   metricsRevision = 0,
+  episodesRevision = 0,
+  artifactsRevision = 0,
   liveRunRevisions,
   theme,
   activeTab,
@@ -549,6 +553,7 @@ export function WorkspaceView({
               groups={groups}
               catalog={catalog}
               revision={revision}
+              episodesRevision={episodesRevision}
               theme={theme}
               activeGroupId={activeGroupId}
               workingSetIds={workingSetIds}
@@ -580,7 +585,7 @@ export function WorkspaceView({
               project={project}
               runs={runs}
               runColorMap={effectiveRunColorMap}
-              revision={revision}
+              revision={artifactsRevision}
               activeTab={artifactTab}
               onChangeTab={next => onChangeTab('artifacts', next)}
               onInspectRun={onInspectRun}

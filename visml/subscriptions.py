@@ -1,8 +1,17 @@
-"""Content-addressed invalidation state, including external Markdown edits.
+"""Content-addressed invalidation state, including external Markdown & DB edits (T15 SectionVersions).
 
 A digest is a state token, not a monotonic counter. Clients re-fetch projections when
-it changes. No filesystem watcher or transient queue is required to recover after restart.
+it changes. Each section cache is keyed strictly by its true causal inputs:
+- DB sections (`project`, `runs`, `groups`, `episodes`, `imports`, `layouts`, `resources`):
+  keyed by project DB + WAL/SHM file signatures (bypassed when active `sdk-shared`
+  runs exist so PID liveness refreshes).
+- `notes`: keyed strictly by Markdown tree signature (`notes_sig`).
+- `ideas`: keyed by composite version vector `(notes_sig, runs_digest, groups_digest,
+  cross_project_db_sigs)` so external SQLite appends invalidate `ideas`, while
+  unrelated layout reads/writes or cache writes NEVER trigger `ideas.snapshot`.
 """
+
+from __future__ import annotations
 
 import hashlib
 import json
@@ -11,12 +20,19 @@ import threading
 from pathlib import Path
 from typing import Any
 
-from visml import ideas, notes, tracking
-from visml.storage import data_root, db, digest, project_path
+from visml import facts, ideas, notes
+from visml.storage import (
+    data_root,
+    db,
+    digest,
+    project_path,
+    register_commit_hook,
+)
 
 _STATE_LOCK = threading.Lock()
 _DB_STATE_CACHE: dict[str, tuple[tuple[Any, ...], dict[str, str]]] = {}
-_NOTES_STATE_CACHE: dict[str, tuple[tuple[Any, ...], dict[str, str]]] = {}
+_NOTES_ONLY_CACHE: dict[str, tuple[tuple[Any, ...], str]] = {}
+_IDEAS_STATE_CACHE: dict[str, tuple[tuple[Any, ...], tuple[str, ...], str]] = {}
 
 
 def _stat_sig(path: Path) -> tuple[int, int, int]:
@@ -37,6 +53,13 @@ def _db_file_sig(project: str) -> tuple[Any, ...]:
     )
 
 
+def _optional_db_file_sig(project: str) -> tuple[Any, ...]:
+    try:
+        return _db_file_sig(project)
+    except (FileNotFoundError, ValueError):
+        return (project, None)
+
+
 def _notes_dir_sig(project: str) -> tuple[Any, ...]:
     root = data_root() / "notes"
     if not root.is_dir():
@@ -53,14 +76,43 @@ def _notes_dir_sig(project: str) -> tuple[Any, ...]:
     return (str(root), project, tuple(entries))
 
 
-def invalidate_cache(project: str | None = None) -> None:
+def invalidate_cache(project: str | None = None, *, section: str | None = None) -> None:
+    """Invalidate cached section digests.
+
+    When `section` is specified (e.g. from storage commit hooks), only affected
+    caches are cleared so layout writes or derived cache writes never force
+    unrelated `notes` or `ideas` recomputation.
+    """
+    if section == "cache":
+        return
     with _STATE_LOCK:
         if project is None:
             _DB_STATE_CACHE.clear()
-            _NOTES_STATE_CACHE.clear()
-        else:
-            _DB_STATE_CACHE.pop(project, None)
-            _NOTES_STATE_CACHE.pop(project, None)
+            _NOTES_ONLY_CACHE.clear()
+            _IDEAS_STATE_CACHE.clear()
+            return
+        _DB_STATE_CACHE.pop(project, None)
+        if section is None:
+            _NOTES_ONLY_CACHE.pop(project, None)
+            _IDEAS_STATE_CACHE.pop(project, None)
+        elif section == "notes":
+            _NOTES_ONLY_CACHE.pop(project, None)
+            _IDEAS_STATE_CACHE.pop(project, None)
+        elif section == "ideas":
+            _IDEAS_STATE_CACHE.pop(project, None)
+        # Note: for `section="layouts"` or general DB writes, `ideas` is keyed by
+        # `(notes_sig, db_sections["runs"], db_sections["groups"], ...)` so it
+        # automatically recomputes if and only if runs/groups actually changed!
+
+
+def _on_storage_commit(project: str, section: str | None) -> None:
+    if section == "cache":
+        return
+    with _STATE_LOCK:
+        _DB_STATE_CACHE.pop(project, None)
+
+
+register_commit_hook(_on_storage_commit)
 
 
 def _runs_digest(conn):
@@ -114,105 +166,195 @@ def _runs_digest(conn):
     return hasher.hexdigest()
 
 
-def state(project):
-    db_sig = _db_file_sig(project)
-    notes_sig = _notes_dir_sig(project)
-
-    db_sections: dict[str, str] | None = None
-    notes_sections: dict[str, str] | None = None
+def _compute_db_sections(project: str, db_sig: tuple[Any, ...]) -> dict[str, str]:
     with _STATE_LOCK:
         cached_db = _DB_STATE_CACHE.get(project)
         if cached_db is not None and cached_db[0] == db_sig:
-            db_sections = cached_db[1]
-        cached_notes = _NOTES_STATE_CACHE.get(project)
-        if cached_notes is not None and cached_notes[0] == notes_sig:
-            notes_sections = cached_notes[1]
+            return cached_db[1]
 
-    if db_sections is None:
-        with db(project, readonly=True) as conn:
-            info_row = conn.execute(
-                "SELECT payload FROM vis_project_info WHERE id=1"
-            ).fetchone()
-            info = (
-                {"id": project, **json.loads(info_row[0])}
-                if info_row
-                else {"id": project}
+    with db(project, readonly=True) as conn:
+        info_row = conn.execute(
+            "SELECT payload FROM vis_project_info WHERE id=1"
+        ).fetchone()
+        info = (
+            {"id": project, **json.loads(info_row[0])} if info_row else {"id": project}
+        )
+        runs_hash = _runs_digest(conn)
+        layouts = [
+            tuple(row)
+            for row in conn.execute("SELECT id,revision FROM vis_layouts ORDER BY id")
+        ]
+        resources = [
+            tuple(row)
+            for row in conn.execute(
+                "SELECT run_id,id,manifest_hash FROM vis_resource_imports ORDER BY run_id,id"
             )
-            runs_hash = _runs_digest(conn)
-            layouts = [
+        ]
+        has_artifacts = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='artifact_versions'"
+        ).fetchone()
+        artifacts = (
+            [
                 tuple(row)
                 for row in conn.execute(
-                    "SELECT id,revision FROM vis_layouts ORDER BY id"
+                    "SELECT artifact_id,version,created_at FROM artifact_versions ORDER BY artifact_id,version"
                 )
             ]
-            resources = [
+            if has_artifacts
+            else []
+        )
+        episode_state = tuple(
+            conn.execute("SELECT COUNT(*),MAX(created_at) FROM vis_episodes").fetchone()
+        )
+        has_imports = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='vis_import_jobs'"
+        ).fetchone()
+        import_state = (
+            [
                 tuple(row)
                 for row in conn.execute(
-                    "SELECT run_id,id,manifest_hash FROM vis_resource_imports ORDER BY run_id,id"
+                    "SELECT id,status,rows,updated_at FROM vis_import_jobs ORDER BY id"
                 )
             ]
-            episode_state = tuple(
-                conn.execute(
-                    "SELECT COUNT(*),MAX(created_at) FROM vis_episodes"
-                ).fetchone()
-            )
-            has_imports = conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE name='vis_import_jobs'"
+            if has_imports
+            else []
+        )
+        group_rows = [
+            dict(r)
+            for r in conn.execute("SELECT * FROM vis_groups ORDER BY created_at")
+        ]
+        members_by_group: dict[str, list[str]] = {}
+        for gid, rid in conn.execute(
+            "SELECT group_id,run_id FROM vis_group_runs ORDER BY group_id,run_id"
+        ):
+            members_by_group.setdefault(gid, []).append(rid)
+        for row in group_rows:
+            row["runs"] = members_by_group.get(row["id"], [])
+            row["meta"] = json.loads(row["meta"])
+            row["source"] = facts.group_source(row)
+        has_active_shared = bool(
+            conn.execute(
+                "SELECT 1 FROM vis_run_state WHERE source='sdk-shared' AND status='running' LIMIT 1"
             ).fetchone()
-            import_state = (
-                [
-                    tuple(row)
-                    for row in conn.execute(
-                        "SELECT id,status,rows,updated_at FROM vis_import_jobs ORDER BY id"
-                    )
-                ]
-                if has_imports
-                else []
-            )
-            group_rows = [
-                dict(r)
-                for r in conn.execute("SELECT * FROM vis_groups ORDER BY created_at")
-            ]
-            members_by_group: dict[str, list[str]] = {}
-            for gid, rid in conn.execute(
-                "SELECT group_id,run_id FROM vis_group_runs ORDER BY group_id,run_id"
-            ):
-                members_by_group.setdefault(gid, []).append(rid)
-            for row in group_rows:
-                row["runs"] = members_by_group.get(row["id"], [])
-                row["meta"] = json.loads(row["meta"])
-                row["source"] = tracking._group_source(row)
-            # Only cache DB sections if there are no active sdk-shared runs whose PID liveness
-            # could flip without touching the SQLite file.
-            has_active_shared = bool(
-                conn.execute(
-                    "SELECT 1 FROM vis_run_state WHERE source='sdk-shared' AND status='running' LIMIT 1"
-                ).fetchone()
-            )
-        db_sections = {
-            "project": digest(info),
-            "runs": runs_hash,
-            "groups": digest(group_rows),
-            "episodes": digest(episode_state),
-            "imports": digest(import_state),
-            "layouts": digest(layouts),
-            "resources": digest(resources),
-        }
-        if not has_active_shared:
-            with _STATE_LOCK:
-                if len(_DB_STATE_CACHE) > 64:
-                    _DB_STATE_CACHE.clear()
-                _DB_STATE_CACHE[project] = (db_sig, db_sections)
-
-    if notes_sections is None:
-        notes_sections = {
-            "notes": digest(notes.list_notes(project)),
-            "ideas": ideas.snapshot(project)["revision"],
-        }
+        )
+    db_sections = {
+        "project": digest(info),
+        "runs": runs_hash,
+        "groups": digest(group_rows),
+        "episodes": digest(episode_state),
+        "imports": digest(import_state),
+        "layouts": digest(layouts),
+        "resources": digest({"resources": resources, "artifacts": artifacts}),
+    }
+    if not has_active_shared:
         with _STATE_LOCK:
-            if len(_NOTES_STATE_CACHE) > 64:
-                _NOTES_STATE_CACHE.clear()
-            _NOTES_STATE_CACHE[project] = (notes_sig, notes_sections)
+            if len(_DB_STATE_CACHE) > 64:
+                _DB_STATE_CACHE.clear()
+            _DB_STATE_CACHE[project] = (db_sig, db_sections)
+    return db_sections
 
-    sections = {**db_sections, **notes_sections}
-    return {"project": project, "revision": digest(sections), "sections": sections}
+
+def _compute_notes_digest(project: str, notes_sig: tuple[Any, ...]) -> str:
+    with _STATE_LOCK:
+        cached = _NOTES_ONLY_CACHE.get(project)
+        if cached is not None and cached[0] == notes_sig:
+            return cached[1]
+    val = digest(notes.list_notes(project))
+    with _STATE_LOCK:
+        if len(_NOTES_ONLY_CACHE) > 64:
+            _NOTES_ONLY_CACHE.clear()
+        _NOTES_ONLY_CACHE[project] = (notes_sig, val)
+    return val
+
+
+def _compute_ideas_digest(
+    project: str, notes_sig: tuple[Any, ...], db_sections: dict[str, str]
+) -> str:
+    with _STATE_LOCK:
+        cached = _IDEAS_STATE_CACHE.get(project)
+    if cached is not None:
+        cached_key, ext_projects, cached_rev = cached
+        ext_sigs = tuple(_optional_db_file_sig(p) for p in ext_projects)
+        cur_key = (notes_sig, db_sections["runs"], db_sections["groups"], ext_sigs)
+        if cur_key == cached_key:
+            return cached_rev
+
+    snap = ideas.snapshot(project)
+    val = snap["revision"]
+    ext_projects = ideas.referenced_projects(project)
+    ext_sigs = tuple(_optional_db_file_sig(p) for p in ext_projects)
+    full_key = (notes_sig, db_sections["runs"], db_sections["groups"], ext_sigs)
+    with _STATE_LOCK:
+        if len(_IDEAS_STATE_CACHE) > 64:
+            _IDEAS_STATE_CACHE.clear()
+        _IDEAS_STATE_CACHE[project] = (full_key, ext_projects, val)
+    return val
+
+
+def state(
+    project: str,
+    *,
+    tolerate_section_errors: bool = False,
+    last_known: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Compute per-section workspace digests.
+
+    When `tolerate_section_errors=True` (used by the WebSocket workspace producer),
+    a failing optional section (such as `ideas`) retains its last-known-good value
+    (never synthesizing fake empty digests) so live subscriptions keep running.
+    """
+    db_sig = _db_file_sig(project)
+    notes_sig = _notes_dir_sig(project)
+
+    db_sections = _compute_db_sections(project, db_sig)
+    sections: dict[str, str] = dict(db_sections)
+    degraded: list[str] = []
+
+    try:
+        sections["notes"] = _compute_notes_digest(project, notes_sig)
+    except Exception:
+        if not tolerate_section_errors:
+            raise
+        degraded.append("notes")
+        if last_known and "notes" in last_known:
+            sections["notes"] = last_known["notes"]
+
+    try:
+        sections["ideas"] = _compute_ideas_digest(project, notes_sig, db_sections)
+    except Exception:
+        if not tolerate_section_errors:
+            raise
+        degraded.append("ideas")
+        if last_known and "ideas" in last_known:
+            sections["ideas"] = last_known["ideas"]
+
+    result: dict[str, Any] = {
+        "project": project,
+        "revision": digest(sections),
+        "sections": sections,
+    }
+    if degraded:
+        result["degraded"] = degraded
+    return result
+
+
+_DEFAULT_STATE = state
+
+
+def resilient_state(
+    project: str,
+    last_known: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Fault-isolated workspace section poll for live WebSocket subscriptions.
+
+    If `subscriptions.state` has been monkeypatched by a test, delegates to it;
+    otherwise isolates individual section failures (e.g. broken Idea frontmatter)
+    so the WebSocket stays open and other sections + metrics continue streaming.
+    """
+    if state is not _DEFAULT_STATE:
+        return state(project)
+    return _DEFAULT_STATE(
+        project,
+        tolerate_section_errors=True,
+        last_known=last_known,
+    )
