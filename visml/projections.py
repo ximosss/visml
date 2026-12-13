@@ -46,18 +46,23 @@ FACT_RUN_TABLES: tuple[str, ...] = (
 # Canonical single source of truth for all derived run-scoped projection tables
 # (current generations + legacy tables retained for safe cleanup of old DBs).
 DERIVED_PROJECTIONS: tuple[ProjectionSpec, ...] = (
-    # Legacy v1 series cache (untrusted by A1 v2 reader, still cleaned on delete)
+    # Legacy v1 series cache, still cleaned on delete
     ProjectionSpec(
         "vis_series_cache", owner="metric_projection", generation=1, legacy=True
     ),
     ProjectionSpec(
         "vis_series_cache_runs", owner="metric_projection", generation=1, legacy=True
     ),
-    # A1 v2 generation-isolated series projection
+    # v2 was stored in the source database. v3 is disposable and external.
     ProjectionSpec(
-        "vis_series_proj_v2_points", owner="metric_projection", generation=2
+        "vis_series_proj_v2_points",
+        owner="metric_projection",
+        generation=2,
+        legacy=True,
     ),
-    ProjectionSpec("vis_series_proj_v2_runs", owner="metric_projection", generation=2),
+    ProjectionSpec(
+        "vis_series_proj_v2_runs", owner="metric_projection", generation=2, legacy=True
+    ),
     # Run catalog & aggregation projections
     ProjectionSpec("vis_run_catalog_meta", owner="tracking", generation=1),
     ProjectionSpec("vis_run_catalog_keys", owner="tracking", generation=1),
@@ -74,7 +79,7 @@ DERIVED_PROJECTIONS: tuple[ProjectionSpec, ...] = (
 PROJECT_CACHE_TABLES: tuple[str, ...] = ("vis_query_cache",)
 
 # Current algorithm/format generation for series projections (A1).
-SERIES_PROJECTION_GENERATION = 2
+SERIES_PROJECTION_GENERATION = 3
 
 
 def declared_run_tables() -> tuple[str, ...]:
@@ -132,3 +137,35 @@ def cleanup_run_tables(
     for cache_table in PROJECT_CACHE_TABLES:
         if cache_table in existing:
             cursor.execute(f"DELETE FROM {cache_table}")
+
+
+def ensure_mutation_tracker(conn) -> None:
+    """Install historical change counters on `metrics` without altering migrations."""
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS vis_metrics_mutations("
+        "run_id TEXT PRIMARY KEY, mutation_seq INTEGER NOT NULL) WITHOUT ROWID"
+    )
+    # Explicit insertions into a hole in historical IDs are not append-only.
+    # MAX(id) here is the table's rightmost rowid, independent of run length.
+    conn.execute(
+        "CREATE TRIGGER IF NOT EXISTS vis_metrics_mut_backfill "
+        "AFTER INSERT ON metrics WHEN NEW.id < (SELECT MAX(id) FROM metrics) BEGIN "
+        "INSERT INTO vis_metrics_mutations(run_id, mutation_seq) VALUES(NEW.run_id, 1) "
+        "ON CONFLICT(run_id) DO UPDATE SET mutation_seq = mutation_seq + 1; END"
+    )
+    conn.execute(
+        "CREATE TRIGGER IF NOT EXISTS vis_metrics_mut_update "
+        "AFTER UPDATE ON metrics BEGIN "
+        "INSERT INTO vis_metrics_mutations(run_id, mutation_seq) VALUES(OLD.run_id, 1) "
+        "ON CONFLICT(run_id) DO UPDATE SET mutation_seq = mutation_seq + 1; "
+        "INSERT INTO vis_metrics_mutations(run_id, mutation_seq) VALUES(NEW.run_id, 1) "
+        "ON CONFLICT(run_id) DO UPDATE SET mutation_seq = mutation_seq + 1; "
+        "END"
+    )
+    conn.execute(
+        "CREATE TRIGGER IF NOT EXISTS vis_metrics_mut_delete "
+        "AFTER DELETE ON metrics BEGIN "
+        "INSERT INTO vis_metrics_mutations(run_id, mutation_seq) VALUES(OLD.run_id, 1) "
+        "ON CONFLICT(run_id) DO UPDATE SET mutation_seq = mutation_seq + 1; "
+        "END"
+    )

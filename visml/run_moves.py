@@ -95,6 +95,7 @@ from visml.admission import (
     resolve_run_redirect as _resolve_run_redirect,
 )
 from visml.projections import DERIVED_PROJECTIONS
+from visml.storage import dumps
 
 _VERSION = 1
 
@@ -419,34 +420,27 @@ def _transform(source, target, source_project, run_id, target_project, move_id, 
             new_id = _insert(target, table, row, ("id",) if table in _AUTO_IDS else ())
             if table == "metrics":
                 record_ids[row["id"]] = new_id
-    # Preserve manual summary ledger across moves (with last_rowid=0 so target
-    # recomputes rowid bounds cleanly), then purge derived/tracker rows on source.
+    # Destination metric IDs belong to another database. Never transplant
+    # an accumulator without its prefix. Preserve the user's edits independently.
     if "vis_committed_summaries" in tables:
         cs_row = source.execute(
-            "SELECT defs_hash, auto_summary, stats, manual_summary, deleted_keys "
-            "FROM vis_committed_summaries WHERE run_id=?",
+            "SELECT manual_summary,deleted_keys FROM vis_committed_summaries WHERE run_id=?",
             (run_id,),
         ).fetchone()
         if cs_row:
-            from visml.committed_summary import ensure_committed_summary_table
+            from visml.committed_summary import sync_committed_summary
 
-            ensure_committed_summary_table(target)
+            summary, stats = sync_committed_summary(
+                target,
+                run_id,
+                metric_defs=json.loads(state["metric_defs"]),
+                is_shared=state["source"] == "sdk-shared",
+                manual_summary=json.loads(cs_row["manual_summary"]),
+                deleted_keys=set(json.loads(cs_row["deleted_keys"])),
+            )
             target.execute(
-                "INSERT INTO vis_committed_summaries("
-                "run_id, last_rowid, defs_hash, auto_summary, stats, manual_summary, deleted_keys"
-                ") VALUES(?, 0, ?, ?, ?, ?, ?) "
-                "ON CONFLICT(run_id) DO UPDATE SET "
-                "last_rowid=0, defs_hash=excluded.defs_hash, auto_summary=excluded.auto_summary,"
-                "stats=excluded.stats, manual_summary=excluded.manual_summary,"
-                "deleted_keys=excluded.deleted_keys",
-                (
-                    run_id,
-                    cs_row["defs_hash"],
-                    cs_row["auto_summary"],
-                    cs_row["stats"],
-                    cs_row["manual_summary"],
-                    cs_row["deleted_keys"],
-                ),
+                "UPDATE vis_run_state SET summary=?,reducer_state=? WHERE run_id=?",
+                (dumps(summary), dumps(stats), run_id),
             )
     for table in sorted(derived_move_tables):
         if table in tables:

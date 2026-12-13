@@ -660,28 +660,6 @@ def create_app(*, token=None, lock=True, allowed_hosts=None):
             project = hello["project"]
             await asyncio.to_thread(tracking.project_info, project)
 
-            def _poll_revisions(
-                prev_sig: tuple[tuple[int, int, int], ...] | None,
-                prev_revs: dict[str, int] | None,
-            ) -> tuple[tuple[tuple[int, int, int], ...], dict[str, int]]:
-                db_p = project_path(project)
-
-                def _sig(p: Path) -> tuple[int, int, int]:
-                    try:
-                        st = os.stat(p)
-                        return (st.st_ino, st.st_mtime_ns, st.st_size)
-                    except OSError:
-                        return (0, 0, 0)
-
-                sig = (_sig(db_p), _sig(Path(f"{db_p}-wal")))
-                if prev_revs is not None and prev_sig == sig:
-                    return sig, prev_revs
-                with db(project, readonly=True) as conn:
-                    revs = dict(
-                        conn.execute("SELECT run_id,revision FROM vis_data_revisions")
-                    )
-                return sig, revs
-
             initial_metrics_sent = asyncio.Event()
 
             async def metrics_producer():
@@ -689,13 +667,10 @@ def create_app(*, token=None, lock=True, allowed_hosts=None):
 
                 Never blocked by workspace/Idea summary errors or latency.
                 """
-                watermark = None
-                rev_sig = None
+                watch = subscriptions.MetricWatch(project)
                 while True:
-                    rev_sig, current = await asyncio.to_thread(
-                        _poll_revisions, rev_sig, watermark
-                    )
-                    if watermark != current:
+                    current = await asyncio.to_thread(watch.poll)
+                    if current is not None:
                         await send(
                             {
                                 "type": "metrics.changed",
@@ -703,10 +678,9 @@ def create_app(*, token=None, lock=True, allowed_hosts=None):
                                 "revisions": current,
                             }
                         )
-                        watermark = current
                     if not initial_metrics_sent.is_set():
                         initial_metrics_sent.set()
-                    await asyncio.sleep(1)
+                    await asyncio.sleep(watch.interval())
 
             async def workspace_producer():
                 """Independent workspace section producer (T15 SectionVersions).

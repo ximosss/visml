@@ -19,9 +19,9 @@ from visml.admission import (
 )
 from visml.admission import process_identity as identity
 from visml.committed_summary import filter_summary_values as summary_values
-from visml.committed_summary import sync_committed_summary
+from visml.committed_summary import resume_summary, sync_committed_summary
 from visml.definitions import persist_config
-from visml.storage import db, digest, dumps, uid
+from visml.storage import bind_writer, db, digest, dumps, uid, validate_writer
 
 
 class RunNotReadyError(RuntimeError):
@@ -130,6 +130,7 @@ def register(run):
     with db(run.project) as conn:
         conn.execute("BEGIN IMMEDIATE")
         check_run_not_redirected(conn, run.id)
+        run._vis_writer_token = bind_writer(conn, run.id)
         check_reserved_identity(conn, run.id)
         _reap(conn, run.id)
         previous = conn.execute(
@@ -238,6 +239,10 @@ def register(run):
             conn.execute(
                 "INSERT OR IGNORE INTO vis_group_runs VALUES(?,?)", (gid, run.id)
             )
+        if previous:
+            resume_summary(conn, previous)
+        else:
+            sync_committed_summary(conn, run.id, metric_defs={}, is_shared=True)
         run._vis_metric_defs = json.loads(previous["metric_defs"]) if previous else {}
     run._vis_shared_summary_baseline = {}
     run._vis_shared_stats_baseline = {}
@@ -304,6 +309,7 @@ def _persist(run, exit_code=None):
         origins = dict(run._vis_origins)
     with db(run.project) as conn:
         conn.execute("BEGIN IMMEDIATE")
+        validate_writer(conn, run.id, run._vis_writer_token)
         producer = conn.execute(
             "SELECT status FROM vis_run_producers WHERE id=?", (run._vis_producer_id,)
         ).fetchone()

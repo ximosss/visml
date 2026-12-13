@@ -458,3 +458,36 @@ export function mergeMonotonicMetricSeries<TSeries extends { run_id: string }>(o
     catchupRunIds,
   };
 }
+
+/** Reclassify in-flight work by current viewport and exact run membership.
+ * A live revision bump alone must never cancel a useful response. */
+export function requestPriority(
+  requested: readonly NormalizedScopeRequest[],
+  request: { scope: string; keys: string[]; runIds: string[] },
+): MetricPriority | null {
+  const spec = requested.find(item => item.scope === request.scope);
+  if (!spec) return null;
+  const runs = new Set(request.runIds);
+  let priority: MetricPriority | null = null;
+  for (const need of spec.items) {
+    if (!request.keys.includes(need.key) || !need.runIds.some(id => runs.has(id))) continue;
+    if (!need.priority) return 0;
+    priority = 1;
+  }
+  return priority;
+}
+
+/** Preserve selection order. An incomplete catalog cannot exclude runs. */
+export function resolvePanelRuns(
+  selected: string[], catalog: ReadonlyMap<string, ReadonlySet<string>>,
+  keys: readonly string[], limit: number, all: boolean,
+): string[] {
+  const sets = keys.map(k => catalog.get(k));
+  if (!sets.length || sets.some(set => !set)) return all ? selected : selected.slice(0, limit);
+  const runs: string[] = [];
+  for (const id of selected) {
+    if (sets.some(set => set?.has(id))) runs.push(id);
+    if (!all && runs.length >= limit) break;
+  }
+  return runs;
+}

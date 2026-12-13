@@ -47,6 +47,7 @@ def metric_record(entry: LogEntry | dict) -> dict:
         "project": entry["project"],
         "run": entry["run"],
         "run_id": entry.get("run_id"),
+        **({"vis_writer_token": entry["vis_writer_token"]} if entry.get("vis_writer_token") else {}),
         "metrics": utils.serialize_values(entry.get("metrics") or {}),
         "step": entry.get("step"),
         "timestamp": entry.get("timestamp"),
@@ -65,6 +66,7 @@ def system_metric_record(entry: SystemLogEntry | dict) -> dict:
         "project": entry["project"],
         "run": entry["run"],
         "run_id": entry.get("run_id"),
+        **({"vis_writer_token": entry["vis_writer_token"]} if entry.get("vis_writer_token") else {}),
         "metrics": utils.serialize_values(entry.get("metrics") or {}),
         "timestamp": entry.get("timestamp"),
         "log_id": entry.get("log_id"),
@@ -78,6 +80,7 @@ def alert_record(entry: AlertEntry | dict) -> dict:
         "project": entry["project"],
         "run": entry["run"],
         "run_id": entry.get("run_id"),
+        **({"vis_writer_token": entry["vis_writer_token"]} if entry.get("vis_writer_token") else {}),
         "title": entry["title"],
         "text": entry.get("text"),
         "level": entry.get("level"),
@@ -180,25 +183,38 @@ def parse_fragment_bytes(data: bytes) -> list[dict]:
 def _group_by_run(records: list[dict]) -> dict[tuple, list[dict]]:
     grouped: dict[tuple, list[dict]] = {}
     for record in records:
-        key = (record.get("project"), record.get("run"), record.get("run_id"))
+        key = (record.get("project"), record.get("run"), record.get("run_id"), str(record.get("vis_writer_token") or ""))
         grouped.setdefault(key, []).append(record)
     return grouped
 
 
 def import_records(records: list[dict]) -> int:
     from trackio.sqlite_storage import SQLiteStorage  # noqa: PLC0415
+    from visml.storage import StaleWrite
+
+    def replay(write, group, token, **kwargs):
+        try:
+            return write(writer_token=token, **kwargs)
+        except StaleWrite:
+            # Preserve the entire group before acknowledging inbox files. A
+            # quarantine I/O error leaves the originals available for retry.
+            import warnings
+            path = FragmentWriter().write_local(group, utils.TRACKIO_DIR / "quarantine")
+            warnings.warn(f"Stale local records quarantined at {path}", stacklevel=2)
+            return {"inserted_count": 0}
+
 
     metric_records = [r for r in records if r.get("kind") == METRIC_KIND]
     system_records = [r for r in records if r.get("kind") == SYSTEM_METRIC_KIND]
     alert_records = [r for r in records if r.get("kind") == ALERT_KIND]
     imported = 0
 
-    for (project, run, run_id), group in _group_by_run(metric_records).items():
+    for (project, run, run_id, token), group in _group_by_run(metric_records).items():
         if not project or not run:
             continue
         config = next((r["config"] for r in reversed(group) if r.get("config")), None)
         has_timestamps = all(r.get("timestamp") for r in group)
-        receipt = SQLiteStorage.bulk_log(
+        receipt = replay(SQLiteStorage.bulk_log, group, token,
             project=project,
             run=run,
             run_id=run_id,
@@ -215,11 +231,11 @@ def import_records(records: list[dict]) -> int:
             else len(group)
         )
 
-    for (project, run, run_id), group in _group_by_run(system_records).items():
+    for (project, run, run_id, token), group in _group_by_run(system_records).items():
         if not project or not run:
             continue
         has_timestamps = all(r.get("timestamp") for r in group)
-        SQLiteStorage.bulk_log_system(
+        receipt = replay(SQLiteStorage.bulk_log_system, group, token,
             project=project,
             run=run,
             run_id=run_id,
@@ -227,13 +243,13 @@ def import_records(records: list[dict]) -> int:
             timestamps=[r["timestamp"] for r in group] if has_timestamps else None,
             log_ids=[r.get("log_id") for r in group],
         )
-        imported += len(group)
+        imported += len(group) if receipt is None else receipt["inserted_count"]
 
-    for (project, run, run_id), group in _group_by_run(alert_records).items():
+    for (project, run, run_id, token), group in _group_by_run(alert_records).items():
         if not project or not run:
             continue
         has_timestamps = all(r.get("timestamp") for r in group)
-        SQLiteStorage.bulk_alert(
+        receipt = replay(SQLiteStorage.bulk_alert, group, token,
             project=project,
             run=run,
             run_id=run_id,
@@ -244,7 +260,7 @@ def import_records(records: list[dict]) -> int:
             timestamps=[r["timestamp"] for r in group] if has_timestamps else None,
             alert_ids=[r.get("alert_id") for r in group],
         )
-        imported += len(group)
+        imported += len(group) if receipt is None else receipt["inserted_count"]
 
     return imported
 

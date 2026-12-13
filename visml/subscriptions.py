@@ -18,6 +18,7 @@ import json
 import os
 import threading
 from pathlib import Path
+from time import monotonic
 from typing import Any
 
 from visml import facts, ideas, notes
@@ -41,6 +42,39 @@ def _stat_sig(path: Path) -> tuple[int, int, int]:
         return (st.st_ino, st.st_mtime_ns, st.st_size)
     except OSError:
         return (0, 0, 0)
+
+
+class MetricWatch:
+    """Observe local DB/WAL changes separately from workspace projections.
+
+    Short checks during a burst let the chart see committed data between
+    workspace refreshes. Idle files cost only stat calls, never SQLite reads.
+    """
+
+    def __init__(self, project: str):
+        self.project = project
+        self._sig: tuple[Any, ...] | None = None
+        self._revisions: dict[str, int] | None = None
+        self._active_until = 0.0
+
+    def poll(self) -> dict[str, int] | None:
+        path = project_path(self.project)
+        sig = (_stat_sig(path), _stat_sig(Path(f"{path}-wal")))
+        if sig == self._sig:
+            return None
+        with db(self.project, readonly=True) as conn:
+            revisions = dict(
+                conn.execute("SELECT run_id,revision FROM vis_data_revisions")
+            )
+        self._sig = sig
+        if revisions == self._revisions:
+            return None
+        self._revisions = revisions
+        self._active_until = monotonic() + 5
+        return revisions
+
+    def interval(self) -> float:
+        return 0.25 if monotonic() < self._active_until else 1.0
 
 
 def _db_file_sig(project: str) -> tuple[Any, ...]:

@@ -10,11 +10,12 @@ import os
 import threading
 from collections import OrderedDict
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import orjson
 
 from visml import read_guard
+from visml.projections import ensure_mutation_tracker as ensure_mutation_tracker
 from visml.storage import db, digest, project_path
 
 _QUERY_MEM_CACHE_MAX = 64
@@ -91,46 +92,61 @@ def run_data_revisions(conn) -> dict[str, int]:
     return revisions
 
 
-def ensure_mutation_tracker(conn) -> None:
-    """Lazily install UPDATE/DELETE mutation counters on `metrics` without altering migrations."""
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS vis_metrics_mutations("
-        "run_id TEXT PRIMARY KEY, mutation_seq INTEGER NOT NULL) WITHOUT ROWID"
+_MUTATION_SCHEMA = frozenset(
+    {
+        "vis_metrics_mutations",
+        "vis_metrics_mut_update",
+        "vis_metrics_mut_delete",
+        "vis_metrics_mut_backfill",
+    }
+)
+
+
+def tracked_schema(conn) -> set[str]:
+    """Discover optional indexes once per snapshot. All mutation triggers are required."""
+    names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master")}
+    return names if _MUTATION_SCHEMA <= names else set()
+
+
+class SeriesSource(NamedTuple):
+    instance: str
+    generation: int
+    mutation: int
+
+
+def series_sources(
+    conn, schema: set[str], run_ids: list[str]
+) -> dict[str, SeriesSource]:
+    """Read all selected identities at the query watermark, including sparse generations."""
+    if not {"vis_db_instance", "vis_run_instances"} <= schema:
+        return {}
+    instance = conn.execute(
+        "SELECT instance_id FROM vis_db_instance WHERE id=1"
+    ).fetchone()
+    if not instance or not instance[0]:
+        return {}
+    marks = ",".join("?" for _ in run_ids)
+    generations = dict(
+        conn.execute(
+            f"SELECT run_id,generation FROM vis_run_instances WHERE run_id IN ({marks})",
+            run_ids,
+        )
     )
-    conn.execute(
-        "CREATE TRIGGER IF NOT EXISTS vis_metrics_mut_update "
-        "AFTER UPDATE ON metrics BEGIN "
-        "INSERT INTO vis_metrics_mutations(run_id, mutation_seq) VALUES(OLD.run_id, 1) "
-        "ON CONFLICT(run_id) DO UPDATE SET mutation_seq = mutation_seq + 1; "
-        "INSERT INTO vis_metrics_mutations(run_id, mutation_seq) VALUES(NEW.run_id, 1) "
-        "ON CONFLICT(run_id) DO UPDATE SET mutation_seq = mutation_seq + 1; "
-        "END"
+    mutations = dict(
+        conn.execute(
+            f"SELECT run_id,mutation_seq FROM vis_metrics_mutations WHERE run_id IN ({marks})",
+            run_ids,
+        )
     )
-    conn.execute(
-        "CREATE TRIGGER IF NOT EXISTS vis_metrics_mut_delete "
-        "AFTER DELETE ON metrics BEGIN "
-        "INSERT INTO vis_metrics_mutations(run_id, mutation_seq) VALUES(OLD.run_id, 1) "
-        "ON CONFLICT(run_id) DO UPDATE SET mutation_seq = mutation_seq + 1; "
-        "END"
-    )
+    return {
+        rid: SeriesSource(instance[0], generations.get(rid, 0), mutations.get(rid, 0))
+        for rid in run_ids
+    }
 
 
 def read_mutation_seqs(conn) -> tuple[bool, dict[str, int]]:
-    """Return `(tracker_ready, {run_id: mutation_seq})` from a readonly connection."""
-    has_table = bool(
-        conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='vis_metrics_mutations'"
-        ).fetchone()
-    )
-    if not has_table:
-        return False, {}
-    trig_count = int(
-        conn.execute(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type='trigger' "
-            "AND name IN ('vis_metrics_mut_update','vis_metrics_mut_delete')"
-        ).fetchone()[0]
-    )
-    if trig_count < 2:
+    """Return (tracker_ready, {run_id: mutation_seq}) from a readonly connection."""
+    if not tracked_schema(conn):
         return False, {}
     seqs = {
         r["run_id"]: int(r["mutation_seq"])

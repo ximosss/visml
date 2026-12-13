@@ -449,7 +449,6 @@ def run_import_job(project, job_id, *, batch_size=1000, max_batches=None):
                             log_ids=[r[5] for r in batch_rows],
                             ignore_duplicates=False,
                             split_traces=False,
-                            update_summary=False,
                             prebuilt_json=[r[4] for r in batch_rows],
                         )
                     offset = handle.tell()

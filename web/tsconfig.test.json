@@ -17,6 +17,7 @@
     "src/lib/liveRoute.ts",
     "src/lib/panelBank.ts",
     "src/lib/notebookLayout.ts",
+    "src/lib/layoutCommit.ts",
     "src/lib/artifacts.ts",
     "src/lib/rollouts.ts",
     "src/lib/colors.ts",
@@ -25,6 +26,8 @@
     "src/lib/markdownOutline.ts",
     "src/lib/runExplorer.ts",
     "src/lib/tables.ts",
+    "src/lib/lineChart.ts",
+    "src/lib/sectionPages.ts",
     "src/lib/metricScheduler.ts"
   ]
 }

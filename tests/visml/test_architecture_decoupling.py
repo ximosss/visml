@@ -18,7 +18,7 @@ import json
 import sqlite3
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, nullcontext
+from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import patch
 
@@ -87,6 +87,7 @@ def test_visml_module_import_graph_is_strict_dag():
     # Key architectural boundaries from target design matrix:
     assert all_edges["storage"].issubset({"admission", "projections", "read_guard"})
     assert all_edges["projections"] == set()
+    assert all_edges["series_cache"] == set()
     assert "tracking" not in all_edges["tables"]
     assert "tracking" not in all_edges["comparison"]
     assert "ideas" not in all_edges["notes"]
@@ -123,17 +124,15 @@ def test_metric_snapshot_truth_and_cas_cache_publication_matrix(
         b = next(item for item in res["series"] if item["metric_key"] == "b")
         return [pt["step"] for pt in b["points"]], b["statistics"]["mean"]
 
-    original_db = t.db
+    original_publish = t.series_cache.persist
     ready, release = threading.Event(), threading.Event()
 
-    @contextmanager
-    def observed_db(*args, **kwargs):
-        if not kwargs.get("readonly") and not ready.is_set():
+    def observed_publish(*args, **kwargs):
+        if not ready.is_set():
             ready.set()
             if not release.wait(10):
                 raise TimeoutError("Writer barrier never released")
-        with original_db(*args, **kwargs) as conn:
-            yield conn
+        return original_publish(*args, **kwargs)
 
     mutex = threading.Lock()
     arrived = threading.Event()
@@ -149,7 +148,7 @@ def test_metric_snapshot_truth_and_cas_cache_publication_matrix(
     append(100, {"a": 100})
 
     with (
-        patch.object(t, "db", observed_db),
+        patch.object(t.series_cache, "persist", observed_publish),
         patch.object(t, "_SERIES_INCREMENTAL_MAX_DELTA", 2000 if incremental else 0),
     ):
         with ThreadPoolExecutor(max_workers=2) as pool:
@@ -504,7 +503,7 @@ def test_a0_commit_boundary_failed_write_replay_idempotency_and_idle_skip(
 
 
 def test_a1_legacy_poisoned_v1_series_cache_is_never_trusted(isolated_storage):
-    """G05 / A1: Legacy poisoned vis_series_cache* rows are ignored; v2 rebuilds exact stats."""
+    """G05 / A1: Legacy poisoned vis_series_cache* rows are ignored; v3 rebuilds exact stats."""
     import zlib
 
     import orjson
@@ -588,7 +587,7 @@ def test_a2_chunked_delta_above_2000_and_shared_lock_budget(isolated_storage):
     """G06 / A2: Appending >2000 rows uses chunked delta (0 full rescans); held write lock has bounded total wait."""
     import time
 
-    from visml import metric_projection
+    from visml import series_cache
     from visml.storage import project_path
 
     p = "a2-scale"
@@ -604,7 +603,7 @@ def test_a2_chunked_delta_above_2000_and_shared_lock_budget(isolated_storage):
             ],
         )
 
-    # Warm v2 projection for all 12 runs
+    # Warm v3 projection for all 12 runs
     baseline = t.metric_query(p, runs, ["loss"], max_points=250)
     assert len(baseline["series"]) == 12
 
@@ -627,7 +626,7 @@ def test_a2_chunked_delta_above_2000_and_shared_lock_budget(isolated_storage):
     assert s0["statistics"]["mean"] == pytest.approx(1012.0)
 
     # Disabling cache publication MUST return identical series & watermarks.
-    with patch.object(metric_projection, "CACHE_PUBLISH_ENABLED", False):
+    with patch.object(series_cache, "CACHE_PUBLISH_ENABLED", False):
         res_nopub = t.metric_query(p, ["r0"], ["loss"], max_points=250)
     assert res_nopub["watermark"] == res_2005["watermark"]
     assert res_nopub["series"][0]["statistics"] == s0["statistics"]
@@ -765,7 +764,7 @@ def test_a5_cold_delete_and_restore_instance_rotation(isolated_storage, tmp_path
             "INSERT INTO metrics(run_id,run_name,timestamp,step,metrics) VALUES('r1','r1','2026-12-11T00:00:00',0,'{\"loss\":10.0}')"
         )
 
-    # Populate v2 series projection and table summary projection.
+    # Populate v3 series projection and table summary projection.
     s1 = t.metric_query(p, ["r1"], ["loss"], max_points=50)
     assert s1["series"][0]["statistics"]["mean"] == pytest.approx(10.0)
     tables.table_summary(p)
@@ -775,6 +774,7 @@ def test_a5_cold_delete_and_restore_instance_rotation(isolated_storage, tmp_path
     backup.create_backup(bundle)
     restored = tmp_path / "restored"
     backup.restore_backup(bundle, restored)
+    assert not (restored / ".visml-cache").exists()
     with db(p, readonly=True) as orig_conn:
         orig_inst = read_db_instance(orig_conn)
     with sqlite3.connect(restored / f"{p}.db") as rest_conn:

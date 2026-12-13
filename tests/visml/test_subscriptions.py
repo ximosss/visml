@@ -47,3 +47,29 @@ def test_websocket_reports_external_changes_and_enforces_local_boundary(experime
             ):
                 pass
         assert exc_info.value.code == 4403
+
+
+def test_metric_watch_tracks_active_bursts_without_polling_idle_sqlite(
+    experiment, monkeypatch
+):
+    watch = subscriptions.MetricWatch("test-project")
+    now = 10.0
+    monkeypatch.setattr(subscriptions, "monotonic", lambda: now)
+    first = watch.poll()
+    assert first is not None and watch.interval() == 0.25
+    now += 6
+    assert watch.interval() == 1.0
+    # Ignore layout changes even if the source file signature changes.
+    tracking.update_project("test-project", {"target": 0.5})
+    assert watch.poll() is None and watch.interval() == 1.0
+    with subscriptions.db("test-project") as conn:
+        conn.execute("""INSERT INTO metrics(run_id,run_name,timestamp,step,metrics)
+            VALUES('active','active','2026-12-13',1,'{"loss":1}')""")
+    assert watch.poll()["active"] > 0
+    assert watch.interval() == 0.25
+    # WAL housekeeping may change the signature one last time.
+    assert watch.poll() is None
+    monkeypatch.setattr(
+        subscriptions, "db", lambda *args, **kwargs: pytest.fail("idle read")
+    )
+    assert watch.poll() is None

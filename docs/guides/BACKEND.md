@@ -53,6 +53,10 @@ with wandb.init(
 
 `log()` 是后台队列，不等于返回时已经持久化。`run.flush()` 返回是否成功，`write_failures` 和 `last_persisted_step` 可检查记录健康；SQLite 写失败尝试上游 JSONL recovery inbox，服务启动后由后台轮询导入。磁盘满、断电或 SIGKILL 仍可能丢失未持久化数据。
 
+**本地恢复与升级。** SQLite 会话的恢复片段绑定数据库实例和 run 代次。项目恢复、run 删除重建或移动后，旧片段不能直接写入另一实例。旧版片段缺少身份信息且目标是受管 run 时也会隔离。告警会给出数据根目录下 `quarantine/<writer>/*.jsonl` 的位置。核对原项目、备份、时间与 log_id 后再决定怎样恢复。不要把隔离文件直接移回 inbox。
+
+升级旧库时建议先备份。摘要按 run 迁移，自动累计从已提交行恢复。旧库若没有手工键历史，迁移仅能根据已有摘要与重算值的差异推断手工覆盖。与自动值完全相同的历史手工赋值无法区分，已被覆盖且没有备份的值无法从原始指标推回。
+
 ### 捕获进程日志和退出码
 
 ```sh
@@ -114,8 +118,8 @@ wandb.log({"train/reward": 0.7, "step": 100})
 - `--axis defined` 按 `define_metric(step_metric=...)` 选轴；原始 bird 导入保留 `prime_step` 等轴定义。
 - 指标查询返回 revision、精确原始统计（`statistics: {count, min, max, mean}`）、是否降采样及算法；平滑先作用于完整前缀，再切片/降采样。不能拿降采样点计算精确统计或显著性。
 - 规模与并发上限：单次 `metrics/query` 最多 200 个 run × 200 个 key、最多 10,000 展示点（默认 1,000），原始分页单次最多 200,000 点（`--raw --after ...`）；`runs/query`、`tables/query`、`episodes/query` 单页上限 500；请求体上限 2 MB。NaN/Inf 有明确标记，不输出非法 JSON 数字。
-- 后端增量缓存与隔离：`tracking.py` 维护 per-run 指标目录缓存（`vis_run_catalog_*`）、per-run 聚合元数据（`vis_run_agg_meta`）、mutation-safe 紧凑序列缓存（`vis_series_cache*` + `vis_metrics_mutations` 触发器）；`read_guard` 将指标读（4 槽）与重读（2 槽）隔离，客户端断开时中断 SQLite 扫描并返回 `499`。
-- 实时推送：SDK 写入触发 `vis_revision_clock` 与 `vis_data_revisions`，WS `/api/vis/v1/events` 每秒检查并推送 `metrics.changed` / `workspace.changed`，空闲超过 15 秒发送 `ping` 心跳以探测半开 SSH 隧道。WS 仅作为失效通知，不是唯一数据源。
+- 本地增量缓存。项目库维护按 run 的目录和汇总元数据。曲线缓存位于数据根目录下的 `.visml-cache/series-v3.sqlite`，可重建，不进入备份。停止本机 Vis-ML 后可删除该缓存目录以释放空间。首次查看需重新提取。
+- 实时推送。SDK 提交更新版本。打开本机工作区后，指标订阅在最近有变化时每 250 ms 检查 DB 和 WAL，连续 5 秒无变化恢复为每秒检查。工作区元数据独立刷新。检查间隔不代表从记录到绘制的总延迟。
 - 对比与聚合：`compare` 返回右减左差值、配置 diff 与可验证的历史 Git 代码 diff（未知/不同口径不强算可比差值）；`aggregate` 要求明确 `replicate_key`、不同种子、其余配置一致、可信同口径，仅按精确公共 x 对齐，返回 n/mean/样本标准差/min/max（不插值，不把 shared producer 当种子，不证明显著性）。
 
 ## 表格、多模态媒体、Rollout 与产物

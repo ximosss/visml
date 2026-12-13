@@ -81,6 +81,13 @@ def _tree(root: Path):
     def walk(directory, omitted=False):
         nonlocal count, size
         for path in sorted(directory.iterdir()):
+            if (
+                directory == root
+                and path.name == ".visml-cache"
+                and path.is_dir()
+                and not path.is_symlink()
+            ):
+                continue
             info = path.lstat()
             name = path.relative_to(root).as_posix()
             _member_path(name)

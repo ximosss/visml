@@ -1,3 +1,4 @@
+import { buildChartData, prettyMetricTitle, type NotebookBandSeries } from '../../lib/lineChart';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle, ArrowDown, ArrowUp, ArrowUpRight,
@@ -8,28 +9,25 @@ import {
 } from 'lucide-react';
 import type {
   Api, GroupAggregateResult, JsonObject, LayoutPanel, LayoutRecord, Metric,
-  MetricPoint, Run, RunGroup, TableCatalogEntry, TableRowRecord, XAxis,
+  Run, RunGroup, TableCatalogEntry, TableRowRecord, XAxis,
 } from '../../lib/api';
-import { ApiError } from '../../lib/api';
+import { useRunsLayout } from './useRunsLayout';
 import type {
   GroupAggMode, GroupShadingMode, PanelGroupAggMode, PointAggregationMethod, SmoothMethod, TooltipMode,
 } from '../../lib/extendedTypes';
 import {
-  hasExplicitPanelEdits, isSameLayoutPayload, notebookMetricSearch, notebookPanelsForSave,
-  reconcileLayoutConflict, serializeProjectLayoutWrite, splitNotebookPanels,
-  type LayoutConflictState,
+  hasExplicitPanelEdits, notebookMetricSearch, notebookPanelsForSave, splitNotebookPanels,
 } from '../../lib/notebookLayout';
 import { groupExplorerRuns, orderMetricSections, reorderItems } from '../../lib/runExplorer';
 import { isSummaryTableEntry } from '../../lib/tables';
 import {
-  buildGroupColorMap, buildRunColorMap, formatCompactNumber, getSeriesPalette,
+  buildGroupColorMap, buildRunColorMap, formatCompactNumber,
   runColor, shortRunLabel, type XAxisFormatMode,
 } from '../../lib/colors';
 import { cn } from '../../lib/cn';
 import { useI18n } from '../../lib/i18n';
 import {
-  alignMetricXYSeries, applyPointSampling, applySeriesSmoothing, computeAggregatedBandPoints,
-  hasNonFinitePoints, parseSavedVizPanels, seriesToCsv, shouldAutoBarChart, toRelativeTimePoints,
+  parseSavedVizPanels, seriesToCsv,
   vizPanelToCsv, type CustomVizPanel,
 } from '../../lib/panelBank';
 import { Badge } from '../../components/ui/badge';
@@ -42,20 +40,22 @@ import { Slider } from '../../components/ui/slider';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '../../components/ui/table';
 import {
   NotebookChart,
-  type LineDashKind, type NotebookBandSeries, type NotebookChartHandle, type NotebookSeries,
+  type NotebookChartHandle,
 } from '../../components/notebook/NotebookChart';
 import { createCrosshairSyncBus, createHoverSyncBus } from '../../lib/chartSync';
 import {
   BarPanelChart, BoxPlotPanelChart, HeatmapPanelChart, HistogramPanelChart,
   ImportancePanelChart, ParallelCoordsChart, PiePanelChart, RadarPanelChart,
-  ScalarBarChart, ScatterPanelChart, type PanelChartHandle, type ScalarBarItem,
+  ScalarBarChart, ScatterPanelChart, type PanelChartHandle,
 } from '../../components/notebook/PanelCharts';
 import { PanelEditorDialog, type PanelEditorMode } from '../../components/notebook/PanelEditorDialog';
 import { CollapsibleTableSection } from '../../components/notebook/DataTablePanel';
 import { SampleRowsCompareDialog } from '../../components/notebook/RowCompareDialog';
 import { OpenInTabButton } from '../../components/notebook/OpenInTabButton';
 import type { ViewTarget } from '../../lib/liveRoute';
-import { selectLookaheadSections } from '../../lib/metricScheduler';
+import { resolvePanelRuns } from '../../lib/metricScheduler';
+import { indexSectionPages, planViewport, planDrop, type DragItem } from '../../lib/sectionPages';
+import { useSectionViewport } from './useSectionViewport';
 import { RunExplorerSidebar } from './RunExplorerSidebar';
 import { metricScopeKey, useWorkspaceMetrics, type PanelQuery } from './useWorkspaceMetrics';
 import { RunCompareDialog } from './RunCompareDialog';
@@ -105,8 +105,6 @@ const DEFAULT_SECTION_PAGE_SIZE = 6;
 const DEFAULT_MAX_RUNS = 10;
 const DEFAULT_CUSTOM_SECTION = 'Custom';
 const TABLE_CATALOG_CACHE = new Map<string, TableCatalogEntry[]>();
-const MULTI_METRIC_DASHES: LineDashKind[] = ['solid', 'dashed', 'dotted', 'dashdot'];
-
 function downloadCsvFile(filename: string, csvText: string) {
   const blob = new Blob([csvText], { type: 'text/csv;charset=utf-8;' });
   const url = URL.createObjectURL(blob);
@@ -115,12 +113,6 @@ function downloadCsvFile(filename: string, csvText: string) {
   link.download = filename.endsWith('.csv') ? filename : `${filename}.csv`;
   link.click();
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
-
-function prettyMetricTitle(key: string): string {
-  const parts = key.split('/');
-  if (parts.length <= 1) return key;
-  return parts.slice(1).join(' / ');
 }
 
 function prettyTableTitle(key: string, sectionName: string): string {
@@ -212,10 +204,10 @@ export function RunsView({
   const [xAxis, setXAxis] = useState<XAxis>(() => initLayoutPayload?.x_axis ?? 'defined');
   const [logY, setLogY] = useState(() => initLayoutPayload?.global_log_y ?? false);
   const [ignoreOutliers, setIgnoreOutliers] = useState(() => initLayoutPayload?.ignore_outliers ?? false);
-  const [pointAggregation, setPointAggregation] = useState<PointAggregationMethod>('full');
+  const [pointAggregation, setPointAggregation] = useState<PointAggregationMethod>(() => initLayoutPayload?.point_aggregation ?? 'full');
   const [maxRuns, setMaxRuns] = useState(() => initLayoutPayload?.max_runs ?? DEFAULT_MAX_RUNS);
   const [sectionPageSize, setSectionPageSize] = useState<6 | 8>(() => (initGridCols === 4 ? 8 : DEFAULT_SECTION_PAGE_SIZE));
-  const [useGrouping, setUseGrouping] = useState(false);
+  const [useGrouping, setUseGrouping] = useState(() => initLayoutPayload?.use_grouping ?? false);
   const [internalRunGroupBy, setInternalRunGroupBy] = useState(() =>
     initialLayout
       ? (initialLayout.generated && initialLayout.payload.group_by === undefined && groups.length > 0
@@ -278,22 +270,9 @@ export function RunsView({
     initialSplitRef.current ? [...initialSplitRef.current.automatic.keys()] : [],
   );
   const [dragOverSection, setDragOverSection] = useState<string | null>(null);
-  const [dragItem, setDragItem] = useState<
-    | { kind: 'section'; name: string }
-    | { kind: 'metric'; key: string; fromSection: string }
-    | { kind: 'viz'; id: string; fromSection: string }
-    | { kind: 'custom-line'; id: string; fromSection: string }
-    | { kind: 'table'; key: string; fromSection: string }
-    | null
-  >(null);
+  const [dragItem, setDragItem] = useState<DragItem | null>(null);
 
   const [sectionPages, setSectionPages] = useState<Record<string, number>>({});
-  const [visibleSections, setVisibleSections] = useState<Set<string>>(() => new Set());
-  const [scrollDirection, setScrollDirection] = useState<'down' | 'up'>('down');
-  const lastScrollTopRef = useRef(0);
-  const canvasScrollRef = useRef<HTMLDivElement | null>(null);
-  const sectionNodesRef = useRef<Map<string, HTMLDivElement>>(new Map());
-  const sectionObserverRef = useRef<IntersectionObserver | null>(null);
   const [queryError, setQueryError] = useState<string | null>(null);
 
   // Fullscreen expand & unified W&B-style Panel Editor Modal
@@ -326,27 +305,9 @@ export function RunsView({
   const [aggregateResult, setAggregateResult] = useState<GroupAggregateResult | null>(null);
   const [aggregateError, setAggregateError] = useState<string | null>(null);
 
-  // Saved Layout (GET/PUT /layouts/runs — standard debounced auto-save without flicker/loop)
-  const [layoutRecord, setLayoutRecord] = useState<LayoutRecord | null>(() => initialLayout);
-  const [layoutLoaded, setLayoutLoaded] = useState(() => Boolean(initialLayout));
   const [autoPanels, setAutoPanels] = useState<Map<string, LayoutPanel>>(
     () => initialSplitRef.current?.automatic ?? new Map(),
   );
-  const [reloadLayout, setReloadLayout] = useState(0);
-  const [layoutError, setLayoutError] = useState<string | null>(null);
-  const [layoutConflict, setLayoutConflict] = useState<LayoutConflictState | null>(null);
-  const layoutConflictRef = useRef<LayoutConflictState | null>(null);
-  const editRevision = useRef(0);
-  const savedEditRevision = useRef(0);
-  const saveDelayRef = useRef(1000);
-  const [saveSeq, setSaveSeq] = useState(0);
-  const layoutWrite = useRef<AbortController | null>(null);
-  const layoutSavingRef = useRef(false);
-  const layoutRevisionRef = useRef(initialLayout?.revision ?? 0);
-  const committedLayoutPayloadRef = useRef<LayoutRecord['payload'] | null>(
-    initialLayout?.payload ?? null,
-  );
-  useEffect(() => () => layoutWrite.current?.abort(), []);
   const [customPanels, setCustomPanels] = useState<LayoutPanel[]>(() =>
     initialSplitRef.current
       ? initialSplitRef.current.pinned
@@ -357,8 +318,6 @@ export function RunsView({
   const [vizPanels, setVizPanels] = useState<CustomVizPanel[]>(
     () => (initLayoutPayload ? parseSavedVizPanels(initLayoutPayload.viz_panels) : []),
   );
-  const [showSavingIndicator, setShowSavingIndicator] = useState(false);
-
   useEffect(() => {
     if (openCompareSignal && openCompareSignal > 0 && runs.length >= 2) {
       const ids = [...selectedRunIds];
@@ -375,17 +334,9 @@ export function RunsView({
   groupsCountRef.current = groups.length;
 
   // Hydrate saved layout from preloaded initialLayout when available (avoids redundant GET /layouts/runs)
-  const applyLayoutRecord = useCallback((record: LayoutRecord) => {
-    const { automatic, pinned } = splitNotebookPanels(record.payload.panels);
-    setLayoutRecord(record);
-    layoutRevisionRef.current = record.revision;
-    committedLayoutPayloadRef.current = record.payload;
-    layoutConflictRef.current = null;
-    setLayoutConflict(null);
-    setLayoutError(null);
-    editRevision.current = 0;
-    savedEditRevision.current = 0;
-    setSaveSeq(0);
+  const applyLayoutRecord = useCallback((record: LayoutRecord, draft?: LayoutRecord['payload']) => {
+    const payload = draft ?? record.payload;
+    const { automatic, pinned } = splitNotebookPanels(payload.panels);
     setAutoPanels(automatic);
     setMetricOrder([...automatic.keys()]);
     setCustomPanels(
@@ -393,77 +344,56 @@ export function RunsView({
         .filter(p => p.custom || p.metric_keys.length !== 1)
         .map(p => ({ ...p, custom: true, pinned: false })),
     );
-    setVizPanels(parseSavedVizPanels(record.payload.viz_panels));
-    setCustomSectionNames(record.payload.custom_sections ?? []);
-    setSectionRenames(record.payload.section_renames ?? {});
-    setHiddenMetrics(record.payload.hidden_metrics ?? []);
-    setSmoothing(record.payload.global_smooth ?? 0);
-    setSmoothMethod(record.payload.global_smooth_method ?? 'ema');
-    setLogY(record.payload.global_log_y ?? false);
-    setIgnoreOutliers(record.payload.ignore_outliers ?? false);
-    setPointAggregation('full');
-    setMaxRuns(record.payload.max_runs ?? DEFAULT_MAX_RUNS);
-    setUseGrouping(false);
-    const loadedGroupBy = record.generated && record.payload.group_by === undefined && groupsCountRef.current > 0
+    setVizPanels(parseSavedVizPanels(payload.viz_panels));
+    setCustomSectionNames(payload.custom_sections ?? []);
+    setSectionRenames(payload.section_renames ?? {});
+    setHiddenMetrics(payload.hidden_metrics ?? []);
+    setSmoothing(payload.global_smooth ?? 0);
+    setSmoothMethod(payload.global_smooth_method ?? 'ema');
+    setLogY(payload.global_log_y ?? false);
+    setIgnoreOutliers(payload.ignore_outliers ?? false);
+    setPointAggregation(payload.point_aggregation ?? 'full');
+    setMaxRuns(payload.max_runs ?? DEFAULT_MAX_RUNS);
+    setUseGrouping(payload.use_grouping ?? false);
+    const loadedGroupBy = record.generated && payload.group_by === undefined && groupsCountRef.current > 0
       ? 'groups'
-      : (record.payload.group_by ?? '');
+      : (payload.group_by ?? '');
     setInternalRunGroupBy(loadedGroupBy);
-    if (record.payload.group_by !== undefined || !record.generated) {
+    if (payload.group_by !== undefined || !record.generated) {
       onSyncRunGroupBy?.(loadedGroupBy);
     }
-    setGroupAgg(record.payload.group_agg ?? 'mean');
-    setGroupShading(record.payload.group_shading ?? 'minmax');
-    setShowLegend(record.payload.show_legend ?? true);
-    setSyncCrosshair(record.payload.sync_crosshair ?? false);
-    setTooltipMode(record.payload.tooltip_mode ?? 'all');
-    setRelativeTime(record.payload.relative_time ?? true);
-    const loadedCols = record.payload.grid_cols ?? 3;
+    setGroupAgg(payload.group_agg ?? 'mean');
+    setGroupShading(payload.group_shading ?? 'minmax');
+    setShowLegend(payload.show_legend ?? true);
+    setSyncCrosshair(payload.sync_crosshair ?? false);
+    setTooltipMode(payload.tooltip_mode ?? 'all');
+    setRelativeTime(payload.relative_time ?? true);
+    const loadedCols = payload.grid_cols ?? 3;
     setGridCols(loadedCols);
     setSectionPageSize(loadedCols === 4 ? 8 : 6);
-    const loadedColors = record.payload.run_colors ?? {};
+    const loadedColors = payload.run_colors ?? {};
     setInternalCustomRunColors(loadedColors);
     onSyncCustomRunColors?.(loadedColors);
-    const loadedPinned = new Set(record.payload.pinned_runs ?? []);
+    const loadedPinned = new Set(payload.pinned_runs ?? []);
     setInternalPinnedRunIds(loadedPinned);
     onSyncPinnedRunIds?.(loadedPinned);
-    setTableSectionOverrides(record.payload.table_section_overrides ?? {});
-    setSummaryTableOrder(record.payload.summary_table_order ?? []);
-    if (record.payload.x_axis) setXAxis(record.payload.x_axis);
-    setSearch(record.payload.filter_regex ?? '');
-    setCollapsedSections(new Set(record.payload.collapsed_sections ?? []));
+    setTableSectionOverrides(payload.table_section_overrides ?? {});
+    setSummaryTableOrder(payload.summary_table_order ?? []);
+    setXAxis(payload.x_axis ?? 'defined');
+    setSearch(payload.filter_regex ?? '');
+    setCollapsedSections(new Set(payload.collapsed_sections ?? []));
     autoCollapseAppliedRef.current = !record.generated && record.revision > 0;
-    setSectionOrder(record.payload.section_order ?? []);
-    setPinnedSections(record.payload.pinned_sections ?? []);
-    setLayoutLoaded(true);
+    setSectionOrder(payload.section_order ?? []);
+    setPinnedSections(payload.pinned_sections ?? []);
   }, [onSyncRunGroupBy, onSyncCustomRunColors, onSyncPinnedRunIds]);
 
-  const hydratedProjectRef = useRef<string>(initialLayout ? projectId : '');
-  useEffect(() => {
-    if (reloadLayout === 0 && initialLayout && hydratedProjectRef.current !== projectId) {
-      hydratedProjectRef.current = projectId;
-      setLayoutError(null);
-      applyLayoutRecord(initialLayout);
-      return;
-    }
-    if (reloadLayout === 0 && hydratedProjectRef.current === projectId) return;
-    // Wait for NotebookApp's in-flight layout request instead of firing a duplicate GET /layouts/runs.
-    if (reloadLayout === 0 && !initialLayout && initialLayoutLoading) {
-      setLayoutLoaded(false);
-      return;
-    }
-    const ctrl = new AbortController();
-    setLayoutError(null);
-    setLayoutLoaded(false);
-    api.getLayout(projectId, 'runs', ctrl.signal).then(record => {
-      if (ctrl.signal.aborted) return;
-      hydratedProjectRef.current = projectId;
-      applyLayoutRecord(record);
-      onSyncLayout?.(record);
-    }).catch(error => {
-      if (!ctrl.signal.aborted) setLayoutError(error instanceof Error ? error.message : 'Failed to load layout');
-    });
-    return () => ctrl.abort();
-  }, [api, projectId, reloadLayout, initialLayout, initialLayoutLoading, applyLayoutRecord, onSyncLayout]);
+  const {
+    layoutLoaded, layoutError, layoutConflict, showSavingIndicator,
+    markLayoutDirty, reloadLayout, keepLocal, retryLayout,
+  } = useRunsLayout({
+    api, projectId, initialLayout, initialLayoutLoading, onSyncLayout,
+    hydrate: applyLayoutRecord, buildDraft: buildLayoutDraft,
+  });
 
   useEffect(() => {
     if (controlledSelectedRunIds) return;
@@ -520,14 +450,6 @@ export function RunsView({
       ctrl.abort();
     };
   }, [api, projectId, metricsRevision]);
-
-  function markLayoutDirty(delayMs = 1000) {
-    editRevision.current++;
-    saveDelayRef.current = delayMs;
-    setSaveSeq(v => v + 1);
-  }
-
-  const metricSeriesPalette = useMemo(() => getSeriesPalette(theme), [theme]);
 
   const runByIdMap = useMemo(() => {
     const map = new Map<string, Run>();
@@ -762,27 +684,9 @@ export function RunsView({
     return map;
   }, [catalog]);
 
-  // Resolve the exact selected runs that actually logged a panel's metrics before applying maxRuns.
-  // Prevents blank charts when a metric section (e.g. run_16) is owned by runs outside the first 10 runs.
   const resolveRunsForPanel = useCallback(
-    (keys: readonly string[], effMaxRuns: number, needsAllRuns: boolean): string[] => {
-      if (selectedRunList.length === 0) return [];
-      let union: Set<string> | null = null;
-      let allKnown = keys.length > 0;
-      for (const k of keys) {
-        const set = catalogRunSetByKey.get(k);
-        if (!set) {
-          allKnown = false;
-          break;
-        }
-        if (!union) union = new Set(set);
-        else for (const rid of set) union.add(rid);
-      }
-      const candidates = allKnown && union
-        ? selectedRunList.filter(rid => union.has(rid))
-        : selectedRunList;
-      return needsAllRuns ? candidates : candidates.slice(0, effMaxRuns);
-    },
+    (keys: readonly string[], limit: number, all: boolean) =>
+      resolvePanelRuns(selectedRunList, catalogRunSetByKey, keys, limit, all),
     [selectedRunList, catalogRunSetByKey],
   );
   const selectedRunsObj = useMemo(() => {
@@ -970,7 +874,7 @@ export function RunsView({
   }
 
   const focusPanelTarget = focus?.kind === 'panel' && focus.panel !== 'viz' ? focus : null;
-  const expandedMetric = useMemo(() => {
+  const expandedMetric = (() => {
     const resolved = focusPanelTarget
       ? focusPanelTarget.panel === 'logged'
         ? { kind: 'logged' as const, metricKey: focusPanelTarget.id, section: '' }
@@ -1005,175 +909,28 @@ export function RunsView({
       spec,
       title,
     };
-  }, [expandedTarget, focusPanelTarget?.panel, focusPanelTarget?.id, autoPanels, customPanels, smoothMethod, smoothing, xAxis]);
+  })();
 
-  // Track which expanded sections are currently in (or within 140px of) the scroll viewport so
-  // P0 fetches strictly target what the user sees, while adjacent sections/pages prefetch as P1.
-  useEffect(() => {
-    if (typeof IntersectionObserver === 'undefined') return;
-    const rootEl = canvasScrollRef.current;
-    const observer = new IntersectionObserver(
-      entries => {
-        setVisibleSections(prev => {
-          let changed = false;
-          const next = new Set(prev);
-          for (const entry of entries) {
-            const name = (entry.target as HTMLElement).dataset.sectionName;
-            if (!name) continue;
-            if (entry.isIntersecting) {
-              if (!next.has(name)) {
-                next.add(name);
-                changed = true;
-              }
-            } else if (next.has(name)) {
-              next.delete(name);
-              changed = true;
-            }
-          }
-          return changed ? next : prev;
-        });
-      },
-      { root: rootEl, rootMargin: '140px 0px', threshold: 0 },
-    );
-    sectionObserverRef.current = observer;
-    for (const node of sectionNodesRef.current.values()) {
-      observer.observe(node);
-    }
-    return () => {
-      observer.disconnect();
-      if (sectionObserverRef.current === observer) sectionObserverRef.current = null;
-    };
-  }, [viewMode, focus]);
-
-  const registerSectionNode = useCallback((sectionName: string, el: HTMLDivElement | null) => {
-    const prev = sectionNodesRef.current.get(sectionName);
-    if (prev && prev !== el) {
-      sectionObserverRef.current?.unobserve(prev);
-      sectionNodesRef.current.delete(sectionName);
-    }
-    if (el) {
-      el.dataset.sectionName = sectionName;
-      sectionNodesRef.current.set(sectionName, el);
-      sectionObserverRef.current?.observe(el);
-    }
-  }, []);
-
-  // Build section pagination slices once so both metric queries and DOM render use the exact same 6/8 cards.
-  const sectionCardSlices = useMemo(() => {
-    const map = new Map<
-      string,
-      {
-        totalCards: number;
-        totalPages: number;
-        safePage: number;
-        pageStart: number;
-        pageEnd: number;
-        pageViz: CustomVizPanel[];
-        pageCustomLines: LayoutPanel[];
-        pageMetrics: Metric[];
-      }
-    >();
-    for (const [sectionName, metrics] of sections) {
-      const sViz = vizPanelsBySection.get(sectionName) ?? [];
-      const sCustom = sectionLinePanelsBySection.get(sectionName) ?? [];
-      const totalCards = sViz.length + sCustom.length + metrics.length;
-      const totalPages = Math.max(1, Math.ceil(totalCards / sectionPageSize));
-      const safePage = Math.min(sectionPages[sectionName] ?? 0, totalPages - 1);
-      const pageStart = safePage * sectionPageSize;
-      const pageEnd = Math.min(totalCards, pageStart + sectionPageSize);
-
-      const vizEnd = sViz.length;
-      const customEnd = vizEnd + sCustom.length;
-      const sliceRange = <T,>(arr: T[], offset: number): T[] => {
-        const lo = Math.max(0, pageStart - offset);
-        const hi = Math.min(arr.length, pageEnd - offset);
-        return hi > lo ? arr.slice(lo, hi) : [];
-      };
-
-      map.set(sectionName, {
-        totalCards,
-        totalPages,
-        safePage,
-        pageStart,
-        pageEnd,
-        pageViz: sliceRange(sViz, 0),
-        pageCustomLines: sliceRange(sCustom, vizEnd),
-        pageMetrics: sliceRange(metrics, customEnd),
-      });
-    }
-    return map;
-  }, [sections, vizPanelsBySection, sectionLinePanelsBySection, sectionPageSize, sectionPages]);
-
-  // Prioritize P0 (expanded modal/focus + viewport-visible expanded sections' current page),
-  // followed by P1 lookahead (next/prev page of visible sections + adjacent expanded section in scroll direction).
+  const {
+    visibleSections, scrollDirection, canvasScrollRef, registerSectionNode, onScroll, prioritize,
+  } = useSectionViewport(viewMode, focus);
+  const sectionCardSlices = useMemo(() => indexSectionPages(
+    sections, vizPanelsBySection, sectionLinePanelsBySection, sectionPageSize, sectionPages,
+  ), [sections, vizPanelsBySection, sectionLinePanelsBySection, sectionPageSize, sectionPages]);
+  const viewport = useMemo(() => planViewport(
+    sectionCardSlices, collapsedSections, visibleSections, scrollDirection,
+  ), [sectionCardSlices, collapsedSections, visibleSections, scrollDirection]);
   const chartPanels: PanelQuery[] = [];
   if (expandedMetric) chartPanels.push({ ...expandedMetric.spec, priority: 0 });
-  const pushSectionPage = (sectionName: string, pageIdx: number, priority: 0 | 1) => {
-    const metrics = sections.find(([n]) => n === sectionName)?.[1] ?? [];
-    const sViz = vizPanelsBySection.get(sectionName) ?? [];
-    const sCustom = sectionLinePanelsBySection.get(sectionName) ?? [];
-    const totalCards = sViz.length + sCustom.length + metrics.length;
-    if (totalCards === 0) return;
-    const totalPages = Math.max(1, Math.ceil(totalCards / sectionPageSize));
-    if (pageIdx < 0 || pageIdx >= totalPages) return;
-    const pageStart = pageIdx * sectionPageSize;
-    const pageEnd = Math.min(totalCards, pageStart + sectionPageSize);
-    const vizEnd = sViz.length;
-    const customEnd = vizEnd + sCustom.length;
-    const loCustom = Math.max(0, pageStart - vizEnd);
-    const hiCustom = Math.min(sCustom.length, pageEnd - vizEnd);
-    for (let i = loCustom; i < hiCustom; i++) {
-      const panel = sCustom[i];
-      chartPanels.push(panelQuery(panel, panel.metric_keys, priority));
-    }
-    const loMet = Math.max(0, pageStart - customEnd);
-    const hiMet = Math.min(metrics.length, pageEnd - customEnd);
-    for (let i = loMet; i < hiMet; i++) {
-      const metric = metrics[i];
-      const ap = autoPanels.get(metric.key);
-      const keys = ap?.metric_keys?.length ? ap.metric_keys : [metric.key];
-      chartPanels.push(panelQuery(ap, keys, priority));
-    }
-  };
   if (!focus) {
-    const expandedNames: string[] = [];
-    const activeVisible = new Set<string>();
-    let fallbackExpandedBudget = visibleSections.size === 0 ? 3 : 0;
-    for (const [section] of sections) {
-      if (collapsedSections.has(section)) continue;
-      expandedNames.push(section);
-      const isVisible = visibleSections.has(section) || fallbackExpandedBudget > 0;
-      if (!isVisible) continue;
-      if (!visibleSections.has(section)) fallbackExpandedBudget--;
-      activeVisible.add(section);
-      const slice = sectionCardSlices.get(section);
-      if (!slice) continue;
-      for (const panel of slice.pageCustomLines) {
-        chartPanels.push(panelQuery(panel, panel.metric_keys, 0));
+    for (const { page, priority } of viewport.requests) {
+      for (const panel of page.pageCustomLines) {
+        chartPanels.push(panelQuery(panel, panel.metric_keys, priority));
       }
-      for (const metric of slice.pageMetrics) {
-        const ap = autoPanels.get(metric.key);
-        const keys = ap?.metric_keys?.length ? ap.metric_keys : [metric.key];
-        chartPanels.push(panelQuery(ap, keys, 0));
+      for (const metric of page.pageMetrics) {
+        const panel = autoPanels.get(metric.key);
+        chartPanels.push(panelQuery(panel, panel?.metric_keys?.length ? panel.metric_keys : [metric.key], priority));
       }
-    }
-    // P1 horizontal lookahead: next page (and previous page) of currently visible sections
-    for (const section of activeVisible) {
-      const slice = sectionCardSlices.get(section);
-      if (!slice || slice.totalPages <= 1) continue;
-      if (slice.safePage + 1 < slice.totalPages) {
-        pushSectionPage(section, slice.safePage + 1, 1);
-      }
-      if (slice.safePage > 0) {
-        pushSectionPage(section, slice.safePage - 1, 1);
-      }
-    }
-    // P1 vertical lookahead: adjacent expanded sections biased toward scroll direction
-    const lookaheadSections = selectLookaheadSections(expandedNames, activeVisible, scrollDirection, 1, 1);
-    for (const section of lookaheadSections) {
-      const slice = sectionCardSlices.get(section);
-      if (!slice) continue;
-      pushSectionPage(section, slice.safePage, 1);
     }
   }
   const plottedRunIdsSignature = chartPanels
@@ -1247,27 +1004,15 @@ export function RunsView({
     const { scope } = metricScope(spec);
     const effSmooth = panel?.smooth ?? smoothing;
     const effSmoothMethod = panel?.smooth_method ?? smoothMethod;
-    const clientSmooth = effSmooth > 0;
     const effMaxRuns = panel?.max_runs ?? maxRuns;
     const effGroupAgg: PanelGroupAggMode = panel?.group_agg ?? 'none';
     const panelTargetRuns = spec.runIds ?? resolveRunsForPanel(keys, effMaxRuns, effGroupAgg !== 'none' || aggregateEnabled);
-    const allowedRunIds = new Set(panelTargetRuns);
     const pending = isKeyPending(metricScopeKey(spec.axis, spec.smooth), spec.keys, panelTargetRuns);
-    const effGroupShading: GroupShadingMode = panel?.group_shading ?? groupShading;
-    const effColorByMetric = panel?.color_by_metric ?? false;
-    const effChartType = panel?.chart_type ?? 'auto';
     const isRelTime = !panel?.x_metric && spec.axis === 'timestamp' && relativeTime;
     const xAxisFormat: XAxisFormatMode =
       !panel?.x_metric && spec.axis === 'timestamp'
         ? (relativeTime ? 'relative_time' : 'wall_time')
         : 'number';
-
-    const xByRun = new Map<string, MetricPoint[]>();
-    if (panel?.x_metric) {
-      for (const s of scope?.series.get(panel.x_metric) ?? []) {
-        xByRun.set(s.run_id, s.points);
-      }
-    }
 
     const useBackendSeedBand =
       allowReplicateSeedBand
@@ -1281,148 +1026,25 @@ export function RunsView({
       && aggregateResult?.x_axis === xAxis
       && aggByMetric.has(keys[0]);
 
-    let hasNaN = false;
-    const chartSeries: NotebookSeries[] = [];
-    const bandSeries: NotebookBandSeries[] = [];
-    const origCounts: { points: { y: number | null }[]; original_count?: number }[] = [];
-
+    let seedBand: NotebookBandSeries | undefined;
     if (useBackendSeedBand) {
       const aggMetric = aggByMetric.get(keys[0]);
       if (aggMetric) {
-        bandSeries.push({
+        seedBand = {
           label: `${activeGroup?.name ?? 'Group'} mean±std (n=${aggregateResult?.replicates.length ?? 0})`,
           color: '#2563eb',
           points: aggMetric.points
             .filter(p => p.mean !== null)
             .map(p => ({ x: p.x, mean: p.mean as number, std: p.std, n: p.n })),
-        });
+        };
       }
-    } else {
-      keys.forEach((mk, mIdx) => {
-        const rawList = (scope?.series.get(mk) ?? []).filter(
-          s => s.points.length > 0 && allowedRunIds.has(s.run_id),
-        );
-        if (hasNonFinitePoints(rawList.map(s => s.points))) hasNaN = true;
-
-        const processed: { runId: string; points: MetricPoint[]; originalCount: number }[] = [];
-        for (const s of rawList) {
-          let pts = panel?.x_metric
-            ? alignMetricXYSeries(xByRun.get(s.run_id) ?? [], s.points)
-            : s.points;
-          if (isRelTime) {
-            pts = toRelativeTimePoints(pts);
-          }
-          pts = applyPointSampling(pts, pointAggregation);
-          if (clientSmooth && effSmooth > 0) {
-            pts = applySeriesSmoothing(pts, effSmooth, effSmoothMethod);
-          }
-          if (pts.length > 0) processed.push({ runId: s.run_id, points: pts, originalCount: s.original_count });
-        }
-
-        if (effGroupAgg !== 'none' && processed.length >= 2) {
-          if (runGroupBy) {
-            const matchedRuns = processed
-              .map(p => runByIdMap.get(p.runId))
-              .filter((r): r is Run => Boolean(r));
-            const grouped = groupExplorerRuns(matchedRuns, runGroupBy, groupNameMap);
-            const ptsByRun = new Map(processed.map(p => [p.runId, p.points]));
-            grouped.forEach(([grpLabel, grpRuns]) => {
-              const label = grpLabel ?? 'All';
-              const grpPts = grpRuns
-                .map(r => ptsByRun.get(r.id))
-                .filter((p): p is MetricPoint[] => Boolean(p));
-              if (grpPts.length === 0) return;
-              const aggPts = computeAggregatedBandPoints(grpPts, effGroupAgg, effGroupShading);
-              if (aggPts.length > 0) {
-                bandSeries.push({
-                  label:
-                    keys.length > 1
-                      ? `${label} · ${prettyMetricTitle(mk)} (n=${grpPts.length})`
-                      : `${label} (n=${grpPts.length})`,
-                  color:
-                    effColorByMetric && keys.length > 1
-                      ? metricSeriesPalette[mIdx % metricSeriesPalette.length]
-                      : (groupColorMap.get(label) ?? runColor(`group:${label}`, undefined, theme)),
-                  points: aggPts,
-                });
-              }
-            });
-          } else {
-            const aggPts = computeAggregatedBandPoints(
-              processed.map(p => p.points),
-              effGroupAgg,
-              effGroupShading,
-            );
-            if (aggPts.length > 0) {
-              bandSeries.push({
-                label: `${prettyMetricTitle(mk)} (${effGroupAgg}, n=${processed.length})`,
-                color: metricSeriesPalette[mIdx % metricSeriesPalette.length],
-                points: aggPts,
-              });
-            }
-          }
-        } else {
-          for (const item of processed) {
-            const color =
-              effColorByMetric && keys.length > 1
-                ? metricSeriesPalette[mIdx % metricSeriesPalette.length]
-                : (runColorMap.get(item.runId) ?? runColor(item.runId, undefined, theme));
-            chartSeries.push({
-              runId: `${item.runId}:${mk}`,
-              baseRunId: item.runId,
-              label:
-                keys.length > 1
-                  ? `${runLabelMap.get(item.runId) ?? item.runId} · ${prettyMetricTitle(mk)}`
-                  : (runLabelMap.get(item.runId) ?? item.runId),
-              color,
-              points: item.points,
-              dashed: !effColorByMetric && keys.length > 1 && mIdx > 0,
-              lineDash: !effColorByMetric && keys.length > 1
-                ? MULTI_METRIC_DASHES[mIdx % MULTI_METRIC_DASHES.length]
-                : 'solid',
-            });
-            origCounts.push({ points: item.points, original_count: item.originalCount });
-          }
-        }
-      });
     }
-
-    const isBar =
-      effChartType === 'bar'
-      || (effChartType === 'auto' && shouldAutoBarChart(origCounts, bandSeries));
-
-    const barItems: ScalarBarItem[] = [];
-    if (isBar) {
-      if (bandSeries.length > 0) {
-        for (const b of bandSeries) {
-          const last = b.points[b.points.length - 1];
-          if (last && Number.isFinite(last.mean)) {
-            barItems.push({ id: b.label, label: b.label, value: last.mean, std: last.std, color: b.color });
-          }
-        }
-      } else {
-        for (const s of chartSeries) {
-          let lastVal: number | null = null;
-          for (let i = s.points.length - 1; i >= 0; i--) {
-            const y = s.points[i].y;
-            if (y !== null && Number.isFinite(y)) {
-              lastVal = y;
-              break;
-            }
-          }
-          if (lastVal !== null) {
-            barItems.push({
-              id: s.runId,
-              label: s.label,
-              value: lastVal,
-              color: s.color,
-              runId: s.baseRunId,
-            });
-          }
-        }
-      }
-      barItems.sort((a, b) => b.value - a.value);
-    }
+    const { chartSeries, bandSeries, hasNaN, isBar, barItems } = buildChartData({
+      series: scope?.series, keys, panel, runIds: panelTargetRuns, seedBand,
+      transform: { relative: isRelTime, sampling: pointAggregation, smoothing: effSmooth, method: effSmoothMethod },
+      grouping: { runGroupBy, groupShading, runByIdMap, groupNameMap },
+      colors: { theme, groupColorMap, runColorMap, runLabelMap },
+    });
 
     const effXLabel =
       panel?.x_label
@@ -1547,15 +1169,7 @@ export function RunsView({
       else next.add(sec);
       return next;
     });
-    if (wasCollapsed) {
-      // Immediately prioritize newly expanded section without waiting for next observer tick
-      setVisibleSections(prev => {
-        if (prev.has(sec)) return prev;
-        const next = new Set(prev);
-        next.add(sec);
-        return next;
-      });
-    }
+    if (wasCollapsed) prioritize(sec);
     markLayoutDirty();
   }
 
@@ -1777,111 +1391,28 @@ export function RunsView({
     markLayoutDirty();
   }
 
-  function handleDropOnSection(targetSection: string) {
-    if (!dragItem) return;
-    if (dragItem.kind === 'section' && dragItem.name !== targetSection) {
-      const nextOrder = reorderItems(allSectionNames, dragItem.name, targetSection);
-      setSectionOrder(nextOrder);
-      if (pinnedSections.includes(dragItem.name) && pinnedSections.includes(targetSection)) {
-        setPinnedSections(reorderItems(pinnedSections, dragItem.name, targetSection));
-      }
-      markLayoutDirty();
-    } else if (dragItem.kind === 'metric' && dragItem.fromSection !== targetSection) {
-      moveMetricToSection(dragItem.key, targetSection);
-    } else if (dragItem.kind === 'viz' && dragItem.fromSection !== targetSection) {
-      moveVizPanelToSection(dragItem.id, targetSection);
-    } else if (dragItem.kind === 'custom-line' && dragItem.fromSection !== targetSection) {
-      moveCustomLinePanelToSection(dragItem.id, targetSection);
-    } else if (dragItem.kind === 'table' && dragItem.fromSection !== targetSection) {
-      moveTableToSection(dragItem.key, targetSection);
-    }
+  function endDrag() {
     setDragItem(null);
     setDragOverSection(null);
   }
 
-  function handleDropOnTable(targetKey: string, targetSection: string) {
-    if (!dragItem) return;
-    if (dragItem.kind === 'table' && dragItem.key !== targetKey) {
-      moveTableToSection(dragItem.key, targetSection, targetKey);
-    } else if (dragItem.kind === 'metric' && dragItem.fromSection !== targetSection) {
-      moveMetricToSection(dragItem.key, targetSection);
-    } else if (dragItem.kind === 'viz' && dragItem.fromSection !== targetSection) {
-      moveVizPanelToSection(dragItem.id, targetSection);
-    } else if (dragItem.kind === 'custom-line' && dragItem.fromSection !== targetSection) {
-      moveCustomLinePanelToSection(dragItem.id, targetSection);
-    } else if (dragItem.kind === 'section' && dragItem.name !== targetSection) {
-      const nextOrder = reorderItems(allSectionNames, dragItem.name, targetSection);
-      setSectionOrder(nextOrder);
-      markLayoutDirty();
-    }
-    setDragItem(null);
-    setDragOverSection(null);
-  }
-
-  function handleDropOnMetric(targetKey: string, targetSection: string) {
-    if (!dragItem) return;
-    if (dragItem.kind === 'metric' && dragItem.key !== targetKey) {
-      moveMetricToSection(dragItem.key, targetSection, targetKey);
-    } else if (dragItem.kind === 'viz') {
-      moveVizPanelToSection(dragItem.id, targetSection);
-    } else if (dragItem.kind === 'custom-line') {
-      moveCustomLinePanelToSection(dragItem.id, targetSection);
-    } else if (dragItem.kind === 'table' && dragItem.fromSection !== targetSection) {
-      moveTableToSection(dragItem.key, targetSection);
-    } else if (dragItem.kind === 'section' && dragItem.name !== targetSection) {
-      const nextOrder = reorderItems(allSectionNames, dragItem.name, targetSection);
-      setSectionOrder(nextOrder);
-      if (pinnedSections.includes(dragItem.name) && pinnedSections.includes(targetSection)) {
-        setPinnedSections(reorderItems(pinnedSections, dragItem.name, targetSection));
+  function handleDrop(section: string, target?: Parameters<typeof planDrop>[2]) {
+    const move = dragItem && planDrop(dragItem, section, target);
+    endDrag();
+    if (!move) return;
+    if (move.kind === 'section') {
+      setSectionOrder(reorderItems(allSectionNames, move.id, section));
+      if (pinnedSections.includes(move.id) && pinnedSections.includes(section)) {
+        setPinnedSections(reorderItems(pinnedSections, move.id, section));
       }
       markLayoutDirty();
+      return;
     }
-    setDragItem(null);
-    setDragOverSection(null);
-  }
-
-  function handleDropOnViz(targetId: string, targetSection: string) {
-    if (!dragItem) return;
-    if (dragItem.kind === 'viz' && dragItem.id !== targetId) {
-      moveVizPanelToSection(dragItem.id, targetSection, targetId);
-    } else if (dragItem.kind === 'metric' && dragItem.fromSection !== targetSection) {
-      moveMetricToSection(dragItem.key, targetSection);
-    } else if (dragItem.kind === 'custom-line' && dragItem.fromSection !== targetSection) {
-      moveCustomLinePanelToSection(dragItem.id, targetSection);
-    } else if (dragItem.kind === 'table' && dragItem.fromSection !== targetSection) {
-      moveTableToSection(dragItem.key, targetSection);
-    } else if (dragItem.kind === 'section' && dragItem.name !== targetSection) {
-      const nextOrder = reorderItems(allSectionNames, dragItem.name, targetSection);
-      setSectionOrder(nextOrder);
-      if (pinnedSections.includes(dragItem.name) && pinnedSections.includes(targetSection)) {
-        setPinnedSections(reorderItems(pinnedSections, dragItem.name, targetSection));
-      }
-      markLayoutDirty();
-    }
-    setDragItem(null);
-    setDragOverSection(null);
-  }
-
-  function handleDropOnCustomLine(targetId: string, targetSection: string) {
-    if (!dragItem) return;
-    if (dragItem.kind === 'custom-line' && dragItem.id !== targetId) {
-      moveCustomLinePanelToSection(dragItem.id, targetSection, targetId);
-    } else if (dragItem.kind === 'viz') {
-      moveVizPanelToSection(dragItem.id, targetSection);
-    } else if (dragItem.kind === 'metric' && dragItem.fromSection !== targetSection) {
-      moveMetricToSection(dragItem.key, targetSection);
-    } else if (dragItem.kind === 'table' && dragItem.fromSection !== targetSection) {
-      moveTableToSection(dragItem.key, targetSection);
-    } else if (dragItem.kind === 'section' && dragItem.name !== targetSection) {
-      const nextOrder = reorderItems(allSectionNames, dragItem.name, targetSection);
-      setSectionOrder(nextOrder);
-      if (pinnedSections.includes(dragItem.name) && pinnedSections.includes(targetSection)) {
-        setPinnedSections(reorderItems(pinnedSections, dragItem.name, targetSection));
-      }
-      markLayoutDirty();
-    }
-    setDragItem(null);
-    setDragOverSection(null);
+    const movers = {
+      metric: moveMetricToSection, table: moveTableToSection,
+      viz: moveVizPanelToSection, 'custom-line': moveCustomLinePanelToSection,
+    };
+    movers[move.kind](move.id, move.section, move.before);
   }
 
   function openAddPanelDialog(targetSection?: string) {
@@ -2059,312 +1590,59 @@ export function RunsView({
     return count;
   }, [autoPanels, customPanels]);
 
-  const latestLayoutStateRef = useRef({
-    layoutRecord,
-    metricOrder,
-    autoPanels,
-    catalog,
-    customPanels,
-    vizPanels,
-    customSectionNames,
-    sectionRenames,
-    hiddenMetrics,
-    collapsedSections,
-    allSectionNames,
-    pinnedSections,
-    smoothing,
-    smoothMethod,
-    logY,
-    ignoreOutliers,
-    pointAggregation,
-    maxRuns,
-    useGrouping,
-    runGroupBy,
-    groupAgg,
-    groupShading,
-    showLegend,
-    syncCrosshair,
-    tooltipMode,
-    relativeTime,
-    gridCols,
-    xAxis,
-    search,
-    customRunColors,
-    pinnedRunIds,
-    tableSectionOverrides,
-    summaryTableOrder,
-  });
-  latestLayoutStateRef.current = {
-    layoutRecord,
-    metricOrder,
-    autoPanels,
-    catalog,
-    customPanels,
-    vizPanels,
-    customSectionNames,
-    sectionRenames,
-    hiddenMetrics,
-    collapsedSections,
-    allSectionNames,
-    pinnedSections,
-    smoothing,
-    smoothMethod,
-    logY,
-    ignoreOutliers,
-    pointAggregation,
-    maxRuns,
-    useGrouping,
-    runGroupBy,
-    groupAgg,
-    groupShading,
-    showLegend,
-    syncCrosshair,
-    tooltipMode,
-    relativeTime,
-    gridCols,
-    xAxis,
-    search,
-    customRunColors,
-    pinnedRunIds,
-    tableSectionOverrides,
-    summaryTableOrder,
-  };
-
-  async function persistLayoutNow(opts?: { forceOverrideRemoteRevision?: number }) {
-    const snap = latestLayoutStateRef.current;
-    if (!snap.layoutRecord || layoutSavingRef.current) return;
-    const forceRev = opts?.forceOverrideRemoteRevision;
-    const conflictBox = typeof layoutConflictRef !== 'undefined' ? layoutConflictRef : null;
-    if (conflictBox?.current && forceRev === undefined) return;
-    if (forceRev === undefined && editRevision.current <= savedEditRevision.current) return;
-    if (snap.customPanels.length + editedMetricPanels > 500) return;
-
-    const beforeSave = editRevision.current;
-    layoutSavingRef.current = true;
-    let conflictDetected = false;
-    setLayoutError(null);
-    // Only show "Saving…" if the save takes > 400ms (prevents jarring flicker on fast local SQLite writes)
-    const indicatorTimer = window.setTimeout(() => setShowSavingIndicator(true), 400);
-
-    const buildPayload = () => {
-      const s = latestLayoutStateRef.current;
-      const orderedAuto = new Map<string, LayoutPanel>();
-      for (const key of s.metricOrder) {
-        const p = s.autoPanels.get(key);
-        if (p) orderedAuto.set(key, p);
-        else if (s.catalog.some(m => m.key === key)) {
-          orderedAuto.set(key, { id: crypto.randomUUID(), metric_keys: [key] });
-        }
-      }
-      for (const [k, v] of s.autoPanels.entries()) {
-        if (!orderedAuto.has(k)) orderedAuto.set(k, v);
-      }
-      const panels = notebookPanelsForSave(
-        s.layoutRecord!,
-        s.catalog,
-        orderedAuto,
-        s.customPanels,
-        () => crypto.randomUUID(),
-      );
-      return {
-        panels,
-        viz_panels: s.vizPanels as unknown as JsonObject[],
-        custom_sections: s.customSectionNames,
-        section_renames: s.sectionRenames,
-        hidden_metrics: s.hiddenMetrics,
-        collapsed_sections: [...s.collapsedSections],
-        section_order: s.allSectionNames,
-        pinned_sections: s.pinnedSections,
-        global_smooth: s.smoothing,
-        global_smooth_method: s.smoothMethod,
-        global_log_y: s.logY,
-        ignore_outliers: s.ignoreOutliers,
-        point_aggregation: s.pointAggregation,
-        max_runs: s.maxRuns,
-        use_grouping: s.useGrouping,
-        group_by: s.runGroupBy,
-        group_agg: s.groupAgg,
-        group_shading: s.groupShading,
-        show_legend: s.showLegend,
-        sync_crosshair: s.syncCrosshair,
-        tooltip_mode: s.tooltipMode,
-        relative_time: s.relativeTime,
-        grid_cols: s.gridCols,
-        x_axis: s.xAxis,
-        filter_regex: notebookMetricSearch(s.search)?.source ?? '',
-        run_colors: s.customRunColors,
-        pinned_runs: [...s.pinnedRunIds],
-        table_section_overrides: s.tableSectionOverrides,
-        summary_table_order: s.summaryTableOrder,
-      };
-    };
-
-    const controller = new AbortController();
-    layoutWrite.current = controller;
-    const readRemoteLayout = async (): Promise<LayoutRecord | null> => {
-      if (typeof api.getSavedLayout === 'function') {
-        const raw = await api.getSavedLayout(projectId, 'runs', controller.signal);
-        if (raw.payload) {
-          return {
-            ...snap.layoutRecord!,
-            id: raw.id,
-            revision: raw.revision,
-            updated_at: raw.updated_at,
-            generated: raw.generated,
-            payload: raw.payload,
-          };
-        }
-      }
-      return api.getLayout(projectId, 'runs', controller.signal);
-    };
-    const commitRemoteLayout = async (
-      expectedRevision: number,
-      payload: LayoutRecord['payload'],
-    ): Promise<LayoutRecord> => {
-      if (typeof api.commitLayout === 'function') {
-        const receipt = await api.commitLayout(
-          projectId,
-          'runs',
-          { expected_revision: expectedRevision, payload },
-          controller.signal,
-        );
-        return {
-          ...snap.layoutRecord!,
-          id: receipt.id,
-          revision: receipt.revision,
-          updated_at: receipt.updated_at,
-          generated: receipt.generated,
-          payload: receipt.payload,
-        };
-      }
-      return api.saveLayout(
-        projectId,
-        'runs',
-        { expected_revision: expectedRevision, payload },
-        controller.signal,
-      );
-    };
-    const runSerialized = <T,>(fn: () => Promise<T>) =>
-      typeof serializeProjectLayoutWrite === 'function'
-        ? serializeProjectLayoutWrite(`${projectId}:runs`, fn)
-        : fn();
-
-    try {
-      let expected = forceRev ?? layoutRevisionRef.current;
-      let payloadToSave: LayoutRecord['payload'] = buildPayload();
-      let saved: LayoutRecord | null = null;
-      await runSerialized(async () => {
-        for (let attempt = 0; attempt < 2; attempt++) {
-          try {
-            saved = await commitRemoteLayout(expected, payloadToSave);
-            break;
-          } catch (err) {
-            if (controller.signal.aborted) return;
-            if (err instanceof ApiError && err.status === 409 && attempt === 0) {
-              const fresh = await readRemoteLayout();
-              if (!fresh) throw err;
-              const resolution = reconcileLayoutConflict(
-                committedLayoutPayloadRef.current,
-                payloadToSave,
-                fresh.payload,
-              );
-              if (resolution.status === 'already_committed') {
-                saved = fresh;
-                break;
-              }
-              if (resolution.status === 'merged') {
-                expected = fresh.revision;
-                payloadToSave = resolution.payload;
-                continue;
-              }
-              // True concurrent conflict (A4): NEVER advance base revision or base payload,
-              // freeze autosave/tab-flush/retries, and preserve both local draft & remote state.
-              conflictDetected = true;
-              const conflictState: LayoutConflictState = {
-                baseRevision: layoutRevisionRef.current,
-                basePayload: committedLayoutPayloadRef.current,
-                remoteRevision: fresh.revision,
-                remotePayload: fresh.payload,
-                localPayload: payloadToSave,
-                conflictingFields: resolution.conflictingFields,
-              };
-              if (conflictBox) conflictBox.current = conflictState;
-              if (typeof setLayoutConflict === 'function') setLayoutConflict(conflictState);
-              setLayoutError(
-                `Layout changed concurrently (${resolution.conflictingFields.join(', ')}); reload to reconcile`,
-              );
-              return;
-            }
-            // Receipt-loss recovery (A4): if transport failed after server committed, verify saved payload.
-            if (!(err instanceof ApiError)) {
-              try {
-                const verify = await readRemoteLayout();
-                if (
-                  verify &&
-                  verify.revision > expected &&
-                  isSameLayoutPayload(payloadToSave, verify.payload)
-                ) {
-                  saved = verify;
-                  break;
-                }
-              } catch {
-                // Fall through and surface original transport error.
-              }
-            }
-            throw err;
-          }
-        }
-      });
-      if (controller.signal.aborted || !saved || conflictDetected) return;
-      const confirmed: LayoutRecord = saved;
-      layoutRevisionRef.current = confirmed.revision;
-      committedLayoutPayloadRef.current = confirmed.payload;
-      if (conflictBox) conflictBox.current = null;
-      if (typeof setLayoutConflict === 'function') setLayoutConflict(null);
-      savedEditRevision.current = Math.max(savedEditRevision.current, beforeSave);
-      setLayoutRecord(confirmed);
-      onSyncLayout?.(confirmed);
-    } catch (err) {
-      if (controller.signal.aborted) return;
-      setLayoutError(err instanceof Error ? err.message : 'Failed to save layout');
-    } finally {
-      window.clearTimeout(indicatorTimer);
-      layoutSavingRef.current = false;
-      if (!controller.signal.aborted) {
-        setShowSavingIndicator(false);
-        const isFrozen = conflictDetected || Boolean(conflictBox?.current);
-        if (!isFrozen && editRevision.current > savedEditRevision.current) {
-          setSaveSeq(v => v + 1);
-        }
+  function buildLayoutDraft(record: LayoutRecord): LayoutRecord['payload'] {
+    if (customPanels.length + editedMetricPanels > 500) throw new Error('Layout exceeds 500 edited panels');
+    const catalogKeys = new Set(catalog.map(m => m.key));
+    const orderedAuto = new Map<string, LayoutPanel>();
+    for (const key of metricOrder) {
+      const p = autoPanels.get(key);
+      if (p) orderedAuto.set(key, p);
+      else if (catalogKeys.has(key)) {
+        orderedAuto.set(key, { id: crypto.randomUUID(), metric_keys: [key] });
       }
     }
-  }
-
-  // Standard trailing-debounce auto-save: NEVER depends on layoutRecord object identity (no save loops!)
-  useEffect(() => {
-    if (!layoutLoaded || saveSeq === 0) return;
-    if (typeof layoutConflictRef !== 'undefined' && layoutConflictRef.current) return;
-    if (editRevision.current <= savedEditRevision.current) return;
-    const timer = window.setTimeout(() => {
-      void persistLayoutNow();
-    }, saveDelayRef.current);
-    return () => window.clearTimeout(timer);
-  }, [saveSeq, layoutLoaded]);
-
-  // Flush pending dirty edits when switching away from the tab
-  useEffect(() => {
-    const onVisibility = () => {
-      if (
-        document.visibilityState === 'hidden' &&
-        !layoutConflictRef.current &&
-        editRevision.current > savedEditRevision.current
-      ) {
-        void persistLayoutNow();
-      }
+    for (const [k, v] of autoPanels.entries()) {
+      if (!orderedAuto.has(k)) orderedAuto.set(k, v);
+    }
+    const panels = notebookPanelsForSave(
+      record,
+      catalog,
+      orderedAuto,
+      customPanels,
+      () => crypto.randomUUID(),
+    );
+    return {
+      panels,
+      viz_panels: vizPanels as unknown as JsonObject[],
+      custom_sections: customSectionNames,
+      section_renames: sectionRenames,
+      hidden_metrics: hiddenMetrics,
+      collapsed_sections: [...collapsedSections],
+      section_order: allSectionNames,
+      pinned_sections: pinnedSections,
+      global_smooth: smoothing,
+      global_smooth_method: smoothMethod,
+      global_log_y: logY,
+      ignore_outliers: ignoreOutliers,
+      point_aggregation: pointAggregation,
+      max_runs: maxRuns,
+      use_grouping: useGrouping,
+      group_by: runGroupBy,
+      group_agg: groupAgg,
+      group_shading: groupShading,
+      show_legend: showLegend,
+      sync_crosshair: syncCrosshair,
+      tooltip_mode: tooltipMode,
+      relative_time: relativeTime,
+      grid_cols: gridCols,
+      x_axis: xAxis,
+      filter_regex: notebookMetricSearch(search)?.source ?? '',
+      run_colors: customRunColors,
+      pinned_runs: [...pinnedRunIds],
+      table_section_overrides: tableSectionOverrides,
+      summary_table_order: summaryTableOrder,
     };
-    document.addEventListener('visibilitychange', onVisibility);
-    return () => document.removeEventListener('visibilitychange', onVisibility);
-  }, []);
+  }
 
   const expandedScope = expandedMetric ? metricScope(expandedMetric.spec).scope : undefined;
   const aggByMetric = useMemo(() => {
@@ -3094,15 +2372,7 @@ export function RunsView({
           {/* Chart Panel Bank Canvas (compact density) */}
           <div
             ref={canvasScrollRef}
-            onScroll={e => {
-              const top = e.currentTarget.scrollTop;
-              const delta = top - lastScrollTopRef.current;
-              if (Math.abs(delta) >= 24) {
-                const dir = delta > 0 ? 'down' : 'up';
-                lastScrollTopRef.current = top;
-                setScrollDirection(prev => (prev === dir ? prev : dir));
-              }
-            }}
+            onScroll={onScroll}
             className="flex-1 overflow-y-auto px-4 py-3"
           >
             {layoutError && (
@@ -3113,22 +2383,14 @@ export function RunsView({
                     <Button
                       size="sm"
                       variant="outline"
-                      onClick={() => {
-                        layoutConflictRef.current = null;
-                        setLayoutConflict(null);
-                        setLayoutError(null);
-                        setReloadLayout(value => value + 1);
-                      }}
+                      onClick={reloadLayout}
                     >
                       Reload remote
                     </Button>
                     <Button
                       size="sm"
                       variant="outline"
-                      onClick={() => {
-                        const remoteRev = layoutConflict.remoteRevision;
-                        void persistLayoutNow({ forceOverrideRemoteRevision: remoteRev });
-                      }}
+                      onClick={keepLocal}
                     >
                       Keep local
                     </Button>
@@ -3137,10 +2399,7 @@ export function RunsView({
                   <Button
                     size="sm"
                     variant="outline"
-                    onClick={() => {
-                      if (!layoutRecord) setReloadLayout(value => value + 1);
-                      else void persistLayoutNow();
-                    }}
+                    onClick={retryLayout}
                   >
                     {t('common.retry')}
                   </Button>
@@ -3256,19 +2515,9 @@ export function RunsView({
                   const sectionTables = summaryTablesBySection.get(sectionName) ?? [];
                   const sectionCustomLines = sectionLinePanelsBySection.get(sectionName) ?? [];
                   const sectionViz = vizPanelsBySection.get(sectionName) ?? [];
-                  const slice = sectionCardSlices.get(sectionName) ?? {
-                    totalCards: metrics.length + sectionCustomLines.length + sectionViz.length,
-                    totalPages: 1,
-                    safePage: 0,
-                    pageStart: 0,
-                    pageEnd: metrics.length + sectionCustomLines.length + sectionViz.length,
-                    pageViz: sectionViz,
-                    pageCustomLines: sectionCustomLines,
-                    pageMetrics: metrics,
-                  };
+                  const slice = sectionCardSlices.get(sectionName)!.current;
                   const totalSectionItems = slice.totalCards + sectionTables.length;
-                  const isSectionInViewport =
-                    visibleSections.has(sectionName) || (visibleSections.size === 0 && sectionIdx < 3);
+                  const isSectionInViewport = viewport.active.has(sectionName);
                   const isCustomSec =
                     customSectionNames.includes(sectionName) || !naturalSectionNames.has(sectionName);
                   const isStandaloneTableSection =
@@ -3298,7 +2547,7 @@ export function RunsView({
                             setDragOverSection(prev => (prev === sectionName ? null : prev));
                           }
                         }}
-                        onDrop={() => handleDropOnSection(sectionName)}
+                        onDrop={() => handleDrop(sectionName)}
                         className={cn(
                           'rounded-xl transition-colors',
                           showSectionDropHighlight && 'ring-1 ring-[var(--accent)]/60 bg-[var(--accent-soft)]/30',
@@ -3342,8 +2591,8 @@ export function RunsView({
                           onInspectRun={onInspectRun}
                           draggableHeader
                           onHeaderDragStart={() => setDragItem({ kind: 'table', key: onlyTable.key, fromSection: sectionName })}
-                          onHeaderDragEnd={() => { setDragItem(null); setDragOverSection(null); }}
-                          onSectionDrop={() => handleDropOnTable(onlyTable.key, sectionName)}
+                          onHeaderDragEnd={endDrag}
+                          onSectionDrop={() => handleDrop(sectionName, { kind: 'table', id: onlyTable.key })}
                           tabTarget={{ kind: 'table', key: onlyTable.key }}
                           headerPrefixExtra={
                             isSectionPinned ? <Pin className="h-3 w-3 text-[var(--accent)]" strokeWidth={1.8} /> : undefined
@@ -3415,7 +2664,7 @@ export function RunsView({
                           setDragOverSection(prev => (prev === sectionName ? null : prev));
                         }
                       }}
-                      onDrop={() => handleDropOnSection(sectionName)}
+                      onDrop={() => handleDrop(sectionName)}
                       className={cn(
                         'rounded-xl transition-colors',
                         showSectionDropHighlight && 'ring-1 ring-[var(--accent)]/60 bg-[var(--accent-soft)]/30',
@@ -3424,7 +2673,7 @@ export function RunsView({
                       <div
                         draggable
                         onDragStart={() => setDragItem({ kind: 'section', name: sectionName })}
-                        onDragEnd={() => { setDragItem(null); setDragOverSection(null); }}
+                        onDragEnd={endDrag}
                         className={cn(
                           'group flex select-none items-center justify-between gap-2',
                           !collapsed && 'mb-2',
@@ -3578,7 +2827,7 @@ export function RunsView({
                                   onDragOver={e => e.preventDefault()}
                                   onDrop={e => {
                                     e.stopPropagation();
-                                    handleDropOnViz(vp.id, sectionName);
+                                    handleDrop(sectionName, { kind: 'viz', id: vp.id });
                                   }}
                                   className="group relative flex min-w-0 flex-col overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3 transition-colors hover:border-[var(--border-default)]"
                                   style={{ boxShadow: 'var(--shadow-card)' }}
@@ -3589,7 +2838,7 @@ export function RunsView({
                                       e.stopPropagation();
                                       setDragItem({ kind: 'viz', id: vp.id, fromSection: sectionName });
                                     }}
-                                    onDragEnd={() => { setDragItem(null); setDragOverSection(null); }}
+                                    onDragEnd={endDrag}
                                     className="relative mb-1.5 flex min-h-[24px] select-none cursor-grab items-center justify-between gap-2 active:cursor-grabbing"
                                   >
                                     <div className="flex min-w-0 items-center gap-1">
@@ -3697,8 +2946,8 @@ export function RunsView({
                                     onDragOver={e => e.preventDefault()}
                                     onDrop={e => {
                                       e.stopPropagation();
-                                      if (card.kind === 'custom-line') handleDropOnCustomLine(card.id, sectionName);
-                                      else handleDropOnMetric(card.id, sectionName);
+                                      if (card.kind === 'custom-line') handleDrop(sectionName, { kind: 'custom-line', id: card.id });
+                                      else handleDrop(sectionName, { kind: 'metric', id: card.id });
                                     }}
                                     className="group relative flex min-w-0 flex-col overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3 transition-colors hover:border-[var(--border-default)]"
                                     style={{ boxShadow: 'var(--shadow-card)' }}
@@ -3713,7 +2962,7 @@ export function RunsView({
                                             : { kind: 'metric', key: card.id, fromSection: sectionName },
                                         );
                                       }}
-                                      onDragEnd={() => { setDragItem(null); setDragOverSection(null); }}
+                                      onDragEnd={endDrag}
                                       className="relative mb-1.5 flex min-h-[24px] select-none cursor-grab items-center justify-between gap-2 active:cursor-grabbing"
                                     >
                                       <div className="flex min-w-0 items-center gap-1">
@@ -3890,8 +3139,8 @@ export function RunsView({
                                   onInspectRun={onInspectRun}
                                   draggableHeader
                                   onHeaderDragStart={() => setDragItem({ kind: 'table', key: entry.key, fromSection: sectionName })}
-                                  onHeaderDragEnd={() => { setDragItem(null); setDragOverSection(null); }}
-                                  onSectionDrop={() => handleDropOnTable(entry.key, sectionName)}
+                                  onHeaderDragEnd={endDrag}
+                                  onSectionDrop={() => handleDrop(sectionName, { kind: 'table', id: entry.key })}
                                   tabTarget={{ kind: 'table', key: entry.key }}
                                   canMoveUp={tIdx > 0}
                                   canMoveDown={tIdx < sectionTables.length - 1}

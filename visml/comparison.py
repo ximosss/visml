@@ -102,6 +102,8 @@ def _run(conn, rid):
         ).fetchone()
     ):
         raise FileNotFoundError(f"Run not found: {rid}")
+    from visml.committed_summary import summary_at_snapshot
+
     raw = dict(state) if state else {}
     result = {
         "id": rid,
@@ -109,7 +111,7 @@ def _run(conn, rid):
         "config_present": bool(cfg),
         "source": raw.get("source", "unknown"),
         "definitions": _json(raw.get("metric_defs", "{}")),
-        "summary": _json(raw.get("summary", "{}")),
+        "summary": summary_at_snapshot(conn, raw),
         "provenance": _json(raw.get("provenance", "{}")),
     }
     result["origins"] = (

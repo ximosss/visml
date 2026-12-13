@@ -989,6 +989,9 @@ class SQLiteStorage:
                 migrate(conn)
                 if SQLiteStorage._supports_run_ids(conn):
                     cursor.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_metrics_run_id_cursor ON metrics(run_id, id)"
+                    )
+                    cursor.execute(
                         """CREATE INDEX IF NOT EXISTS idx_metrics_run_record
                         ON metrics(run_id, run_name, timestamp)"""
                     )
@@ -2023,6 +2026,7 @@ class SQLiteStorage:
         space_id: str | None = None,
         run_id: str | None = None,
         producer_ids: list[str | None] | None = None,
+        writer_token: str | None = None,
     ):
         """
         Safely log bulk metrics to the database. Before logging, this method will ensure the database exists
@@ -2037,10 +2041,16 @@ class SQLiteStorage:
         if timestamps is None:
             timestamps = [datetime.now(timezone.utc).isoformat()] * len(metrics_list)
 
+        if writer_token and not SQLiteStorage.get_project_db_path(project).is_file():
+            from visml.storage import StaleWrite
+            raise StaleWrite("Original local project no longer exists")
         db_path = SQLiteStorage.init_db(project)
         with SQLiteStorage._get_process_lock(project):
             with SQLiteStorage._get_connection(db_path) as conn:
                 conn.execute("BEGIN IMMEDIATE")
+                if writer_token is not None:
+                    from visml.storage import validate_writer
+                    validate_writer(conn, run_id or run, writer_token)
                 receipt = SQLiteStorage._insert_metric_rows(
                     conn,
                     project=project,
@@ -2055,7 +2065,6 @@ class SQLiteStorage:
                     producer_ids=producer_ids,
                     ignore_duplicates=True,
                     split_traces=True,
-                    update_summary=True,
                 )
                 conn.commit()
         trace_rows = receipt.pop("trace_rows", [])
@@ -2078,7 +2087,6 @@ class SQLiteStorage:
         producer_ids: list[str | None] | None = None,
         ignore_duplicates: bool = True,
         split_traces: bool = True,
-        update_summary: bool = True,
         prebuilt_json: list[str | bytes] | None = None,
     ) -> dict:
         """Insert native metric rows strictly inside the caller's open transaction.
@@ -2247,23 +2255,14 @@ class SQLiteStorage:
                     ),
                 )
 
-        inserted_rows: list[tuple[int, object]] = []
+        # The receipt describes only this transaction. Projection failures must
+        # never roll back a valid batch, and need not deserialize its payloads.
+        inserted_count, first_rowid, last_rowid = len(metrics_list), None, None
         if supports_run_ids and metrics_list:
-            inserted_rows = [
-                (int(r[0]), r[1])
-                for r in cursor.execute(
-                    "SELECT id, metrics FROM metrics WHERE run_id = ? AND id > ? ORDER BY id",
-                    (resolved_run_id, before_max_id),
-                ).fetchall()
-            ]
-            if update_summary and inserted_rows:
-                from visml.committed_summary import apply_committed_rows
-
-                apply_committed_rows(conn, resolved_run_id, inserted_rows)
-
-        inserted_count = len(inserted_rows) if supports_run_ids else len(metrics_list)
-        first_rowid = inserted_rows[0][0] if inserted_rows else None
-        last_rowid = inserted_rows[-1][0] if inserted_rows else None
+            inserted_count, first_rowid, last_rowid = cursor.execute(
+                "SELECT COUNT(*), MIN(id), MAX(id) FROM metrics WHERE run_id=? AND id>?",
+                (resolved_run_id, before_max_id),
+            ).fetchone()
         revision = 0
         if supports_run_ids:
             rev_table = cursor.execute(
@@ -2298,6 +2297,7 @@ class SQLiteStorage:
         log_ids: list[str] | None = None,
         space_id: str | None = None,
         run_id: str | None = None,
+        writer_token: str | None = None,
     ):
         """
         Log system metrics (GPU, etc.) to the database without step numbers.
@@ -2312,9 +2312,16 @@ class SQLiteStorage:
         if len(metrics_list) != len(timestamps):
             raise ValueError("metrics_list and timestamps must have the same length")
 
+        if writer_token and not SQLiteStorage.get_project_db_path(project).is_file():
+            from visml.storage import StaleWrite
+            raise StaleWrite("Original local project no longer exists")
         db_path = SQLiteStorage.init_db(project)
         with SQLiteStorage._get_process_lock(project):
             with SQLiteStorage._get_connection(db_path) as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                if writer_token is not None:
+                    from visml.storage import validate_writer
+                    validate_writer(conn, run_id or run, writer_token)
                 cursor = conn.cursor()
                 supports_run_ids = SQLiteStorage._supports_run_ids(
                     conn, "system_metrics"
@@ -2376,6 +2383,7 @@ class SQLiteStorage:
         timestamps: list[str] | None = None,
         alert_ids: list[str] | None = None,
         run_id: str | None = None,
+        writer_token: str | None = None,
     ):
         if not titles:
             return
@@ -2383,9 +2391,16 @@ class SQLiteStorage:
         if timestamps is None:
             timestamps = [datetime.now(timezone.utc).isoformat()] * len(titles)
 
+        if writer_token and not SQLiteStorage.get_project_db_path(project).is_file():
+            from visml.storage import StaleWrite
+            raise StaleWrite("Original local project no longer exists")
         db_path = SQLiteStorage.init_db(project)
         with SQLiteStorage._get_process_lock(project):
             with SQLiteStorage._get_connection(db_path) as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                if writer_token is not None:
+                    from visml.storage import validate_writer
+                    validate_writer(conn, run_id or run, writer_token)
                 cursor = conn.cursor()
                 supports_run_ids = SQLiteStorage._supports_run_ids(conn, "alerts")
                 resolved_run_id = run_id or run

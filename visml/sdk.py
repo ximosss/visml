@@ -16,14 +16,22 @@ from visml.admission import (
     check_reserved_identity,
     check_run_not_redirected,
 )
-from visml.committed_summary import sync_committed_summary
+from visml.committed_summary import resume_summary, sync_committed_summary
 from visml.definitions import (
     compile_definitions,
     persist_config,
     resolve_compiled_definition,
     resolve_definition,
 )
-from visml.storage import data_root, db, digest, dumps, project_path
+from visml.storage import (
+    bind_writer,
+    data_root,
+    db,
+    digest,
+    dumps,
+    project_path,
+    validate_writer,
+)
 
 __all__ = [
     "Config",
@@ -300,6 +308,7 @@ def register_run(run):
 
         conn.execute("BEGIN IMMEDIATE")
         check_nonshared_run(conn, run.id)
+        run._vis_writer_token = bind_writer(conn, run.id)
         info_row = conn.execute(
             "SELECT payload FROM vis_project_info WHERE id=1"
         ).fetchone()
@@ -316,25 +325,9 @@ def register_run(run):
             "SELECT * FROM vis_run_state WHERE run_id=?", (run.id,)
         ).fetchone()
         if previous:
-            loaded_summary = json.loads(previous["summary"])
-            manual_keys: set[str] = set()
-            deleted_keys: set[str] = set()
-            has_committed_table = conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='vis_committed_summaries'"
-            ).fetchone()
-            if has_committed_table:
-                cs_row = conn.execute(
-                    "SELECT manual_summary, deleted_keys FROM vis_committed_summaries WHERE run_id=?",
-                    (run.id,),
-                ).fetchone()
-                if cs_row:
-                    manual_keys = set(json.loads(cs_row[0]).keys())
-                    deleted_keys = set(json.loads(cs_row[1]))
-            else:
-                # Upgraded DB without vis_committed_summaries: treat persisted keys
-                # absent from reducer_state as manual so resume preserves custom summaries.
-                prev_reducers = json.loads(previous["reducer_state"])
-                manual_keys = set(loaded_summary.keys()) - set(prev_reducers.keys())
+            loaded_summary, projected_stats, manual_keys, deleted_keys = resume_summary(
+                conn, previous
+            )
             if hasattr(run.summary, "_load_persisted"):
                 run.summary._load_persisted(loaded_summary, manual_keys, deleted_keys)
             else:
@@ -342,7 +335,7 @@ def register_run(run):
             run.tags = json.loads(previous["tags"])
             run.notes = previous["notes"]
             run._vis_metric_defs = json.loads(previous["metric_defs"])
-            run._vis_summary_stats = json.loads(previous["reducer_state"])
+            run._vis_summary_stats = projected_stats
             old_source = json.loads(previous["provenance"])
             run._vis_provenance["mixed_source_history"] = old_source.get(
                 "mixed_source_history", False
@@ -375,6 +368,8 @@ def register_run(run):
             "INSERT INTO vis_run_state(run_id,started_at,provenance) VALUES(?,?,?) ON CONFLICT(run_id) DO UPDATE SET status='running',finished_at=NULL,provenance=excluded.provenance",
             (run.id, time.time(), dumps(run._vis_provenance)),
         )
+        if not previous:
+            sync_committed_summary(conn, run.id, metric_defs={}, is_shared=False)
         persist_config(conn, run)
         if run.group:
             conn.execute(
@@ -460,6 +455,7 @@ def persist_state(run, exit_code=None):
     manual_summary, deleted_keys = _extract_manual_summary(run)
     with db(run.project) as conn:
         conn.execute("BEGIN IMMEDIATE")
+        validate_writer(conn, run.id, run._vis_writer_token)
         if not conn.execute(
             "SELECT 1 FROM vis_run_state WHERE run_id=?", (run.id,)
         ).fetchone():

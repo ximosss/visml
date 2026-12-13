@@ -338,3 +338,118 @@ test('serializeProjectLayoutWrite runs same-key mutations sequentially without r
   assert.deepEqual(await Promise.all([p1, p2]), [1, 2]);
   assert.deepEqual(order, ['start-1', 'end-1', 'start-2', 'end-2']);
 });
+
+test('viewport promotions preserve useful in-flight work and discard obsolete run selections', () => {
+  const { requestPriority } = require('../.test-build/lib/metricScheduler.js');
+  const scopes = [{ scope: 's', items: [
+    { key: 'a', runIds: ['r1'], priority: 0 },
+    { key: 'b', runIds: ['r2'], priority: 1 },
+  ] }];
+  const request = { scope: 's', keys: ['a', 'b'], runIds: ['r2'] };
+  assert.equal(requestPriority(scopes, request), 1);
+  scopes[0].items[1].priority = 0;
+  assert.equal(requestPriority(scopes, request), 0);
+  assert.equal(requestPriority(scopes, { ...request, runIds: ['r3'] }), null);
+});
+
+test('viewport plan shares mixed card boundaries and prioritizes visible pages before lookahead', () => {
+  const { indexSectionPages, planViewport } = require('../.test-build/lib/sectionPages.js');
+  const pages = indexSectionPages(
+    [['hidden', []], ['a', [1, 2, 3, 4]], ['b', [5]], ['c', [6]], ['d', [7]]],
+    new Map([['a', ['viz']]]), new Map([['a', ['panel', 'custom']]]), 2, { a: 1, b: -1 },
+  );
+  const collapsed = new Set(['hidden']);
+  const { requests } = planViewport(pages, collapsed, new Set(['a']), 'down');
+  assert.equal(requests[0].page, pages.get('a').current);
+  assert.deepEqual(requests[0].page.pageCustomLines, ['custom']);
+  assert.deepEqual(requests.map(r => r.page.pageMetrics), [[1], [2, 3], [], [5]]);
+  assert.deepEqual(requests.map(r => r.priority), [0, 1, 1, 1]);
+  assert.deepEqual([...planViewport(pages, collapsed, new Set(['deleted']), 'up').active], ['a', 'b', 'c']);
+});
+
+test('line transforms reuse unchanged point arrays and respect changed X data and smoothing', () => {
+  const { prepareLinePoints } = require('../.test-build/lib/lineChart.js');
+  const points = [1, 3, 5].map((y, i) => ({ x: 100 + i, y, step: i, record_id: i }));
+  const opts = { relative: true, sampling: 'full', smoothing: 0.5, method: 'ema' };
+  const first = prepareLinePoints(points, undefined, opts);
+  assert.deepEqual(first.map(p => p.x), [0, 1, 2]);
+  assert.equal(prepareLinePoints(points, undefined, { ...opts }), first);
+  assert.notEqual(prepareLinePoints(points.slice(), undefined, opts), first);
+  assert.notEqual(prepareLinePoints(points, undefined, { ...opts, smoothing: 0.8 }), first);
+  const xy = { ...opts, relative: false, smoothing: 0 };
+  const aligned = prepareLinePoints(points, points, xy);
+  assert.deepEqual(aligned.map(p => p.x), [1, 3, 5]);
+  const newX = points.map(p => ({ ...p, y: p.y + 2 }));
+  assert.deepEqual(prepareLinePoints(points, newX, xy).map(p => p.x), [3, 5, 7]);
+  assert.deepEqual(points.map(p => p.x), [100, 101, 102]);
+});
+
+test('line transforms retain multiple concurrent panel transforms and stable missing x_metric refs', () => {
+  const { prepareLinePoints, buildChartData } = require('../.test-build/lib/lineChart.js');
+  const points = [1, 3, 5, 7].map((y, i) => ({ x: i, y, step: i, record_id: i }));
+  const smoothA = { relative: false, sampling: 'full', smoothing: 0.4, method: 'ema' };
+  const smoothB = { relative: false, sampling: 'full', smoothing: 0.8, method: 'ema' };
+  const outA1 = prepareLinePoints(points, undefined, smoothA);
+  const outB1 = prepareLinePoints(points, undefined, smoothB);
+  assert.equal(prepareLinePoints(points, undefined, { ...smoothA }), outA1);
+  assert.equal(prepareLinePoints(points, undefined, { ...smoothB }), outB1);
+
+  const input = {
+    keys: ['loss'],
+    panel: { x_metric: 'missing_axis' },
+    runIds: ['a'],
+    series: new Map([['loss', [{ run_id: 'a', original_count: 4, points }]]]),
+    transform: { relative: false, sampling: 'full', smoothing: 0, method: 'ema' },
+    grouping: { runGroupBy: '', groupShading: 'std', runByIdMap: new Map(), groupNameMap: new Map() },
+    colors: { theme: 'light', groupColorMap: new Map(), runColorMap: new Map(), runLabelMap: new Map() },
+  };
+  const first = buildChartData(input);
+  const second = buildChartData(input);
+  assert.equal(first.chartSeries.length, 0);
+  assert.equal(second.chartSeries.length, 0);
+  const withX = {
+    ...input,
+    panel: { x_metric: 'alt_x' },
+    series: new Map([
+      ['loss', [{ run_id: 'a', original_count: 4, points }]],
+      ['alt_x', [{ run_id: 'a', original_count: 4, points }]],
+    ]),
+  };
+  assert.equal(buildChartData(withX).chartSeries[0].points, buildChartData(withX).chartSeries[0].points);
+});
+
+test('chart model preserves grouped bands and bar values independent of the React workspace', () => {
+  const { buildChartData } = require('../.test-build/lib/lineChart.js');
+  const input = {
+    keys: ['loss'], runIds: ['a', 'b'],
+    series: new Map([['loss', ['a', 'b', 'c'].map((run_id, i) => ({
+      run_id, original_count: 1, points: [{ x: 1, step: 1, y: 1 + 2 * i }],
+    }))]]),
+    transform: { relative: false, sampling: 'full', smoothing: 0, method: 'ema' },
+    grouping: { runGroupBy: '', groupShading: 'std' },
+    colors: { theme: 'light', runColorMap: new Map(), runLabelMap: new Map() },
+  };
+  const chart = buildChartData(input);
+  assert.deepEqual(chart.barItems.map(item => item.value), [3, 1]);
+  const grouped = buildChartData({ ...input, panel: { group_agg: 'mean', chart_type: 'bar' } });
+  assert.equal(grouped.bandSeries[0].points[0].mean, 2);
+  assert.equal(grouped.barItems[0].value, 2);
+});
+
+test('drop intent distinguishes local reorder, cross-section move and no-op', () => {
+  const { planDrop } = require('../.test-build/lib/sectionPages.js');
+  const item = { kind: 'metric', key: 'loss', fromSection: 'train' };
+  assert.equal(planDrop(item, 'train', { kind: 'viz', id: 'chart' }), null);
+  assert.equal(planDrop(item, 'train', { kind: 'metric', id: 'acc' }).before, 'acc');
+  assert.equal(planDrop(item, 'eval', { kind: 'table', id: 'acc' }).before, undefined);
+  assert.equal(planDrop({ kind: 'section', name: 'train' }, 'train'), null);
+});
+
+test('run limit applies after metric membership and unknown keys keep the current selection', () => {
+  const { resolvePanelRuns } = require('../.test-build/lib/metricScheduler.js');
+  const selected = ['a', 'b', 'c'];
+  const catalog = new Map([['acc', new Set(['c', 'b'])]]);
+  assert.deepEqual(resolvePanelRuns(selected, catalog, ['acc'], 1, false), ['b']);
+  assert.deepEqual(resolvePanelRuns(selected, catalog, ['acc'], 1, true), ['b', 'c']);
+  assert.deepEqual(resolvePanelRuns(selected, catalog, ['acc', 'new'], 1, false), ['a']);
+});

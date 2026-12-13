@@ -379,7 +379,6 @@ def import_export(project, value, *, dry_run=False):
                 ],
                 ignore_duplicates=False,
                 split_traces=False,
-                update_summary=False,
                 prebuilt_json=[dumps(row) for row in history],
             )
         state = {

@@ -10,8 +10,8 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 
 import trackio
-from visml import read_guard, subscriptions, tracking
-from visml.storage import db
+from visml import read_guard, series_cache, subscriptions, tracking
+from visml.storage import data_root
 
 
 def _init(project="test-project", **kwargs):
@@ -67,14 +67,9 @@ def test_series_cache_streaming_dense_and_sparse_accuracy(experiment, monkeypatc
     assert sparse["downsampled"] is False
     assert [p["step"] for p in sparse["points"]] == sparse_steps
 
-    # Verify v2 series projection stores per-metric rows and serves subsequent queries cleanly
-    with db("test-project", readonly=True) as conn:
-        cached_keys = {
-            r[0]
-            for r in conn.execute(
-                "SELECT metric_key FROM vis_series_proj_v2_points WHERE run_id='stream-r1' AND x_axis='step'"
-            )
-        }
+    # Verify separate series projection stores per-metric rows and serves subsequent queries cleanly
+    with series_cache.connection(data_root()) as conn:
+        cached_keys = {r[0] for r in conn.execute("SELECT metric_key FROM checkpoints")}
     assert {"train/loss", "eval/acc"} <= cached_keys
 
     # Requesting a smaller max_points reuses the cache with exact statistics

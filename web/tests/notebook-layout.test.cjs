@@ -27,3 +27,85 @@ test('a literal search with unmatched punctuation can be loaded as a saved regex
   assert.equal(first.test('score/x'), false);
   assert.equal(notebookMetricSearch(first.source).test('score/[xyz'), true);
 });
+
+test('sidebar actions preserve unrelated concurrent edits and reject a conflicting color', () => {
+  const { applySidebarEdit } = require('../.test-build/lib/notebookLayout.js');
+  const fresh = { panels: [], run_colors: { a: 'green', b: 'red' }, pinned_runs: ['b'], group_by: 'tag' };
+  const changed = applySidebarEdit(fresh, { kind: 'color', id: 'a', from: 'green', to: 'blue' });
+  assert.deepEqual(changed.run_colors, { a: 'blue', b: 'red' });
+  assert.equal(applySidebarEdit(fresh, { kind: 'color', id: 'a', from: 'orange', to: 'blue' }), null);
+  assert.deepEqual(applySidebarEdit(fresh, { kind: 'pin', id: 'a', to: true }).pinned_runs, ['b', 'a']);
+  assert.equal(applySidebarEdit(fresh, { kind: 'group', from: '', to: 'groups' }), null);
+});
+
+test('rebase edits made during layout save over the acknowledged remote smoothing', () => {
+  const { reconcileLayoutConflict } = require('../.test-build/lib/notebookLayout.js');
+  const sent = { panels: [], grid_cols: 3, global_smooth: 0 };
+  const confirmed = { ...sent, global_smooth: 0.5 };
+  const draft = { ...sent, grid_cols: 4 };
+  assert.deepEqual(reconcileLayoutConflict(sent, draft, confirmed), {
+    status: 'merged', payload: { ...confirmed, grid_cols: 4 },
+  });
+  assert.equal(reconcileLayoutConflict(sent, { ...draft, global_smooth: 0.8 }, confirmed).status, 'conflict');
+});
+
+const { runsLayoutStore } = require('../.test-build/lib/layoutCommit.js');
+const { ApiError } = require('../.test-build/lib/api.js');
+
+test('a lost receipt verifies the actual persisted revision without repeating a write', async () => {
+  const base = { revision: 1, payload: { panels: [], grid_cols: 1 } };
+  const draft = { ...base.payload, grid_cols: 2 };
+  let writes = 0;
+  const store = runsLayoutStore({
+    commitLayout: async () => { writes++; throw new Error('lost receipt'); },
+    getSavedLayout: async () => ({ revision: 2, payload: draft }),
+  }, 'p');
+  assert.equal((await store.save(base, draft)).saved.revision, 2);
+  assert.equal(writes, 1);
+});
+
+test('queued sidebar edits preserve disjoint changes and a canceled save never starts', async () => {
+  const ctrl = new AbortController();
+  let record = { revision: 1, payload: { panels: [], grid_cols: 1 } };
+  const writes = [];
+  const api = {
+    getSavedLayout: async () => record,
+    commitLayout: async (_, __, { expected_revision, payload }) => {
+      writes.push(expected_revision);
+      assert.equal(expected_revision, record.revision);
+      record = { revision: expected_revision + 1, payload };
+      return record;
+    },
+  };
+  const store = runsLayoutStore(api, 'p');
+  const draft = { panels: [], grid_cols: 2 };
+  const saved = store.save(record, draft);
+  const skipped = runsLayoutStore(api, 'p', ctrl.signal).save(record, draft);
+  const sidebar = store.patchSidebar({ kind: 'pin', id: 'r', to: true });
+  ctrl.abort();
+  await assert.rejects(skipped, { name: 'AbortError' });
+  assert.equal((await saved).saved.revision, 2);
+  assert.deepEqual((await sidebar).payload, { ...draft, pinned_runs: ['r'] });
+  assert.deepEqual(writes, [1, 2]);
+});
+
+test('layout CAS retries once on disjoint edits and freezes divergent edits', async () => {
+  const base = { revision: 1, payload: { panels: [], grid_cols: 1 } };
+  const draft = { ...base.payload, grid_cols: 2 };
+  const remote = { revision: 2, payload: { ...base.payload, global_smooth: 0.5 } };
+  const writes = [];
+  const store = runsLayoutStore({
+    getSavedLayout: async () => remote,
+    commitLayout: async (_, __, { expected_revision, payload }) => {
+      writes.push(expected_revision);
+      if (expected_revision !== remote.revision) throw new ApiError(409, 'revision', 'stale');
+      return { revision: 3, payload };
+    },
+  }, 'p');
+  assert.deepEqual((await store.save(base, draft)).saved.payload, { ...draft, global_smooth: 0.5 });
+  remote.payload.grid_cols = 3;
+  const { conflict } = await store.save(base, draft);
+  assert.deepEqual(conflict.conflictingFields, ['grid_cols']);
+  assert.deepEqual(conflict.localPayload, draft);
+  assert.deepEqual(writes, [1, 2, 1]);
+});

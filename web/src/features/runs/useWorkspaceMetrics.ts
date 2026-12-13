@@ -7,7 +7,7 @@ import {
   mergeMonotonicMetricSeries,
   metricScopeKey,
   normalizePriorityPanels,
-  pickNextMetricTasks,
+  pickNextMetricTasks, requestPriority,
   scopeMetricId,
   type MetricPriority,
   type NormalizedScopeRequest,
@@ -68,19 +68,6 @@ function setProjectMetricCache(entry: MetricCacheEntry): void {
     if (oldest !== undefined) PROJECT_METRIC_CACHE.delete(oldest);
     else break;
   }
-}
-
-function cloneScopes(source: Map<string, MetricScope>): Map<string, MetricScope> {
-  const next = new Map<string, MetricScope>();
-  for (const [scopeKey, entry] of source.entries()) {
-    const series = new Map(entry.series);
-    const axes: NonNullable<MetricQueryResult['axis_definitions']> = Object.create(null);
-    for (const [rid, defs] of Object.entries(entry.axes)) {
-      axes[rid] = { ...defs };
-    }
-    next.set(scopeKey, { series, axes });
-  }
-  return next;
 }
 
 function touchLru(lru: Set<string>, key: string): void {
@@ -251,7 +238,7 @@ export function useWorkspaceMetrics(
         cacheRef.current = {
           projectId,
           envKey,
-          scopes: cloneScopes(cacheRef.current.scopes),
+          scopes: cacheRef.current.scopes,
           loadedRunRevs: new Map(),
           lruOrder: new Set(cacheRef.current.lruOrder),
         };
@@ -275,13 +262,26 @@ export function useWorkspaceMetrics(
       req.controller.abort();
     };
 
+    let paint: number | null = null;
     const commitResponse = (
       activeProject: string,
       task: PlannedMetricTask,
       data: MetricQueryResult,
     ) => {
-      const workingScopes = cloneScopes(cacheRef.current.scopes);
-      const entry = workingScopes.get(task.scope) ?? { series: new Map(), axes: Object.create(null) };
+      // Copy only the scopes written by this response or evicted below.
+      const previous = cacheRef.current.scopes;
+      const workingScopes = new Map(previous);
+      const writable = (scope: string): MetricScope => {
+        const current = workingScopes.get(scope);
+        if (current && current !== previous.get(scope)) return current;
+        const copy = {
+          series: new Map(current?.series),
+          axes: Object.assign(Object.create(null), current?.axes),
+        };
+        workingScopes.set(scope, copy);
+        return copy;
+      };
+      const entry = writable(task.scope);
 
       const returnedByKey = new Map<string, MetricQueryResult['series']>();
       for (const item of data.series) {
@@ -328,7 +328,7 @@ export function useWorkspaceMetrics(
       for (const [id, axes] of Object.entries(data.axis_definitions ?? {})) {
         entry.axes[id] = { ...entry.axes[id], ...axes };
       }
-      workingScopes.set(task.scope, entry);
+
 
       // Enforce bounded per-project LRU so scrolling across thousands of metrics never leaks RAM
       const { wantedAll } = buildWantedScopeKeys(desiredRef.current.scopesRequested);
@@ -343,13 +343,22 @@ export function useWorkspaceMetrics(
         if (sep > 0) {
           const evScope = sk.slice(0, sep);
           const evKey = sk.slice(sep + 1);
-          workingScopes.get(evScope)?.series.delete(evKey);
+          if (workingScopes.has(evScope)) writable(evScope).series.delete(evKey);
         }
       }
 
       cacheRef.current.scopes = workingScopes;
       setProjectMetricCache(cacheRef.current);
-      setState({ projectId: activeProject, scopes: workingScopes });
+      // Keep the scheduler current immediately, but present at most one
+      // immutable snapshot per frame when several requests finish together.
+      if (paint === null) {
+        paint = requestAnimationFrame(() => {
+          paint = null;
+          if (epochRef.current === myEpoch) {
+            setState({ projectId: activeProject, scopes: cacheRef.current.scopes });
+          }
+        });
+      }
       setFailure(null);
     };
 
@@ -422,7 +431,7 @@ export function useWorkspaceMetrics(
           }
           scheduleNextRetry();
           // Only surface errors for P0 visible panels; P1 lookahead failures fail silently
-          if (task.priority === 0) {
+          if (req.priority === 0) {
             setFailure({
               envKey,
               message: err instanceof Error ? err.message : 'Failed to query metrics',
@@ -457,7 +466,7 @@ export function useWorkspaceMetrics(
         }
       }
 
-      const { wantedP0, wantedAll } = buildWantedScopeKeys(target.scopesRequested);
+      const { wantedP0 } = buildWantedScopeKeys(target.scopesRequested);
 
       // Keep currently visible P0 keys hot in the LRU
       for (const sk of wantedP0) {
@@ -468,10 +477,9 @@ export function useWorkspaceMetrics(
 
       // 1. Preempt & cancel any in-flight request that scrolled out of P0 U P1
       for (const req of [...activeRequestsRef.current.values()]) {
-        const stillRelevant = req.keys.some(mk => wantedAll.has(scopeMetricId(req.scope, mk)));
-        if (!stillRelevant) {
-          abortRequest(req);
-        }
+        const priority = requestPriority(target.scopesRequested, req);
+        if (priority === null) abortRequest(req);
+        else req.priority = priority;
       }
 
       // 2. Plan P0 tasks first; if P0 needs slots currently held by P1 lookahead, abort P1 immediately
@@ -565,6 +573,7 @@ export function useWorkspaceMetrics(
 
     return () => {
       epochRef.current += 1;
+      if (paint !== null) cancelAnimationFrame(paint);
       if (prefetchTimerRef.current !== null) {
         window.clearTimeout(prefetchTimerRef.current);
         prefetchTimerRef.current = null;

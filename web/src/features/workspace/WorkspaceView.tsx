@@ -3,8 +3,9 @@ import {
   ChevronsLeft, ChevronsRight, GitBranch, GitCompare, LineChart,
   MessageSquareText, Package, Plus, Sparkles,
 } from 'lucide-react';
-import { ApiError, type Api, type LayoutRecord, type Metric, type Project, type Run, type RunGroup } from '../../lib/api';
-import { reconcileLayoutConflict, serializeProjectLayoutWrite } from '../../lib/notebookLayout';
+import { type Api, type LayoutRecord, type Metric, type Project, type Run, type RunGroup } from '../../lib/api';
+import { runsLayoutStore } from '../../lib/layoutCommit';
+import { type SidebarEdit } from '../../lib/notebookLayout';
 import type { ArtifactSubTab, ViewTarget, WorkspaceTab } from '../../lib/liveRoute';
 import { buildGroupColorMap, buildRunColorMap } from '../../lib/colors';
 import { groupExplorerRuns } from '../../lib/runExplorer';
@@ -284,64 +285,10 @@ export function WorkspaceView({
   }, [runs, runGroupBy, groupNameMap, theme]);
 
   const persistSidebarPatch = useCallback(
-    async (patch: { run_colors?: Record<string, string>; pinned_runs?: string[]; group_by?: string }) => {
+    async (edit: SidebarEdit) => {
       try {
-        await serializeProjectLayoutWrite(`${project.id}:runs`, async () => {
-          const readBase = async (): Promise<LayoutRecord | null> => {
-            const raw = await api.getSavedLayout(project.id, 'runs');
-            if (raw.payload) {
-              return {
-                id: raw.id,
-                revision: raw.revision,
-                updated_at: raw.updated_at,
-                generated: raw.generated,
-                payload: raw.payload,
-                new_metrics: initialRunsLayout?.new_metrics ?? [],
-                missing_metrics: initialRunsLayout?.missing_metrics ?? [],
-              };
-            }
-            return api.getLayout(project.id, 'runs');
-          };
-          const base = await readBase();
-          if (!base) return;
-          const nextPayload: LayoutRecord['payload'] = { ...base.payload, ...patch };
-          let expected = base.revision;
-          let candidate = nextPayload;
-          for (let attempt = 0; attempt < 2; attempt++) {
-            try {
-              const receipt = await api.commitLayout(project.id, 'runs', {
-                expected_revision: expected,
-                payload: candidate,
-              });
-              onSyncRunsLayout?.({
-                ...base,
-                revision: receipt.revision,
-                updated_at: receipt.updated_at,
-                generated: receipt.generated,
-                payload: receipt.payload,
-              });
-              return;
-            } catch (err) {
-              if (err instanceof ApiError && err.status === 409 && attempt === 0) {
-                const latest = await readBase();
-                if (!latest) return;
-                const resolution = reconcileLayoutConflict(base.payload, candidate, latest.payload);
-                if (resolution.status === 'already_committed') {
-                  onSyncRunsLayout?.(latest);
-                  return;
-                }
-                if (resolution.status === 'merged') {
-                  expected = latest.revision;
-                  candidate = resolution.payload;
-                  continue;
-                }
-                // Same-field conflict from sidebar edit: abort without clobbering remote edits.
-                return;
-              }
-              throw err;
-            }
-          }
-        });
+        const record = await runsLayoutStore(api, project.id).patchSidebar(edit, initialRunsLayout);
+        onSyncRunsLayout?.(record);
       } catch {
         // Best-effort sync when edited from Rollouts tab
       }
@@ -392,31 +339,29 @@ export function WorkspaceView({
       if (!color) delete next[runId];
       else next[runId] = color;
       onSyncCustomRunColors(next);
-      void persistSidebarPatch({ run_colors: next });
+      void persistSidebarPatch({ kind: 'color', id: runId, from: customRunColors[runId], to: next[runId] });
     },
     [customRunColors, onSyncCustomRunColors, persistSidebarPatch],
   );
 
   const handleTogglePinRunFromRollouts = useCallback(
     (runId: string) => {
-      setPinnedRunIds(prev => {
-        const next = new Set(prev);
-        if (next.has(runId)) next.delete(runId);
-        else next.add(runId);
-        void persistSidebarPatch({ pinned_runs: [...next] });
-        return next;
-      });
+      const next = new Set(pinnedRunIds);
+      if (next.has(runId)) next.delete(runId);
+      else next.add(runId);
+      setPinnedRunIds(next);
+      void persistSidebarPatch({ kind: 'pin', id: runId, to: next.has(runId) });
     },
-    [persistSidebarPatch],
+    [persistSidebarPatch, pinnedRunIds],
   );
 
   const handleChangeRunGroupByFromRollouts = useCallback(
     (field: string) => {
       userTouchedGroupByRef.current = true;
       setRunGroupBy(field);
-      void persistSidebarPatch({ group_by: field });
+      void persistSidebarPatch({ kind: 'group', from: runGroupBy, to: field });
     },
-    [persistSidebarPatch],
+    [persistSidebarPatch, runGroupBy],
   );
 
   const railItems: { id: WorkspaceTab; label: string; icon: typeof LineChart }[] = [

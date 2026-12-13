@@ -14,10 +14,11 @@ from typing import Any
 
 import orjson
 
-from visml import facts, metric_projection, read_guard
+from visml import facts, metric_projection, read_guard, series_cache
 from visml.definitions import compile_definitions, resolve_compiled_definition
 from visml.storage import db, digest, dumps, project_path, register_run_cleanup, uid
 
+_CACHE_WRITE_BUSY_TIMEOUT_MS = 250
 _SERIES_CACHE_MAX_POINTS = metric_projection.SERIES_CACHE_MAX_POINTS
 _STREAMING_RAW_THRESHOLD = metric_projection.STREAMING_RAW_THRESHOLD
 _STREAMING_RUN_THRESHOLD = metric_projection.STREAMING_RUN_THRESHOLD
@@ -41,18 +42,13 @@ _QUERY_MEM_LOCK = facts._QUERY_MEM_LOCK
 _QUERY_MEM_CACHE = facts._QUERY_MEM_CACHE
 _query_mem_get = facts.query_mem_get
 _query_mem_put = facts.query_mem_put
-_series_mem_get = metric_projection.series_mem_get
-_series_mem_put = metric_projection.series_mem_put
 _ensure_mutation_tracker = facts.ensure_mutation_tracker
 _read_mutation_seqs = facts.read_mutation_seqs
 _resolve_write_mutation_seq = facts.resolve_write_mutation_seq
-_ensure_series_cache_schema = metric_projection.ensure_series_cache_schema
-_has_series_cache_tables = metric_projection.has_series_cache_tables
 _minmax_sample_tuples = metric_projection.minmax_sample_tuples
 _scan_run_rows_sql = metric_projection.scan_run_rows_sql
 _StreamingSeriesAccumulator = metric_projection.StreamingSeriesAccumulator
 _materialize_cached_series = metric_projection.materialize_cached_series
-_read_cached_series_for_run = metric_projection.read_cached_series_for_run
 
 
 def _ensure_run_agg_schema(conn) -> None:
@@ -470,6 +466,11 @@ def runs(project):
         states = {
             r["run_id"]: dict(r) for r in conn.execute("SELECT * FROM vis_run_state")
         }
+        from visml.committed_summary import summary_at_snapshot
+
+        summaries = {
+            rid: summary_at_snapshot(conn, state) for rid, state in states.items()
+        }
         memberships: dict[str, list[str]] = {}
         for row in conn.execute("SELECT run_id,group_id FROM vis_group_runs"):
             memberships.setdefault(row[0], []).append(row[1])
@@ -500,7 +501,7 @@ def runs(project):
             with facts.open_cache_db(
                 db,
                 project,
-                busy_timeout_ms=metric_projection.CACHE_WRITE_BUSY_TIMEOUT_MS,
+                busy_timeout_ms=_CACHE_WRITE_BUSY_TIMEOUT_MS,
             ) as conn:
                 conn.execute("BEGIN IMMEDIATE")
                 if agg_meta_updates or agg_deleted_runs:
@@ -554,7 +555,7 @@ def runs(project):
         state = states.get(rid, {})
         summary = {
             **latest.get(rid, {}),
-            **orjson.loads(state.get("summary", "{}")),
+            **summaries.get(rid, {}),
         }
         if state.get("source") == "sdk-shared":
             from visml.shared import summary_values
@@ -968,42 +969,16 @@ def catalog(project):
             meta = meta_by_run.get(rid)
             if meta is not None and rev > 0 and meta[0] == rev:
                 continue
-            stat = conn.execute(
-                "SELECT COUNT(*) n, MAX(id) max_id FROM metrics WHERE run_id=?",
-                (rid,),
-            ).fetchone()
-            cur_n = int(stat["n"]) if stat else 0
-            cur_max_id = int(stat["max_id"] or 0) if stat else 0
-            if meta is not None and meta[0] == rev and meta[2] == cur_n:
-                continue
-            if cur_n == 0:
-                keys_by_run[rid] = {}
-                updated_meta.append((rid, rev, 0, 0, 0))
-                updated_keys[rid] = {}
-                continue
-
-            # Incremental fast-path: only when zero UPDATE/DELETE occurred on this run
-            # since last sync AND all new rows strictly have id > prev_last_id.
-            can_incremental = False
-            if meta is not None and tracker_ready:
-                _, prev_last_id, prev_rows, prev_bytes, prev_mut_seq = meta
-                delta = cur_n - prev_rows
-                if (
-                    prev_mut_seq >= 0
-                    and mut_seqs.get(rid, 0) == prev_mut_seq
-                    and delta > 0
-                    and prev_rows > 0
-                    and cur_max_id > prev_last_id
-                ):
-                    gt_count = int(
-                        conn.execute(
-                            "SELECT COUNT(*) FROM metrics WHERE run_id=? AND id>?",
-                            (rid, prev_last_id),
-                        ).fetchone()[0]
-                    )
-                    if gt_count == delta:
-                        can_incremental = True
-
+            # Only a proven append can start at a saved cursor. The scan
+            # itself counts rows, so COUNT(*) over the entire run is redundant.
+            can_incremental = (
+                meta is not None
+                and tracker_ready
+                and 0 < meta[0] < rev
+                and meta[1] > 0
+                and meta[2] > 0
+                and meta[4] == mut_seqs.get(rid, 0)
+            )
             if can_incremental and meta is not None:
                 _, prev_last_id, prev_rows, prev_bytes, _ = meta
                 last_id, row_count, total_bytes, rkeys = _scan_run_catalog_rows(
@@ -1065,7 +1040,7 @@ def catalog(project):
         with facts.open_cache_db(
             db,
             project,
-            busy_timeout_ms=metric_projection.CACHE_WRITE_BUSY_TIMEOUT_MS,
+            busy_timeout_ms=_CACHE_WRITE_BUSY_TIMEOUT_MS,
         ) as conn:
             conn.execute("BEGIN IMMEDIATE")
             _ensure_run_catalog_schema(conn, db_id)
@@ -1223,6 +1198,7 @@ def _extract_run_series_cache(
     x_axis: str,
     run_defs: dict[str, Any],
     bounds: dict[str, Any] | None,
+    requested: frozenset[str] | None = None,
 ) -> dict[str, tuple[int, int, float | None, float | None, float, list[list[Any]]]]:
     return metric_projection.extract_run_series_cache(
         conn,
@@ -1230,75 +1206,12 @@ def _extract_run_series_cache(
         x_axis=x_axis,
         run_defs=run_defs,
         bounds=bounds,
+        requested=requested,
         streaming_run_threshold=_STREAMING_RUN_THRESHOLD,
     )
 
 
-def _persist_run_series_cache(
-    project: str,
-    db_id: tuple[str, int],
-    rid: str,
-    x_axis: str,
-    rev: int,
-    defs_hash: str,
-    extracted: dict[
-        str, tuple[int, int, float | None, float | None, float, list[list[Any]]]
-    ],
-    *,
-    last_metric_id: int = 0,
-    cached_row_count: int = 0,
-    read_tracker_ready: bool = False,
-    read_mut_seq: int = 0,
-) -> bool:
-    published, _ = metric_projection.persist_run_series_cache(
-        project,
-        db_id,
-        rid,
-        x_axis,
-        rev,
-        defs_hash,
-        extracted,
-        last_metric_id=last_metric_id,
-        cached_row_count=cached_row_count,
-        read_tracker_ready=read_tracker_ready,
-        read_mut_seq=read_mut_seq,
-        db_fn=db,
-    )
-    return published
-
-
-def _try_incremental_series_update(
-    project: str,
-    db_id: tuple[str, int],
-    conn,
-    rid: str,
-    x_axis: str,
-    rev: int,
-    defs_hash: str,
-    run_defs: dict[str, Any],
-    metric_keys: list[str],
-    max_points: int,
-    run_bounds: dict[str, Any] | None,
-) -> dict[str, dict[str, Any]] | None:
-    return metric_projection.try_incremental_series_update(
-        project,
-        db_id,
-        conn,
-        rid,
-        x_axis,
-        rev,
-        defs_hash,
-        run_defs,
-        metric_keys,
-        max_points,
-        run_bounds,
-        incremental_max_delta=_SERIES_INCREMENTAL_MAX_DELTA,
-        db_fn=db,
-    )
-
-
 def _get_or_build_run_series(
-    project: str,
     db_id: tuple[str, int],
     conn,
     rid: str,
@@ -1309,10 +1222,10 @@ def _get_or_build_run_series(
     max_points: int,
     bounds: dict[str, Any] | None,
     *,
-    publish_budget: metric_projection.PublishBudget | None = None,
+    source: facts.SeriesSource | None,
+    publish_budget: series_cache.PublishBudget,
 ) -> dict[str, dict[str, Any]]:
     return metric_projection.get_or_build_run_series(
-        project,
         db_id,
         conn,
         rid,
@@ -1322,11 +1235,56 @@ def _get_or_build_run_series(
         metric_keys,
         max_points,
         bounds,
-        db_fn=db,
+        source=source,
         extract_fn=_extract_run_series_cache,
         incremental_max_delta=_SERIES_INCREMENTAL_MAX_DELTA,
         publish_budget=publish_budget,
     )
+
+
+def _run_query_hints(conn, run_ids, metric_keys, revisions, tables):
+    """Read optional per-run indexes at this snapshot, never a project-wide blob."""
+    keys: dict[str, list[str]] = {}
+    bounds: dict[str, dict[str, Any]] = {}
+    placeholders = ",".join("?" for _ in run_ids)
+    if "vis_run_agg_meta" in tables:
+        for rid, revision, n, first, last in conn.execute(
+            "SELECT a.run_id,a.revision,a.row_count,a.min_id,a.max_id "
+            "FROM vis_run_agg_meta a LEFT JOIN vis_metrics_mutations m USING(run_id) "
+            f"WHERE a.run_id IN ({placeholders}) AND a.mutation_seq=COALESCE(m.mutation_seq,0)",
+            run_ids,
+        ):
+            if revision > 0 and revisions.get(rid) == revision and n > 0:
+                bounds[rid] = {"min_id": first, "max_id": last, "n": n}
+    if {"vis_run_catalog_meta", "vis_run_catalog_keys"} <= tables and any(
+        col[1] == "mutation_seq"
+        for col in conn.execute("PRAGMA table_info(vis_run_catalog_meta)")
+    ):
+        valid = {
+            rid
+            for rid, rev in conn.execute(
+                "SELECT c.run_id,c.revision FROM vis_run_catalog_meta c "
+                "LEFT JOIN vis_metrics_mutations m USING(run_id) "
+                f"WHERE c.run_id IN ({placeholders}) AND c.mutation_seq=COALESCE(m.mutation_seq,0)",
+                run_ids,
+            )
+            if rev > 0 and revisions.get(rid) == rev
+        }
+        if valid:
+            wanted = ",".join("?" for _ in metric_keys)
+            present: dict[str, set[str]] = {rid: set() for rid in valid}
+            for rid, key in conn.execute(
+                "SELECT run_id,metric_key FROM vis_run_catalog_keys "
+                f"WHERE run_id IN ({placeholders}) AND metric_key IN ({wanted})",
+                (*run_ids, *metric_keys),
+            ):
+                if rid in valid:
+                    present[rid].add(key)
+            keys = {
+                rid: [k for k in metric_keys if k in found]
+                for rid, found in present.items()
+            }
+    return keys, bounds
 
 
 def metric_query(
@@ -1372,12 +1330,13 @@ def metric_query(
         conn.execute(
             "BEGIN"
         )  # One consistent read watermark for revisions AND all points.
+        run_placeholders = ",".join("?" for _ in run_ids)
         revisions = dict(
             conn.execute(
-                "SELECT run_id,revision FROM vis_data_revisions ORDER BY run_id"
+                f"SELECT run_id,revision FROM vis_data_revisions WHERE run_id IN ({run_placeholders})",
+                run_ids,
             )
         )
-        run_placeholders = ",".join("?" for _ in run_ids)
         if x_axis == "defined":
             for state in conn.execute(
                 f"SELECT run_id,metric_defs FROM vis_run_state WHERE run_id IN ({run_placeholders})",
@@ -1421,49 +1380,10 @@ def metric_query(
                 for key in metric_keys:
                     axis_cache[(rid, key)] = None
 
-        # If a fresh project catalog exists at the exact same read snapshot, determine the
-        # exact subset of requested metric keys present in each run so irrelevant runs are skipped.
-        run_to_keys: dict[str, list[str]] | None = None
-        full_watermark = digest(list(revisions.items()))
-        cat_entries = _query_mem_get(("catalog", db_identity, full_watermark))
-        if cat_entries is None:
-            cached_catalog = conn.execute(
-                "SELECT payload FROM vis_query_cache WHERE kind='catalog' AND watermark=?",
-                (full_watermark,),
-            ).fetchone()
-            if cached_catalog:
-                cat_entries = orjson.loads(cached_catalog[0])
-                _query_mem_put(("catalog", db_identity, full_watermark), cat_entries)
-        if cat_entries is not None:
-            wanted = set(metric_keys)
-            run_key_sets: dict[str, set[str]] = {}
-            for entry in cat_entries:
-                mk = entry["key"]
-                if mk in wanted:
-                    for rid_entry in entry["runs"]:
-                        run_key_sets.setdefault(rid_entry, set()).add(mk)
-            run_to_keys = {
-                rid: [mk for mk in metric_keys if mk in run_key_sets.get(rid, ())]
-                for rid in run_ids
-            }
-
-        cached_bounds: dict[str, dict[str, Any]] = {}
-        bounds_mem = _query_mem_get(("runs_agg", db_identity, full_watermark))
-        if bounds_mem is not None:
-            cached_bounds = bounds_mem
-        else:
-            cached_runs_agg = conn.execute(
-                "SELECT payload FROM vis_query_cache WHERE kind='runs_agg' AND watermark=?",
-                (full_watermark,),
-            ).fetchone()
-            if cached_runs_agg:
-                parsed_bounds = orjson.loads(cached_runs_agg[0])
-                cached_bounds = parsed_bounds
-                _query_mem_put(("runs_agg", db_identity, full_watermark), parsed_bounds)
-
-        # Fast path: compact per-(run, axis, metric) compressed cache + singleflight.
-        # Reads ONLY the requested metric keys via PK lookup (<3ms) instead of loading
-        # monolithic multi-megabyte bundles.
+        schema = facts.tracked_schema(conn)
+        run_to_keys, cached_bounds = _run_query_hints(
+            conn, run_ids, metric_keys, revisions, schema
+        )
         if use_series_cache:
             producers_runs = {
                 r[0]
@@ -1473,27 +1393,28 @@ def metric_query(
                 )
             }
             if not producers_runs:
-                publish_budget = metric_projection.PublishBudget()
+                sources = facts.series_sources(conn, schema, run_ids)
+                publish_budget = series_cache.PublishBudget()
                 series: list[dict[str, Any]] = []
                 for rid in run_ids:
                     read_guard.check_cancelled()
                     rev = revisions.get(rid, 0)
-                    if run_to_keys is not None and not run_to_keys[rid]:
+                    if rid in run_to_keys and not run_to_keys[rid]:
                         for key in metric_keys:
                             series.append(_empty_series(rid, key, rev))
                         continue
                     run_defs = definitions.get(rid, {}) if x_axis == "defined" else {}
                     run_series = _get_or_build_run_series(
-                        project,
                         db_identity,
                         conn,
                         rid,
                         x_axis,
                         rev,
                         run_defs,
-                        metric_keys,
+                        run_to_keys.get(rid, metric_keys),
                         max_points,
                         cached_bounds.get(rid),
+                        source=sources.get(rid),
                         publish_budget=publish_budget,
                     )
                     for key in metric_keys:
@@ -1550,7 +1471,7 @@ def metric_query(
         runs_need_sort: set[str] = set()
 
         for rid in run_ids:
-            run_keys = run_to_keys[rid] if run_to_keys is not None else metric_keys
+            run_keys = run_to_keys.get(rid, metric_keys)
             if not run_keys:
                 continue
             fetch_keys = sorted(
@@ -1790,7 +1711,7 @@ def metric_query(
         with facts.open_cache_db(
             db,
             project,
-            busy_timeout_ms=metric_projection.CACHE_WRITE_BUSY_TIMEOUT_MS,
+            busy_timeout_ms=_CACHE_WRITE_BUSY_TIMEOUT_MS,
         ) as conn:
             conn.execute(
                 "INSERT INTO vis_query_cache VALUES(?,?,?) ON CONFLICT(kind) DO UPDATE SET watermark=excluded.watermark,payload=excluded.payload",

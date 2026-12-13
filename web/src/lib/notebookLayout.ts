@@ -168,3 +168,30 @@ export function reconcileLayoutConflict(
   }
   return { status: 'merged', payload: merged as unknown as LayoutRecord['payload'] };
 }
+
+/** A sidebar edit carries only the item and the value the user saw. */
+export type SidebarEdit =
+  | { kind: 'color'; id: string; from?: string; to?: string }
+  | { kind: 'pin'; id: string; to: boolean }
+  | { kind: 'group'; from: string; to: string };
+
+export function applySidebarEdit(
+  base: LayoutRecord['payload'], edit: SidebarEdit,
+): LayoutRecord['payload'] | null {
+  if (edit.kind === 'pin') {
+    const pins = new Set(base.pinned_runs);
+    if (edit.to) pins.add(edit.id);
+    else pins.delete(edit.id);
+    return { ...base, pinned_runs: [...pins] };
+  }
+  if (edit.kind === 'color') {
+    const colors = { ...base.run_colors };
+    const existing = colors[edit.id];
+    if (existing !== edit.from && existing !== edit.to) return null;
+    if (edit.to === undefined) delete colors[edit.id];
+    else colors[edit.id] = edit.to;
+    return { ...base, run_colors: colors };
+  }
+  if (base.group_by !== undefined && base.group_by !== edit.from && base.group_by !== edit.to) return null;
+  return { ...base, group_by: edit.to };
+}

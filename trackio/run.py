@@ -506,6 +506,7 @@ class Run:
                     project=project,
                     run=run,
                     run_id=run_id,
+                    **({"writer_token": self._vis_writer_token} if getattr(self, "_vis_writer_token", None) else {}),
                     metrics_list=data["metrics"],
                     steps=data["steps"],
                     config=data["config"],
@@ -544,6 +545,7 @@ class Run:
                     project=project,
                     run=run,
                     run_id=run_id,
+                    **({"writer_token": self._vis_writer_token} if getattr(self, "_vis_writer_token", None) else {}),
                     metrics_list=data["metrics"],
                     timestamps=data["timestamps"],
                     log_ids=data["log_ids"] if has_log_ids else None,
@@ -593,6 +595,7 @@ class Run:
                     project=project,
                     run=run,
                     run_id=run_id,
+                    **({"writer_token": self._vis_writer_token} if getattr(self, "_vis_writer_token", None) else {}),
                     titles=data["titles"],
                     texts=data["texts"],
                     levels=data["levels"],
@@ -1465,6 +1468,7 @@ class Run:
                 "step": step,
                 "config": config_to_log,
                 "log_id": uuid.uuid4().hex,
+                **({"vis_writer_token": self._vis_writer_token} if getattr(self, "_vis_writer_token", None) else {}),
             }
 
             if self._vis_shared:
@@ -1954,6 +1958,7 @@ class Run:
                 "step": step,
                 "timestamp": timestamp,
                 "alert_id": uuid.uuid4().hex,
+                **({"vis_writer_token": self._vis_writer_token} if getattr(self, "_vis_writer_token", None) else {}),
             }
 
             with self._queue_lock:
@@ -1996,6 +2001,7 @@ class Run:
                 "metrics": metrics,
                 "timestamp": timestamp,
                 "log_id": uuid.uuid4().hex,
+                **({"vis_writer_token": self._vis_writer_token} if getattr(self, "_vis_writer_token", None) else {}),
             }
 
             with self._queue_lock:

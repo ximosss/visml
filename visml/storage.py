@@ -18,7 +18,7 @@ from visml.admission import (
     admission,
     assert_no_pending_run_moves,
 )
-from visml.projections import cleanup_run_tables
+from visml.projections import cleanup_run_tables, ensure_mutation_tracker
 
 __all__ = [
     "Conflict",
@@ -133,6 +133,45 @@ def read_run_instance_generations(
     return {rid: found.get(rid, 0) for rid in run_ids}
 
 
+class StaleWrite(ValueError):
+    """A queued local batch no longer belongs to this database or run."""
+
+
+def bind_writer(conn: sqlite3.Connection, run_id: str) -> str:
+    """Capture identity in the registration transaction, including pre-instance v7 DBs."""
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS vis_run_instances("
+        "run_id TEXT PRIMARY KEY, generation INTEGER NOT NULL DEFAULT 0)"
+    )
+    instance = ensure_db_instance(conn)
+    generation = read_run_instance_generations(conn, [run_id])[run_id]
+    return f"{instance}:{generation}"
+
+
+def validate_writer(conn: sqlite3.Connection, run_id: str, token: str) -> None:
+    """Check after BEGIN IMMEDIATE, before configuration, producer or fact writes.
+
+    Empty tokens identify legacy fragments, distinct from a direct native write.
+    They can populate a plain Trackio run, never a managed or retired identity.
+    """
+    instance = read_db_instance(conn)
+    generation = read_run_instance_generations(conn, [run_id])[run_id]
+    managed = (
+        conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='vis_run_state'"
+        ).fetchone()
+        and conn.execute(
+            "SELECT 1 FROM vis_run_state WHERE run_id=?", (run_id,)
+        ).fetchone()
+    )
+    if token:
+        if managed and instance and token == f"{instance}:{generation}":
+            return
+    elif not managed and not generation:
+        return
+    raise StaleWrite("Local batch has no matching run instance")
+
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS vis_migrations(version INTEGER PRIMARY KEY, checksum TEXT NOT NULL, applied_at REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS vis_run_state(
@@ -201,6 +240,41 @@ def uid(prefix: str) -> str:
     return f"{prefix}-{uuid.uuid4().hex}"
 
 
+_RUNTIME_SCHEMA = frozenset(
+    {
+        "vis_db_instance",
+        "vis_run_instances",
+        "vis_metrics_mutations",
+        "vis_metrics_mut_update",
+        "vis_metrics_mut_delete",
+        "vis_metrics_mut_backfill",
+        "idx_metrics_run_id_cursor",
+    }
+)
+
+
+def _ensure_runtime_schema(conn: sqlite3.Connection) -> None:
+    """Install additive runtime identity/tracker/index objects outside v1–v7 checksums."""
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS vis_db_instance("
+        "id INTEGER PRIMARY KEY CHECK(id=1), instance_id TEXT NOT NULL, rotated_at REAL NOT NULL)"
+    )
+    conn.execute(
+        "INSERT OR IGNORE INTO vis_db_instance(id, instance_id, rotated_at) VALUES(1, ?, ?)",
+        (uid("dbinst"), time.time()),
+    )
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS vis_run_instances("
+        "run_id TEXT PRIMARY KEY, generation INTEGER NOT NULL DEFAULT 0)"
+    )
+    ensure_mutation_tracker(conn)
+    if any(col[1] == "run_id" for col in conn.execute("PRAGMA table_info(metrics)")):
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_metrics_run_id_cursor "
+            "ON metrics(run_id, id)"
+        )
+
+
 def migrate(conn: sqlite3.Connection):
     checksum = hashlib.sha256(SCHEMA.encode()).hexdigest()
     has_migrations = conn.execute(
@@ -218,6 +292,7 @@ def migrate(conn: sqlite3.Connection):
             previous
             and conn.execute("SELECT 1 FROM vis_migrations WHERE version=7").fetchone()
         ):
+            _ensure_runtime_schema(conn)
             return
     # Executescript commits implicitly: execute statements individually to preserve caller's transaction.
     conn.execute("SAVEPOINT vis_migrate")
@@ -345,33 +420,10 @@ def migrate(conn: sqlite3.Connection):
                 "INSERT INTO vis_migrations VALUES(7,?,?)",
                 ("layouts-resource-catalog-v1", time.time()),
             )
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS vis_db_instance("
-            "id INTEGER PRIMARY KEY CHECK(id=1), instance_id TEXT NOT NULL, rotated_at REAL NOT NULL)"
-        )
-        conn.execute(
-            "INSERT OR IGNORE INTO vis_db_instance(id, instance_id, rotated_at) VALUES(1, ?, ?)",
-            (uid("dbinst"), time.time()),
-        )
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS vis_run_instances("
-            "run_id TEXT PRIMARY KEY, generation INTEGER NOT NULL DEFAULT 0)"
-        )
+        _ensure_runtime_schema(conn)
         conn.execute("RELEASE vis_migrate")
     except BaseException:
         conn.execute("ROLLBACK TO vis_migrate")
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS vis_db_instance("
-            "id INTEGER PRIMARY KEY CHECK(id=1), instance_id TEXT NOT NULL, rotated_at REAL NOT NULL)"
-        )
-        conn.execute(
-            "INSERT OR IGNORE INTO vis_db_instance(id, instance_id, rotated_at) VALUES(1, ?, ?)",
-            (uid("dbinst"), time.time()),
-        )
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS vis_run_instances("
-            "run_id TEXT PRIMARY KEY, generation INTEGER NOT NULL DEFAULT 0)"
-        )
         conn.execute("RELEASE vis_migrate")
         raise
 
@@ -432,18 +484,36 @@ def db(
         try:
             if not already_migrated:
                 # Preserve applied migrations, including migration 7 (and any newer migrations).
-                if (
-                    not conn.execute(
-                        "SELECT 1 FROM sqlite_master WHERE name='vis_migrations'"
-                    ).fetchone()
-                    or not conn.execute(
+                schema_names = {
+                    row[0] for row in conn.execute("SELECT name FROM sqlite_master")
+                }
+                has_v7 = "vis_migrations" in schema_names and bool(
+                    conn.execute(
                         "SELECT 1 FROM vis_migrations WHERE version=7"
                     ).fetchone()
-                ):
+                )
+                migrated_ok = True
+                if not has_v7:
                     conn.execute("BEGIN IMMEDIATE")
                     migrate(conn)
                     conn.commit()
-                if st_ino != 0:
+                elif not (_RUNTIME_SCHEMA <= schema_names):
+                    try:
+                        if readonly:
+                            conn.execute("PRAGMA busy_timeout=50")
+                        conn.execute("BEGIN IMMEDIATE")
+                        _ensure_runtime_schema(conn)
+                        conn.commit()
+                    except sqlite3.OperationalError:
+                        if conn.in_transaction:
+                            conn.rollback()
+                        if not readonly:
+                            raise
+                        migrated_ok = False
+                    finally:
+                        if readonly:
+                            conn.execute(f"PRAGMA busy_timeout={int(busy_timeout_ms)}")
+                if migrated_ok and st_ino != 0:
                     with _MIGRATED_LOCK:
                         if len(_MIGRATED_DBS) >= _MIGRATED_DBS_MAX:
                             _MIGRATED_DBS.clear()

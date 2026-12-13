@@ -1,7 +1,6 @@
-import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useId, useMemo, useRef, useState } from 'react';
 import * as echarts from 'echarts';
 import { RotateCcw } from 'lucide-react';
-import type { MetricPoint } from '../../lib/api';
 import type { ChartFontSize, ChartStyle, LegendPosition, TooltipMode } from '../../lib/extendedTypes';
 import type { CrosshairSyncBus, HoverSyncBus } from '../../lib/chartSync';
 import { cn } from '../../lib/cn';
@@ -9,25 +8,8 @@ import { formatAxisValue, formatCompactNumber, type XAxisFormatMode } from '../.
 import { computeOutlierYBounds } from '../../lib/panelBank';
 import { useI18n } from '../../lib/i18n';
 
-export type LineDashKind = 'solid' | 'dashed' | 'dotted' | 'dashdot';
-
-export interface NotebookSeries {
-  runId: string;
-  /** Optional raw run ID (without `:metricKey` suffix) for hover/legend synchronization */
-  baseRunId?: string;
-  label: string;
-  color: string;
-  points: MetricPoint[];
-  dimmed?: boolean;
-  dashed?: boolean;
-  lineDash?: LineDashKind;
-}
-
-export interface NotebookBandSeries {
-  label: string;
-  color: string;
-  points: { x: number; mean: number; std: number | null; low?: number; high?: number; n?: number }[];
-}
+import type { LineDashKind, NotebookSeries, NotebookBandSeries } from '../../lib/lineChart';
+export type { LineDashKind, NotebookSeries, NotebookBandSeries } from '../../lib/lineChart';
 
 export interface ChartRangeMark {
   range: [number, number];
@@ -140,9 +122,29 @@ function curveVisualStyle(seriesCount: number): { width: number; opacity: number
   return { width: 1.3, opacity: 0.78, rawOpacity: 0.1 };
 }
 
+const NO_BANDS: NotebookBandSeries[] = [];
+const NO_MARKS: ChartRangeMark[] = [];
+
+// The parent creates lightweight display descriptors on every render. Preserve
+// the committed array when the point arrays and every display field are unchanged.
+function useStableSeries<T extends NotebookSeries | NotebookBandSeries>(input: T[]): T[] {
+  const previous = useRef(input);
+  const prior = previous.current;
+  const unchanged = input === prior || (input.length === prior.length && input.every((item, i) => {
+    const last = prior[i];
+    if (item === last) return true;
+    if (item.points !== last.points) return false;
+    const keys = Object.keys(item) as (keyof T)[];
+    return keys.length === Object.keys(last).length && keys.every(key => Object.is(item[key], last[key]));
+  }));
+  const stable = unchanged ? prior : input;
+  useLayoutEffect(() => { previous.current = stable; }, [stable]);
+  return stable;
+}
+
 export function NotebookChart({
-  series,
-  bandSeries = [],
+  series: inputSeries,
+  bandSeries: inputBands = NO_BANDS,
   height = 176,
   theme = 'light',
   logX = false,
@@ -164,7 +166,7 @@ export function NotebookChart({
   enableDragZoom = true,
   brushRange = null,
   highlightRange = null,
-  evidenceRanges = [],
+  evidenceRanges = NO_MARKS,
   onBrush,
   onPointClick,
   connectGroup,
@@ -180,6 +182,8 @@ export function NotebookChart({
   yLabel,
   handleRef,
 }: NotebookChartProps) {
+  const series = useStableSeries(inputSeries);
+  const bandSeries = useStableSeries(inputBands);
   const { t } = useI18n();
   const chartId = useId();
   const hostRef = useRef<HTMLDivElement>(null);
@@ -299,11 +303,7 @@ export function NotebookChart({
       if (!chart.isDisposed()) chart.resize();
     });
     observer.observe(el);
-    const raf = requestAnimationFrame(() => {
-      if (!chart.isDisposed()) chart.resize();
-    });
     return () => {
-      cancelAnimationFrame(raf);
       observer.disconnect();
       chart.dispose();
       chartRef.current = null;
@@ -1091,8 +1091,9 @@ export function NotebookChart({
         });
       }
     }
-    chart.resize();
+    // ResizeObserver handles actual container size changes.
   }, [
+    connectGroup,
     series,
     bandSeries,
     height,

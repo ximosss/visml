@@ -154,15 +154,8 @@ function EmptyChartMessage({ text, height }: { text: string; height: number }) {
   );
 }
 
-export interface ScalarBarItem {
-  id: string;
-  label: string;
-  value: number;
-  std?: number | null;
-  color: string;
-  dimmed?: boolean;
-  runId?: string;
-}
+import type { ScalarBarItem } from '../../lib/lineChart';
+export type { ScalarBarItem } from '../../lib/lineChart';
 
 /**
  * W&B-style Horizontal Scalar Bar Chart:
