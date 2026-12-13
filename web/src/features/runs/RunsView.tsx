@@ -1,67 +1,49 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useRolloutPage } from '../../lib/useRolloutPage';
 import { buildChartData, prettyMetricTitle, type NotebookBandSeries } from '../../lib/lineChart';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import {
-  AlertTriangle, ArrowDown, ArrowUp, ArrowUpRight,
-  ChevronDown, ChevronLeft, ChevronRight, Download, EyeOff, FolderPlus, GalleryThumbnails,
-  GripVertical, Layers, LayoutGrid, Maximize2,
-  MoreHorizontal, Pencil, Pin, Plus, RotateCcw,
-  Search, Settings2, Trash2, X,
-} from 'lucide-react';
 import type {
-  Api, GroupAggregateResult, JsonObject, LayoutPanel, LayoutRecord, Metric,
+  Api, GroupAggregateResult, LayoutPanel, LayoutRecord, Metric,
   Run, RunGroup, TableCatalogEntry, TableRowRecord, XAxis,
 } from '../../lib/api';
-import { useRunsLayout } from './useRunsLayout';
-import type {
-  GroupAggMode, GroupShadingMode, PanelGroupAggMode, PointAggregationMethod, SmoothMethod, TooltipMode,
-} from '../../lib/extendedTypes';
+import type { PanelGroupAggMode } from '../../lib/extendedTypes';
+import { groupExplorerRuns } from '../../lib/runExplorer';
 import {
-  hasExplicitPanelEdits, notebookMetricSearch, notebookPanelsForSave, splitNotebookPanels,
-} from '../../lib/notebookLayout';
-import { groupExplorerRuns, orderMetricSections, reorderItems } from '../../lib/runExplorer';
-import { isSummaryTableEntry } from '../../lib/tables';
-import {
-  buildGroupColorMap, buildRunColorMap, formatCompactNumber,
+  buildGroupColorMap, buildRunColorMap,
   runColor, shortRunLabel, type XAxisFormatMode,
 } from '../../lib/colors';
-import { cn } from '../../lib/cn';
 import { useI18n } from '../../lib/i18n';
-import {
-  parseSavedVizPanels, seriesToCsv,
-  vizPanelToCsv, type CustomVizPanel,
-} from '../../lib/panelBank';
-import { Badge } from '../../components/ui/badge';
-import { Button } from '../../components/ui/button';
-import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, PageSurface } from '../../components/ui/dialog';
-import { Input } from '../../components/ui/input';
-import { Popover, PopoverContent, PopoverTrigger } from '../../components/ui/popover';
-import { Select } from '../../components/ui/select';
-import { Slider } from '../../components/ui/slider';
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '../../components/ui/table';
-import {
-  NotebookChart,
-  type NotebookChartHandle,
-} from '../../components/notebook/NotebookChart';
+import type { CustomVizPanel } from '../../lib/panelBank';
+import { Dialog, DialogContent, PageSurface } from '../../components/ui/dialog';
+import type { NotebookChartHandle } from '../../components/notebook/NotebookChart';
 import { createCrosshairSyncBus, createHoverSyncBus } from '../../lib/chartSync';
-import {
-  BarPanelChart, BoxPlotPanelChart, HeatmapPanelChart, HistogramPanelChart,
-  ImportancePanelChart, ParallelCoordsChart, PiePanelChart, RadarPanelChart,
-  ScalarBarChart, ScatterPanelChart, type PanelChartHandle,
-} from '../../components/notebook/PanelCharts';
+import type { PanelChartHandle } from '../../components/notebook/PanelCharts';
 import { PanelEditorDialog, type PanelEditorMode } from '../../components/notebook/PanelEditorDialog';
 import { CollapsibleTableSection } from '../../components/notebook/DataTablePanel';
 import { SampleRowsCompareDialog } from '../../components/notebook/RowCompareDialog';
-import { OpenInTabButton } from '../../components/notebook/OpenInTabButton';
 import type { ViewTarget } from '../../lib/liveRoute';
 import { resolvePanelRuns } from '../../lib/metricScheduler';
-import { indexSectionPages, planViewport, planDrop, type DragItem } from '../../lib/sectionPages';
+import { indexSectionPages, planViewport, type DragItem } from '../../lib/sectionPages';
 import { useSectionViewport } from './useSectionViewport';
 import { RunExplorerSidebar } from './RunExplorerSidebar';
 import { metricScopeKey, useWorkspaceMetrics, type PanelQuery } from './useWorkspaceMetrics';
 import { RunCompareDialog } from './RunCompareDialog';
+import { RunsToolbar } from './RunsToolbar';
+import { RunsSectionList } from './RunsSectionList';
+import { ExpandedMetricPanelBody, ExpandedVizPanelBody, RunsSectionDialogs } from './RunsExpandedModals';
+import { useRunsDerivedCatalog } from './useRunsDerivedCatalog';
+import { useRunsLayoutState } from './useRunsLayoutState';
+import { useRunsSectionActions } from './useRunsSectionActions';
+import {
+  DEFAULT_CUSTOM_SECTION,
+  hasPanelDisplayOverride,
+  type BuiltLineChartView,
+  type ExpandedMetricInfo,
+  type ExpandedMetricTarget,
+  type PendingDelete,
+  type RenameSectionState,
+} from './runsViewTypes';
 
-interface RunsViewProps {
+export interface RunsViewProps {
   api: Api;
   projectId: string;
   runs: Run[];
@@ -101,27 +83,6 @@ interface RunsViewProps {
   openCompareSignal?: number;
   /** Render only this panel/table as a full page (in-app tab), sharing the live layout state. */
   focus?: Extract<ViewTarget, { kind: 'panel' | 'table' }> | null;
-}
-
-const DEFAULT_SECTION_PAGE_SIZE = 6;
-const DEFAULT_MAX_RUNS = 10;
-const DEFAULT_CUSTOM_SECTION = 'Custom';
-
-function downloadCsvFile(filename: string, csvText: string) {
-  const blob = new Blob([csvText], { type: 'text/csv;charset=utf-8;' });
-  const url = URL.createObjectURL(blob);
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = filename.endsWith('.csv') ? filename : `${filename}.csv`;
-  link.click();
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-}
-
-function prettyTableTitle(key: string, sectionName: string): string {
-  if (key.startsWith(`${sectionName}/`)) {
-    return key.slice(sectionName.length + 1);
-  }
-  return key;
 }
 
 export function RunsView({
@@ -164,7 +125,6 @@ export function RunsView({
   focus = null,
 }: RunsViewProps) {
   const { t } = useI18n();
-  // Only Explorer + Charts (default) or Full-Width Table (no split-table mode!)
   const [viewMode, setViewMode] = useState<'explorer' | 'full-table'>('explorer');
   const [internalWorkingSetIds, setInternalWorkingSetIds] = useState<Set<string> | null>(null);
   const workingSetIds = controlledWorkingSetIds !== undefined ? controlledWorkingSetIds : internalWorkingSetIds;
@@ -176,7 +136,6 @@ export function RunsView({
     [controlledSetWorkingSetIds],
   );
   const [internalSelectedRunIds, setInternalSelectedRunIds] = useState<Set<string>>(() => new Set(runs.map(r => r.id)));
-  // Real-time ordered run IDs matching Layer 1 (Working Set) + Layer 2 (Search/Filter/Group/Sort) from the sidebar
   const [sidebarMatchedRunIds, setSidebarMatchedRunIds] = useState<string[] | null>(null);
   const selectedRunIds = controlledSelectedRunIds ?? internalSelectedRunIds;
   const setSelectedRunIds = (next: Set<string> | ((prev: Set<string>) => Set<string>)) => {
@@ -190,71 +149,21 @@ export function RunsView({
   const selectionInitialized = useRef(runs.length > 0);
   const previousGroup = useRef<string | null>(null);
   const hoverBus = useMemo(() => createHoverSyncBus(), []);
-
-  // Synchronously parse initialLayout on mount so returning from Ideas/Overview
-  // or switching back to a cached project renders on frame 1 with zero layout flicker.
-  const initialSplitRef = useRef<ReturnType<typeof splitNotebookPanels> | null | undefined>(undefined);
-  if (initialSplitRef.current === undefined) {
-    initialSplitRef.current = initialLayout ? splitNotebookPanels(initialLayout.payload.panels) : null;
-  }
-  const initLayoutPayload = initialLayout?.payload;
-  const initGridCols = initLayoutPayload?.grid_cols ?? 3;
-
-  // Global chart controls (persisted in workspace layout)
-  const [search, setSearch] = useState(() => initLayoutPayload?.filter_regex ?? '');
-  const [smoothing, setSmoothing] = useState(() => initLayoutPayload?.global_smooth ?? 0);
-  const [smoothMethod, setSmoothMethod] = useState<SmoothMethod>(() => initLayoutPayload?.global_smooth_method ?? 'ema');
-  const [xAxis, setXAxis] = useState<XAxis>(() => initLayoutPayload?.x_axis ?? 'defined');
-  const [logY, setLogY] = useState(() => initLayoutPayload?.global_log_y ?? false);
-  const [ignoreOutliers, setIgnoreOutliers] = useState(() => initLayoutPayload?.ignore_outliers ?? false);
-  const [pointAggregation, setPointAggregation] = useState<PointAggregationMethod>(() => initLayoutPayload?.point_aggregation ?? 'full');
-  const [maxRuns, setMaxRuns] = useState(() => initLayoutPayload?.max_runs ?? DEFAULT_MAX_RUNS);
-  const [sectionPageSize, setSectionPageSize] = useState<6 | 8>(() => (initGridCols === 4 ? 8 : DEFAULT_SECTION_PAGE_SIZE));
-  const [useGrouping, setUseGrouping] = useState(() => initLayoutPayload?.use_grouping ?? false);
-  const [internalRunGroupBy, setInternalRunGroupBy] = useState(() =>
-    initialLayout
-      ? (initialLayout.generated && initialLayout.payload.group_by === undefined && groups.length > 0
-          ? 'groups'
-          : (initialLayout.payload.group_by ?? ''))
-      : '',
-  );
-  const runGroupBy = controlledRunGroupBy !== undefined ? controlledRunGroupBy : internalRunGroupBy;
-  const setRunGroupBy = (field: string) => {
-    setInternalRunGroupBy(field);
-    onSyncRunGroupBy?.(field);
-  };
-  const [groupAgg, setGroupAgg] = useState<GroupAggMode>(() => initLayoutPayload?.group_agg ?? 'mean');
-  const [groupShading, setGroupShading] = useState<GroupShadingMode>(() => initLayoutPayload?.group_shading ?? 'minmax');
-  const [showLegend, setShowLegend] = useState(() => initLayoutPayload?.show_legend ?? true);
-  const [syncCrosshair, setSyncCrosshair] = useState(() => initLayoutPayload?.sync_crosshair ?? false);
-  const [tooltipMode, setTooltipMode] = useState<TooltipMode>(() => initLayoutPayload?.tooltip_mode ?? 'all');
-  const [relativeTime, setRelativeTime] = useState(() => initLayoutPayload?.relative_time ?? true);
-  const [gridCols, setGridCols] = useState<1 | 2 | 3 | 4>(() => initGridCols);
-  const [internalCustomRunColors, setInternalCustomRunColors] = useState<Record<string, string>>(
-    () => initLayoutPayload?.run_colors ?? {},
-  );
-  const customRunColors = controlledCustomRunColors ?? internalCustomRunColors;
-  const [internalPinnedRunIds, setInternalPinnedRunIds] = useState<Set<string>>(
-    () => new Set(initLayoutPayload?.pinned_runs ?? []),
-  );
-  const pinnedRunIds = controlledPinnedRunIds ?? internalPinnedRunIds;
-  const [rangeDraft, setRangeDraft] = useState<[string, string]>(['', '']);
-  const [appliedRange, setAppliedRange] = useState<[number, number] | null>(null);
   const crosshairBus = useMemo(() => createCrosshairSyncBus(), []);
   const expandedChartHandleRef = useRef<NotebookChartHandle | null>(null);
   const expandedBarHandleRef = useRef<PanelChartHandle | null>(null);
   const expandedVizHandleRef = useRef<PanelChartHandle | null>(null);
 
-  // Free section & panel organization state (drag-and-drop + custom sections + section renames + hidden logged metrics)
-  const [collapsedSections, setCollapsedSections] = useState<Set<string>>(
-    () => new Set(initLayoutPayload?.collapsed_sections ?? []),
-  );
-  const autoCollapseAppliedRef = useRef(Boolean(initialLayout && !initialLayout.generated && initialLayout.revision > 0));
-  const [sectionOrder, setSectionOrder] = useState<string[]>(() => initLayoutPayload?.section_order ?? []);
-  const [pinnedSections, setPinnedSections] = useState<string[]>(() => initLayoutPayload?.pinned_sections ?? []);
-  const [customSectionNames, setCustomSectionNames] = useState<string[]>(() => initLayoutPayload?.custom_sections ?? []);
-  const [sectionRenames, setSectionRenames] = useState<Record<string, string>>(() => initLayoutPayload?.section_renames ?? {});
-  const [hiddenMetrics, setHiddenMetrics] = useState<string[]>(() => initLayoutPayload?.hidden_metrics ?? []);
+  // Persisted workspace layout state & autosave
+  const layout = useRunsLayoutState({
+    api, projectId, catalog, groupsCount: groups.length, initialLayout, initialLayoutLoading,
+    onSyncLayout, controlledCustomRunColors, onSyncCustomRunColors,
+    controlledPinnedRunIds, onSyncPinnedRunIds, controlledRunGroupBy, onSyncRunGroupBy,
+  });
+
+  // Ephemeral UI interaction states
+  const [rangeDraft, setRangeDraft] = useState<[string, string]>(['', '']);
+  const [appliedRange, setAppliedRange] = useState<[number, number] | null>(null);
   const [hiddenUndo, setHiddenUndo] = useState<{ key: string; title: string } | null>(null);
   useEffect(() => {
     if (!hiddenUndo) return;
@@ -263,63 +172,26 @@ export function RunsView({
   }, [hiddenUndo]);
   const [newSectionOpen, setNewSectionOpen] = useState(false);
   const [newSectionDraft, setNewSectionDraft] = useState('');
-  const [renameSectionState, setRenameSectionState] = useState<{ from: string; draft: string } | null>(null);
-  const [pendingDelete, setPendingDelete] = useState<
-    | { kind: 'logged' | 'custom-line' | 'viz'; id: string; title: string }
-    | { kind: 'section'; name: string }
-    | null
-  >(null);
-  const [metricOrder, setMetricOrder] = useState<string[]>(() =>
-    initialSplitRef.current ? [...initialSplitRef.current.automatic.keys()] : [],
-  );
+  const [renameSectionState, setRenameSectionState] = useState<RenameSectionState | null>(null);
+  const [pendingDelete, setPendingDelete] = useState<PendingDelete | null>(null);
   const [dragOverSection, setDragOverSection] = useState<string | null>(null);
   const [dragItem, setDragItem] = useState<DragItem | null>(null);
-
   const [sectionPages, setSectionPages] = useState<Record<string, number>>({});
   const [queryError, setQueryError] = useState<string | null>(null);
-
-  // Fullscreen expand & unified W&B-style Panel Editor Modal
-  const [expandedTarget, setExpandedTarget] = useState<
-    | { kind: 'logged'; metricKey: string; section: string }
-    | { kind: 'custom'; panelId: string; section: string }
-    | null
-  >(null);
+  const [expandedTarget, setExpandedTarget] = useState<ExpandedMetricTarget | null>(null);
   const [expandedVizPanel, setExpandedVizPanel] = useState<CustomVizPanel | null>(null);
   const [panelEditorMode, setPanelEditorMode] = useState<PanelEditorMode | null>(null);
-
-  // Run Compare dialog
   const [compareOpen, setCompareOpen] = useState(false);
   const [compareInitial, setCompareInitial] = useState<[string, string] | null>(null);
-
-  // Logged Tables & Media catalog: Plan A keeps summary small tables inside matching metric sections, sample/media tables in Rollouts
   const [tableCatalog, setTableCatalog] = useState<TableCatalogEntry[]>([]);
   const [catalogEnabled, setCatalogEnabled] = useState(false);
-  const [summaryTableOrder, setSummaryTableOrder] = useState<string[]>(() => initLayoutPayload?.summary_table_order ?? []);
-  const [tableSectionOverrides, setTableSectionOverrides] = useState<Record<string, string>>(
-    () => initLayoutPayload?.table_section_overrides ?? {},
-  );
   const [pickedSummaryRows, setPickedSummaryRows] = useState<Record<string, TableRowRecord>>({});
   const [summaryCompareState, setSummaryCompareState] = useState<{ title: string; rows: TableRowRecord[] } | null>(null);
   const [clickedStepJump, setClickedStepJump] = useState<{ step: number; runId?: string } | null>(null);
-
-  // Group Seed Aggregation
   const [aggregateEnabled, setAggregateEnabled] = useState(false);
   const [aggregateResult, setAggregateResult] = useState<GroupAggregateResult | null>(null);
   const [aggregateError, setAggregateError] = useState<string | null>(null);
 
-  const [autoPanels, setAutoPanels] = useState<Map<string, LayoutPanel>>(
-    () => initialSplitRef.current?.automatic ?? new Map(),
-  );
-  const [customPanels, setCustomPanels] = useState<LayoutPanel[]>(() =>
-    initialSplitRef.current
-      ? initialSplitRef.current.pinned
-          .filter(p => p.custom || p.metric_keys.length !== 1)
-          .map(p => ({ ...p, custom: true, pinned: false }))
-      : [],
-  );
-  const [vizPanels, setVizPanels] = useState<CustomVizPanel[]>(
-    () => (initLayoutPayload ? parseSavedVizPanels(initLayoutPayload.viz_panels) : []),
-  );
   useEffect(() => {
     if (openCompareSignal && openCompareSignal > 0 && runs.length >= 2) {
       const ids = [...selectedRunIds];
@@ -332,70 +204,6 @@ export function RunsView({
     () => (activeGroupId ? groups.find(g => g.id === activeGroupId) ?? null : null),
     [activeGroupId, groups],
   );
-  const groupsCountRef = useRef(groups.length);
-  groupsCountRef.current = groups.length;
-
-  // Hydrate saved layout from preloaded initialLayout when available (avoids redundant GET /layouts/runs)
-  const applyLayoutRecord = useCallback((record: LayoutRecord, draft?: LayoutRecord['payload']) => {
-    const payload = draft ?? record.payload;
-    const { automatic, pinned } = splitNotebookPanels(payload.panels);
-    setAutoPanels(automatic);
-    setMetricOrder([...automatic.keys()]);
-    setCustomPanels(
-      pinned
-        .filter(p => p.custom || p.metric_keys.length !== 1)
-        .map(p => ({ ...p, custom: true, pinned: false })),
-    );
-    setVizPanels(parseSavedVizPanels(payload.viz_panels));
-    setCustomSectionNames(payload.custom_sections ?? []);
-    setSectionRenames(payload.section_renames ?? {});
-    setHiddenMetrics(payload.hidden_metrics ?? []);
-    setSmoothing(payload.global_smooth ?? 0);
-    setSmoothMethod(payload.global_smooth_method ?? 'ema');
-    setLogY(payload.global_log_y ?? false);
-    setIgnoreOutliers(payload.ignore_outliers ?? false);
-    setPointAggregation(payload.point_aggregation ?? 'full');
-    setMaxRuns(payload.max_runs ?? DEFAULT_MAX_RUNS);
-    setUseGrouping(payload.use_grouping ?? false);
-    const loadedGroupBy = record.generated && payload.group_by === undefined && groupsCountRef.current > 0
-      ? 'groups'
-      : (payload.group_by ?? '');
-    setInternalRunGroupBy(loadedGroupBy);
-    if (payload.group_by !== undefined || !record.generated) {
-      onSyncRunGroupBy?.(loadedGroupBy);
-    }
-    setGroupAgg(payload.group_agg ?? 'mean');
-    setGroupShading(payload.group_shading ?? 'minmax');
-    setShowLegend(payload.show_legend ?? true);
-    setSyncCrosshair(payload.sync_crosshair ?? false);
-    setTooltipMode(payload.tooltip_mode ?? 'all');
-    setRelativeTime(payload.relative_time ?? true);
-    const loadedCols = payload.grid_cols ?? 3;
-    setGridCols(loadedCols);
-    setSectionPageSize(loadedCols === 4 ? 8 : 6);
-    const loadedColors = payload.run_colors ?? {};
-    setInternalCustomRunColors(loadedColors);
-    onSyncCustomRunColors?.(loadedColors);
-    const loadedPinned = new Set(payload.pinned_runs ?? []);
-    setInternalPinnedRunIds(loadedPinned);
-    onSyncPinnedRunIds?.(loadedPinned);
-    setTableSectionOverrides(payload.table_section_overrides ?? {});
-    setSummaryTableOrder(payload.summary_table_order ?? []);
-    setXAxis(payload.x_axis ?? 'defined');
-    setSearch(payload.filter_regex ?? '');
-    setCollapsedSections(new Set(payload.collapsed_sections ?? []));
-    autoCollapseAppliedRef.current = !record.generated && record.revision > 0;
-    setSectionOrder(payload.section_order ?? []);
-    setPinnedSections(payload.pinned_sections ?? []);
-  }, [onSyncRunGroupBy, onSyncCustomRunColors, onSyncPinnedRunIds]);
-
-  const {
-    layoutLoaded, layoutError, layoutConflict, showSavingIndicator,
-    markLayoutDirty, reloadLayout, keepLocal, retryLayout,
-  } = useRunsLayout({
-    api, projectId, initialLayout, initialLayoutLoading, onSyncLayout,
-    hydrate: applyLayoutRecord, buildDraft: buildLayoutDraft,
-  });
 
   useEffect(() => {
     if (controlledSelectedRunIds) return;
@@ -417,14 +225,9 @@ export function RunsView({
     });
   }, [controlledSelectedRunIds, activeGroup, runs]);
 
-  useEffect(() => {
-    hoverBus.emit(null);
-  }, [selectedRunIds, hoverBus]);
-
-  useEffect(() => {
-    if (!activeGroupId) setAggregateEnabled(false);
-  }, [activeGroupId]);
-
+  useEffect(() => { hoverBus.emit(null); }, [selectedRunIds, hoverBus]);
+  useEffect(() => { if (!activeGroupId) setAggregateEnabled(false); }, [activeGroupId]);
+  useEffect(() => { setSidebarMatchedRunIds(null); }, [projectId]);
   useEffect(() => {
     const timer = window.setTimeout(() => setCatalogEnabled(true), 220);
     return () => window.clearTimeout(timer);
@@ -436,218 +239,34 @@ export function RunsView({
     accept: list => setTableCatalog(list),
   });
 
-  const runByIdMap = useMemo(() => {
-    const map = new Map<string, Run>();
-    runs.forEach(r => map.set(r.id, r));
-    return map;
-  }, [runs]);
-
-  const runRowCountMap = useMemo(() => {
-    const map = new Map<string, number>();
-    for (const r of runs) map.set(r.id, r.row_count || 0);
-    return map;
-  }, [runs]);
-
+  // Derived run & group lookups
+  const runByIdMap = useMemo(() => new Map(runs.map(r => [r.id, r])), [runs]);
+  const runRowCountMap = useMemo(() => new Map(runs.map(r => [r.id, r.row_count || 0])), [runs]);
   const runByteCountMap = useMemo(() => {
     const map = new Map<string, number>();
-    for (const r of runs) {
-      if (typeof r.total_bytes === 'number' && r.total_bytes > 0) {
-        map.set(r.id, r.total_bytes);
-      }
-    }
+    for (const r of runs) if (typeof r.total_bytes === 'number' && r.total_bytes > 0) map.set(r.id, r.total_bytes);
     return map;
   }, [runs]);
-
   const effectiveRunRevisions = useMemo(() => {
-    const map = new Map<string, number>();
-    for (const r of runs) map.set(r.id, r.revision || 0);
+    const map = new Map<string, number>(runs.map(r => [r.id, r.revision || 0]));
     if (liveRunRevisions) {
       for (const [rid, rev] of liveRunRevisions.entries()) {
-        const prev = map.get(rid) ?? 0;
-        if (rev > prev) map.set(rid, rev);
+        if (rev > (map.get(rid) ?? 0)) map.set(rid, rev);
       }
     }
     return map;
   }, [runs, liveRunRevisions]);
-
-  const groupNameMap = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const g of groups) map.set(g.id, g.name);
-    return map;
-  }, [groups]);
-
+  const groupNameMap = useMemo(() => new Map(groups.map(g => [g.id, g.name])), [groups]);
   const groupColorMap = useMemo(() => {
     if (controlledGroupColorMap) return controlledGroupColorMap;
-    if (!runGroupBy) return new Map<string, string>();
-    const labels = groupExplorerRuns(runs, runGroupBy, groupNameMap)
+    if (!layout.runGroupBy) return new Map<string, string>();
+    const labels = groupExplorerRuns(runs, layout.runGroupBy, groupNameMap)
       .map(([label]) => label)
       .filter((label): label is string => label !== null);
     return buildGroupColorMap(labels, theme);
-  }, [controlledGroupColorMap, runs, runGroupBy, groupNameMap, theme]);
+  }, [controlledGroupColorMap, runs, layout.runGroupBy, groupNameMap, theme]);
+  const runLabelMap = useMemo(() => new Map(runs.map(r => [r.id, shortRunLabel(r.name, r.id)])), [runs]);
 
-  const runLabelMap = useMemo(() => {
-    const map = new Map<string, string>();
-    runs.forEach(r => map.set(r.id, shortRunLabel(r.name, r.id)));
-    return map;
-  }, [runs]);
-
-  function handleChangeRunColor(runId: string, color: string | null) {
-    const next = { ...customRunColors };
-    if (!color) delete next[runId];
-    else next[runId] = color;
-    setInternalCustomRunColors(next);
-    onSyncCustomRunColors?.(next);
-    markLayoutDirty(800);
-  }
-
-  function handleTogglePinRun(runId: string) {
-    const next = new Set(pinnedRunIds);
-    if (next.has(runId)) next.delete(runId);
-    else next.add(runId);
-    setInternalPinnedRunIds(next);
-    onSyncPinnedRunIds?.(next);
-    markLayoutDirty(800);
-  }
-
-  function renderVizPanel(
-    vp: CustomVizPanel,
-    height: number,
-    opts?: {
-      maxLegendItems?: number;
-      onOverflowLegendClick?: () => void;
-      handleRef?: React.MutableRefObject<PanelChartHandle | null>;
-    },
-  ) {
-    switch (vp.kind) {
-      case 'scatter':
-        return (
-          <ScatterPanelChart
-            runs={selectedRunsObj}
-            colorMap={runColorMap}
-            xPath={vp.xPath}
-            yPath={vp.yPath}
-            colorPath={vp.colorPath}
-            sizePath={vp.sizePath}
-            logX={vp.logX}
-            logY={vp.logY}
-            showTrendline={vp.showTrendline}
-            height={height}
-            theme={theme}
-            showLegend={showLegend}
-            maxLegendItems={opts?.maxLegendItems ?? 4}
-            onOverflowLegendClick={opts?.onOverflowLegendClick}
-            handleRef={opts?.handleRef}
-            onInspectRun={onInspectRun}
-          />
-        );
-      case 'bar':
-        return (
-          <BarPanelChart
-            runs={selectedRunsObj}
-            colorMap={runColorMap}
-            yPath={vp.yPath}
-            orientation={vp.orientation ?? 'horizontal'}
-            groupBy={vp.groupBy}
-            sort={vp.sort ?? 'desc'}
-            height={height}
-            theme={theme}
-            handleRef={opts?.handleRef}
-            onInspectRun={onInspectRun}
-          />
-        );
-      case 'parallel':
-        return (
-          <ParallelCoordsChart
-            runs={selectedRunsObj}
-            dimensions={vp.dimensions}
-            colorPath={vp.colorPath}
-            height={height}
-            theme={theme}
-            handleRef={opts?.handleRef}
-          />
-        );
-      case 'pie':
-        return (
-          <PiePanelChart
-            runs={selectedRunsObj}
-            colorMap={runColorMap}
-            mode={vp.mode}
-            groupBy={vp.groupBy}
-            valuePath={vp.valuePath}
-            donut={vp.donut ?? true}
-            height={height}
-            theme={theme}
-            handleRef={opts?.handleRef}
-            onInspectRun={onInspectRun}
-          />
-        );
-      case 'histogram':
-        return (
-          <HistogramPanelChart
-            runs={selectedRunsObj}
-            valuePath={vp.valuePath}
-            bins={vp.bins}
-            height={height}
-            theme={theme}
-            handleRef={opts?.handleRef}
-          />
-        );
-      case 'boxplot':
-        return (
-          <BoxPlotPanelChart
-            runs={selectedRunsObj}
-            valuePath={vp.valuePath}
-            groupBy={vp.groupBy}
-            height={height}
-            theme={theme}
-            handleRef={opts?.handleRef}
-          />
-        );
-      case 'heatmap':
-        return (
-          <HeatmapPanelChart
-            runs={selectedRunsObj}
-            xPath={vp.xPath}
-            yPath={vp.yPath}
-            valuePath={vp.valuePath}
-            height={height}
-            theme={theme}
-            handleRef={opts?.handleRef}
-          />
-        );
-      case 'radar':
-        return (
-          <RadarPanelChart
-            runs={selectedRunsObj}
-            colorMap={runColorMap}
-            metricPaths={vp.metricPaths}
-            normalize={vp.normalize ?? true}
-            height={height}
-            theme={theme}
-            handleRef={opts?.handleRef}
-          />
-        );
-      case 'importance':
-        return (
-          <ImportancePanelChart
-            runs={selectedRunsObj}
-            targetPath={vp.targetPath}
-            method={vp.method ?? 'pearson'}
-            height={height}
-            theme={theme}
-            handleRef={opts?.handleRef}
-          />
-        );
-    }
-  }
-
-  // Reset sidebar-matched runs cleanly when switching projects
-  useEffect(() => {
-    setSidebarMatchedRunIds(null);
-  }, [projectId]);
-
-  // Layer 3 Effective Runs = (Working Set ∩ Search/Filter/Group Matched) ∩ Eye-On, in exact sidebar order!
-  // Drives right-hand Sections & Charts in real time (WYSIWYG).
   const selectedRunList = useMemo(() => {
     if (sidebarMatchedRunIds !== null && !focus) {
       return sidebarMatchedRunIds.filter(id => selectedRunIds.has(id));
@@ -656,210 +275,75 @@ export function RunsView({
       .filter(r => (!workingSetIds || workingSetIds.has(r.id)) && selectedRunIds.has(r.id))
       .map(r => r.id);
   }, [runs, selectedRunIds, sidebarMatchedRunIds, workingSetIds, focus]);
-
   const effectiveRunIdSet = useMemo(() => new Set(selectedRunList), [selectedRunList]);
-
   const catalogRunSetByKey = useMemo(() => {
     const map = new Map<string, Set<string>>();
-    for (const metric of catalog) {
-      if (metric.runs.length > 0) {
-        map.set(metric.key, new Set(metric.runs));
-      }
-    }
+    for (const metric of catalog) if (metric.runs.length > 0) map.set(metric.key, new Set(metric.runs));
     return map;
   }, [catalog]);
-
   const resolveRunsForPanel = useCallback(
     (keys: readonly string[], limit: number, all: boolean) =>
       resolvePanelRuns(selectedRunList, catalogRunSetByKey, keys, limit, all),
     [selectedRunList, catalogRunSetByKey],
   );
-  const selectedRunsObj = useMemo(() => {
-    const out: Run[] = [];
-    for (const rid of selectedRunList) {
-      const r = runByIdMap.get(rid);
-      if (r) out.push(r);
-    }
-    return out;
-  }, [selectedRunList, runByIdMap]);
-
-  const hiddenMetricSet = useMemo(() => new Set(hiddenMetrics), [hiddenMetrics]);
-  const resolveNaturalSection = (raw: string | undefined) => {
-    const base = raw || 'Metrics';
-    return sectionRenames[base] || base;
-  };
-
-  // Metrics filtered by hidden list, selected runs & search, sorted by drag-and-drop metricOrder
-  const numericMetrics = useMemo(() => {
-    const filter = notebookMetricSearch(search);
-    const orderRank = new Map(metricOrder.map((key, idx) => [key, idx]));
-    return catalog
-      .filter(metric => {
-        if (!metric.numeric) return false;
-        if (hiddenMetricSet.has(metric.key)) return false;
-        if (effectiveRunIdSet.size === 0) return false;
-        if (metric.runs.length > 0 && !metric.runs.some(r => effectiveRunIdSet.has(r))) {
-          return false;
-        }
-        if (!filter) return true;
-        const effectiveSec = autoPanels.get(metric.key)?.section || resolveNaturalSection(metric.section);
-        const effectiveTitle = autoPanels.get(metric.key)?.title || '';
-        return filter.test(metric.key) || filter.test(effectiveSec) || (effectiveTitle ? filter.test(effectiveTitle) : false);
-      })
-      .sort((a, b) => (orderRank.get(a.key) ?? Infinity) - (orderRank.get(b.key) ?? Infinity));
-  }, [catalog, hiddenMetricSet, effectiveRunIdSet, search, metricOrder, autoPanels, sectionRenames]);
-
-  const matchingTableEntries = useMemo(() => {
-    const filter = notebookMetricSearch(search);
-    return tableCatalog.filter(entry => {
-      if (effectiveRunIdSet.size === 0) return false;
-      const hasSelectedRun = entry.runs.some(r => effectiveRunIdSet.has(r));
-      if (!hasSelectedRun) return false;
-      if (!filter) return true;
-      return filter.test(entry.key) || filter.test(entry.section);
-    });
-  }, [tableCatalog, effectiveRunIdSet, search]);
-
-  const summaryTableEntries = useMemo(() => {
-    const list = matchingTableEntries.filter(isSummaryTableEntry);
-    const rank = new Map(summaryTableOrder.map((k, idx) => [k, idx]));
-    return [...list].sort((a, b) => {
-      const ra = rank.get(a.key);
-      const rb = rank.get(b.key);
-      if (ra !== undefined && rb !== undefined) return ra - rb;
-      if (ra !== undefined) return -1;
-      if (rb !== undefined) return 1;
-      return a.key.localeCompare(b.key);
-    });
-  }, [matchingTableEntries, summaryTableOrder]);
-
-  const summaryTablesBySection = useMemo(() => {
-    const map = new Map<string, TableCatalogEntry[]>();
-    for (const entry of summaryTableEntries) {
-      const sec = tableSectionOverrides[entry.key] || resolveNaturalSection(entry.section);
-      const arr = map.get(sec) ?? [];
-      arr.push(entry);
-      map.set(sec, arr);
-    }
-    return map;
-  }, [summaryTableEntries, tableSectionOverrides, sectionRenames]);
-
-  const sampleTableEntries = useMemo(
-    () => matchingTableEntries.filter(entry => !isSummaryTableEntry(entry)),
-    [matchingTableEntries],
+  const selectedRunsObj = useMemo(
+    () => selectedRunList.map(rid => runByIdMap.get(rid)).filter((r): r is Run => Boolean(r)),
+    [selectedRunList, runByIdMap],
   );
-  const pickedSummaryRowIds = useMemo(() => new Set(Object.keys(pickedSummaryRows)), [pickedSummaryRows]);
 
-  function moveSummaryTableBy(sectionName: string, key: string, delta: -1 | 1) {
-    const list = summaryTablesBySection.get(sectionName) ?? [];
-    const keys = list.map(e => e.key);
-    const idx = keys.indexOf(key);
-    const target = idx + delta;
-    if (idx < 0 || target < 0 || target >= keys.length) return;
-    const allKeys = summaryTableEntries.map(e => e.key);
-    setSummaryTableOrder(reorderItems(allKeys, keys[idx], keys[target]));
-    markLayoutDirty();
-  }
-
-  const sectionLinePanelsBySection = useMemo(() => {
-    const map = new Map<string, LayoutPanel[]>();
-    for (const panel of customPanels) {
-      const sec = panel.section || DEFAULT_CUSTOM_SECTION;
-      const arr = map.get(sec) ?? [];
-      arr.push(panel);
-      map.set(sec, arr);
-    }
-    return map;
-  }, [customPanels]);
-
-  const vizPanelsBySection = useMemo(() => {
-    const map = new Map<string, CustomVizPanel[]>();
-    for (const vp of vizPanels) {
-      const sec = vp.section || DEFAULT_CUSTOM_SECTION;
-      const arr = map.get(sec) ?? [];
-      arr.push(vp);
-      map.set(sec, arr);
-    }
-    return map;
-  }, [vizPanels]);
-
-  const naturalSectionNames = useMemo(() => {
-    const set = new Set<string>();
-    for (const m of catalog) {
-      if (m.numeric) set.add(resolveNaturalSection(m.section));
-    }
-    for (const entry of summaryTableEntries) {
-      set.add(resolveNaturalSection(entry.section));
-    }
-    return set;
-  }, [catalog, summaryTableEntries, sectionRenames]);
-
-  // Sections ordered freely by pinnedSections + sectionOrder (curves + custom panels + summary tables share sections)
-  const sections = useMemo(() => {
-    const map = new Map<string, Metric[]>();
-    for (const customSec of customSectionNames) {
-      map.set(customSec, []);
-    }
-    for (const metric of numericMetrics) {
-      const overrideSec = autoPanels.get(metric.key)?.section;
-      const sec = overrideSec || resolveNaturalSection(metric.section);
-      const arr = map.get(sec) ?? [];
-      arr.push(metric);
-      map.set(sec, arr);
-    }
-    for (const sec of sectionLinePanelsBySection.keys()) {
-      if (!map.has(sec)) map.set(sec, []);
-    }
-    for (const sec of vizPanelsBySection.keys()) {
-      if (!map.has(sec)) map.set(sec, []);
-    }
-    for (const sec of summaryTablesBySection.keys()) {
-      if (!map.has(sec)) map.set(sec, []);
-    }
-    const orderedNames = orderMetricSections([...map.keys()], pinnedSections, sectionOrder);
-    return orderedNames.map(name => [name, map.get(name) ?? []] as [string, Metric[]]);
-  }, [
+  // Metrics, tables & sections organization
+  const {
     numericMetrics,
-    autoPanels,
-    pinnedSections,
-    sectionOrder,
-    customSectionNames,
-    sectionRenames,
+    summaryTableEntries,
+    summaryTablesBySection,
+    sampleTableEntries,
     sectionLinePanelsBySection,
     vizPanelsBySection,
-    summaryTablesBySection,
-  ]);
+    naturalSectionNames,
+    sections,
+    allSectionNames,
+  } = useRunsDerivedCatalog({
+    catalog,
+    tableCatalog,
+    effectiveRunIdSet,
+    search: layout.search,
+    hiddenMetrics: layout.hiddenMetrics,
+    metricOrder: layout.metricOrder,
+    autoPanels: layout.autoPanels,
+    customPanels: layout.customPanels,
+    vizPanels: layout.vizPanels,
+    customSectionNames: layout.customSectionNames,
+    sectionRenames: layout.sectionRenames,
+    pinnedSections: layout.pinnedSections,
+    sectionOrder: layout.sectionOrder,
+    summaryTableOrder: layout.summaryTableOrder,
+    tableSectionOverrides: layout.tableSectionOverrides,
+  });
+  const pickedSummaryRowIds = useMemo(() => new Set(Object.keys(pickedSummaryRows)), [pickedSummaryRows]);
+  layout.allSectionNamesRef.current = allSectionNames;
 
-  const allSectionNames = useMemo(() => sections.map(([n]) => n), [sections]);
-
-  // On large projects (>4 sections) without a saved collapsed_sections layout, keep only
-  // the top 3 sections expanded initially so opening the workspace doesn't flood hundreds of queries.
-  const needsAutoCollapse = layoutLoaded && !autoCollapseAppliedRef.current && allSectionNames.length > 4;
+  const needsAutoCollapse = layout.layoutLoaded && !layout.autoCollapseAppliedRef.current && allSectionNames.length > 4;
   useEffect(() => {
-    if (!layoutLoaded || autoCollapseAppliedRef.current || allSectionNames.length === 0) return;
-    autoCollapseAppliedRef.current = true;
-    if (allSectionNames.length > 4) {
-      setCollapsedSections(new Set(allSectionNames.slice(3)));
-    }
-  }, [layoutLoaded, allSectionNames]);
+    if (!layout.layoutLoaded || layout.autoCollapseAppliedRef.current || allSectionNames.length === 0) return;
+    layout.autoCollapseAppliedRef.current = true;
+    if (allSectionNames.length > 4) layout.setCollapsedSections(new Set(allSectionNames.slice(3)));
+  }, [layout.layoutLoaded, allSectionNames]);
 
+  // Panel query & viewport scheduling
   function panelQuery(panel: LayoutPanel | undefined, keys: string[], priority: 0 | 1 = 0): PanelQuery {
     const queryKeys = panel?.x_metric ? [...new Set([...keys, panel.x_metric])] : keys;
-    const axis: XAxis = panel?.x_metric ? 'step' : (panel?.x_axis ?? xAxis);
-    const effMaxRuns = panel?.max_runs ?? maxRuns;
+    const axis: XAxis = panel?.x_metric ? 'step' : (panel?.x_axis ?? layout.xAxis);
+    const effMaxRuns = panel?.max_runs ?? layout.maxRuns;
     const effGroupAgg: PanelGroupAggMode = panel?.group_agg ?? 'none';
-    const needsAllRuns = effGroupAgg !== 'none' || aggregateEnabled;
-    const runIds = resolveRunsForPanel(queryKeys, effMaxRuns, needsAllRuns);
-    // Always fetch unsmoothed series from the compact server series cache (smooth: 0)
-    // and apply EMA / running average / Gaussian smoothing client-side at 60fps with 0 rescans.
+    const runIds = resolveRunsForPanel(queryKeys, effMaxRuns, effGroupAgg !== 'none' || aggregateEnabled);
     return { keys: queryKeys, axis, smooth: 0, runIds, priority };
   }
   function panelRange(axis: XAxis) {
-    return axis === xAxis ? appliedRange : null;
+    return axis === layout.xAxis ? appliedRange : null;
   }
 
   const focusPanelTarget = focus?.kind === 'panel' && focus.panel !== 'viz' ? focus : null;
-  const expandedMetric = (() => {
+  const expandedMetric: ExpandedMetricInfo | null = (() => {
     const resolved = focusPanelTarget
       ? focusPanelTarget.panel === 'logged'
         ? { kind: 'logged' as const, metricKey: focusPanelTarget.id, section: '' }
@@ -867,32 +351,19 @@ export function RunsView({
       : expandedTarget;
     if (!resolved) return null;
     if (resolved.kind === 'logged') {
-      const panel = autoPanels.get(resolved.metricKey);
+      const panel = layout.autoPanels.get(resolved.metricKey);
       const keys = panel?.metric_keys?.length ? panel.metric_keys : [resolved.metricKey];
-      const spec = panelQuery(panel, keys);
-      const title = panel?.title || prettyMetricTitle(resolved.metricKey);
       return {
-        kind: 'logged' as const,
-        metricKey: resolved.metricKey,
-        section: panel?.section || resolved.section,
-        panel,
-        keys,
-        spec,
-        title,
+        kind: 'logged', metricKey: resolved.metricKey, section: panel?.section || resolved.section,
+        panel, keys, spec: panelQuery(panel, keys), title: panel?.title || prettyMetricTitle(resolved.metricKey),
       };
     }
-    const panel = customPanels.find(p => p.id === resolved.panelId);
+    const panel = layout.customPanels.find(p => p.id === resolved.panelId);
     if (!panel) return null;
-    const spec = panelQuery(panel, panel.metric_keys);
-    const title = panel.title || panel.metric_keys.map(prettyMetricTitle).join(', ');
     return {
-      kind: 'custom' as const,
-      panelId: panel.id,
-      section: panel.section || resolved.section,
-      panel,
-      keys: panel.metric_keys,
-      spec,
-      title,
+      kind: 'custom', panelId: panel.id, section: panel.section || resolved.section,
+      panel, keys: panel.metric_keys, spec: panelQuery(panel, panel.metric_keys),
+      title: panel.title || panel.metric_keys.map(prettyMetricTitle).join(', '),
     };
   })();
 
@@ -900,20 +371,19 @@ export function RunsView({
     visibleSections, scrollDirection, canvasScrollRef, registerSectionNode, onScroll, prioritize,
   } = useSectionViewport(viewMode, focus);
   const sectionCardSlices = useMemo(() => indexSectionPages(
-    sections, vizPanelsBySection, sectionLinePanelsBySection, sectionPageSize, sectionPages,
-  ), [sections, vizPanelsBySection, sectionLinePanelsBySection, sectionPageSize, sectionPages]);
+    sections, vizPanelsBySection, sectionLinePanelsBySection, layout.sectionPageSize, sectionPages,
+  ), [sections, vizPanelsBySection, sectionLinePanelsBySection, layout.sectionPageSize, sectionPages]);
   const viewport = useMemo(() => planViewport(
-    sectionCardSlices, collapsedSections, visibleSections, scrollDirection,
-  ), [sectionCardSlices, collapsedSections, visibleSections, scrollDirection]);
+    sectionCardSlices, layout.collapsedSections, visibleSections, scrollDirection,
+  ), [sectionCardSlices, layout.collapsedSections, visibleSections, scrollDirection]);
+
   const chartPanels: PanelQuery[] = [];
   if (expandedMetric) chartPanels.push({ ...expandedMetric.spec, priority: 0 });
   if (!focus) {
     for (const { page, priority } of viewport.requests) {
-      for (const panel of page.pageCustomLines) {
-        chartPanels.push(panelQuery(panel, panel.metric_keys, priority));
-      }
+      for (const panel of page.pageCustomLines) chartPanels.push(panelQuery(panel, panel.metric_keys, priority));
       for (const metric of page.pageMetrics) {
-        const panel = autoPanels.get(metric.key);
+        const panel = layout.autoPanels.get(metric.key);
         chartPanels.push(panelQuery(panel, panel?.metric_keys?.length ? panel.metric_keys : [metric.key], priority));
       }
     }
@@ -923,141 +393,37 @@ export function RunsView({
     .flatMap(panel => panel.runIds ?? [])
     .join(',');
 
-  // Prioritize runs that are ACTUALLY plotted in the visible/expanded charts ahead of
-  // non-plotting runs in the sidebar so up to 16 curves on screen never share a color.
   const runColorMap = useMemo(() => {
     if (runs.length === 0) return controlledRunColorMap ?? new Map<string, string>();
     const plotted = plottedRunIdsSignature ? plottedRunIdsSignature.split(',') : [];
     const priorityRunIds = plotted.length > 0 ? [...plotted, ...selectedRunList] : selectedRunList;
-    if (priorityRunIds.length > 0) {
-      return buildRunColorMap(runs, customRunColors, { theme, priorityRunIds });
-    }
-    return controlledRunColorMap ?? buildRunColorMap(runs, customRunColors, { theme });
-  }, [controlledRunColorMap, runs, customRunColors, theme, plottedRunIdsSignature, selectedRunList]);
+    if (priorityRunIds.length > 0) return buildRunColorMap(runs, layout.customRunColors, { theme, priorityRunIds });
+    return controlledRunColorMap ?? buildRunColorMap(runs, layout.customRunColors, { theme });
+  }, [controlledRunColorMap, runs, layout.customRunColors, theme, plottedRunIdsSignature, selectedRunList]);
+  const runMetaMap = useMemo(() => new Map(
+    runs.map(r => [r.id, { label: shortRunLabel(r.name, r.id), color: runColorMap.get(r.id) ?? runColor(r.id, undefined, theme) }]),
+  ), [runs, runColorMap, theme]);
 
-  const runMetaMap = useMemo(() => {
-    const map = new Map<string, { label: string; color: string }>();
-    runs.forEach(r => {
-      map.set(r.id, {
-        label: shortRunLabel(r.name, r.id),
-        color: runColorMap.get(r.id) ?? runColor(r.id, undefined, theme),
-      });
-    });
-    return map;
-  }, [runs, runColorMap, theme]);
-
-  const allMetricKeysNeeded = [...new Set(chartPanels.filter(panel => panel.priority === 0 && panel.axis === xAxis).flatMap(panel => panel.keys))];
+  const allMetricKeysNeeded = [...new Set(chartPanels.filter(p => p.priority === 0 && p.axis === layout.xAxis).flatMap(p => p.keys))];
   const aggregateKeys = JSON.stringify(allMetricKeysNeeded.slice(0, 30));
-  // Keep expanded/focus max_points <= 512 so every chart hits backend vis_series_cache (<3ms).
-  const desiredMaxPoints =
-    focus || expandedMetric
-      ? 512
-      : pointAggregation === 'full'
-      ? 450
-      : 250;
+  const desiredMaxPoints = focus || expandedMetric ? 512 : layout.pointAggregation === 'full' ? 450 : 250;
   const {
-    scopes,
-    loading: loadingMetrics,
-    error: metricError,
-    refresh: refreshMetrics,
-    isKeyPending,
+    scopes, loading: loadingMetrics, error: metricError, refresh: refreshMetrics, isKeyPending,
   } = useWorkspaceMetrics(
-    api,
-    projectId,
-    selectedRunList,
-    viewMode === 'full-table' || !layoutLoaded || needsAutoCollapse ? [] : chartPanels,
-    xAxis,
-    appliedRange,
-    metricsRevision,
-    desiredMaxPoints,
-    runRowCountMap,
-    effectiveRunRevisions,
-    runByteCountMap,
+    api, projectId, selectedRunList,
+    viewMode === 'full-table' || !layout.layoutLoaded || needsAutoCollapse ? [] : chartPanels,
+    layout.xAxis, appliedRange, metricsRevision, desiredMaxPoints,
+    runRowCountMap, effectiveRunRevisions, runByteCountMap,
   );
   function metricScope(panel: PanelQuery) {
-    const exact = scopes?.get(metricScopeKey(panel.axis, panel.smooth));
-    if (exact) return { scope: exact, usedRawFallback: false };
-    return { scope: undefined, usedRawFallback: false };
+    return { scope: scopes?.get(metricScopeKey(panel.axis, panel.smooth)) };
   }
 
-  function buildLineChartView(
-    panel: LayoutPanel | undefined,
-    keys: string[],
-    spec: PanelQuery,
-    allowReplicateSeedBand = false,
-  ) {
-    const { scope } = metricScope(spec);
-    const effSmooth = panel?.smooth ?? smoothing;
-    const effSmoothMethod = panel?.smooth_method ?? smoothMethod;
-    const effMaxRuns = panel?.max_runs ?? maxRuns;
-    const effGroupAgg: PanelGroupAggMode = panel?.group_agg ?? 'none';
-    const panelTargetRuns = spec.runIds ?? resolveRunsForPanel(keys, effMaxRuns, effGroupAgg !== 'none' || aggregateEnabled);
-    const pending = isKeyPending(metricScopeKey(spec.axis, spec.smooth), spec.keys, panelTargetRuns);
-    const isRelTime = !panel?.x_metric && spec.axis === 'timestamp' && relativeTime;
-    const xAxisFormat: XAxisFormatMode =
-      !panel?.x_metric && spec.axis === 'timestamp'
-        ? (relativeTime ? 'relative_time' : 'wall_time')
-        : 'number';
-
-    const useBackendSeedBand =
-      allowReplicateSeedBand
-      && keys.length === 1
-      && !panel?.x_metric
-      && effGroupAgg === 'none'
-      && aggregateEnabled
-      && spec.axis === xAxis
-      && xAxis !== 'record'
-      && !appliedRange
-      && aggregateResult?.x_axis === xAxis
-      && aggByMetric.has(keys[0]);
-
-    let seedBand: NotebookBandSeries | undefined;
-    if (useBackendSeedBand) {
-      const aggMetric = aggByMetric.get(keys[0]);
-      if (aggMetric) {
-        seedBand = {
-          label: `${activeGroup?.name ?? 'Group'} mean±std (n=${aggregateResult?.replicates.length ?? 0})`,
-          color: '#2563eb',
-          points: aggMetric.points
-            .filter(p => p.mean !== null)
-            .map(p => ({ x: p.x, mean: p.mean as number, std: p.std, n: p.n })),
-        };
-      }
-    }
-    const { chartSeries, bandSeries, hasNaN, isBar, barItems } = buildChartData({
-      series: scope?.series, keys, panel, runIds: panelTargetRuns, seedBand,
-      transform: { relative: isRelTime, sampling: pointAggregation, smoothing: effSmooth, method: effSmoothMethod },
-      grouping: { runGroupBy, groupShading, runByIdMap, groupNameMap },
-      colors: { theme, groupColorMap, runColorMap, runLabelMap },
-    });
-
-    const effXLabel =
-      panel?.x_label
-      || (panel?.x_metric ? prettyMetricTitle(panel.x_metric) : resolveXAxisLabel(spec, keys[0]));
-
-    return {
-      chartSeries,
-      bandSeries,
-      pending,
-      isBar,
-      barItems,
-      hasNaN,
-      xAxisFormat,
-      logX: panel?.log_x ?? false,
-      logY: panel?.log_y ?? logY,
-      xMin: panel?.x_min ?? null,
-      xMax: panel?.x_max ?? null,
-      yMin: panel?.y_min ?? null,
-      yMax: panel?.y_max ?? null,
-      xLabel: effXLabel,
-      yLabel: panel?.y_label,
-      chartStyle: panel?.chart_style ?? 'line',
-      ignoreOutliers: panel?.ignore_outliers ?? ignoreOutliers,
-      showLegend: panel?.show_legend ?? (keys.length > 1 || showLegend),
-      legendPosition: panel?.legend_position ?? 'south',
-      fontSize: panel?.font_size ?? 'auto',
-    };
-  }
+  const aggByMetric = useMemo(() => {
+    const map = new Map<string, GroupAggregateResult['metrics'][number]>();
+    if (aggregateResult) for (const m of aggregateResult.metrics) map.set(m.metric_key, m);
+    return map;
+  }, [aggregateResult]);
 
   function resolveXAxisLabel(spec: PanelQuery, metricKey?: string): string {
     if (spec.axis === 'defined' && metricKey) {
@@ -1070,32 +436,82 @@ export function RunsView({
       }
       return 'step';
     }
-    if (spec.axis === 'timestamp') return relativeTime ? t('metrics.relativeTime') : t('metrics.wallTime');
+    if (spec.axis === 'timestamp') return layout.relativeTime ? t('metrics.relativeTime') : t('metrics.wallTime');
     if (spec.axis === 'record') return t('metrics.axis.record');
     return 'step';
   }
 
-  // Group Seed Aggregation
+  function buildLineChartView(
+    panel: LayoutPanel | undefined,
+    keys: string[],
+    spec: PanelQuery,
+    allowReplicateSeedBand = false,
+  ): BuiltLineChartView {
+    const { scope } = metricScope(spec);
+    const effSmooth = panel?.smooth ?? layout.smoothing;
+    const effSmoothMethod = panel?.smooth_method ?? layout.smoothMethod;
+    const effMaxRuns = panel?.max_runs ?? layout.maxRuns;
+    const effGroupAgg: PanelGroupAggMode = panel?.group_agg ?? 'none';
+    const panelTargetRuns = spec.runIds ?? resolveRunsForPanel(keys, effMaxRuns, effGroupAgg !== 'none' || aggregateEnabled);
+    const pending = isKeyPending(metricScopeKey(spec.axis, spec.smooth), spec.keys, panelTargetRuns);
+    const isRelTime = !panel?.x_metric && spec.axis === 'timestamp' && layout.relativeTime;
+    const xAxisFormat: XAxisFormatMode = !panel?.x_metric && spec.axis === 'timestamp'
+      ? (layout.relativeTime ? 'relative_time' : 'wall_time')
+      : 'number';
+
+    let seedBand: NotebookBandSeries | undefined;
+    if (
+      allowReplicateSeedBand && keys.length === 1 && !panel?.x_metric
+      && effGroupAgg === 'none' && aggregateEnabled && spec.axis === layout.xAxis
+      && layout.xAxis !== 'record' && !appliedRange && aggregateResult?.x_axis === layout.xAxis && aggByMetric.has(keys[0])
+    ) {
+      const aggMetric = aggByMetric.get(keys[0]);
+      if (aggMetric) {
+        seedBand = {
+          label: `${activeGroup?.name ?? 'Group'} mean±std (n=${aggregateResult?.replicates.length ?? 0})`,
+          color: '#2563eb',
+          points: aggMetric.points.filter(p => p.mean !== null).map(p => ({ x: p.x, mean: p.mean as number, std: p.std, n: p.n })),
+        };
+      }
+    }
+    const { chartSeries, bandSeries, hasNaN, isBar, barItems } = buildChartData({
+      series: scope?.series, keys, panel, runIds: panelTargetRuns, seedBand,
+      transform: { relative: isRelTime, sampling: layout.pointAggregation, smoothing: effSmooth, method: effSmoothMethod },
+      grouping: { runGroupBy: layout.runGroupBy, groupShading: layout.groupShading, runByIdMap, groupNameMap },
+      colors: { theme, groupColorMap, runColorMap, runLabelMap },
+    });
+    return {
+      chartSeries, bandSeries, pending, isBar, barItems, hasNaN, xAxisFormat,
+      logX: panel?.log_x ?? false,
+      logY: panel?.log_y ?? layout.logY,
+      xMin: panel?.x_min ?? null,
+      xMax: panel?.x_max ?? null,
+      yMin: panel?.y_min ?? null,
+      yMax: panel?.y_max ?? null,
+      xLabel: panel?.x_label || (panel?.x_metric ? prettyMetricTitle(panel.x_metric) : resolveXAxisLabel(spec, keys[0])),
+      yLabel: panel?.y_label,
+      chartStyle: panel?.chart_style ?? 'line',
+      ignoreOutliers: panel?.ignore_outliers ?? layout.ignoreOutliers,
+      showLegend: panel?.show_legend ?? (keys.length > 1 || layout.showLegend),
+      legendPosition: panel?.legend_position ?? 'south',
+      fontSize: panel?.font_size ?? 'auto',
+    };
+  }
+
   useEffect(() => {
-    if (!aggregateEnabled || !activeGroup || xAxis === 'record' || aggregateKeys === '[]') {
+    if (!aggregateEnabled || !activeGroup || layout.xAxis === 'record' || aggregateKeys === '[]') {
       setAggregateResult(null);
       setAggregateError(null);
       return;
     }
-    const aggAxis = xAxis;
     const ctrl = new AbortController();
     setAggregateError(null);
     api
-      .aggregateGroup(
-        projectId,
-        activeGroup.id,
-        {
-          metric_keys: JSON.parse(aggregateKeys) as string[],
-          x_axis: aggAxis,
-          max_points: 500,
-        },
-        ctrl.signal,
-      )
+      .aggregateGroup(projectId, activeGroup.id, {
+        metric_keys: JSON.parse(aggregateKeys) as string[],
+        x_axis: layout.xAxis,
+        max_points: 500,
+      }, ctrl.signal)
       .then(res => { if (!ctrl.signal.aborted) setAggregateResult(res); })
       .catch(err => {
         if (ctrl.signal.aborted) return;
@@ -1103,14 +519,11 @@ export function RunsView({
         setAggregateError(err instanceof Error ? err.message : 'Seed aggregation failed');
       });
     return () => ctrl.abort();
-  }, [api, projectId, aggregateEnabled, activeGroup, xAxis, revision, aggregateKeys]);
+  }, [api, projectId, aggregateEnabled, activeGroup, layout.xAxis, revision, aggregateKeys]);
 
   function toggleRun(id: string) {
     hoverBus.emit(null);
-    if (controlledToggleRun) {
-      controlledToggleRun(id);
-      return;
-    }
+    if (controlledToggleRun) { controlledToggleRun(id); return; }
     setSelectedRunIds(prev => {
       const next = new Set(prev);
       if (next.has(id)) next.delete(id);
@@ -1118,21 +531,17 @@ export function RunsView({
       return next;
     });
   }
-
   function handleLegendClick(runId: string, event: React.MouseEvent) {
     hoverBus.emit(null);
     if (event.altKey || event.shiftKey) {
       const scopeIds = activeGroup ? activeGroup.runs : runs.map(r => r.id);
-      if (selectedRunIds.size === 1 && selectedRunIds.has(runId)) {
-        setSelectedRunIds(new Set(scopeIds));
-      } else {
-        setSelectedRunIds(new Set([runId]));
-      }
+      setSelectedRunIds(
+        selectedRunIds.size === 1 && selectedRunIds.has(runId) ? new Set(scopeIds) : new Set([runId]),
+      );
       return;
     }
     toggleRun(runId);
   }
-
   function applyRange() {
     setQueryError(null);
     const a = rangeDraft[0].trim() === '' ? null : Number(rangeDraft[0]);
@@ -1145,703 +554,109 @@ export function RunsView({
       setQueryError('Enter two finite bounds or clear both.');
     }
   }
-
-  function toggleSection(sec: string) {
-    const wasCollapsed = collapsedSections.has(sec);
-    setCollapsedSections(prev => {
-      const next = new Set(prev);
-      if (next.has(sec)) next.delete(sec);
-      else next.add(sec);
-      return next;
-    });
-    if (wasCollapsed) prioritize(sec);
-    markLayoutDirty();
-  }
-
-  function togglePinSection(sec: string) {
-    setPinnedSections(prev =>
-      prev.includes(sec) ? prev.filter(s => s !== sec) : [sec, ...prev],
-    );
-    markLayoutDirty();
-  }
-
-  function moveSectionBy(sec: string, delta: -1 | 1) {
-    const base = [...allSectionNames];
-    const idx = base.indexOf(sec);
-    const target = idx + delta;
-    if (idx < 0 || target < 0 || target >= base.length) return;
-    [base[idx], base[target]] = [base[target], base[idx]];
-    setSectionOrder(base);
-    if (pinnedSections.includes(sec) && pinnedSections.includes(base[idx])) {
-      setPinnedSections(base.filter(s => pinnedSections.includes(s)));
-    }
-    markLayoutDirty();
-  }
-
-  function ensureCustomSectionExists(name: string) {
-    const clean = name.trim();
-    if (!clean) return;
-    if (!naturalSectionNames.has(clean)) {
-      setCustomSectionNames(prev => (prev.includes(clean) ? prev : [...prev, clean]));
-    }
-    setSectionOrder(prev => (prev.includes(clean) ? prev : [...prev, clean]));
-  }
-
-  function handleRenameSection(oldName: string, rawNewName: string) {
-    const newName = rawNewName.trim();
-    if (!newName || newName === oldName || allSectionNames.includes(newName)) return;
-
-    // Collect all raw natural section keys that currently resolve to oldName
-    const rawNaturalKeys = new Set<string>();
-    for (const m of catalog) {
-      if (m.numeric) {
-        const raw = m.section || 'Metrics';
-        if ((sectionRenames[raw] || raw) === oldName) rawNaturalKeys.add(raw);
-      }
-    }
-    for (const entry of tableCatalog) {
-      const raw = entry.section || 'Metrics';
-      if ((sectionRenames[raw] || raw) === oldName) rawNaturalKeys.add(raw);
-    }
-    for (const [raw, mapped] of Object.entries(sectionRenames)) {
-      if (mapped === oldName) rawNaturalKeys.add(raw);
-    }
-
-    if (rawNaturalKeys.size > 0) {
-      setSectionRenames(prev => {
-        const next = { ...prev };
-        for (const raw of rawNaturalKeys) {
-          if (newName === raw) delete next[raw];
-          else next[raw] = newName;
-        }
-        return next;
-      });
-    }
-
-    setCustomSectionNames(prev => {
-      if (!prev.includes(oldName)) return prev;
-      return prev.map(s => (s === oldName ? newName : s));
-    });
-    setSectionOrder(prev => {
-      const base = prev.length > 0 ? prev : allSectionNames;
-      return base.map(s => (s === oldName ? newName : s));
-    });
-    setPinnedSections(prev => prev.map(s => (s === oldName ? newName : s)));
-    setCollapsedSections(prev => {
-      if (!prev.has(oldName)) return prev;
-      const next = new Set(prev);
-      next.delete(oldName);
-      next.add(newName);
-      return next;
-    });
-    setAutoPanels(prev => {
-      let changed = false;
-      const next = new Map(prev);
-      for (const [k, p] of next.entries()) {
-        if (p.section === oldName) {
-          next.set(k, { ...p, section: newName });
-          changed = true;
-        }
-      }
-      return changed ? next : prev;
-    });
-    setCustomPanels(prev =>
-      prev.map(p => (p.section === oldName ? { ...p, section: newName } : p)),
-    );
-    setVizPanels(prev =>
-      prev.map(vp => ((vp.section || DEFAULT_CUSTOM_SECTION) === oldName ? { ...vp, section: newName } : vp)),
-    );
-    setTableSectionOverrides(prev => {
-      let changed = false;
-      const next = { ...prev };
-      for (const [k, v] of Object.entries(next)) {
-        if (v === oldName) {
-          next[k] = newName;
-          changed = true;
-        }
-      }
-      return changed ? next : prev;
-    });
-    setExpandedTarget(prev => (prev && prev.section === oldName ? { ...prev, section: newName } : prev));
-    markLayoutDirty();
-  }
-
-  function handleDeleteSection(sectionName: string) {
-    const fallbackSection = allSectionNames.find(s => s !== sectionName) ?? null;
-    setCustomSectionNames(prev => prev.filter(s => s !== sectionName));
-    setSectionOrder(prev => prev.filter(s => s !== sectionName));
-    setPinnedSections(prev => prev.filter(s => s !== sectionName));
-    setCollapsedSections(prev => {
-      if (!prev.has(sectionName)) return prev;
-      const next = new Set(prev);
-      next.delete(sectionName);
-      return next;
-    });
-    setAutoPanels(prev => {
-      let changed = false;
-      const next = new Map(prev);
-      for (const [k, p] of next.entries()) {
-        if (p.section === sectionName) {
-          const rest = { ...p };
-          delete rest.section;
-          next.set(k, rest);
-          changed = true;
-        }
-      }
-      return changed ? next : prev;
-    });
-    setTableSectionOverrides(prev => {
-      let changed = false;
-      const next = { ...prev };
-      for (const [k, v] of Object.entries(next)) {
-        if (v === sectionName) {
-          delete next[k];
-          changed = true;
-        }
-      }
-      return changed ? next : prev;
-    });
-    setCustomPanels(prev => {
-      if (fallbackSection) {
-        return prev.map(p => (p.pinned === false && (p.section || DEFAULT_CUSTOM_SECTION) === sectionName ? { ...p, section: fallbackSection } : p));
-      }
-      return prev.filter(p => !(p.pinned === false && (p.section || DEFAULT_CUSTOM_SECTION) === sectionName));
-    });
-    setVizPanels(prev => {
-      if (fallbackSection) {
-        return prev.map(vp => ((vp.section || DEFAULT_CUSTOM_SECTION) === sectionName ? { ...vp, section: fallbackSection } : vp));
-      }
-      return prev.filter(vp => (vp.section || DEFAULT_CUSTOM_SECTION) !== sectionName);
-    });
-    markLayoutDirty();
-  }
-
-  function moveMetricToSection(metricKey: string, targetSection: string, beforeKey?: string) {
-    setAutoPanels(prev => {
-      const next = new Map(prev);
-      const existing = next.get(metricKey);
-      next.set(metricKey, {
-        ...(existing ?? { id: crypto.randomUUID(), metric_keys: [metricKey] }),
-        section: targetSection,
-      });
-      return next;
-    });
-    setMetricOrder(prev => {
-      const base = prev.length > 0 ? [...prev] : catalog.filter(m => m.numeric).map(m => m.key);
-      if (!base.includes(metricKey)) base.push(metricKey);
-      if (beforeKey && beforeKey !== metricKey && base.includes(beforeKey)) {
-        return reorderItems(base, metricKey, beforeKey);
-      }
-      return base;
-    });
-    markLayoutDirty();
-  }
-
-  function moveVizPanelToSection(vizId: string, targetSection: string, beforeVizId?: string) {
-    setVizPanels(prev => {
-      const updated = prev.map(vp => (vp.id === vizId ? { ...vp, section: targetSection } : vp));
-      if (beforeVizId && beforeVizId !== vizId) {
-        const from = updated.find(p => p.id === vizId);
-        const to = updated.find(p => p.id === beforeVizId);
-        if (from && to) return reorderItems(updated, from, to);
-      }
-      return updated;
-    });
-    markLayoutDirty();
-  }
-
-  function moveCustomLinePanelToSection(panelId: string, targetSection: string, beforePanelId?: string) {
-    setCustomPanels(prev => {
-      const updated = prev.map(p => (p.id === panelId ? { ...p, section: targetSection, pinned: false } : p));
-      if (beforePanelId && beforePanelId !== panelId) {
-        const from = updated.find(p => p.id === panelId);
-        const to = updated.find(p => p.id === beforePanelId);
-        if (from && to) return reorderItems(updated, from, to);
-      }
-      return updated;
-    });
-    markLayoutDirty();
-  }
-
-  function moveTableToSection(tableKey: string, targetSection: string, beforeKey?: string) {
-    setTableSectionOverrides(prev => ({ ...prev, [tableKey]: targetSection }));
-    setSummaryTableOrder(prev => {
-      const base = prev.length > 0 ? [...prev] : summaryTableEntries.map(e => e.key);
-      if (!base.includes(tableKey)) base.push(tableKey);
-      if (beforeKey && beforeKey !== tableKey && base.includes(beforeKey)) {
-        return reorderItems(base, tableKey, beforeKey);
-      }
-      return base;
-    });
-    markLayoutDirty();
-  }
-
-  function endDrag() {
-    setDragItem(null);
-    setDragOverSection(null);
-  }
-
-  function handleDrop(section: string, target?: Parameters<typeof planDrop>[2]) {
-    const move = dragItem && planDrop(dragItem, section, target);
-    endDrag();
-    if (!move) return;
-    if (move.kind === 'section') {
-      setSectionOrder(reorderItems(allSectionNames, move.id, section));
-      if (pinnedSections.includes(move.id) && pinnedSections.includes(section)) {
-        setPinnedSections(reorderItems(pinnedSections, move.id, section));
-      }
-      markLayoutDirty();
-      return;
-    }
-    const movers = {
-      metric: moveMetricToSection, table: moveTableToSection,
-      viz: moveVizPanelToSection, 'custom-line': moveCustomLinePanelToSection,
-    };
-    movers[move.kind](move.id, move.section, move.before);
-  }
-
   function openAddPanelDialog(targetSection?: string) {
     setPanelEditorMode({
       kind: 'create',
       defaultSection: targetSection ?? allSectionNames[0] ?? DEFAULT_CUSTOM_SECTION,
     });
   }
-
   useEffect(() => {
-    if (openAddPanelSignal && openAddPanelSignal > 0) {
-      openAddPanelDialog();
-    }
+    if (openAddPanelSignal && openAddPanelSignal > 0) openAddPanelDialog();
   }, [openAddPanelSignal]);
 
-  function handleSaveEditorLinePanel(result: {
-    mode: 'create' | 'edit-logged' | 'edit-custom-line';
-    originalKey?: string;
-    panel: LayoutPanel;
-    section: string;
-  }) {
-    ensureCustomSectionExists(result.section);
-    if (result.mode === 'create') {
-      if (customPanels.length + editedMetricPanels >= 500) return;
-      setCustomPanels(prev => [...prev, { ...result.panel, custom: true, pinned: false, section: result.section }]);
-      markLayoutDirty();
-      return;
-    }
-    if (result.mode === 'edit-custom-line') {
-      setCustomPanels(prev =>
-        prev.map(p => (p.id === result.panel.id ? { ...result.panel, custom: true, pinned: false, section: result.section } : p)),
-      );
-      markLayoutDirty();
-      return;
-    }
-    // Editing a code-logged metric panel
-    const origKey = result.originalKey ?? result.panel.metric_keys[0];
-    if (result.panel.metric_keys.length === 1 && result.panel.metric_keys[0] === origKey) {
-      const nextPanel: LayoutPanel = { ...result.panel, pinned: false };
-      delete nextPanel.custom;
-      setAutoPanels(prev => new Map(prev).set(origKey, nextPanel));
-    } else {
-      // User added multiple Y metrics or changed the Y metric on a logged panel:
-      // promote this view to a custom line panel in the target section and hide the original metric to avoid duplicates
-      const promotedId = crypto.randomUUID();
-      setCustomPanels(prev => [...prev, { ...result.panel, id: promotedId, custom: true, pinned: false, section: result.section }]);
-      setHiddenMetrics(prev => (prev.includes(origKey) ? prev : [...prev, origKey]));
-      setExpandedTarget(prev =>
-        prev?.kind === 'logged' && prev.metricKey === origKey
-          ? { kind: 'custom', panelId: promotedId, section: result.section }
-          : prev,
-      );
-    }
-    markLayoutDirty();
-  }
-
-  function handleResetLoggedPanel(metricKey: string) {
-    setAutoPanels(prev => {
-      if (!prev.has(metricKey)) return prev;
-      const next = new Map(prev);
-      next.delete(metricKey);
-      return next;
-    });
-    markLayoutDirty();
-  }
-
-  function handleSaveEditorVizPanel(result: {
-    mode: 'create' | 'edit-viz';
-    panel: CustomVizPanel;
-    section: string;
-  }) {
-    ensureCustomSectionExists(result.section);
-    const nextPanel = { ...result.panel, section: result.section };
-    setVizPanels(prev =>
-      result.mode === 'edit-viz'
-        ? prev.map(p => (p.id === nextPanel.id ? nextPanel : p))
-        : [...prev, nextPanel],
-    );
-    if (result.mode === 'edit-viz') {
-      setExpandedVizPanel(prev => (prev && prev.id === nextPanel.id ? nextPanel : prev));
-    }
-    markLayoutDirty();
-  }
-
-  function handleHideLoggedMetric(metricKey: string) {
-    setHiddenMetrics(prev => (prev.includes(metricKey) ? prev : [...prev, metricKey]));
-    markLayoutDirty();
-  }
-
-  function handleConfirmDelete() {
-    if (!pendingDelete) return;
-    if (pendingDelete.kind === 'logged') {
-      handleHideLoggedMetric(pendingDelete.id);
-      setHiddenUndo({ key: pendingDelete.id, title: pendingDelete.title });
-    } else if (pendingDelete.kind === 'custom-line') {
-      setCustomPanels(prev => prev.filter(p => p.id !== pendingDelete.id));
-      setExpandedTarget(prev => (prev?.kind === 'custom' && prev.panelId === pendingDelete.id ? null : prev));
-      markLayoutDirty();
-    } else if (pendingDelete.kind === 'viz') {
-      setVizPanels(prev => prev.filter(p => p.id !== pendingDelete.id));
-      setExpandedVizPanel(prev => (prev?.id === pendingDelete.id ? null : prev));
-      markLayoutDirty();
-    } else if (pendingDelete.kind === 'section') {
-      handleDeleteSection(pendingDelete.name);
-    }
-    setPendingDelete(null);
-  }
-
-  function handleRestoreHiddenMetric(metricKey: string) {
-    setHiddenMetrics(prev => prev.filter(k => k !== metricKey));
-    setHiddenUndo(prev => (prev?.key === metricKey ? null : prev));
-    markLayoutDirty();
-  }
-
-  function handleRestoreAllHiddenMetrics() {
-    setHiddenMetrics([]);
-    setHiddenUndo(null);
-    markLayoutDirty();
-  }
-
-  function handleClearAllPanelOverrides() {
-    // Preserve panel section assignments, reset all per-panel chart/axis/smoothing/display overrides
-    setAutoPanels(prev => {
-      const next = new Map<string, LayoutPanel>();
-      for (const [key, panel] of prev.entries()) {
-        if (panel.section) {
-          next.set(key, { id: panel.id, metric_keys: panel.metric_keys, section: panel.section });
-        }
-      }
-      return next;
-    });
-    setCustomPanels(prev =>
-      prev.map(p => ({
-        id: p.id,
-        metric_keys: p.metric_keys,
-        ...(p.title ? { title: p.title } : {}),
-        ...(p.section ? { section: p.section } : {}),
-        custom: true,
-        pinned: false,
-      })),
-    );
-    markLayoutDirty();
-  }
-
-  const editedMetricPanels = [...autoPanels.values()].filter(hasExplicitPanelEdits).length;
   const overriddenPanelsCount = useMemo(() => {
     let count = 0;
-    const hasDisplayOverride = (p: LayoutPanel) =>
-      Boolean(
-        p.x_axis
-          || p.x_metric
-          || p.x_min !== undefined
-          || p.x_max !== undefined
-          || p.y_min !== undefined
-          || p.y_max !== undefined
-          || p.x_label
-          || p.y_label
-          || p.log_x !== undefined
-          || p.log_y !== undefined
-          || p.smooth !== undefined
-          || p.smooth_method !== undefined
-          || (p.chart_type !== undefined && p.chart_type !== 'auto')
-          || p.chart_style !== undefined
-          || p.ignore_outliers !== undefined
-          || p.max_runs !== undefined
-          || p.group_agg !== undefined
-          || p.group_shading !== undefined
-          || p.show_legend !== undefined
-          || p.legend_position !== undefined
-          || p.font_size !== undefined
-          || p.color_by_metric !== undefined,
-      );
-    for (const p of autoPanels.values()) if (hasDisplayOverride(p)) count++;
-    for (const p of customPanels) if (hasDisplayOverride(p)) count++;
+    for (const p of layout.autoPanels.values()) if (hasPanelDisplayOverride(p)) count++;
+    for (const p of layout.customPanels) if (hasPanelDisplayOverride(p)) count++;
     return count;
-  }, [autoPanels, customPanels]);
+  }, [layout.autoPanels, layout.customPanels]);
 
-  function buildLayoutDraft(record: LayoutRecord): LayoutRecord['payload'] {
-    if (customPanels.length + editedMetricPanels > 500) throw new Error('Layout exceeds 500 edited panels');
-    const catalogKeys = new Set(catalog.map(m => m.key));
-    const orderedAuto = new Map<string, LayoutPanel>();
-    for (const key of metricOrder) {
-      const p = autoPanels.get(key);
-      if (p) orderedAuto.set(key, p);
-      else if (catalogKeys.has(key)) {
-        orderedAuto.set(key, { id: crypto.randomUUID(), metric_keys: [key] });
+  const actions = useRunsSectionActions({
+    catalog, tableCatalog, summaryTableEntries, summaryTablesBySection,
+    allSectionNames, naturalSectionNames,
+    customSectionNames: layout.customSectionNames, sectionRenames: layout.sectionRenames,
+    pinnedSections: layout.pinnedSections, collapsedSections: layout.collapsedSections,
+    customPanelsCount: layout.customPanels.length, editedMetricPanels: layout.editedMetricPanels,
+    dragItem, pendingDelete, prioritize, markLayoutDirty: layout.markLayoutDirty,
+    setCollapsedSections: layout.setCollapsedSections, setPinnedSections: layout.setPinnedSections,
+    setSectionOrder: layout.setSectionOrder, setCustomSectionNames: layout.setCustomSectionNames,
+    setSectionRenames: layout.setSectionRenames, setAutoPanels: layout.setAutoPanels,
+    setCustomPanels: layout.setCustomPanels, setVizPanels: layout.setVizPanels,
+    setMetricOrder: layout.setMetricOrder, setHiddenMetrics: layout.setHiddenMetrics,
+    setHiddenUndo, setTableSectionOverrides: layout.setTableSectionOverrides,
+    setSummaryTableOrder: layout.setSummaryTableOrder,
+    setExpandedTarget, setExpandedVizPanel, setDragItem, setDragOverSection, setPendingDelete,
+  });
+
+  const handleToggleSelectSummaryRow = useCallback((row: TableRowRecord) => {
+    setPickedSummaryRows(prev => {
+      const next = { ...prev };
+      if (next[row.id]) delete next[row.id];
+      else next[row.id] = row;
+      return next;
+    });
+  }, []);
+  const handleToggleSelectManySummaryRows = useCallback((rowsToToggle: TableRowRecord[], select: boolean) => {
+    setPickedSummaryRows(prev => {
+      const next = { ...prev };
+      for (const r of rowsToToggle) {
+        if (select) next[r.id] = r;
+        else delete next[r.id];
       }
-    }
-    for (const [k, v] of autoPanels.entries()) {
-      if (!orderedAuto.has(k)) orderedAuto.set(k, v);
-    }
-    const panels = notebookPanelsForSave(
-      record,
-      catalog,
-      orderedAuto,
-      customPanels,
-      () => crypto.randomUUID(),
-    );
-    return {
-      panels,
-      viz_panels: vizPanels as unknown as JsonObject[],
-      custom_sections: customSectionNames,
-      section_renames: sectionRenames,
-      hidden_metrics: hiddenMetrics,
-      collapsed_sections: [...collapsedSections],
-      section_order: allSectionNames,
-      pinned_sections: pinnedSections,
-      global_smooth: smoothing,
-      global_smooth_method: smoothMethod,
-      global_log_y: logY,
-      ignore_outliers: ignoreOutliers,
-      point_aggregation: pointAggregation,
-      max_runs: maxRuns,
-      use_grouping: useGrouping,
-      group_by: runGroupBy,
-      group_agg: groupAgg,
-      group_shading: groupShading,
-      show_legend: showLegend,
-      sync_crosshair: syncCrosshair,
-      tooltip_mode: tooltipMode,
-      relative_time: relativeTime,
-      grid_cols: gridCols,
-      x_axis: xAxis,
-      filter_regex: notebookMetricSearch(search)?.source ?? '',
-      run_colors: customRunColors,
-      pinned_runs: [...pinnedRunIds],
-      table_section_overrides: tableSectionOverrides,
-      summary_table_order: summaryTableOrder,
-    };
-  }
-
-  const expandedScope = expandedMetric ? metricScope(expandedMetric.spec).scope : undefined;
-  const aggByMetric = useMemo(() => {
-    const map = new Map<string, GroupAggregateResult['metrics'][number]>();
-    if (aggregateResult) {
-      for (const m of aggregateResult.metrics) map.set(m.metric_key, m);
-    }
-    return map;
-  }, [aggregateResult]);
+      return next;
+    });
+  }, []);
 
   const gridClass =
-    gridCols === 1
-      ? 'grid-cols-1'
-      : gridCols === 2
-      ? 'grid-cols-1 md:grid-cols-2'
-      : gridCols === 4
-      ? 'grid-cols-1 md:grid-cols-2 xl:grid-cols-4'
+    layout.gridCols === 1 ? 'grid-cols-1'
+      : layout.gridCols === 2 ? 'grid-cols-1 md:grid-cols-2'
+      : layout.gridCols === 4 ? 'grid-cols-1 md:grid-cols-2 xl:grid-cols-4'
       : 'grid-cols-1 md:grid-cols-2 xl:grid-cols-3';
 
-  const expandedMetricBody = expandedMetric ? (() => {
-    const view = buildLineChartView(expandedMetric.panel, expandedMetric.keys, expandedMetric.spec, true);
-    return (
-      <>
-        <DialogHeader className="px-6 py-3.5">
-          <div className="flex items-center justify-between gap-4">
-            <div className="min-w-0 flex-1">
-              <DialogTitle className="truncate font-mono-num text-base">{expandedMetric.title}</DialogTitle>
-              <DialogDescription className="mt-0.5 font-mono-num">
-                {expandedMetric.panel?.x_metric || view.xLabel} · {(expandedMetric.panel?.smooth ?? smoothing).toFixed(2)} · {view.isBar ? 'Bar' : view.logY ? 'Log' : 'Linear'}
-              </DialogDescription>
-            </div>
-            <div className="flex shrink-0 items-center gap-1.5">
-              {clickedStepJump && onOpenRolloutsAt && (
-                <Button
-                  size="sm"
-                  variant="outline"
-                  className="h-8"
-                  onClick={() => {
-                    const step = clickedStepJump.step;
-                    setExpandedTarget(null);
-                    setClickedStepJump(null);
-                    onOpenRolloutsAt({
-                      step,
-                      rolloutTab: sampleTableEntries.length > 0 ? 'samples' : 'traces',
-                    });
-                  }}
-                >
-                  <span>{t('metrics.inspectSamplesAtStep', { step: clickedStepJump.step })}</span>
-                  <ArrowUpRight className="h-3.5 w-3.5" />
-                </Button>
-              )}
-              <ExportButtonGroup
-                pngTitle={t('metrics.exportPng')}
-                csvTitle={t('metrics.exportCsv')}
-                onPng={() =>
-                  view.isBar
-                    ? expandedBarHandleRef.current?.exportPng(expandedMetric.title)
-                    : expandedChartHandleRef.current?.exportPng(expandedMetric.title)
-                }
-                onCsv={() => downloadCsvFile(expandedMetric.title, seriesToCsv(view.chartSeries, view.bandSeries, view.xLabel))}
-              />
-              <OpenInTabButton
-                separated
-                target={
-                  expandedMetric.kind === 'logged'
-                    ? { kind: 'panel', panel: 'logged', id: expandedMetric.metricKey }
-                    : { kind: 'panel', panel: 'custom', id: expandedMetric.panelId }
-                }
-                title={expandedMetric.title}
-                onOpened={() => setExpandedTarget(null)}
-              />
-            </div>
-          </div>
-        </DialogHeader>
-        <div className="flex-1 space-y-4 overflow-y-auto px-6 py-5">
-          {metricError && <p role="alert" className="text-xs text-[var(--status-err)]">{metricError}</p>}
-          {loadingMetrics && <p role="status" className="text-xs text-[var(--ink-muted)]">{t('common.loading')}</p>}
-          {view.isBar ? (
-            <ScalarBarChart
-              items={view.barItems}
-              height={focus ? 520 : 360}
-              theme={theme}
-              handleRef={expandedBarHandleRef}
-              onInspectRun={rid => {
-                setExpandedTarget(null);
-                if (onOpenRunPage) onOpenRunPage(rid);
-                else onInspectRun(rid);
-              }}
-            />
-          ) : (
-            <NotebookChart
-              series={view.chartSeries}
-              bandSeries={view.bandSeries}
-              height={focus ? 520 : 360}
-              theme={theme}
-              logX={view.logX}
-              logY={view.logY}
-              ignoreOutliers={view.ignoreOutliers}
-              xMin={view.xMin}
-              xMax={view.xMax}
-              yMin={view.yMin}
-              yMax={view.yMax}
-              chartStyle={view.chartStyle}
-              showLegend
-              legendPosition={view.legendPosition}
-              maxLegendItems={0}
-              fontSize={view.fontSize}
-              enableZoom
-              brushRange={expandedMetric.panel?.x_metric ? null : panelRange(expandedMetric.spec.axis)}
-              hoverBus={hoverBus}
-              onLegendClick={handleLegendClick}
-              tooltipMode={tooltipMode}
-              xAxisFormat={view.xAxisFormat}
-              xLabel={view.xLabel}
-              yLabel={view.yLabel}
-              handleRef={expandedChartHandleRef}
-              onPointClick={
-                onOpenRolloutsAt && !expandedMetric.panel?.x_metric && (expandedMetric.spec.axis === 'step' || expandedMetric.spec.axis === 'defined')
-                  ? info => {
-                      if (Number.isInteger(info.x) && info.x >= 0) {
-                        setClickedStepJump({ step: info.x, runId: info.runId });
-                      }
-                    }
-                  : undefined
-              }
-            />
-          )}
-
-          <div className="overflow-x-auto rounded-xl border border-[var(--border-subtle)]">
-            <Table>
-              <TableHeader>
-                <TableRow>
-                  <TableHead>Run</TableHead>
-                  <TableHead>Axis</TableHead>
-                  <TableHead>Points</TableHead>
-                  <TableHead>Sampling</TableHead>
-                  <TableHead>Min</TableHead>
-                  <TableHead>Mean</TableHead>
-                  <TableHead>Max</TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {expandedMetric.keys.flatMap(mk =>
-                  (expandedScope?.series.get(mk) ?? []).map(s => (
-                    <TableRow key={`${s.run_id}:${mk}`}>
-                      <TableCell className="font-medium">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setExpandedTarget(null);
-                            if (onOpenRunPage) onOpenRunPage(s.run_id);
-                            else onInspectRun(s.run_id);
-                          }}
-                          className="inline-flex items-center gap-1.5 cursor-pointer"
-                        >
-                          <span className="h-2 w-2 rounded-full" style={{ background: runColorMap.get(s.run_id) ?? '#2563eb' }} />
-                          <span>{runLabelMap.get(s.run_id) ?? s.run_id}</span>
-                        </button>
-                      </TableCell>
-                      <TableCell className="font-mono-num text-xs text-[var(--ink-secondary)]">
-                        {expandedMetric.spec.axis === 'defined' ? expandedScope?.axes[s.run_id]?.[mk] || '_step' : expandedMetric.spec.axis}
-                      </TableCell>
-                      <TableCell className="font-mono-num text-xs">{s.points.length} / {s.original_count}</TableCell>
-                      <TableCell className="font-mono-num text-xs">{s.algorithm}</TableCell>
-                      <TableCell className="font-mono-num text-xs">{formatCompactNumber(s.statistics.min, 5)}</TableCell>
-                      <TableCell className="font-mono-num text-xs font-medium">{formatCompactNumber(s.statistics.mean, 6)}</TableCell>
-                      <TableCell className="font-mono-num text-xs">{formatCompactNumber(s.statistics.max, 5)}</TableCell>
-                    </TableRow>
-                  )),
-                )}
-              </TableBody>
-            </Table>
-          </div>
-        </div>
-      </>
-    );
-  })() : null;
+  const expandedMetricBody = expandedMetric ? (
+    <ExpandedMetricPanelBody
+      expandedMetric={expandedMetric}
+      view={buildLineChartView(expandedMetric.panel, expandedMetric.keys, expandedMetric.spec, true)}
+      expandedScope={metricScope(expandedMetric.spec).scope}
+      focus={Boolean(focus)}
+      smoothing={layout.smoothing}
+      metricError={metricError}
+      loadingMetrics={loadingMetrics}
+      theme={theme}
+      tooltipMode={layout.tooltipMode}
+      hoverBus={hoverBus}
+      panelRange={panelRange}
+      runColorMap={runColorMap}
+      runLabelMap={runLabelMap}
+      clickedStepJump={clickedStepJump}
+      hasSampleTables={sampleTableEntries.length > 0}
+      expandedChartHandleRef={expandedChartHandleRef}
+      expandedBarHandleRef={expandedBarHandleRef}
+      onClose={() => setExpandedTarget(null)}
+      onClearClickedStepJump={() => setClickedStepJump(null)}
+      onSetClickedStepJump={setClickedStepJump}
+      onOpenRolloutsAt={onOpenRolloutsAt}
+      onOpenRunPage={onOpenRunPage}
+      onInspectRun={onInspectRun}
+      onLegendClick={handleLegendClick}
+    />
+  ) : null;
 
   const shownVizPanel = focus?.kind === 'panel' && focus.panel === 'viz'
-    ? vizPanels.find(p => p.id === focus.id) ?? null
+    ? layout.vizPanels.find(p => p.id === focus.id) ?? null
     : expandedVizPanel;
   const expandedVizBody = shownVizPanel ? (
-    <>
-      <DialogHeader className="px-6 py-3.5">
-        <div className="flex items-center justify-between gap-4">
-          <div className="min-w-0 flex-1">
-            <DialogTitle className="truncate text-base">{shownVizPanel.title}</DialogTitle>
-            <DialogDescription className="mt-0.5 font-mono-num">
-              {shownVizPanel.kind} · {selectedRunsObj.length} runs
-            </DialogDescription>
-          </div>
-          <div className="flex shrink-0 items-center gap-1.5">
-            <ExportButtonGroup
-              pngTitle={t('metrics.exportPng')}
-              csvTitle={t('metrics.exportCsv')}
-              onPng={() => expandedVizHandleRef.current?.exportPng(shownVizPanel.title)}
-              onCsv={() => downloadCsvFile(shownVizPanel.title, vizPanelToCsv(shownVizPanel, selectedRunsObj))}
-            />
-            <OpenInTabButton
-              separated
-              target={{ kind: 'panel', panel: 'viz', id: shownVizPanel.id }}
-              title={shownVizPanel.title}
-              onOpened={() => setExpandedVizPanel(null)}
-            />
-          </div>
-        </div>
-      </DialogHeader>
-      <div className="flex-1 overflow-y-auto px-6 py-5">
-        {renderVizPanel(shownVizPanel, focus ? 560 : 420, {
-          maxLegendItems: 0,
-          handleRef: expandedVizHandleRef,
-        })}
-      </div>
-    </>
+    <ExpandedVizPanelBody
+      panel={shownVizPanel}
+      runs={selectedRunsObj}
+      runColorMap={runColorMap}
+      focus={Boolean(focus)}
+      theme={theme}
+      showLegend={layout.showLegend}
+      expandedVizHandleRef={expandedVizHandleRef}
+      onClose={() => setExpandedVizPanel(null)}
+      onInspectRun={onInspectRun}
+    />
   ) : null;
 
   const summaryCompareDialog = (
@@ -1874,50 +689,22 @@ export function RunsView({
       ? focusTable && (
           <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5">
             <CollapsibleTableSection
-              api={api}
-              projectId={projectId}
-              runs={runs}
-              selectedRunIds={selectedRunList}
-              runColorMap={runColorMap}
-              hoverRunId={null}
-              entry={focusTable}
-              displayTitle={focusTable.key}
-              revision={samplesRevision}
-              expanded
-              onToggleExpanded={() => {}}
-              defaultGroupByRun
-              selectedRowIds={pickedSummaryRowIds}
-              onToggleSelectRow={row => {
-                setPickedSummaryRows(prev => {
-                  const next = { ...prev };
-                  if (next[row.id]) delete next[row.id];
-                  else next[row.id] = row;
-                  return next;
-                });
-              }}
-              onToggleSelectMany={(rowsToToggle, select) => {
-                setPickedSummaryRows(prev => {
-                  const next = { ...prev };
-                  for (const r of rowsToToggle) {
-                    if (select) next[r.id] = r;
-                    else delete next[r.id];
-                  }
-                  return next;
-                });
-              }}
+              api={api} projectId={projectId} runs={runs} selectedRunIds={selectedRunList}
+              runColorMap={runColorMap} hoverRunId={null} entry={focusTable} displayTitle={focusTable.key}
+              revision={samplesRevision} expanded onToggleExpanded={() => {}} defaultGroupByRun
+              selectedRowIds={pickedSummaryRowIds} onToggleSelectRow={handleToggleSelectSummaryRow}
+              onToggleSelectMany={handleToggleSelectManySummaryRows}
               onCompareRows={(title, rowsToCompare) => setSummaryCompareState({ title, rows: rowsToCompare })}
               onInspectRun={onInspectRun}
             />
           </div>
         )
-      : focus.panel === 'viz'
-      ? expandedVizBody
-      : expandedMetricBody;
+      : focus.panel === 'viz' ? expandedVizBody : expandedMetricBody;
     return (
       <PageSurface>
         {focusBody || (
           <div className="flex flex-1 items-center justify-center p-10 text-xs text-[var(--ink-muted)]">
-            {layoutLoaded ? t('tab.panelMissing') : t('common.loading')}
+            {layout.layoutLoaded ? t('tab.panelMissing') : t('common.loading')}
           </div>
         )}
         {summaryCompareDialog}
@@ -1927,1457 +714,167 @@ export function RunsView({
 
   return (
     <div className="flex min-h-0 flex-1 overflow-hidden">
-      {/* Left W&B + VS Code Run Explorer OR Full-Width Table */}
       <RunExplorerSidebar
-        api={api}
-        projectId={projectId}
-        runs={runs}
-        groups={groups}
-        revision={revision}
-        activeGroupId={activeGroupId}
-        workingSetIds={workingSetIds}
-        onChangeWorkingSetIds={setWorkingSetIds}
-        selectedRunIds={selectedRunIds}
-        runColorMap={runColorMap}
-        theme={theme}
-        viewMode={viewMode}
-        onChangeViewMode={setViewMode}
-        onSelectGroup={onSelectGroup}
-        onToggleRun={toggleRun}
-        onSetSelectedRunIds={setSelectedRunIds}
-        onInspectRun={onInspectRun}
+        api={api} projectId={projectId} runs={runs} groups={groups} revision={revision}
+        activeGroupId={activeGroupId} workingSetIds={workingSetIds} onChangeWorkingSetIds={setWorkingSetIds}
+        selectedRunIds={selectedRunIds} runColorMap={runColorMap} theme={theme}
+        viewMode={viewMode} onChangeViewMode={setViewMode} onSelectGroup={onSelectGroup}
+        onToggleRun={toggleRun} onSetSelectedRunIds={setSelectedRunIds} onInspectRun={onInspectRun}
         onHoverRun={rid => hoverBus.emit(rid)}
-        onOpenCompare={pair => {
-          setCompareInitial(pair);
-          setCompareOpen(true);
-        }}
-        onGroupsChanged={onGroupsChanged}
-        runGroupBy={runGroupBy}
-        onChangeRunGroupBy={field => {
-          setRunGroupBy(field);
-          markLayoutDirty(800);
-        }}
-        pinnedRunIds={pinnedRunIds}
-        onTogglePinRun={handleTogglePinRun}
-        customRunColors={customRunColors}
-        onChangeRunColor={handleChangeRunColor}
-        groupColorMap={groupColorMap}
-        sidebarWidth={sidebarWidth}
-        onChangeSidebarWidth={onChangeSidebarWidth}
+        onOpenCompare={pair => { setCompareInitial(pair); setCompareOpen(true); }}
+        onGroupsChanged={onGroupsChanged} runGroupBy={layout.runGroupBy}
+        onChangeRunGroupBy={field => { layout.setRunGroupBy(field); layout.markLayoutDirty(800); }}
+        pinnedRunIds={layout.pinnedRunIds} onTogglePinRun={layout.handleTogglePinRun}
+        customRunColors={layout.customRunColors} onChangeRunColor={layout.handleChangeRunColor}
+        groupColorMap={groupColorMap} sidebarWidth={sidebarWidth} onChangeSidebarWidth={onChangeSidebarWidth}
         onMatchedRunIdsChange={setSidebarMatchedRunIds}
       />
 
-      {/* Main Chart Panel Bank Canvas */}
       {viewMode !== 'full-table' && (
         <section className="flex min-w-0 flex-1 flex-col overflow-hidden">
-          {/* Quiet Workspace Toolbar */}
-          <div className="flex h-10 shrink-0 items-center justify-between gap-3 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-5">
-            <div className="flex max-w-sm flex-1 items-center gap-2 text-[var(--ink-muted)]">
-              <Search className="h-3.5 w-3.5 shrink-0" strokeWidth={1.6} />
-              <input
-                type="text"
-                value={search}
-                onChange={e => {
-                  setSearch(e.target.value);
-                  markLayoutDirty(1500);
-                }}
-                placeholder={t('metrics.searchPlaceholder')}
-                className="w-full bg-transparent text-sm text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:outline-none"
-              />
-              {search && (
-                <button type="button" onClick={() => { setSearch(''); markLayoutDirty(800); }} className="hover:text-[var(--ink-primary)] cursor-pointer">
-                  <X className="h-3.5 w-3.5" />
-                </button>
-              )}
-            </div>
+          <RunsToolbar
+            search={layout.search}
+            onChangeSearch={val => { layout.setSearch(val); layout.markLayoutDirty(val ? 1500 : 800); }}
+            activeGroup={activeGroup} xAxis={layout.xAxis} relativeTime={layout.relativeTime}
+            onChangeXAxis={(axis, nextRel) => {
+              layout.setXAxis(axis);
+              if (nextRel !== undefined) layout.setRelativeTime(nextRel);
+              setAppliedRange(null); setRangeDraft(['', '']); layout.markLayoutDirty(800);
+            }}
+            aggregateEnabled={aggregateEnabled} onToggleAggregate={() => setAggregateEnabled(v => !v)}
+            onOpenNewSection={() => setNewSectionOpen(true)} onOpenAddPanel={() => openAddPanelDialog()}
+            showSavingIndicator={layout.showSavingIndicator} appliedRange={appliedRange}
+            onClearRange={() => { setAppliedRange(null); setRangeDraft(['', '']); }}
+            clickedStepJump={clickedStepJump} hasSampleTables={sampleTableEntries.length > 0}
+            onOpenRolloutsAt={onOpenRolloutsAt} onClearClickedStepJump={() => setClickedStepJump(null)}
+            smoothing={layout.smoothing}
+            onChangeSmoothing={(val, delayMs = 1500) => { layout.setSmoothing(val); layout.markLayoutDirty(delayMs); }}
+            smoothMethod={layout.smoothMethod}
+            onChangeSmoothMethod={method => { layout.setSmoothMethod(method); layout.markLayoutDirty(1000); }}
+            ignoreOutliers={layout.ignoreOutliers}
+            onToggleIgnoreOutliers={() => { layout.setIgnoreOutliers(v => !v); layout.markLayoutDirty(1000); }}
+            maxRuns={layout.maxRuns}
+            onChangeMaxRuns={v => { layout.setMaxRuns(v); layout.markLayoutDirty(1500); }}
+            overriddenPanelsCount={overriddenPanelsCount}
+            onClearAllPanelOverrides={actions.handleClearAllPanelOverrides}
+            hiddenMetrics={layout.hiddenMetrics}
+            onRestoreAllHiddenMetrics={actions.handleRestoreAllHiddenMetrics}
+            onRestoreHiddenMetric={actions.handleRestoreHiddenMetric}
+            gridCols={layout.gridCols}
+            onChangeGridCols={n => {
+              layout.setGridCols(n);
+              if (n === 4) layout.setSectionPageSize(8);
+              else if (n === 3) layout.setSectionPageSize(6);
+              layout.markLayoutDirty(1000);
+            }}
+            sectionPageSize={layout.sectionPageSize} onChangeSectionPageSize={layout.setSectionPageSize}
+            logY={layout.logY} onChangeLogY={c => { layout.setLogY(c); layout.markLayoutDirty(1000); }}
+            showLegend={layout.showLegend} onChangeShowLegend={c => { layout.setShowLegend(c); layout.markLayoutDirty(1000); }}
+            syncCrosshair={layout.syncCrosshair} onChangeSyncCrosshair={c => { layout.setSyncCrosshair(c); layout.markLayoutDirty(1000); }}
+            tooltipMode={layout.tooltipMode} onChangeTooltipMode={tm => { layout.setTooltipMode(tm); layout.markLayoutDirty(1000); }}
+            rangeDraft={rangeDraft} onChangeRangeDraft={setRangeDraft} onApplyRange={applyRange}
+          />
 
-            <div className="flex items-center gap-1.5">
-              {activeGroup?.replicate_key && xAxis !== 'record' && (
-                <Button
-                  size="sm"
-                  variant={aggregateEnabled ? 'default' : 'outline'}
-                  onClick={() => setAggregateEnabled(v => !v)}
-                >
-                  <Layers className="h-3.5 w-3.5" />
-                  <span>{t('metrics.seedAggregate')}</span>
-                </Button>
-              )}
-
-              <Button size="sm" variant="ghost" onClick={() => setNewSectionOpen(true)}>
-                <FolderPlus className="h-3.5 w-3.5" />
-                <span>{t('metrics.newSection')}</span>
-              </Button>
-
-              <Button size="sm" variant="ghost" onClick={() => openAddPanelDialog()}>
-                <Plus className="h-3.5 w-3.5" />
-                <span>{t('metrics.addPanel')}</span>
-              </Button>
-
-              {showSavingIndicator && (
-                <span className="px-1.5 text-xs text-[var(--ink-muted)]" role="status">
-                  {t('metrics.savingLayout')}
-                </span>
-              )}
-
-              {appliedRange && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setAppliedRange(null);
-                    setRangeDraft(['', '']);
-                  }}
-                  className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-mono-num text-xs cursor-pointer"
-                  style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
-                >
-                  X {appliedRange[0]}..{appliedRange[1]} <X className="h-3 w-3" />
-                </button>
-              )}
-
-              {clickedStepJump && onOpenRolloutsAt && (
-                <span className="inline-flex items-center gap-1 rounded-md border border-[var(--accent-border)] bg-[var(--accent-soft)] px-2 py-0.5 text-xs text-[var(--accent)]">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setClickedStepJump(null);
-                      onOpenRolloutsAt({
-                        step: clickedStepJump.step,
-                        rolloutTab: sampleTableEntries.length > 0 ? 'samples' : 'traces',
-                      });
-                    }}
-                    className="inline-flex items-center gap-1 font-mono-num font-medium cursor-pointer"
-                  >
-                    <span>{t('metrics.inspectSamplesAtStep', { step: clickedStepJump.step })}</span>
-                    <ArrowUpRight className="h-3.5 w-3.5" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setClickedStepJump(null)}
-                    className="ml-0.5 opacity-70 hover:opacity-100 cursor-pointer"
-                    aria-label={t('common.close')}
-                  >
-                    <X className="h-3 w-3" />
-                  </button>
-                </span>
-              )}
-
-              <Popover>
-                <PopoverTrigger asChild>
-                  <Button variant="ghost" size="icon-sm" aria-label={t('metrics.settings')} title={t('metrics.settings')}>
-                    <MoreHorizontal className="h-4 w-4" strokeWidth={1.65} />
-                  </Button>
-                </PopoverTrigger>
-                <PopoverContent align="end" className="max-h-[82vh] w-[340px] space-y-4 overflow-y-auto p-4 text-xs">
-                  {/* X Axis */}
-                  <div className="space-y-1.5">
-                    <div className="font-medium text-[var(--ink-primary)]">{t('metrics.xAxis')}</div>
-                    <Select
-                      mono
-                      value={xAxis === 'timestamp' ? (relativeTime ? 'timestamp:rel' : 'timestamp:wall') : xAxis}
-                      onValueChange={val => {
-                        if (val === 'timestamp:rel') {
-                          setXAxis('timestamp');
-                          setRelativeTime(true);
-                        } else if (val === 'timestamp:wall') {
-                          setXAxis('timestamp');
-                          setRelativeTime(false);
-                        } else {
-                          setXAxis(val as XAxis);
-                        }
-                        setAppliedRange(null);
-                        setRangeDraft(['', '']);
-                        markLayoutDirty(800);
-                      }}
-                      options={[
-                        { value: 'defined', label: t('metrics.axis.defined') },
-                        { value: 'step', label: t('metrics.axis.step') },
-                        { value: 'timestamp:rel', label: t('metrics.relativeTime') },
-                        { value: 'timestamp:wall', label: t('metrics.wallTime') },
-                        { value: 'record', label: t('metrics.axis.record') },
-                      ]}
-                      className="w-full"
-                    />
-                  </div>
-
-                  {/* Smoothing */}
-                  <div className="space-y-2 border-t border-[var(--border-subtle)] pt-3">
-                    <div className="flex items-center justify-between">
-                      <span className="font-medium text-[var(--ink-primary)]">{t('metrics.emaSmooth')}</span>
-                      {smoothing > 0 && (
-                        <button
-                          type="button"
-                          onClick={() => { setSmoothing(0); markLayoutDirty(800); }}
-                          className="text-[11px] text-[var(--accent)] hover:underline cursor-pointer"
-                        >
-                          {t('metrics.resetDefaults')}
-                        </button>
-                      )}
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <Select
-                        value={smoothMethod}
-                        onValueChange={v => {
-                          setSmoothMethod(v as SmoothMethod);
-                          markLayoutDirty(1000);
-                        }}
-                        options={[
-                          { value: 'ema', label: t('metrics.smoothMethod.ema') },
-                          { value: 'running_avg', label: t('metrics.smoothMethod.running_avg') },
-                          { value: 'gaussian', label: t('metrics.smoothMethod.gaussian') },
-                        ]}
-                        className="w-36 shrink-0"
-                      />
-                      <div className="flex-1 px-1">
-                        <Slider
-                          min={0}
-                          max={0.95}
-                          step={0.05}
-                          value={[smoothing]}
-                          onValueChange={([v]) => { setSmoothing(v ?? 0); markLayoutDirty(1500); }}
-                        />
-                      </div>
-                      <Input
-                        type="number"
-                        min={0}
-                        max={0.99}
-                        step={0.05}
-                        value={Number(smoothing.toFixed(2))}
-                        onChange={e => {
-                          const n = Number(e.target.value);
-                          if (Number.isFinite(n) && n >= 0 && n < 1) {
-                            setSmoothing(n);
-                            markLayoutDirty(1500);
-                          }
-                        }}
-                        className="h-7 w-14 text-center font-mono-num text-xs"
-                      />
-                    </div>
-                  </div>
-
-                  {/* Outliers */}
-                  <div className="flex items-center justify-between gap-3 border-t border-[var(--border-subtle)] pt-3">
-                    <div>
-                      <div className="font-medium text-[var(--ink-primary)]">{t('metrics.ignoreOutliers')}</div>
-                      <div className="text-[11px] text-[var(--ink-muted)]">{t('metrics.ignoreOutliersDesc')}</div>
-                    </div>
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={ignoreOutliers}
-                      onClick={() => { setIgnoreOutliers(v => !v); markLayoutDirty(1000); }}
-                      className={cn(
-                        'relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors cursor-pointer',
-                        ignoreOutliers ? 'bg-[var(--accent)]' : 'bg-[var(--border-default)]',
-                      )}
-                    >
-                      <span
-                        className={cn(
-                          'inline-block h-4 w-4 rounded-full bg-white shadow-xs transition-transform',
-                          ignoreOutliers ? 'translate-x-4.5' : 'translate-x-0.5',
-                        )}
-                      />
-                    </button>
-                  </div>
-
-                  {/* Max number of runs or groups */}
-                  <div className="space-y-1.5 border-t border-[var(--border-subtle)] pt-3">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-medium text-[var(--ink-primary)]">{t('metrics.maxRuns')}</span>
-                      <Input
-                        type="number"
-                        min={1}
-                        max={200}
-                        value={maxRuns}
-                        onChange={e => {
-                          const v = Math.max(1, Math.min(200, Math.round(Number(e.target.value) || 1)));
-                          setMaxRuns(v);
-                          markLayoutDirty(1500);
-                        }}
-                        className="h-7 w-14 text-center font-mono-num text-xs"
-                      />
-                    </div>
-                    <Slider
-                      min={1}
-                      max={50}
-                      step={1}
-                      value={[Math.min(50, maxRuns)]}
-                      onValueChange={([v]) => { setMaxRuns(v ?? 20); markLayoutDirty(1500); }}
-                    />
-                  </div>
-
-                  {(overriddenPanelsCount > 0 || hiddenMetrics.length > 0) && (
-                    <div className="space-y-2 border-t border-[var(--border-subtle)] pt-3">
-                      {overriddenPanelsCount > 0 && (
-                        <div className="flex items-center gap-1.5 text-[11px] text-[var(--ink-muted)]">
-                          <span>{t('metrics.overridesCount', { n: overriddenPanelsCount })}</span>
-                          <button
-                            type="button"
-                            onClick={handleClearAllPanelOverrides}
-                            className="font-medium text-[var(--accent)] hover:underline cursor-pointer"
-                          >
-                            {t('metrics.clearAll')}
-                          </button>
-                        </div>
-                      )}
-                      {hiddenMetrics.length > 0 && (
-                        <div className="space-y-1.5">
-                          <div className="flex items-center gap-1.5 text-[11px] text-[var(--ink-muted)]">
-                            <span>{t('metrics.hiddenPanelsCount', { n: hiddenMetrics.length })}</span>
-                            <button
-                              type="button"
-                              onClick={handleRestoreAllHiddenMetrics}
-                              className="font-medium text-[var(--accent)] hover:underline cursor-pointer"
-                            >
-                              {t('metrics.restoreAll')}
-                            </button>
-                          </div>
-                          <div className="flex flex-wrap gap-1">
-                            {hiddenMetrics.slice(0, 12).map(mk => (
-                              <button
-                                key={mk}
-                                type="button"
-                                onClick={() => handleRestoreHiddenMetric(mk)}
-                                className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono-num text-[10px] text-[var(--ink-secondary)] hover:border-[var(--accent)] hover:text-[var(--accent)] cursor-pointer"
-                              >
-                                <RotateCcw className="h-2.5 w-2.5" />
-                                <span className="max-w-[140px] truncate">{mk}</span>
-                              </button>
-                            ))}
-                          </div>
-                        </div>
-                      )}
-                    </div>
-                  )}
-
-                  {/* Columns & Display toggles */}
-                  <div className="space-y-2.5 border-t border-[var(--border-subtle)] pt-3">
-                    <div className="flex items-center justify-between text-[var(--ink-secondary)]">
-                      <span className="inline-flex items-center gap-1"><LayoutGrid className="h-3 w-3" />{t('metrics.columns')}</span>
-                      <div className="flex gap-1">
-                        {([1, 2, 3, 4] as const).map(n => (
-                          <button
-                            key={n}
-                            type="button"
-                            onClick={() => {
-                              setGridCols(n);
-                              if (n === 4) setSectionPageSize(8);
-                              else if (n === 3) setSectionPageSize(6);
-                              markLayoutDirty(1000);
-                            }}
-                            className={cn(
-                              'h-6 w-6 rounded font-mono-num text-xs cursor-pointer',
-                              gridCols === n ? 'bg-[var(--accent-soft)] font-semibold text-[var(--accent)]' : 'hover:bg-[var(--bg-hover)] text-[var(--ink-muted)]',
-                            )}
-                          >
-                            {n}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-
-                    <div className="flex items-center justify-between text-[var(--ink-secondary)]">
-                      <span>{t('metrics.cardsPerPage')}</span>
-                      <div className="flex gap-1">
-                        {([6, 8] as const).map(sz => (
-                          <button
-                            key={sz}
-                            type="button"
-                            onClick={() => setSectionPageSize(sz)}
-                            className={cn(
-                              'h-6 w-7 rounded font-mono-num text-xs cursor-pointer',
-                              sectionPageSize === sz
-                                ? 'bg-[var(--accent-soft)] font-semibold text-[var(--accent)]'
-                                : 'hover:bg-[var(--bg-hover)] text-[var(--ink-muted)]',
-                            )}
-                          >
-                            {sz}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-
-                    <label className="flex items-center justify-between cursor-pointer">
-                      <span className="text-[var(--ink-secondary)]">{t('metrics.logY')}</span>
-                      <input type="checkbox" checked={logY} onChange={e => { setLogY(e.target.checked); markLayoutDirty(1000); }} className="h-3.5 w-3.5 accent-[var(--accent)]" />
-                    </label>
-                    <label className="flex items-center justify-between cursor-pointer">
-                      <span className="text-[var(--ink-secondary)]">{t('metrics.showLegend')}</span>
-                      <input type="checkbox" checked={showLegend} onChange={e => { setShowLegend(e.target.checked); markLayoutDirty(1000); }} className="h-3.5 w-3.5 accent-[var(--accent)]" />
-                    </label>
-                    <label className="flex items-center justify-between cursor-pointer">
-                      <span className="text-[var(--ink-secondary)]">{t('metrics.syncCrosshair')}</span>
-                      <input type="checkbox" checked={syncCrosshair} onChange={e => { setSyncCrosshair(e.target.checked); markLayoutDirty(1000); }} className="h-3.5 w-3.5 accent-[var(--accent)]" />
-                    </label>
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="text-[var(--ink-secondary)]">{t('metrics.tooltipMode')}</span>
-                      <div className="inline-flex rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-0.5">
-                        {(['all', 'closest'] as const).map(tm => (
-                          <button
-                            key={tm}
-                            type="button"
-                            onClick={() => { setTooltipMode(tm); markLayoutDirty(1000); }}
-                            className={cn(
-                              'rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors cursor-pointer',
-                              tooltipMode === tm
-                                ? 'bg-[var(--accent)] text-white shadow-xs'
-                                : 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]',
-                            )}
-                          >
-                            {t(`metrics.tooltipMode.${tm}`)}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* X range filter */}
-                  <div className="space-y-1.5 border-t border-[var(--border-subtle)] pt-3">
-                    <div className="text-[var(--ink-secondary)]">{t('metrics.xRange')}</div>
-                    <div className="flex items-center gap-1.5">
-                      <Input
-                        value={rangeDraft[0]}
-                        onChange={e => setRangeDraft([e.target.value, rangeDraft[1]])}
-                        placeholder={t('metrics.rangeStart')}
-                        className="h-7 font-mono-num text-xs"
-                      />
-                      <span className="text-[var(--ink-muted)]">–</span>
-                      <Input
-                        value={rangeDraft[1]}
-                        onChange={e => setRangeDraft([rangeDraft[0], e.target.value])}
-                        placeholder={t('metrics.rangeEnd')}
-                        className="h-7 font-mono-num text-xs"
-                      />
-                      <Button size="sm" variant="secondary" onClick={applyRange}>{t('common.apply')}</Button>
-                    </div>
-                  </div>
-                </PopoverContent>
-              </Popover>
-            </div>
-          </div>
-
-          {/* Chart Panel Bank Canvas (compact density) */}
-          <div
-            ref={canvasScrollRef}
-            onScroll={onScroll}
-            className="flex-1 overflow-y-auto px-4 py-3"
-          >
-            {layoutError && (
-              <div role="alert" className="mb-3 flex flex-wrap items-center gap-2 text-xs text-[var(--status-err)]">
-                <span>{layoutError}</span>
-                {layoutConflict ? (
-                  <>
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      onClick={reloadLayout}
-                    >
-                      Reload remote
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      onClick={keepLocal}
-                    >
-                      Keep local
-                    </Button>
-                  </>
-                ) : (
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    onClick={retryLayout}
-                  >
-                    {t('common.retry')}
-                  </Button>
-                )}
-              </div>
-            )}
-            {metricError && (
-              <div role="alert" className="mb-3 flex items-center gap-2 text-xs text-[var(--status-err)]">
-                {metricError}
-                <Button size="sm" variant="outline" onClick={refreshMetrics}>{t('common.retry')}</Button>
-              </div>
-            )}
-            {queryError && (
-              <div className="mb-4 rounded-xl px-4 py-2.5 text-xs" style={{ background: 'var(--status-err-soft)', color: 'var(--status-err)' }}>
-                {queryError}
-              </div>
-            )}
-            {aggregateError && (
-              <div className="mb-4 rounded-xl px-4 py-2.5 text-xs" style={{ background: 'var(--status-warn-soft)', color: 'var(--status-warn)' }}>
-                {aggregateError}
-              </div>
-            )}
-
-            {selectedRunList.length === 0 ? (
-              <div className="py-16 text-center text-sm text-[var(--ink-muted)]">
-                {t('metrics.selectRunHint')}
-              </div>
-            ) : sections.length === 0 && customPanels.length === 0 && vizPanels.length === 0 && summaryTableEntries.length === 0 ? (
-              <div className="py-16 text-center text-sm text-[var(--ink-muted)] space-y-3">
-                <div>{catalog.length === 0 && summaryTableEntries.length === 0 ? t('metrics.noNumericMetrics') : t('metrics.noMatchingMetrics')}</div>
-                {sampleTableEntries.length > 0 && onOpenRolloutsAt && (
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    onClick={() => onOpenRolloutsAt({ rolloutTab: 'samples' })}
-                  >
-                    <GalleryThumbnails className="h-3.5 w-3.5" />
-                    <span>{t('metrics.samplesInRollouts', { n: sampleTableEntries.length })}</span>
-                    <ArrowUpRight className="h-3.5 w-3.5" />
-                  </Button>
-                )}
-              </div>
-            ) : (
-              <div className="flex flex-col gap-3">
-                {/* Section Controls */}
-                {(sections.length > 1 || hiddenMetrics.length > 0) && (
-                  <div className="flex items-center justify-between text-xs text-[var(--ink-muted)]">
-                    <div className="flex items-center gap-2">
-                      <span>
-                        {t('metrics.summaryCount', { m: numericMetrics.length, s: sections.length })}
-                        {loadingMetrics ? ` · ${t('metrics.syncing')}` : ''}
-                      </span>
-                      {hiddenMetrics.length > 0 && (
-                        <Popover>
-                          <PopoverTrigger asChild>
-                            <button
-                              type="button"
-                              className="inline-flex h-6 shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 font-medium text-[var(--ink-secondary)] hover:border-[var(--border-default)] hover:text-[var(--ink-primary)] cursor-pointer"
-                            >
-                              <EyeOff className="h-3 w-3" />
-                              <span>{t('metrics.hiddenPanelsChip', { n: hiddenMetrics.length })}</span>
-                            </button>
-                          </PopoverTrigger>
-                          <PopoverContent align="start" className="w-64 p-1.5">
-                            <div className="flex items-center justify-between px-2 py-1.5">
-                              <span className="text-[11px] font-medium text-[var(--ink-muted)]">
-                                {t('metrics.hiddenPanelsCount', { n: hiddenMetrics.length })}
-                              </span>
-                              <button
-                                type="button"
-                                onClick={handleRestoreAllHiddenMetrics}
-                                className="text-[11px] font-medium text-[var(--accent)] hover:underline cursor-pointer"
-                              >
-                                {t('metrics.restoreAll')}
-                              </button>
-                            </div>
-                            <div className="max-h-64 overflow-y-auto">
-                              {hiddenMetrics.map(mk => (
-                                <button
-                                  key={mk}
-                                  type="button"
-                                  onClick={() => handleRestoreHiddenMetric(mk)}
-                                  title={mk}
-                                  className="group/restore flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-xs text-[var(--ink-primary)] hover:bg-[var(--bg-hover)] cursor-pointer"
-                                >
-                                  <span className="truncate">{prettyMetricTitle(mk)}</span>
-                                  <RotateCcw className="h-3 w-3 shrink-0 text-[var(--ink-muted)] group-hover/restore:text-[var(--accent)]" />
-                                </button>
-                              ))}
-                            </div>
-                          </PopoverContent>
-                        </Popover>
-                      )}
-                    </div>
-                    {sections.length > 1 && (
-                      <div className="flex items-center gap-2">
-                        <button type="button" onClick={() => { setCollapsedSections(new Set()); markLayoutDirty(); }} className="hover:text-[var(--ink-primary)] cursor-pointer">
-                          {t('metrics.expandAll')}
-                        </button>
-                        <span>·</span>
-                        <button type="button" onClick={() => { setCollapsedSections(new Set(sections.map(([n]) => n))); markLayoutDirty(); }} className="hover:text-[var(--ink-primary)] cursor-pointer">
-                          {t('metrics.collapseAll')}
-                        </button>
-                      </div>
-                    )}
-                  </div>
-                )}
-
-                {/* Freely Reorderable, Pinnable, Cross-Section Drag-and-Drop Sections (paginated 6/8 per page + viewport-lazy) */}
-                {sections.map(([sectionName, metrics], sectionIdx) => {
-                  const collapsed = collapsedSections.has(sectionName);
-                  const isSectionPinned = pinnedSections.includes(sectionName);
-                  const sectionTables = summaryTablesBySection.get(sectionName) ?? [];
-                  const sectionCustomLines = sectionLinePanelsBySection.get(sectionName) ?? [];
-                  const sectionViz = vizPanelsBySection.get(sectionName) ?? [];
-                  const slice = sectionCardSlices.get(sectionName)!.current;
-                  const totalSectionItems = slice.totalCards + sectionTables.length;
-                  const isSectionInViewport = viewport.active.has(sectionName);
-                  const isCustomSec =
-                    customSectionNames.includes(sectionName) || !naturalSectionNames.has(sectionName);
-                  const isStandaloneTableSection =
-                    metrics.length === 0
-                    && sectionCustomLines.length === 0
-                    && sectionViz.length === 0
-                    && sectionTables.length === 1
-                    && !customSectionNames.includes(sectionName);
-                  const showSectionDropHighlight =
-                    dragOverSection === sectionName
-                    && dragItem !== null
-                    && (dragItem.kind === 'section'
-                      ? dragItem.name !== sectionName
-                      : dragItem.fromSection !== sectionName);
-
-                  if (isStandaloneTableSection) {
-                    const onlyTable = sectionTables[0];
-                    return (
-                      <div
-                        key={sectionName}
-                        onDragOver={e => {
-                          e.preventDefault();
-                          if (dragOverSection !== sectionName) setDragOverSection(sectionName);
-                        }}
-                        onDragLeave={e => {
-                          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
-                            setDragOverSection(prev => (prev === sectionName ? null : prev));
-                          }
-                        }}
-                        onDrop={() => handleDrop(sectionName)}
-                        className={cn(
-                          'rounded-xl transition-colors',
-                          showSectionDropHighlight && 'ring-1 ring-[var(--accent)]/60 bg-[var(--accent-soft)]/30',
-                        )}
-                      >
-                        <CollapsibleTableSection
-                          api={api}
-                          projectId={projectId}
-                          runs={runs}
-                          selectedRunIds={selectedRunList}
-                          runColorMap={runColorMap}
-                          hoverRunId={null}
-                          entry={onlyTable}
-                          displayTitle={prettyTableTitle(onlyTable.key, sectionName)}
-                          revision={samplesRevision}
-                          expanded={!collapsed}
-                          onToggleExpanded={() => toggleSection(sectionName)}
-                          defaultGroupByRun
-                          defaultExpandOnlyFirstRunGroup
-                          selectedRowIds={pickedSummaryRowIds}
-                          onToggleSelectRow={row => {
-                            setPickedSummaryRows(prev => {
-                              const next = { ...prev };
-                              if (next[row.id]) delete next[row.id];
-                              else next[row.id] = row;
-                              return next;
-                            });
-                          }}
-                          onToggleSelectMany={(rowsToToggle, select) => {
-                            setPickedSummaryRows(prev => {
-                              const next = { ...prev };
-                              if (!select) {
-                                for (const r of rowsToToggle) delete next[r.id];
-                              } else {
-                                for (const r of rowsToToggle) next[r.id] = r;
-                              }
-                              return next;
-                            });
-                          }}
-                          onCompareRows={(title, rowsToCompare) => setSummaryCompareState({ title, rows: rowsToCompare })}
-                          onInspectRun={onInspectRun}
-                          draggableHeader
-                          onHeaderDragStart={() => setDragItem({ kind: 'table', key: onlyTable.key, fromSection: sectionName })}
-                          onHeaderDragEnd={endDrag}
-                          onSectionDrop={() => handleDrop(sectionName, { kind: 'table', id: onlyTable.key })}
-                          tabTarget={{ kind: 'table', key: onlyTable.key }}
-                          headerPrefixExtra={
-                            isSectionPinned ? <Pin className="h-3 w-3 text-[var(--accent)]" strokeWidth={1.8} /> : undefined
-                          }
-                          headerActionsExtra={
-                            <div className="flex items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100">
-                              <button
-                                type="button"
-                                onClick={() => openAddPanelDialog(sectionName)}
-                                title={t('metrics.addPanelInSection')}
-                                className="inline-flex h-6 w-6 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
-                              >
-                                <Plus className="h-3.5 w-3.5" />
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => setRenameSectionState({ from: sectionName, draft: sectionName })}
-                                title={t('metrics.renameSection')}
-                                className="inline-flex h-6 w-6 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
-                              >
-                                <Pencil className="h-3 w-3" />
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => togglePinSection(sectionName)}
-                                title={isSectionPinned ? t('metrics.unpinSection') : t('metrics.pinSection')}
-                                className={cn(
-                                  'inline-flex h-6 w-6 items-center justify-center rounded-md hover:bg-[var(--bg-hover)] cursor-pointer',
-                                  isSectionPinned ? 'text-[var(--accent)]' : 'text-[var(--ink-muted)] hover:text-[var(--ink-primary)]',
-                                )}
-                              >
-                                <Pin className="h-3.5 w-3.5" strokeWidth={1.65} />
-                              </button>
-                              <button
-                                type="button"
-                                disabled={sectionIdx === 0}
-                                onClick={() => moveSectionBy(sectionName, -1)}
-                                title={t('metrics.moveSectionUp')}
-                                className="inline-flex h-6 w-6 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] disabled:opacity-30 cursor-pointer"
-                              >
-                                <ArrowUp className="h-3.5 w-3.5" />
-                              </button>
-                              <button
-                                type="button"
-                                disabled={sectionIdx === sections.length - 1}
-                                onClick={() => moveSectionBy(sectionName, 1)}
-                                title={t('metrics.moveSectionDown')}
-                                className="inline-flex h-6 w-6 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] disabled:opacity-30 cursor-pointer"
-                              >
-                                <ArrowDown className="h-3.5 w-3.5" />
-                              </button>
-                            </div>
-                          }
-                        />
-                      </div>
-                    );
-                  }
-
-                  return (
-                    <div
-                      key={sectionName}
-                      ref={el => registerSectionNode(sectionName, el)}
-                      onDragOver={e => {
-                        e.preventDefault();
-                        if (dragOverSection !== sectionName) setDragOverSection(sectionName);
-                      }}
-                      onDragLeave={e => {
-                        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
-                          setDragOverSection(prev => (prev === sectionName ? null : prev));
-                        }
-                      }}
-                      onDrop={() => handleDrop(sectionName)}
-                      className={cn(
-                        'rounded-xl transition-colors',
-                        showSectionDropHighlight && 'ring-1 ring-[var(--accent)]/60 bg-[var(--accent-soft)]/30',
-                      )}
-                    >
-                      <div
-                        draggable
-                        onDragStart={() => setDragItem({ kind: 'section', name: sectionName })}
-                        onDragEnd={endDrag}
-                        className={cn(
-                          'group flex select-none items-center justify-between gap-2',
-                          !collapsed && 'mb-2',
-                        )}
-                      >
-                        <div className="flex items-center gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => toggleSection(sectionName)}
-                            className="flex items-center gap-1.5 text-sm font-medium text-[var(--ink-secondary)] transition-colors hover:text-[var(--ink-primary)] cursor-pointer"
-                          >
-                            {collapsed ? <ChevronRight className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
-                            <span>{sectionName}</span>
-                            <span className="font-mono-num text-xs opacity-70">
-                              {totalSectionItems}
-                            </span>
-                          </button>
-                          <GripVertical className="h-3.5 w-3.5 cursor-grab text-[var(--ink-muted)] opacity-0 transition-opacity group-hover:opacity-75" />
-                          {isSectionPinned && (
-                            <Pin className="h-3 w-3 text-[var(--accent)]" strokeWidth={1.8} />
-                          )}
-                        </div>
-
-                        <div className="flex items-center gap-2">
-                          <div className="flex items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100">
-                            <button
-                              type="button"
-                              onClick={() => openAddPanelDialog(sectionName)}
-                              title={t('metrics.addPanelInSection')}
-                              className="inline-flex h-6 w-6 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
-                            >
-                              <Plus className="h-3.5 w-3.5" />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => setRenameSectionState({ from: sectionName, draft: sectionName })}
-                              title={t('metrics.renameSection')}
-                              className="inline-flex h-6 w-6 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
-                            >
-                              <Pencil className="h-3 w-3" />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => togglePinSection(sectionName)}
-                              title={isSectionPinned ? t('metrics.unpinSection') : t('metrics.pinSection')}
-                              className={cn(
-                                'inline-flex h-6 w-6 items-center justify-center rounded-md hover:bg-[var(--bg-hover)] cursor-pointer',
-                                isSectionPinned ? 'text-[var(--accent)]' : 'text-[var(--ink-muted)] hover:text-[var(--ink-primary)]',
-                              )}
-                            >
-                              <Pin className="h-3.5 w-3.5" strokeWidth={1.65} />
-                            </button>
-                            <button
-                              type="button"
-                              disabled={sectionIdx === 0}
-                              onClick={() => moveSectionBy(sectionName, -1)}
-                              title={t('metrics.moveSectionUp')}
-                              className="inline-flex h-6 w-6 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] disabled:opacity-30 cursor-pointer"
-                            >
-                              <ArrowUp className="h-3.5 w-3.5" />
-                            </button>
-                            <button
-                              type="button"
-                              disabled={sectionIdx === sections.length - 1}
-                              onClick={() => moveSectionBy(sectionName, 1)}
-                              title={t('metrics.moveSectionDown')}
-                              className="inline-flex h-6 w-6 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] disabled:opacity-30 cursor-pointer"
-                            >
-                              <ArrowDown className="h-3.5 w-3.5" />
-                            </button>
-                            {isCustomSec && (
-                              <button
-                                type="button"
-                                onClick={() => setPendingDelete({ kind: 'section', name: sectionName })}
-                                title={t('metrics.deleteSection')}
-                                className="inline-flex h-6 w-6 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--status-error)] cursor-pointer"
-                              >
-                                <Trash2 className="h-3.5 w-3.5" />
-                              </button>
-                            )}
-                          </div>
-
-                          {/* Always-visible Left/Right Pagination for sections with > 6/8 charts */}
-                          {!collapsed && slice.totalPages > 1 && (
-                            <div className="flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-xs text-[var(--ink-secondary)]">
-                              <span className="px-1 font-mono-num text-[11px] text-[var(--ink-muted)]">
-                                {t('metrics.sectionPageRange', {
-                                  from: slice.pageStart + 1,
-                                  to: slice.pageEnd,
-                                  total: slice.totalCards,
-                                })}
-                              </span>
-                              <button
-                                type="button"
-                                disabled={slice.safePage === 0}
-                                onClick={() =>
-                                  setSectionPages(prev => ({
-                                    ...prev,
-                                    [sectionName]: Math.max(0, slice.safePage - 1),
-                                  }))
-                                }
-                                title={t('metrics.prevPage')}
-                                aria-label={t('metrics.prevPage')}
-                                className="inline-flex h-5 w-5 items-center justify-center rounded hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] disabled:opacity-30 cursor-pointer"
-                              >
-                                <ChevronLeft className="h-3.5 w-3.5" />
-                              </button>
-                              <button
-                                type="button"
-                                disabled={slice.safePage >= slice.totalPages - 1}
-                                onClick={() =>
-                                  setSectionPages(prev => ({
-                                    ...prev,
-                                    [sectionName]: Math.min(slice.totalPages - 1, slice.safePage + 1),
-                                  }))
-                                }
-                                title={t('metrics.nextPage')}
-                                aria-label={t('metrics.nextPage')}
-                                className="inline-flex h-5 w-5 items-center justify-center rounded hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] disabled:opacity-30 cursor-pointer"
-                              >
-                                <ChevronRight className="h-3.5 w-3.5" />
-                              </button>
-                            </div>
-                          )}
-                        </div>
-                      </div>
-
-                      {!collapsed && (
-                        <>
-                          {slice.totalCards === 0 && sectionTables.length === 0 ? (
-                            <div className="rounded-xl border border-dashed border-[var(--border-subtle)] px-4 py-8 text-center text-xs text-[var(--ink-muted)]">
-                              {t('idea.dropHere')}
-                            </div>
-                          ) : slice.totalCards > 0 && !isSectionInViewport ? (
-                            <div
-                              className={cn('grid gap-3', gridClass)}
-                              aria-hidden="true"
-                            >
-                              {Array.from({ length: Math.min(sectionPageSize, slice.pageEnd - slice.pageStart) }).map((_, i) => (
-                                <div
-                                  key={i}
-                                  className="h-[252px] rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/70"
-                                />
-                              ))}
-                            </div>
-                          ) : slice.totalCards > 0 ? (
-                            <div className={cn('grid gap-3', gridClass)}>
-                              {slice.pageViz.map(vp => (
-                                <div
-                                  key={vp.id}
-                                  onDragOver={e => e.preventDefault()}
-                                  onDrop={e => {
-                                    e.stopPropagation();
-                                    handleDrop(sectionName, { kind: 'viz', id: vp.id });
-                                  }}
-                                  className="group relative flex min-w-0 flex-col overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3 transition-colors hover:border-[var(--border-default)]"
-                                  style={{ boxShadow: 'var(--shadow-card)' }}
-                                >
-                                  <div
-                                    draggable
-                                    onDragStart={e => {
-                                      e.stopPropagation();
-                                      setDragItem({ kind: 'viz', id: vp.id, fromSection: sectionName });
-                                    }}
-                                    onDragEnd={endDrag}
-                                    className="relative mb-1.5 flex min-h-[24px] select-none cursor-grab items-center justify-between gap-2 active:cursor-grabbing"
-                                  >
-                                    <div className="flex min-w-0 items-center gap-1">
-                                      <GripVertical className="absolute -left-3 top-1/2 h-3 w-3 -translate-y-1/2 text-[var(--ink-muted)] opacity-0 transition-opacity group-hover:opacity-65" />
-                                      <span className="truncate text-sm font-medium text-[var(--ink-primary)]" title={vp.title}>
-                                        {vp.title}
-                                      </span>
-                                    </div>
-                                  </div>
-                                  {/* Uniform Hover Actions: Settings | CSV | Expand | Delete */}
-                                  <div className="pointer-events-none absolute right-2.5 top-2.5 z-10 flex select-none items-center gap-0.5 rounded-lg bg-[var(--bg-surface)]/95 px-1 py-0.5 opacity-0 shadow-xs backdrop-blur-xs transition-opacity duration-150 group-has-[:focus-visible]:pointer-events-auto group-has-[:focus-visible]:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100">
-                                    <button
-                                      type="button"
-                                      onClick={() => setPanelEditorMode({ kind: 'edit-viz', panel: vp, section: sectionName })}
-                                      className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
-                                      title={t('metrics.panelSettings')}
-                                    >
-                                      <Settings2 className="h-3.5 w-3.5" strokeWidth={1.6} />
-                                    </button>
-                                    <button
-                                      type="button"
-                                      onClick={() => downloadCsvFile(vp.title, vizPanelToCsv(vp, selectedRunsObj))}
-                                      className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
-                                      title={t('metrics.exportCsv')}
-                                    >
-                                      <Download className="h-3.5 w-3.5" strokeWidth={1.6} />
-                                    </button>
-                                    <OpenInTabButton
-                                      variant="icon"
-                                      target={{ kind: 'panel', panel: 'viz', id: vp.id }}
-                                      title={vp.title}
-                                    />
-                                    <button
-                                      type="button"
-                                      onClick={() => setExpandedVizPanel(vp)}
-                                      className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
-                                      title={t('metrics.expandChart')}
-                                    >
-                                      <Maximize2 className="h-3.5 w-3.5" strokeWidth={1.6} />
-                                    </button>
-                                    <button
-                                      type="button"
-                                      onClick={() => setPendingDelete({ kind: 'viz', id: vp.id, title: vp.title })}
-                                      className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--status-error)] cursor-pointer"
-                                      title={t('common.delete')}
-                                    >
-                                      <Trash2 className="h-3.5 w-3.5" strokeWidth={1.6} />
-                                    </button>
-                                  </div>
-                                  <div className="w-full min-w-0">
-                                    {renderVizPanel(
-                                      vp,
-                                      vp.kind === 'parallel' || vp.kind === 'heatmap' || vp.kind === 'radar' ? 216 : 184,
-                                      {
-                                        maxLegendItems: 4,
-                                        onOverflowLegendClick: () => setExpandedVizPanel(vp),
-                                      },
-                                    )}
-                                  </div>
-                                </div>
-                              ))}
-
-                              {/* Unified Line Panel Card Renderer shared by BOTH New/Custom Line Panels AND Code-Logged Metric Panels */}
-                              {[
-                                ...slice.pageCustomLines.map(panel => ({
-                                  kind: 'custom-line' as const,
-                                  cardKey: `custom:${panel.id}`,
-                                  id: panel.id,
-                                  panel,
-                                  keys: panel.metric_keys,
-                                  title: panel.title || panel.metric_keys.map(prettyMetricTitle).join(', '),
-                                  tooltipTitle: panel.title || panel.metric_keys.join(', '),
-                                  allowSeedBand: false,
-                                })),
-                                ...slice.pageMetrics.map(metric => {
-                                  const panel = autoPanels.get(metric.key);
-                                  const keys = panel?.metric_keys?.length ? panel.metric_keys : [metric.key];
-                                  return {
-                                    kind: 'logged' as const,
-                                    cardKey: `logged:${metric.key}`,
-                                    id: metric.key,
-                                    panel,
-                                    keys,
-                                    title: panel?.title || prettyMetricTitle(metric.key),
-                                    tooltipTitle: metric.key,
-                                    allowSeedBand: true,
-                                  };
-                                }),
-                              ].map(card => {
-                                const spec = panelQuery(card.panel, card.keys);
-                                const view = buildLineChartView(card.panel, card.keys, spec, card.allowSeedBand);
-                                const syncGrp = card.panel?.x_metric
-                                  ? `metric:${card.panel.x_metric}`
-                                  : `${spec.axis}:${relativeTime ? 'rel' : 'abs'}`;
-                                const openExpand = () =>
-                                  setExpandedTarget(
-                                    card.kind === 'custom-line'
-                                      ? { kind: 'custom', panelId: card.id, section: sectionName }
-                                      : { kind: 'logged', metricKey: card.id, section: sectionName },
-                                  );
-
-                                return (
-                                  <div
-                                    key={card.cardKey}
-                                    onDragOver={e => e.preventDefault()}
-                                    onDrop={e => {
-                                      e.stopPropagation();
-                                      if (card.kind === 'custom-line') handleDrop(sectionName, { kind: 'custom-line', id: card.id });
-                                      else handleDrop(sectionName, { kind: 'metric', id: card.id });
-                                    }}
-                                    className="group relative flex min-w-0 flex-col overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3 transition-colors hover:border-[var(--border-default)]"
-                                    style={{ boxShadow: 'var(--shadow-card)' }}
-                                  >
-                                    <div
-                                      draggable
-                                      onDragStart={e => {
-                                        e.stopPropagation();
-                                        setDragItem(
-                                          card.kind === 'custom-line'
-                                            ? { kind: 'custom-line', id: card.id, fromSection: sectionName }
-                                            : { kind: 'metric', key: card.id, fromSection: sectionName },
-                                        );
-                                      }}
-                                      onDragEnd={endDrag}
-                                      className="relative mb-1.5 flex min-h-[24px] select-none cursor-grab items-center justify-between gap-2 active:cursor-grabbing"
-                                    >
-                                      <div className="flex min-w-0 items-center gap-1">
-                                        <GripVertical className="absolute -left-3 top-1/2 h-3 w-3 -translate-y-1/2 text-[var(--ink-muted)] opacity-0 transition-opacity group-hover:opacity-65" />
-                                        <span
-                                          className="truncate text-sm font-medium text-[var(--ink-primary)]"
-                                          title={card.tooltipTitle}
-                                        >
-                                          {card.title}
-                                        </span>
-                                      </div>
-                                      <div className="flex shrink-0 items-center gap-1">
-                                        {view.hasNaN && (
-                                          <span
-                                            className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 font-mono-num text-xs"
-                                            style={{ background: 'var(--status-warn-soft)', color: 'var(--status-warn)' }}
-                                          >
-                                            <AlertTriangle className="h-3 w-3" />NaN
-                                          </span>
-                                        )}
-                                        {view.logY && !view.isBar && <Badge variant="neutral">log</Badge>}
-                                      </div>
-                                    </div>
-
-                                    {/* Uniform Hover Actions: Settings | CSV | Expand | Delete */}
-                                    <div className="pointer-events-none absolute right-2.5 top-2.5 z-10 flex select-none items-center gap-0.5 rounded-lg bg-[var(--bg-surface)]/95 px-1 py-0.5 opacity-0 shadow-xs backdrop-blur-xs transition-opacity duration-150 group-has-[:focus-visible]:pointer-events-auto group-has-[:focus-visible]:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100">
-                                      <button
-                                        type="button"
-                                        onClick={() =>
-                                          setPanelEditorMode(
-                                            card.kind === 'custom-line'
-                                              ? { kind: 'edit-custom-line', panel: card.panel, section: sectionName }
-                                              : { kind: 'edit-logged', metricKey: card.id, panel: card.panel, section: sectionName },
-                                          )
-                                        }
-                                        className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
-                                        title={t('metrics.panelSettings')}
-                                      >
-                                        <Settings2 className="h-3.5 w-3.5" strokeWidth={1.6} />
-                                      </button>
-
-                                      <button
-                                        type="button"
-                                        onClick={() => downloadCsvFile(card.title, seriesToCsv(view.chartSeries, view.bandSeries, view.xLabel))}
-                                        className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
-                                        title={t('metrics.exportCsv')}
-                                      >
-                                        <Download className="h-3.5 w-3.5" strokeWidth={1.6} />
-                                      </button>
-
-                                      <OpenInTabButton
-                                        variant="icon"
-                                        target={{ kind: 'panel', panel: card.kind === 'custom-line' ? 'custom' : 'logged', id: card.id }}
-                                        title={card.title}
-                                      />
-
-                                      <button
-                                        type="button"
-                                        onClick={openExpand}
-                                        className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
-                                        title={t('metrics.expandChart')}
-                                      >
-                                        <Maximize2 className="h-3.5 w-3.5" strokeWidth={1.6} />
-                                      </button>
-
-                                      <button
-                                        type="button"
-                                        onClick={() => setPendingDelete({ kind: card.kind, id: card.id, title: card.title })}
-                                        className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--status-error)] cursor-pointer"
-                                        title={card.kind === 'logged' ? t('metrics.hidePanel') : t('common.delete')}
-                                      >
-                                        <Trash2 className="h-3.5 w-3.5" strokeWidth={1.6} />
-                                      </button>
-                                    </div>
-
-                                    {view.pending && view.chartSeries.length === 0 && view.bandSeries.length === 0 ? (
-                                      <div className="h-[208px] animate-pulse rounded-lg bg-[var(--bg-subtle)]" />
-                                    ) : view.chartSeries.length === 0 && view.bandSeries.length === 0 ? (
-                                      <div className="flex h-[184px] items-center justify-center rounded-lg border border-dashed border-[var(--border-subtle)] bg-[var(--bg-canvas)]/40 px-3 text-center text-xs text-[var(--ink-muted)]">
-                                        {t('metrics.noPointsInSelection')}
-                                      </div>
-                                    ) : view.isBar ? (
-                                      <ScalarBarChart
-                                        items={view.barItems}
-                                        height={184}
-                                        theme={theme}
-                                        onInspectRun={onInspectRun}
-                                      />
-                                    ) : (
-                                      <NotebookChart
-                                        series={view.chartSeries}
-                                        bandSeries={view.bandSeries}
-                                        height={184}
-                                        theme={theme}
-                                        logX={view.logX}
-                                        logY={view.logY}
-                                        ignoreOutliers={view.ignoreOutliers}
-                                        xMin={view.xMin}
-                                        xMax={view.xMax}
-                                        yMin={view.yMin}
-                                        yMax={view.yMax}
-                                        chartStyle={view.chartStyle}
-                                        showLegend={view.showLegend}
-                                        legendPosition={view.legendPosition}
-                                        maxLegendItems={4}
-                                        onOverflowLegendClick={openExpand}
-                                        fontSize={view.fontSize}
-                                        brushRange={card.panel?.x_metric ? null : panelRange(spec.axis)}
-                                        syncBus={syncCrosshair ? crosshairBus : null}
-                                        syncGroup={syncGrp}
-                                        hoverBus={hoverBus}
-                                        onLegendClick={handleLegendClick}
-                                        tooltipMode={tooltipMode}
-                                        xAxisFormat={view.xAxisFormat}
-                                        xLabel={view.xLabel}
-                                        yLabel={view.yLabel}
-                                        onPointClick={
-                                          onOpenRolloutsAt && !card.panel?.x_metric && (spec.axis === 'step' || spec.axis === 'defined')
-                                            ? info => {
-                                                if (Number.isInteger(info.x) && info.x >= 0) {
-                                                  setClickedStepJump({ step: info.x, runId: info.runId });
-                                                }
-                                              }
-                                            : undefined
-                                        }
-                                      />
-                                    )}
-                                  </div>
-                                );
-                              })}
-                            </div>
-                          ) : null}
-
-                          {sectionTables.length > 0 && (
-                            <div className={cn('space-y-3', slice.totalCards > 0 && 'mt-3')}>
-                              {sectionTables.map((entry, tIdx) => (
-                                <CollapsibleTableSection
-                                  key={entry.key}
-                                  api={api}
-                                  projectId={projectId}
-                                  runs={runs}
-                                  selectedRunIds={selectedRunList}
-                                  runColorMap={runColorMap}
-                                  hoverRunId={null}
-                                  entry={entry}
-                                  displayTitle={prettyTableTitle(entry.key, sectionName)}
-                                  revision={samplesRevision}
-                                  variant="card"
-                                  expanded
-                                  onToggleExpanded={() => {}}
-                                  defaultGroupByRun
-                                  defaultExpandOnlyFirstRunGroup
-                                  selectedRowIds={pickedSummaryRowIds}
-                                  onToggleSelectRow={row => {
-                                    setPickedSummaryRows(prev => {
-                                      const next = { ...prev };
-                                      if (next[row.id]) delete next[row.id];
-                                      else next[row.id] = row;
-                                      return next;
-                                    });
-                                  }}
-                                  onToggleSelectMany={(rowsToToggle, select) => {
-                                    setPickedSummaryRows(prev => {
-                                      const next = { ...prev };
-                                      if (!select) {
-                                        for (const r of rowsToToggle) delete next[r.id];
-                                      } else {
-                                        for (const r of rowsToToggle) next[r.id] = r;
-                                      }
-                                      return next;
-                                    });
-                                  }}
-                                  onCompareRows={(title, rowsToCompare) => setSummaryCompareState({ title, rows: rowsToCompare })}
-                                  onInspectRun={onInspectRun}
-                                  draggableHeader
-                                  onHeaderDragStart={() => setDragItem({ kind: 'table', key: entry.key, fromSection: sectionName })}
-                                  onHeaderDragEnd={endDrag}
-                                  onSectionDrop={() => handleDrop(sectionName, { kind: 'table', id: entry.key })}
-                                  tabTarget={{ kind: 'table', key: entry.key }}
-                                  canMoveUp={tIdx > 0}
-                                  canMoveDown={tIdx < sectionTables.length - 1}
-                                  onMoveUp={sectionTables.length > 1 ? () => moveSummaryTableBy(sectionName, entry.key, -1) : undefined}
-                                  onMoveDown={sectionTables.length > 1 ? () => moveSummaryTableBy(sectionName, entry.key, 1) : undefined}
-                                />
-                              ))}
-                            </div>
-                          )}
-                        </>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            )}
+          <div ref={canvasScrollRef} onScroll={onScroll} className="flex-1 overflow-y-auto px-4 py-3">
+            <RunsSectionList
+              api={api} projectId={projectId} runs={runs} catalog={catalog}
+              selectedRunList={selectedRunList} selectedRunsObj={selectedRunsObj} runColorMap={runColorMap}
+              samplesRevision={samplesRevision} theme={theme} showLegend={layout.showLegend}
+              syncCrosshair={layout.syncCrosshair} tooltipMode={layout.tooltipMode}
+              relativeTime={layout.relativeTime} gridClass={gridClass} sectionPageSize={layout.sectionPageSize}
+              loadingMetrics={loadingMetrics} layoutError={layout.layoutError}
+              layoutConflict={Boolean(layout.layoutConflict)} metricError={metricError}
+              queryError={queryError} aggregateError={aggregateError}
+              onReloadLayout={layout.reloadLayout} onKeepLocalLayout={layout.keepLocal}
+              onRetryLayout={layout.retryLayout} onRefreshMetrics={refreshMetrics}
+              sections={sections} numericMetricsCount={numericMetrics.length}
+              customPanelsCount={layout.customPanels.length} vizPanelsCount={layout.vizPanels.length}
+              summaryTableEntriesCount={summaryTableEntries.length} sampleTableEntriesCount={sampleTableEntries.length}
+              customSectionNames={layout.customSectionNames} naturalSectionNames={naturalSectionNames}
+              pinnedSections={layout.pinnedSections} collapsedSections={layout.collapsedSections}
+              hiddenMetrics={layout.hiddenMetrics} autoPanels={layout.autoPanels}
+              sectionLinePanelsBySection={sectionLinePanelsBySection} vizPanelsBySection={vizPanelsBySection}
+              summaryTablesBySection={summaryTablesBySection} sectionCardSlices={sectionCardSlices}
+              viewportActive={viewport.active} pickedSummaryRowIds={pickedSummaryRowIds}
+              dragItem={dragItem} dragOverSection={dragOverSection} crosshairBus={crosshairBus} hoverBus={hoverBus}
+              panelQuery={panelQuery} panelRange={panelRange} buildLineChartView={buildLineChartView}
+              registerSectionNode={registerSectionNode}
+              onExpandAllSections={() => { layout.setCollapsedSections(new Set()); layout.markLayoutDirty(); }}
+              onCollapseAllSections={() => { layout.setCollapsedSections(new Set(sections.map(([n]) => n))); layout.markLayoutDirty(); }}
+              onToggleSection={actions.toggleSection} onTogglePinSection={actions.togglePinSection}
+              onMoveSectionBy={actions.moveSectionBy} onOpenAddPanelDialog={openAddPanelDialog}
+              onSetRenameSectionState={setRenameSectionState} onSetPendingDelete={setPendingDelete}
+              onSetPanelEditorMode={setPanelEditorMode} onSetExpandedTarget={setExpandedTarget}
+              onSetExpandedVizPanel={setExpandedVizPanel} onSetSectionPages={setSectionPages}
+              onSetDragItem={setDragItem} onSetDragOverSection={setDragOverSection}
+              onEndDrag={actions.endDrag} onDrop={actions.handleDrop}
+              onRestoreHiddenMetric={actions.handleRestoreHiddenMetric}
+              onRestoreAllHiddenMetrics={actions.handleRestoreAllHiddenMetrics}
+              onToggleSelectSummaryRow={handleToggleSelectSummaryRow}
+              onToggleSelectManySummaryRows={handleToggleSelectManySummaryRows}
+              onCompareSummaryRows={(title, rowsToCompare) => setSummaryCompareState({ title, rows: rowsToCompare })}
+              onMoveSummaryTableBy={actions.moveSummaryTableBy}
+              onLegendClick={handleLegendClick} onInspectRun={onInspectRun}
+              onSetClickedStepJump={setClickedStepJump} onOpenRolloutsAt={onOpenRolloutsAt}
+            />
           </div>
         </section>
       )}
 
-      {/* Summary Table Row Compare Dialog */}
       {summaryCompareDialog}
 
-      {/* Run Compare Dialog */}
       {compareOpen && (
         <RunCompareDialog
-          api={api}
-          projectId={projectId}
-          open={compareOpen}
-          onOpenChange={setCompareOpen}
-          runs={runs}
-          catalog={catalog}
+          api={api} projectId={projectId} open={compareOpen} onOpenChange={setCompareOpen}
+          runs={runs} catalog={catalog}
           initialLeftId={compareInitial?.[0] ?? selectedRunList[0]}
           initialRightId={compareInitial?.[1] ?? selectedRunList[1]}
           theme={theme}
         />
       )}
 
-      {/* Rename Custom Metric Section Dialog */}
-      <Dialog open={renameSectionState !== null} onOpenChange={open => { if (!open) setRenameSectionState(null); }}>
-        <DialogContent className="max-w-sm">
-          <DialogHeader>
-            <DialogTitle>{t('metrics.renameSection')}</DialogTitle>
-          </DialogHeader>
-          {renameSectionState && (
-            <form
-              onSubmit={e => {
-                e.preventDefault();
-                handleRenameSection(renameSectionState.from, renameSectionState.draft);
-                setRenameSectionState(null);
-              }}
-              className="space-y-4 p-6"
-            >
-              <Input
-                value={renameSectionState.draft}
-                onChange={e => setRenameSectionState({ ...renameSectionState, draft: e.target.value })}
-                placeholder={t('metrics.newSectionPlaceholder')}
-                required
-                autoFocus
-              />
-              <div className="flex justify-end gap-2">
-                <Button type="button" variant="ghost" onClick={() => setRenameSectionState(null)}>{t('common.cancel')}</Button>
-                <Button
-                  type="submit"
-                  disabled={!renameSectionState.draft.trim() || renameSectionState.draft.trim() === renameSectionState.from}
-                >
-                  {t('common.save')}
-                </Button>
-              </div>
-            </form>
-          )}
-        </DialogContent>
-      </Dialog>
+      <RunsSectionDialogs
+        renameSectionState={renameSectionState} onChangeRenameSectionState={setRenameSectionState}
+        onSubmitRenameSection={actions.handleRenameSection}
+        newSectionOpen={newSectionOpen} onChangeNewSectionOpen={setNewSectionOpen}
+        newSectionDraft={newSectionDraft} onChangeNewSectionDraft={setNewSectionDraft}
+        onSubmitNewSection={actions.handleCreateSection}
+        pendingDelete={pendingDelete} onChangePendingDelete={setPendingDelete}
+        onConfirmDelete={actions.handleConfirmDelete}
+        hiddenUndo={hiddenUndo} onRestoreHiddenMetric={actions.handleRestoreHiddenMetric}
+        onDismissHiddenUndo={() => setHiddenUndo(null)}
+      />
 
-      {/* New Custom Metric Section Dialog */}
-      <Dialog open={newSectionOpen} onOpenChange={setNewSectionOpen}>
-        <DialogContent className="max-w-sm">
-          <DialogHeader>
-            <DialogTitle>{t('metrics.newSectionTitle')}</DialogTitle>
-          </DialogHeader>
-          <form
-            onSubmit={e => {
-              e.preventDefault();
-              const name = newSectionDraft.trim();
-              if (!name) return;
-              if (!customSectionNames.includes(name) && !allSectionNames.includes(name)) {
-                setCustomSectionNames(prev => [name, ...prev]);
-                setSectionOrder(prev => [name, ...prev.filter(s => s !== name)]);
-                markLayoutDirty();
-              }
-              setNewSectionDraft('');
-              setNewSectionOpen(false);
-            }}
-            className="space-y-4 p-6"
-          >
-            <Input
-              value={newSectionDraft}
-              onChange={e => setNewSectionDraft(e.target.value)}
-              placeholder={t('metrics.newSectionPlaceholder')}
-              required
-              autoFocus
-            />
-            <div className="flex justify-end gap-2">
-              <Button type="button" variant="ghost" onClick={() => setNewSectionOpen(false)}>{t('common.cancel')}</Button>
-              <Button type="submit" disabled={!newSectionDraft.trim()}>{t('common.create')}</Button>
-            </div>
-          </form>
-        </DialogContent>
-      </Dialog>
-
-      {/* Delete Confirmation Dialog (prevents accidental 1-click loss) */}
-      <Dialog open={pendingDelete !== null} onOpenChange={open => { if (!open) setPendingDelete(null); }}>
-        <DialogContent className="max-w-sm" onOpenAutoFocus={e => e.preventDefault()}>
-          <DialogHeader>
-            <DialogTitle>
-              {pendingDelete?.kind === 'section'
-                ? t('metrics.confirmDeleteSectionTitle')
-                : t('metrics.confirmDeletePanelTitle')}
-            </DialogTitle>
-          </DialogHeader>
-          {pendingDelete && (
-            <div className="space-y-4 p-6">
-              <p className="text-sm leading-relaxed text-[var(--ink-secondary)]">
-                {pendingDelete.kind === 'section'
-                  ? t('metrics.confirmDeleteSectionBody', { name: pendingDelete.name })
-                  : pendingDelete.kind === 'logged'
-                  ? t('metrics.confirmHideLoggedBody', { title: pendingDelete.title })
-                  : t('metrics.confirmDeletePanelBody', { title: pendingDelete.title })}
-              </p>
-              <div className="flex justify-end gap-2">
-                <Button type="button" variant="ghost" onClick={() => setPendingDelete(null)}>
-                  {t('common.cancel')}
-                </Button>
-                <Button
-                  type="button"
-                  onClick={handleConfirmDelete}
-                  className="bg-[var(--status-error,#dc2626)] text-white hover:opacity-90"
-                >
-                  {t('common.delete')}
-                </Button>
-              </div>
-            </div>
-          )}
-        </DialogContent>
-      </Dialog>
-
-      {/* Fullscreen Panel Expansion & Exact Server Statistics Dialog */}
       <Dialog open={!focus && expandedMetric !== null} onOpenChange={open => { if (!open) setExpandedTarget(null); }}>
         <DialogContent className="max-w-5xl" onOpenAutoFocus={e => e.preventDefault()}>
           {!focus && expandedMetricBody}
         </DialogContent>
       </Dialog>
 
-      {/* Expanded Custom Analysis Viz Panel Dialog (identical header toolbar & full legend) */}
       <Dialog open={!focus && expandedVizPanel !== null} onOpenChange={open => { if (!open) setExpandedVizPanel(null); }}>
         <DialogContent className="max-w-5xl" onOpenAutoFocus={e => e.preventDefault()}>
           {!focus && expandedVizBody}
         </DialogContent>
       </Dialog>
 
-      {/* Unified Split-Preview Panel Editor (Create / Edit Logged Panel / Edit Custom Panel) */}
       <PanelEditorDialog
-        open={panelEditorMode !== null}
-        mode={panelEditorMode}
-        onClose={() => setPanelEditorMode(null)}
-        api={api}
-        projectId={projectId}
-        runs={selectedRunsObj}
-        catalog={catalog}
-        allSectionNames={allSectionNames}
-        defaultCustomSection={DEFAULT_CUSTOM_SECTION}
-        runLabelMap={runLabelMap}
-        runColorMap={runColorMap}
-        groupNameMap={groupNameMap}
-        groupColorMap={groupColorMap}
-        cachedScopes={scopes}
-        appliedRange={appliedRange}
-        theme={theme}
+        open={panelEditorMode !== null} mode={panelEditorMode} onClose={() => setPanelEditorMode(null)}
+        api={api} projectId={projectId} runs={selectedRunsObj} catalog={catalog}
+        allSectionNames={allSectionNames} defaultCustomSection={DEFAULT_CUSTOM_SECTION}
+        runLabelMap={runLabelMap} runColorMap={runColorMap}
+        groupNameMap={groupNameMap} groupColorMap={groupColorMap}
+        cachedScopes={scopes} appliedRange={appliedRange} theme={theme}
         defaults={{
-          xAxis,
-          smoothing,
-          smoothMethod,
-          logY,
-          ignoreOutliers,
-          pointAggregation,
-          maxRuns,
-          useGrouping,
-          groupBy: runGroupBy,
-          groupAgg,
-          groupShading,
-          showLegend,
-          relativeTime,
+          xAxis: layout.xAxis, smoothing: layout.smoothing, smoothMethod: layout.smoothMethod,
+          logY: layout.logY, ignoreOutliers: layout.ignoreOutliers, pointAggregation: layout.pointAggregation,
+          maxRuns: layout.maxRuns, useGrouping: layout.useGrouping, groupBy: layout.runGroupBy,
+          groupAgg: layout.groupAgg, groupShading: layout.groupShading, showLegend: layout.showLegend,
+          relativeTime: layout.relativeTime,
         }}
-        onSaveLinePanel={handleSaveEditorLinePanel}
-        onResetLoggedPanel={handleResetLoggedPanel}
-        onSaveVizPanel={handleSaveEditorVizPanel}
+        onSaveLinePanel={actions.handleSaveEditorLinePanel}
+        onResetLoggedPanel={actions.handleResetLoggedPanel}
+        onSaveVizPanel={actions.handleSaveEditorVizPanel}
       />
-      {hiddenUndo && (
-        <div
-          role="status"
-          className="fixed bottom-5 left-1/2 z-50 flex -translate-x-1/2 items-center gap-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] py-2 pl-3.5 pr-2 text-xs text-[var(--ink-primary)] nb-animate-pop"
-          style={{ boxShadow: 'var(--shadow-popover)' }}
-        >
-          <EyeOff className="h-3.5 w-3.5 shrink-0 text-[var(--ink-muted)]" />
-          <span className="max-w-[260px] truncate">{t('metrics.panelHiddenToast', { title: hiddenUndo.title })}</span>
-          <button
-            type="button"
-            onClick={() => handleRestoreHiddenMetric(hiddenUndo.key)}
-            className="rounded-md px-2 py-1 font-medium text-[var(--accent)] hover:bg-[var(--bg-hover)] cursor-pointer"
-          >
-            {t('common.undo')}
-          </button>
-          <button
-            type="button"
-            onClick={() => setHiddenUndo(null)}
-            aria-label={t('common.close')}
-            className="inline-flex h-6 w-6 items-center justify-center rounded-md text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
-          >
-            <X className="h-3 w-3" />
-          </button>
-        </div>
-      )}
-    </div>
-  );
-}
-
-/** Compact segmented export control used in expanded-panel popups (no close/settings chrome). */
-function ExportButtonGroup({
-  onPng,
-  onCsv,
-  pngTitle,
-  csvTitle,
-}: {
-  onPng: () => void;
-  onCsv: () => void;
-  pngTitle: string;
-  csvTitle: string;
-}) {
-  const segment =
-    'inline-flex h-full items-center px-2.5 transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer';
-  return (
-    <div className="inline-flex h-8 items-center overflow-hidden rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] text-xs font-medium text-[var(--ink-secondary)] shadow-xs">
-      <span className="inline-flex h-full items-center pl-2.5 pr-0.5 text-[var(--ink-muted)]" aria-hidden>
-        <Download className="h-3.5 w-3.5" />
-      </span>
-      <button type="button" onClick={onPng} title={pngTitle} className={segment}>
-        PNG
-      </button>
-      <span className="h-4 w-px bg-[var(--border-subtle)]" aria-hidden />
-      <button type="button" onClick={onCsv} title={csvTitle} className={segment}>
-        CSV
-      </button>
     </div>
   );
 }
