@@ -31,7 +31,6 @@ from visml import backup
 ProjectBundleError = backup.BackupError
 FORMAT_VERSION = 1
 REPORT = "project-bundle.json"
-WORKSPACE = "vis-workspace.db"
 WARNINGS = [
     "Source paths in provenance, frozen contexts and artifact references are historical references; external checkpoints and repositories are not copied.",
     "After machine migration, reconfigure the project repo and local agent profiles/credentials before starting agents.",
@@ -48,8 +47,10 @@ def _project(project):
     ):
         raise ProjectBundleError("Expected a canonical project ID")
     SQLiteStorage.validate_project_name(project)
-    if project == "vis-workspace":
-        raise ProjectBundleError("The shared notes workspace is not a portable project")
+    if project.startswith(("vis-", "registry-")):
+        raise ProjectBundleError(
+            "Reserved internal namespace is not a portable project"
+        )
     return project
 
 
@@ -297,57 +298,6 @@ def _resource_files(conn, root, dependencies):
     return selected
 
 
-def _copy_workspace(source, stage, owned_notes, project, dependencies):
-    """Rebuild only owned-note proposals, never copy the shared workspace image."""
-    if source is None or "vis_note_changes" not in _tables(source):
-        return
-    rows = [
-        r
-        for r in source.execute("SELECT * FROM vis_note_changes")
-        if r["path"] in owned_notes
-    ]
-    if not rows:
-        return
-    schema = source.execute(
-        "SELECT sql FROM sqlite_master WHERE type='table' AND name='vis_note_changes'"
-    ).fetchone()[0]
-    with contextlib.closing(sqlite3.connect(stage / WORKSPACE)) as dest:
-        dest.execute(schema)
-        placeholders = ",".join("?" for _ in rows[0])
-        for row in rows:
-            dest.execute(
-                f"INSERT INTO vis_note_changes VALUES({placeholders})", tuple(row)
-            )
-            for value in row:
-                if isinstance(value, str):
-                    _references(value, "vis_note_changes", project, dependencies)
-                    _structured_references(
-                        value, "vis_note_changes", owned_notes, dependencies
-                    )
-        dest.commit()
-        backup._integrity(dest)
-
-
-def _check_workspace(stage, owned_notes):
-    path = stage / WORKSPACE
-    if not path.exists():
-        return
-    with contextlib.closing(backup._connect(path, immutable=True)) as conn:
-        backup._integrity(conn)
-        if (
-            _tables(conn) != {"vis_note_changes"}
-            or conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type IN ('trigger','view')"
-            ).fetchone()
-        ):
-            raise ProjectBundleError("Bundle contains non-project workspace data")
-        for row in conn.execute("SELECT path FROM vis_note_changes"):
-            if row["path"] not in owned_notes:
-                raise ProjectBundleError(
-                    "Bundle contains non-project workspace proposals"
-                )
-
-
 def _filter_database(conn, owned_notes, project, dependencies):
     tables = _tables(conn)
     if "vis_note_changes" in tables:
@@ -428,24 +378,7 @@ def _export_project_admitted(project, output, *, data_dir=None) -> dict:
             ) from exc
         backup._writers(writer)
         backup._integrity(writer)
-        workspace = None
-        if (root / WORKSPACE).is_file():
-            workspace = backup._connect(root / WORKSPACE, "rw")
-            stack.callback(workspace.close)
-            try:
-                workspace.execute("BEGIN IMMEDIATE")
-            except sqlite3.Error as exc:
-                raise ProjectBundleError(
-                    "Workspace writer is active; offline export required"
-                ) from exc
-            backup._writers(workspace)
-            backup._integrity(workspace)
         baseline = backup._tree(root)
-        if (
-            workspace is not None
-            and baseline[WORKSPACE][1][:2] != initial[WORKSPACE][1][:2]
-        ):
-            raise ProjectBundleError("Workspace database changed while acquiring locks")
         if baseline[f"{project}.db"][1][:2] != initial[f"{project}.db"][1][:2]:
             raise ProjectBundleError("Project database changed while acquiring locks")
         owned_notes = _notes(root, project, dependencies)
@@ -454,7 +387,6 @@ def _export_project_admitted(project, output, *, data_dir=None) -> dict:
         ) as tmp:
             stage = Path(tmp) / "data"
             stage.mkdir(mode=0o700)
-            _copy_workspace(workspace, stage, owned_notes, project, dependencies)
             target = stage / database.name
             with contextlib.closing(backup._connect(database)) as source:
                 with contextlib.closing(sqlite3.connect(target)) as dest:
@@ -571,7 +503,6 @@ def import_project(bundle, destination) -> dict:
                 in (
                     REPORT,
                     f"{project}.db",
-                    WORKSPACE,
                     "notes",
                     "media",
                     "logs",
@@ -595,7 +526,6 @@ def import_project(bundle, destination) -> dict:
             n for n, e in inventory.items() if n.startswith("notes/") and e[0] == "file"
         }:
             raise ProjectBundleError("Bundle contains non-project notes")
-        _check_workspace(stage, owned)
         with contextlib.closing(
             backup._connect(stage / f"{project}.db", immutable=True)
         ) as conn:

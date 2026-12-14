@@ -96,6 +96,25 @@ def test_visml_module_import_graph_is_strict_dag():
     assert all_edges["uri"] == set()
     assert all_edges["admission"] == set()
 
+    # Pure Markdown + Git notes layer must have zero SQLite or Trackio DB coupling
+    notes_tree = ast.parse(
+        (Path(__file__).resolve().parents[2] / "visml" / "notes.py").read_text(
+            encoding="utf-8"
+        )
+    )
+    notes_imported_names: set[str] = set()
+    for node in ast.walk(notes_tree):
+        if isinstance(node, ast.Import):
+            notes_imported_names.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            mod = node.module or ""
+            notes_imported_names.add(mod)
+            notes_imported_names.update(f"{mod}.{a.name}" for a in node.names)
+    assert not any(
+        name == "sqlite3" or name.startswith("trackio") or name == "visml.storage.db"
+        for name in notes_imported_names
+    ), f"notes.py must remain DB-free; found {sorted(notes_imported_names)}"
+
 
 @pytest.mark.parametrize("serial", [True, False])
 @pytest.mark.parametrize("incremental", [True, False])

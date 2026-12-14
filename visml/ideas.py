@@ -1,10 +1,10 @@
 """Live Markdown Idea projections; no index, watcher, or second source of truth.
 
 Public reads: cards, lineage, search, file_tree, snapshot, resolve_reference.
-Public writes: create_card, update_card (note-hash CAS), propose_maintenance
-(reviewed notes proposal, never an automatic write). Parent values are card IDs
-in the owning project; groups/runs are canonical vis:// addresses. A snapshot's
-revision hashes its returned content, including external note edits and run state.
+Public writes: create_card, update_card (note-hash CAS). Parent values are card
+IDs in the owning project; groups/runs are canonical vis:// addresses. A
+snapshot's revision hashes its returned content, including external note edits
+and run state.
 """
 
 from __future__ import annotations
@@ -21,7 +21,7 @@ import yaml
 
 from visml import notes, tracking
 from visml import uri as address
-from visml.storage import db, digest, project_path, uid
+from visml.storage import digest, project_path, uid
 
 STATUSES = ("idea", "doing", "done", "dropped")
 FIELDS = {
@@ -807,130 +807,3 @@ def snapshot(project):
         "files": file_tree(project),
     }
     return {**result, "revision": digest(result)}
-
-
-def propose_maintenance(name, text, base_hash):
-    """Only a pending, diff-reviewable proposal; source cannot be overridden.
-
-    Existing notes must have exactly one unambiguous agent section; notes.propose
-    enforces byte-for-byte preservation outside that section (incl. frontmatter).
-    New cards are schema/parent/reference checked; no property edits by agents.
-    """
-    before = notes.read_note(name) if notes.safe_path(name).exists() else None
-    if before:
-        for content in (before["text"], text):
-            start, end = "<!-- visml:agent:start -->", "<!-- visml:agent:end -->"
-            if (
-                content.count(start) != 1
-                or content.count(end) != 1
-                or content.index(start) > content.index(end)
-            ):
-                raise ValueError("Expected exactly one ordered agent section")
-    else:
-        fm, _ = notes.parse(text)
-        if {"id", "project", "title"}.issubset(fm):
-            _validate(fm)
-            _parent_check(fm, _inventory())
-    return notes.propose(name, text, base_hash, source="agent")
-
-
-IDEA_AGENT_FIELDS = {
-    "status",
-    "conclusion",
-    "groups",
-    "runs",
-    "parent",
-    "target_steps",
-    "related_cards",
-    "related_notes",
-}
-
-
-def _validate_update_proposal(value):
-    if value["before_text"] is None:
-        raise ValueError("Idea property proposals require an existing card")
-    before, body = notes.parse(value["before_text"])
-    after, after_body = notes.parse(value["after_text"])
-    changed = {
-        key for key in before.keys() | after.keys() if before.get(key) != after.get(key)
-    }
-    if body != after_body or changed - IDEA_AGENT_FIELDS:
-        raise ValueError(
-            "Idea agent may propose only approved properties, not identity or human text"
-        )
-    _validate(after)
-    _parent_check(after, _inventory())
-
-
-def propose_update(name, patch, base_hash):
-    """Propose reviewed Idea properties; no arbitrary source or whole-text input.
-
-    Allowed: status/conclusion/groups/runs/parent/target_steps. Human title,
-    hypothesis, body, unknown metadata and identity stay unchanged. notes.apply
-    rechecks schema, references and parent cycles under the graph write lock.
-    """
-    if not isinstance(patch, dict) or not patch or set(patch) - IDEA_AGENT_FIELDS:
-        raise ValueError("Expected a patch of approved Idea agent properties")
-    with _graph_lock():
-        note = notes.read_note(name)
-        if note["hash"] != base_hash:
-            raise notes.Conflict("Card changed; reload and merge")
-        if note["parse_error"] or not _is_card(note):
-            raise ValueError("Not a valid card")
-        fm = {**note["frontmatter"], **patch}
-        text = _render(fm, note["body"])
-        _validate_update_proposal({"before_text": note["text"], "after_text": text})
-    # Do not hold the graph lock while acquiring the proposal DB write lock.
-    return notes.propose(name, text, base_hash, source="idea-agent")
-
-
-def proposals(project, status=None):
-    """List reviewable note changes visible to a project, newest first, with diff."""
-    _project(project)
-    if status not in (None, "proposed", "applied", "rejected"):
-        raise ValueError("Invalid proposal status")
-    with db(notes.workspace()) as conn:
-        rows = conn.execute(
-            "SELECT id,path,before_text,after_text,operation FROM vis_note_changes"
-            + (" WHERE status=?" if status else "")
-            + " ORDER BY created_at DESC,id",
-            (status,) if status else (),
-        ).fetchall()
-    result = []
-    for row in rows:
-        fm, _ = notes.parse(
-            row["before_text"] if row["operation"] == "delete" else row["after_text"]
-        )
-        if list(_project_notes(project, [{"frontmatter": fm}])):
-            result.append(notes.change(row["id"]))
-    return result
-
-
-def proposal_status(identity):
-    """Return notes.change's persisted status, full before/after text and diff."""
-    return notes.change(identity)
-
-
-def reject_proposal(identity):
-    """Reject only a pending change; serialize with notes.apply's status check."""
-    with db(notes.workspace()) as conn:
-        conn.execute("BEGIN IMMEDIATE")
-        row = conn.execute(
-            "SELECT * FROM vis_note_changes WHERE id=?", (identity,)
-        ).fetchone()
-        if not row:
-            raise FileNotFoundError("Note proposal not found")
-        if row["status"] != "proposed":
-            raise notes.Conflict("Proposal is not pending")
-        if notes._delete_started(row):
-            raise notes.Conflict(
-                "Deletion may already have happened; retry apply before reverting"
-            )
-        conn.execute(
-            "UPDATE vis_note_changes SET status='rejected' WHERE id=? AND status='proposed'",
-            (identity,),
-        )
-    return notes.change(identity)
-
-
-notes.register_proposal_hook("idea-agent", _graph_lock, _validate_update_proposal)

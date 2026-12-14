@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 
 import trackio
-from visml import backup, capture, episodes, notes, resources, storage
+from visml import backup, capture, episodes, resources, storage
 from visml import project_bundle as bundles
 
 
@@ -562,44 +562,27 @@ def test_frozen_history_external_data_warning(source, tmp_path):
         )
 
 
-def test_workspace_only_owned_note_proposals(source, tmp_path):
-    changes = {}
-    for project, path in (("A", "a.md"), ("B", "b.md")):
-        note = notes.read_note(path)
-        changes[project] = notes.propose(
-            path,
-            note["text"] + f"\n{project}-WORKSPACE-PROPOSAL",
-            note["hash"],
-            source="human-review",
-        )["id"]
-    # Real global workspace may contain unrelated metrics/threads as well.
-    with storage.db("vis-workspace") as conn:
+def test_legacy_workspace_db_not_exported_and_rejected_on_import(source, tmp_path):
+    # Even if a legacy global vis-workspace.db exists on disk, project export ignores it
+    # (notes are pure Markdown + Git; legacy proposal DB is decoupled from single-project bundles).
+    with sqlite3.connect(source / "vis-workspace.db") as conn:
+        conn.execute(
+            "CREATE TABLE vis_threads(id TEXT PRIMARY KEY, title TEXT, created_at REAL)"
+        )
         conn.execute("INSERT INTO vis_threads VALUES('private','B-WORKSPACE-SECRET',1)")
     bundle = tmp_path / "workspace.tar"
     bundles.export_project("A", bundle, data_dir=source)
     destination = tmp_path / "imported"
     bundles.import_project(bundle, destination)
-    with sqlite3.connect(destination / "vis-workspace.db") as conn:
-        assert conn.execute("SELECT id,path FROM vis_note_changes").fetchall() == [
-            (changes["A"], "a.md")
-        ]
-        assert conn.execute(
-            "SELECT name FROM sqlite_master WHERE type='table'"
-        ).fetchall() == [("vis_note_changes",)]
-    raw = (destination / "vis-workspace.db").read_bytes()
-    assert b"B-WORKSPACE-PROPOSAL" not in raw and b"B-WORKSPACE-SECRET" not in raw
+    assert not (destination / "vis-workspace.db").exists()
 
-    with sqlite3.connect(source / "vis-workspace.db") as conn:
-        conn.execute("BEGIN IMMEDIATE")
-        with pytest.raises(backup.BackupError, match="Workspace writer"):
-            bundles.export_project("A", tmp_path / "locked.tar", data_dir=source)
-
-    # Rehashing an injected B proposal must not bypass project-scope validation.
+    # Injecting a vis-workspace.db into a bundle must be rejected as an unexpected path.
     with sqlite3.connect(destination / "vis-workspace.db") as conn:
-        conn.execute("UPDATE vis_note_changes SET path='b.md'")
+        conn.execute("CREATE TABLE vis_note_changes(id TEXT PRIMARY KEY, path TEXT)")
+        conn.execute("INSERT INTO vis_note_changes VALUES('x','b.md')")
     tampered = tmp_path / "tampered-workspace.tar"
     backup.create_backup(tampered, data_dir=destination)
-    with pytest.raises(backup.BackupError, match="non-project workspace proposals"):
+    with pytest.raises(backup.BackupError, match="Unexpected project bundle path"):
         bundles.import_project(tampered, tmp_path / "rejected")
     assert not (tmp_path / "rejected").exists()
 
