@@ -15,6 +15,7 @@ export interface UseRunsSectionActionsArgs {
   summaryTableEntries: TableCatalogEntry[];
   summaryTablesBySection: Map<string, TableCatalogEntry[]>;
   allSectionNames: string[];
+  visibleSectionNames?: string[];
   naturalSectionNames: Set<string>;
   customSectionNames: string[];
   sectionRenames: Record<string, string>;
@@ -52,6 +53,7 @@ export function useRunsSectionActions({
   summaryTableEntries,
   summaryTablesBySection,
   allSectionNames,
+  visibleSectionNames,
   naturalSectionNames,
   customSectionNames,
   sectionRenames,
@@ -102,13 +104,18 @@ export function useRunsSectionActions({
   }
 
   function moveSectionBy(sec: string, delta: -1 | 1) {
+    const visible = visibleSectionNames ?? allSectionNames;
+    const visIdx = visible.indexOf(sec);
+    const visTarget = visIdx + delta;
+    if (visIdx < 0 || visTarget < 0 || visTarget >= visible.length) return;
+    const neighbor = visible[visTarget];
     const base = [...allSectionNames];
     const idx = base.indexOf(sec);
-    const target = idx + delta;
-    if (idx < 0 || target < 0 || target >= base.length) return;
+    const target = base.indexOf(neighbor);
+    if (idx < 0 || target < 0) return;
     [base[idx], base[target]] = [base[target], base[idx]];
     setSectionOrder(base);
-    if (pinnedSections.includes(sec) && pinnedSections.includes(base[idx])) {
+    if (pinnedSections.includes(sec) && pinnedSections.includes(neighbor)) {
       setPinnedSections(base.filter(s => pinnedSections.includes(s)));
     }
     markLayoutDirty();

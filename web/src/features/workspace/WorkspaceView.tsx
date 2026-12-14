@@ -5,7 +5,7 @@ import {
 } from 'lucide-react';
 import { type Api, type ExplorerPrefsRecord, type LayoutRecord, type Metric, type Project, type Run, type RunGroup } from '../../lib/api';
 import { explorerPrefsStore } from '../../lib/layoutCommit';
-import { type SidebarEdit } from '../../lib/notebookLayout';
+import { resolveExplorerGroupBy, type SidebarEdit } from '../../lib/notebookLayout';
 import type { ArtifactSubTab, ViewTarget, WorkspaceTab } from '../../lib/liveRoute';
 import { buildGroupColorMap, buildRunColorMap } from '../../lib/colors';
 import { groupExplorerRuns } from '../../lib/runExplorer';
@@ -109,13 +109,10 @@ export function WorkspaceView({
     () => new Set(initialExplorerPrefs?.payload.pinned_runs ?? []),
   );
   const [runGroupBy, setRunGroupBy] = useState(() =>
-    initialExplorerPrefs
-      ? (initialExplorerPrefs.generated && initialExplorerPrefs.payload.group_by === undefined && groups.length > 0
-          ? 'groups'
-          : (initialExplorerPrefs.payload.group_by ?? ''))
-      : '',
+    resolveExplorerGroupBy(initialExplorerPrefs, groups.length),
   );
   const [sidebarWidth, setSidebarWidth] = useState(276);
+  const [explorerError, setExplorerError] = useState<string | null>(null);
 
   const activeGroup = useMemo(
     () => (activeGroupId ? groups.find(g => g.id === activeGroupId) ?? null : null),
@@ -124,7 +121,6 @@ export function WorkspaceView({
   const groupsCountRef = useRef(groups.length);
   groupsCountRef.current = groups.length;
   const userTouchedGroupByRef = useRef(false);
-  const loadedLayoutGeneratedRef = useRef(Boolean(initialExplorerPrefs?.generated));
   const loadedLayoutHasGroupByRef = useRef(initialExplorerPrefs?.payload.group_by !== undefined);
   const hydratedExplorerProjectRef = useRef(initialExplorerPrefs ? project.id : '');
 
@@ -145,8 +141,8 @@ export function WorkspaceView({
       setSelectedRunIds(new Set(runs.map(r => r.id)));
       setPinnedRunIds(new Set());
       setRunGroupBy('');
+      setExplorerError(null);
       userTouchedGroupByRef.current = false;
-      loadedLayoutGeneratedRef.current = false;
       loadedLayoutHasGroupByRef.current = false;
       hydratedExplorerProjectRef.current = '';
     }
@@ -212,12 +208,8 @@ export function WorkspaceView({
       hydratedExplorerProjectRef.current = project.id;
       const payload = record.payload ?? {};
       setPinnedRunIds(new Set(payload.pinned_runs ?? []));
-      loadedLayoutGeneratedRef.current = Boolean(record.generated);
       loadedLayoutHasGroupByRef.current = payload.group_by !== undefined;
-      const defaultGrp = record.generated && payload.group_by === undefined && groupsCountRef.current > 0
-        ? 'groups'
-        : (payload.group_by ?? '');
-      setRunGroupBy(defaultGrp);
+      setRunGroupBy(resolveExplorerGroupBy(record, groupsCountRef.current));
       if (payload.run_colors) {
         onSyncCustomRunColors(payload.run_colors);
       }
@@ -240,18 +232,18 @@ export function WorkspaceView({
     return () => ctrl.abort();
   }, [api, project.id, initialExplorerPrefs, onSyncCustomRunColors, onSyncExplorerPrefs]);
 
-  // If groups arrive after an auto-generated layout with no saved group_by, default to grouping by Group (W&B UX)
+  // If groups arrive after hydrating preferences with no explicit `group_by`, default to `'groups'` (W&B UX)
   useEffect(() => {
     if (
       groups.length > 0
-      && loadedLayoutGeneratedRef.current
+      && hydratedExplorerProjectRef.current === project.id
       && !loadedLayoutHasGroupByRef.current
       && !userTouchedGroupByRef.current
       && !runGroupBy
     ) {
       setRunGroupBy('groups');
     }
-  }, [groups.length, runGroupBy]);
+  }, [groups.length, project.id, runGroupBy]);
 
   const priorityVisibleRunIds = useMemo(() => {
     const active = runs.filter(
@@ -288,10 +280,13 @@ export function WorkspaceView({
   const persistExplorerPref = useCallback(
     async (edit: SidebarEdit) => {
       try {
+        setExplorerError(null);
         const saved = await explorerPrefsStore(api, project.id).patch(edit);
         onSyncExplorerPrefs?.(saved);
-      } catch {
-        // Best-effort orthogonal persistence for sidebar preferences
+      } catch (err) {
+        setExplorerError(
+          err instanceof Error ? err.message : 'Failed to save sidebar preferences',
+        );
       }
     },
     [api, project.id, onSyncExplorerPrefs],
@@ -497,7 +492,23 @@ export function WorkspaceView({
       )}
 
       {/* Active Workspace Sub-view */}
-      <div className="flex min-w-0 flex-1 overflow-hidden">
+      <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
+        {explorerError && (
+          <div
+            role="alert"
+            className="flex items-center justify-between gap-2 border-b border-[var(--status-error)]/30 bg-[var(--status-error)]/10 px-3 py-1.5 text-xs text-[var(--status-error)]"
+          >
+            <span className="truncate">{explorerError}</span>
+            <button
+              type="button"
+              onClick={() => setExplorerError(null)}
+              className="shrink-0 rounded px-1.5 py-0.5 hover:bg-[var(--status-error)]/15 cursor-pointer"
+            >
+              ×
+            </button>
+          </div>
+        )}
+        <div className="flex min-w-0 flex-1 overflow-hidden">
         <Suspense fallback={<div className="p-5 text-xs text-[var(--ink-muted)]" role="status">{t('common.loading')}</div>}>
           {activeTab === 'metrics' ? (
             <RunsView
@@ -589,6 +600,7 @@ export function WorkspaceView({
             />
           )}
         </Suspense>
+        </div>
       </div>
     </div>
   );

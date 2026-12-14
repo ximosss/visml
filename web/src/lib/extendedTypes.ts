@@ -1,4 +1,4 @@
-import type { JsonObject, JsonValue, MetricQueryResult, XAxis } from './api';
+import type { JsonObject, JsonValue, MetricQueryResult, XAxis } from './coreTypes';
 
 export interface RunFilter {
   field: string;

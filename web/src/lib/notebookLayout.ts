@@ -1,4 +1,4 @@
-import type { ExplorerPrefsPayload, LayoutPanel, LayoutRecord, Metric } from './api';
+import type { ExplorerPrefsPayload, ExplorerPrefsRecord, LayoutPanel, LayoutRecord, Metric } from './api';
 
 /** Returns true if a panel carries explicit user edits or overrides. */
 export function hasExplicitPanelEdits(panel: LayoutPanel): boolean {
@@ -202,6 +202,21 @@ export function isSameExplorerPrefs(
 ): boolean {
   if (!a || !b) return false;
   return stableStringify(a) === stableStringify(b);
+}
+
+/**
+ * Resolve effective Run Explorer `group_by` from persisted preferences.
+ * - Explicit string (`""` = Ungrouped, `'groups'`, `'config.lr'`, ...) always wins.
+ * - Absent `group_by` (`undefined`) means unconfigured and defaults to `'groups'`
+ *   whenever the project has groups, regardless of whether `generated` is true/false.
+ */
+export function resolveExplorerGroupBy(
+  record: ExplorerPrefsRecord | null | undefined,
+  groupsCount: number,
+): string {
+  if (!record) return '';
+  if (record.payload?.group_by !== undefined) return record.payload.group_by;
+  return groupsCount > 0 ? 'groups' : '';
 }
 
 /** Orthogonal explorer-domain edit: mutates only pinned_runs/run_colors/group_by without touching runs panels. */

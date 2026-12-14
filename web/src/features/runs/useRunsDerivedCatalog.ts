@@ -124,9 +124,11 @@ export function useRunsDerivedCatalog({
   const naturalSectionNames = useMemo(() => {
     const set = new Set<string>();
     for (const m of catalog) if (m.numeric) set.add(resolveNaturalSection(m.section));
-    for (const entry of summaryTableEntries) set.add(resolveNaturalSection(entry.section));
+    for (const entry of tableCatalog) {
+      if (isSummaryTableEntry(entry)) set.add(resolveNaturalSection(entry.section));
+    }
     return set;
-  }, [catalog, summaryTableEntries, sectionRenames]);
+  }, [catalog, tableCatalog, sectionRenames]);
 
   const sections = useMemo(() => {
     const map = new Map<string, Metric[]>();
@@ -147,7 +149,29 @@ export function useRunsDerivedCatalog({
     sectionRenames, sectionLinePanelsBySection, vizPanelsBySection, summaryTablesBySection,
   ]);
 
-  const allSectionNames = useMemo(() => sections.map(([n]) => n), [sections]);
+  // Keep the full unfiltered section ordering independent of ephemeral search or
+  // run-visibility filters so persisting unrelated layout edits never truncates
+  // `section_order` and drag-reordering preserves hidden sections' positions.
+  const allSectionNames = useMemo(() => {
+    const names = new Set<string>(customSectionNames);
+    for (const metric of catalog) {
+      if (!metric.numeric || hiddenMetricSet.has(metric.key)) continue;
+      const sec = autoPanels.get(metric.key)?.section || resolveNaturalSection(metric.section);
+      names.add(sec);
+    }
+    for (const entry of tableCatalog) {
+      if (!isSummaryTableEntry(entry)) continue;
+      const sec = tableSectionOverrides[entry.key] || resolveNaturalSection(entry.section);
+      names.add(sec);
+    }
+    for (const sec of sectionLinePanelsBySection.keys()) names.add(sec);
+    for (const sec of vizPanelsBySection.keys()) names.add(sec);
+    return orderMetricSections([...names], pinnedSections, sectionOrder);
+  }, [
+    catalog, tableCatalog, hiddenMetricSet, autoPanels, tableSectionOverrides,
+    customSectionNames, sectionRenames, sectionLinePanelsBySection, vizPanelsBySection,
+    pinnedSections, sectionOrder,
+  ]);
 
   return {
     numericMetrics,

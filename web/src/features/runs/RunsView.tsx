@@ -581,9 +581,11 @@ export function RunsView({
     return count;
   }, [layout.autoPanels, layout.customPanels]);
 
+  const visibleSectionNames = useMemo(() => sections.map(([name]) => name), [sections]);
+
   const actions = useRunsSectionActions({
     catalog, tableCatalog, summaryTableEntries, summaryTablesBySection,
-    allSectionNames, naturalSectionNames,
+    allSectionNames, visibleSectionNames, naturalSectionNames,
     customSectionNames: layout.customSectionNames, sectionRenames: layout.sectionRenames,
     pinnedSections: layout.pinnedSections, collapsedSections: layout.collapsedSections,
     customPanelsCount: layout.customPanels.length, editedMetricPanels: layout.editedMetricPanels,

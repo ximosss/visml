@@ -1,4 +1,4 @@
-import type { JsonObject, Run } from './api';
+import type { JsonObject, Run } from './coreTypes';
 
 export type IdeaStatus = 'idea' | 'doing' | 'done' | 'dropped';
 
