@@ -1,7 +1,7 @@
 import type { Dispatch, SetStateAction } from 'react';
 import type { LayoutPanel, Metric, TableCatalogEntry } from '../../lib/api';
 import type { CustomVizPanel } from '../../lib/panelBank';
-import { reorderItems } from '../../lib/runExplorer';
+import { reorderItems, reorderVisibleSubset } from '../../lib/runExplorer';
 import { planDrop, type DragItem } from '../../lib/sectionPages';
 import {
   DEFAULT_CUSTOM_SECTION,
@@ -104,19 +104,18 @@ export function useRunsSectionActions({
   }
 
   function moveSectionBy(sec: string, delta: -1 | 1) {
-    const visible = visibleSectionNames ?? allSectionNames;
+    const isPinned = pinnedSections.includes(sec);
+    const visible = (visibleSectionNames ?? allSectionNames).filter(
+      s => pinnedSections.includes(s) === isPinned,
+    );
     const visIdx = visible.indexOf(sec);
     const visTarget = visIdx + delta;
     if (visIdx < 0 || visTarget < 0 || visTarget >= visible.length) return;
     const neighbor = visible[visTarget];
-    const base = [...allSectionNames];
-    const idx = base.indexOf(sec);
-    const target = base.indexOf(neighbor);
-    if (idx < 0 || target < 0) return;
-    [base[idx], base[target]] = [base[target], base[idx]];
-    setSectionOrder(base);
-    if (pinnedSections.includes(sec) && pinnedSections.includes(neighbor)) {
-      setPinnedSections(base.filter(s => pinnedSections.includes(s)));
+    const nextOrder = reorderVisibleSubset(allSectionNames, visible, sec, neighbor);
+    setSectionOrder(nextOrder);
+    if (isPinned) {
+      setPinnedSections(nextOrder.filter(s => pinnedSections.includes(s)));
     }
     markLayoutDirty();
   }
@@ -347,9 +346,16 @@ export function useRunsSectionActions({
     endDrag();
     if (!move) return;
     if (move.kind === 'section') {
-      setSectionOrder(reorderItems(allSectionNames, move.id, section));
-      if (pinnedSections.includes(move.id) && pinnedSections.includes(section)) {
-        setPinnedSections(reorderItems(pinnedSections, move.id, section));
+      const fromPinned = pinnedSections.includes(move.id);
+      const toPinned = pinnedSections.includes(section);
+      if (fromPinned !== toPinned) return;
+      const visible = (visibleSectionNames ?? allSectionNames).filter(
+        s => pinnedSections.includes(s) === fromPinned,
+      );
+      const nextOrder = reorderVisibleSubset(allSectionNames, visible, move.id, section);
+      setSectionOrder(nextOrder);
+      if (fromPinned) {
+        setPinnedSections(nextOrder.filter(s => pinnedSections.includes(s)));
       }
       markLayoutDirty();
       return;

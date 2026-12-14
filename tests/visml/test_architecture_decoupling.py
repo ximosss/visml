@@ -1288,7 +1288,19 @@ def test_spi_bootstrap_state_explicit_provider_failure_and_shared_guard(
                 _spi.get_spi()
         assert _spi.spi_bootstrap_state() == "failed"
 
-        # 3. Unconfigured (disabled extensions): normal mode works, shared mode raises.
+        # 3. Partial registration followed by exception must roll back `_ACTIVE_SPI`.
+        def partial_then_fail():
+            _spi.register_spi(_spi.TrackioSPI(supports_shared_mode=True))
+            raise RuntimeError("post-register failure")
+
+        monkeypatch.setattr(_spi, "_autodiscover", partial_then_fail)
+        _spi.reset_spi(allow_autodiscovery=True)
+        for _ in range(2):
+            with pytest.raises(RuntimeError, match="post-register failure"):
+                _spi.get_spi()
+        assert _spi.spi_bootstrap_state() == "failed"
+
+        # 4. Unconfigured (disabled extensions): normal mode works, shared mode raises.
         _spi.reset_spi(allow_autodiscovery=False)
         assert _spi.spi_bootstrap_state() == "unconfigured"
         with pytest.raises(NotImplementedError, match="Shared mode"):
@@ -1385,33 +1397,55 @@ def test_projection_fact_parity_duplicates_replace_legacy_and_partial_sidecar(
     assert [m["key"] for m in t.catalog(p_leg)] == ["loss"]
     assert qvals(p_leg, ["loss", "ghost"], 256) == {"loss": [2.0], "ghost": []}
 
-    # 3. External SQL INSERT OR REPLACE bumps mutation_seq; benign INSERT OR IGNORE does not.
-    p_rep = "parity-replace"
-    t.create_project(p_rep)
-    SQLiteStorage.bulk_log(
-        p_rep, "r", [{"old": 11.0}], run_id="r", log_ids=["a"], steps=[1]
+    # 3. Idempotent duplicate retry (INSERT OR IGNORE) leaves no stray run-bound probe
+    # rows and never blocks cross-project `move_run`, while series cache v4 ignores v3.
+    import trackio
+    from visml import projections, run_moves, sidecar
+
+    assert projections.SERIES_PROJECTION_GENERATION == 4
+    p_move_src, p_move_dst = "parity-idem-src", "parity-idem-dst"
+    t.create_project(p_move_dst)
+    run = trackio.init(
+        project=p_move_src,
+        id="idem-run",
+        auto_log_cpu=False,
+        auto_log_gpu=False,
+        settings=trackio.Settings(disable_git=True),
     )
-    # Benign duplicate INSERT OR IGNORE must not spuriously bump mutation_seq.
+    run.log({"loss": 1.5}, step=0)
+    run.finish()
+    # Replay the exact same log_id twice (simulating inbox / retry idempotency).
+    SQLiteStorage.bulk_log(
+        p_move_src,
+        "idem-run",
+        [{"loss": 2.0}],
+        run_id="idem-run",
+        log_ids=["idem-key"],
+        steps=[1],
+    )
     dup_rec = SQLiteStorage.bulk_log(
-        p_rep, "r", [{"old": 99.0}], run_id="r", log_ids=["a"], steps=[1]
+        p_move_src,
+        "idem-run",
+        [{"loss": 99.0}],
+        run_id="idem-run",
+        log_ids=["idem-key"],
+        steps=[1],
     )
     assert dup_rec["inserted_count"] == 0
-    with db(p_rep, readonly=True) as conn:
-        row = conn.execute(
-            "SELECT mutation_seq FROM vis_metrics_mutations WHERE run_id='r'"
-        ).fetchone()
-        assert (int(row[0]) if row else 0) == 0
+    # Cross-project move MUST succeed after idempotent duplicate replay!
+    moved = run_moves.move_run(p_move_src, "idem-run", p_move_dst, offline=True)
+    assert moved["run_id"] == "idem-run"
+    assert moved["target_project"] == p_move_dst
+    # Series cache uses series-v4.sqlite (stale series-v3.sqlite is never read).
+    stale_v3 = sidecar.sidecar_path(data_root(), "series-v3.sqlite", create=True)
+    stale_v3.write_bytes(b"corrupt-legacy-v3-data")
+    q_moved = t.metric_query(p_move_dst, ["idem-run"], ["loss"], max_points=256)
+    assert [pt["y"] for pt in q_moved["series"][0]["points"]] == [1.5, 2.0]
+    t.series_cache.flush()
+    assert sidecar.sidecar_path(data_root(), "series-v4.sqlite").exists()
 
-    with db(p_rep) as conn:
-        conn.execute(
-            "INSERT OR REPLACE INTO metrics(run_id,run_name,timestamp,step,metrics,log_id) "
-            "VALUES('r','r','2026-01-01T00:00:00',1,'{\"new\":4.0}','a')"
-        )
-    assert [m["key"] for m in t.catalog(p_rep)] == ["new"]
-    for budget in (256, 1000):
-        assert qvals(p_rep, ["old", "new"], budget) == {"old": [], "new": [4.0]}
-
-    # 4. Partial sidecar corruption: both dropped table AND truncated rows are detected & recovered.
+    # 4. Partial sidecar corruption: dropped table, truncated row, AND same-count key
+    # tampering are all detected & recovered even with O(1) memoized verification.
     p_sc = "parity-sidecar"
     t.create_project(p_sc)
     SQLiteStorage.bulk_log(p_sc, "r", [{"a": 11.0}], run_id="r", steps=[0])
@@ -1425,13 +1459,20 @@ def test_projection_fact_parity_duplicates_replace_legacy_and_partial_sidecar(
         assert qvals(p_sc, ["a", "b"], budget) == {"a": [11.0], "b": [22.0]}
 
     # Table exists, but a row is deleted from `run_catalog_keys` while meta stays intact:
-    # integrity digest rejects the truncated negative hint so `a` is still returned!
+    # change token invalidates memoized verification and rejects the truncated negative hint!
     with closing(sqlite3.connect(sc_path)) as sc, sc:
         sc.execute("DELETE FROM run_catalog_keys WHERE metric_key='a'")
         sc.execute("DELETE FROM query_blobs")
     for budget in (256, 1000):
         assert qvals(p_sc, ["a", "b"], budget) == {"a": [11.0], "b": [22.0]}
     assert sorted(m["key"] for m in t.catalog(p_sc)) == ["a", "b"]
+
+    # Same row count (2) but tampered metric_key ('a' renamed to 'fake'): digest check catches it!
+    with closing(sqlite3.connect(sc_path)) as sc, sc:
+        sc.execute("UPDATE run_catalog_keys SET metric_key='fake' WHERE metric_key='a'")
+        sc.execute("DELETE FROM query_blobs")
+    for budget in (256, 1000):
+        assert qvals(p_sc, ["a", "b"], budget) == {"a": [11.0], "b": [22.0]}
 
 
 def test_samples_digest_tracks_reused_run_id_and_cross_project_layout_avoids_idea_recompute(

@@ -188,6 +188,20 @@ test('resolveExplorerGroupBy preserves groups default across pin/color saves and
   assert.equal(resolveExplorerGroupBy(afterUngroup, 1), '');
 });
 
+test('reorderVisibleSubset reorders only visible section slots and keeps hidden sections pinned', () => {
+  const { reorderVisibleSubset } = require('../.test-build/lib/runExplorer.js');
+  const full = ['p1', 'eval', 'hidden_a', 'train', 'hidden_b', 'loss'];
+  const visibleUnpinned = ['eval', 'train', 'loss'];
+  // Move 'loss' before 'eval' while hidden_a and hidden_b stay at indices 2 and 4.
+  assert.deepEqual(
+    reorderVisibleSubset(full, visibleUnpinned, 'loss', 'eval'),
+    ['p1', 'loss', 'hidden_a', 'eval', 'hidden_b', 'train'],
+  );
+  // Dragging across non-visible or identical items is a safe no-op.
+  assert.deepEqual(reorderVisibleSubset(full, visibleUnpinned, 'p1', 'eval'), full);
+  assert.deepEqual(reorderVisibleSubset(full, visibleUnpinned, 'eval', 'eval'), full);
+});
+
 test('web/src TypeScript dependency graph (value + type imports) is a strict DAG with zero cycles', () => {
   const fs = require('node:fs');
   const path = require('node:path');

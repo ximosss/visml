@@ -449,3 +449,24 @@ export function reorderItems<T>(list: readonly T[], fromItem: T, toItem: T): T[]
   next.splice(toIdx, 0, moved);
   return next;
 }
+
+/**
+ * Reorder `fromItem` relative to `toItem` strictly within the slots occupied by
+ * `visibleSubset`, leaving all filtered-out/hidden items pinned to their exact
+ * original indices in `fullList`.
+ */
+export function reorderVisibleSubset<T>(
+  fullList: readonly T[],
+  visibleSubset: readonly T[],
+  fromItem: T,
+  toItem: T,
+): T[] {
+  const visibleSet = new Set(visibleSubset);
+  if (!visibleSet.has(fromItem) || !visibleSet.has(toItem) || fromItem === toItem) {
+    return [...fullList];
+  }
+  const currentVisible = fullList.filter(item => visibleSet.has(item));
+  const reorderedVisible = reorderItems(currentVisible, fromItem, toItem);
+  let cursor = 0;
+  return fullList.map(item => (visibleSet.has(item) ? reorderedVisible[cursor++] : item));
+}
