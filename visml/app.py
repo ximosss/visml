@@ -9,6 +9,7 @@ import gzip
 import json
 import os
 import sqlite3
+from collections.abc import Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -813,12 +814,18 @@ def create_app(*, token=None, lock=True, allowed_hosts=None):
     class _ProjectChannel:
         """Single shared MetricWatch + workspace poller fanning out to all project sockets."""
 
-        def __init__(self, project: str) -> None:
+        def __init__(
+            self,
+            project: str,
+            on_dead: Callable[[_ProjectChannel], None],
+        ) -> None:
             self.project = project
+            self._on_dead = on_dead
             self.subscribers: set[_Subscriber] = set()
             self.latest_metrics: dict[str, object] | None = None
             self.latest_workspace: dict[str, object] | None = None
             self.initial_metrics_sent = asyncio.Event()
+            self.failed: BaseException | None = None
             self.tasks: list[asyncio.Task[None]] = []
 
         def start(self) -> None:
@@ -829,6 +836,9 @@ def create_app(*, token=None, lock=True, allowed_hosts=None):
 
         def add(self, sub: _Subscriber) -> None:
             self.subscribers.add(sub)
+            if self.failed is not None:
+                sub.fail(self.failed)
+                return
             if self.latest_metrics is not None:
                 sub.deliver_metrics(self.latest_metrics)
             if self.latest_workspace is not None:
@@ -837,6 +847,19 @@ def create_app(*, token=None, lock=True, allowed_hosts=None):
         def remove(self, sub: _Subscriber) -> bool:
             self.subscribers.discard(sub)
             return not self.subscribers
+
+        def _fail_channel(self, exc: BaseException) -> None:
+            """Evict dying channel immediately so new clients never bind to a zombie."""
+            if self.failed is None:
+                self.failed = exc
+            self._on_dead(self)
+            self.initial_metrics_sent.set()
+            current = asyncio.current_task()
+            for task in self.tasks:
+                if task is not current and not task.done():
+                    task.cancel()
+            for sub in tuple(self.subscribers):
+                sub.fail(exc)
 
         async def stop(self) -> None:
             tasks = self.tasks
@@ -869,46 +892,52 @@ def create_app(*, token=None, lock=True, allowed_hosts=None):
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
-                for sub in tuple(self.subscribers):
-                    sub.fail(exc)
+                self._fail_channel(exc)
 
         async def _workspace_producer(self) -> None:
             """Independent workspace section producer (T15 SectionVersions)."""
-            await self.initial_metrics_sent.wait()
-            workspace_revision = None
-            last_degraded: tuple[str, ...] = ()
-            last_sections: dict[str, str] | None = None
-            backoff = 1.0
-            while True:
-                try:
-                    workspace = await asyncio.to_thread(
-                        subscriptions.resilient_state, self.project, last_sections
-                    )
-                except (ValueError, KeyError, FileNotFoundError, sqlite3.Error):
-                    await asyncio.sleep(backoff)
-                    backoff = min(backoff * 2.0, 15.0)
-                    continue
+            try:
+                await self.initial_metrics_sent.wait()
+                if self.failed is not None:
+                    return
+                workspace_revision = None
+                last_degraded: tuple[str, ...] = ()
+                last_sections: dict[str, str] | None = None
                 backoff = 1.0
-                last_sections = workspace["sections"]
-                cur_degraded = tuple(workspace.get("degraded") or ())
-                if (
-                    workspace_revision != workspace["revision"]
-                    or cur_degraded != last_degraded
-                ):
-                    ws_payload: dict[str, object] = {
-                        "type": "workspace.changed",
-                        "project": workspace["project"],
-                        "revision": workspace["revision"],
-                        "sections": workspace["sections"],
-                    }
-                    if cur_degraded:
-                        ws_payload["degraded"] = list(cur_degraded)
-                    self.latest_workspace = ws_payload
-                    for sub in tuple(self.subscribers):
-                        sub.deliver_workspace(ws_payload)
-                    workspace_revision = workspace["revision"]
-                    last_degraded = cur_degraded
-                await asyncio.sleep(1)
+                while True:
+                    try:
+                        workspace = await asyncio.to_thread(
+                            subscriptions.resilient_state, self.project, last_sections
+                        )
+                    except (ValueError, KeyError, FileNotFoundError, sqlite3.Error):
+                        await asyncio.sleep(backoff)
+                        backoff = min(backoff * 2.0, 15.0)
+                        continue
+                    backoff = 1.0
+                    last_sections = workspace["sections"]
+                    cur_degraded = tuple(workspace.get("degraded") or ())
+                    if (
+                        workspace_revision != workspace["revision"]
+                        or cur_degraded != last_degraded
+                    ):
+                        ws_payload: dict[str, object] = {
+                            "type": "workspace.changed",
+                            "project": workspace["project"],
+                            "revision": workspace["revision"],
+                            "sections": workspace["sections"],
+                        }
+                        if cur_degraded:
+                            ws_payload["degraded"] = list(cur_degraded)
+                        self.latest_workspace = ws_payload
+                        for sub in tuple(self.subscribers):
+                            sub.deliver_workspace(ws_payload)
+                        workspace_revision = workspace["revision"]
+                        last_degraded = cur_degraded
+                    await asyncio.sleep(1)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self._fail_channel(exc)
 
     class _ProjectEventHub:
         """Per-app singleton pub-sub broker eliminating O(N_ws) duplicate project polling."""
@@ -916,10 +945,14 @@ def create_app(*, token=None, lock=True, allowed_hosts=None):
         def __init__(self) -> None:
             self._channels: dict[str, _ProjectChannel] = {}
 
+        def _evict(self, channel: _ProjectChannel) -> None:
+            if self._channels.get(channel.project) is channel:
+                self._channels.pop(channel.project, None)
+
         def subscribe(self, project: str) -> tuple[_ProjectChannel, _Subscriber]:
             channel = self._channels.get(project)
-            if channel is None:
-                channel = _ProjectChannel(project)
+            if channel is None or channel.failed is not None:
+                channel = _ProjectChannel(project, self._evict)
                 self._channels[project] = channel
                 channel.start()
             sub = _Subscriber()
@@ -930,8 +963,7 @@ def create_app(*, token=None, lock=True, allowed_hosts=None):
             self, project: str, channel: _ProjectChannel, sub: _Subscriber
         ) -> None:
             if channel.remove(sub):
-                if self._channels.get(project) is channel:
-                    self._channels.pop(project, None)
+                self._evict(channel)
                 await channel.stop()
 
         async def close_all(self) -> None:
@@ -972,37 +1004,41 @@ def create_app(*, token=None, lock=True, allowed_hosts=None):
             project = hello["project"]
             await asyncio.to_thread(tracking.project_info, project)
 
-            channel, sub = event_hub.subscribe(project)
-
-            async def delivery_loop():
-                while True:
-                    await sub.wakeup.wait()
-                    sub.wakeup.clear()
-                    if sub.error is not None:
-                        raise sub.error
-                    if sub.pending_metrics is not None:
-                        msg = sub.pending_metrics
-                        sub.pending_metrics = None
-                        await send(msg)
-                        sub.metrics_delivered = True
-                    if sub.metrics_delivered and sub.pending_workspace is not None:
-                        ws_msg = sub.pending_workspace
-                        sub.pending_workspace = None
-                        await send(ws_msg)
-
-            async def heartbeat_producer():
-                """Periodic heartbeat detects dead/half-open SSH tunnels promptly."""
-                while True:
-                    await asyncio.sleep(1)
-                    if time.monotonic() - last_sent >= 15.0:
-                        await send({"type": "ping", "project": project})
-
-            tasks = [
-                asyncio.create_task(delivery_loop()),
-                asyncio.create_task(heartbeat_producer()),
-                asyncio.create_task(disconnected()),
-            ]
+            channel: _ProjectChannel | None = None
+            sub: _Subscriber | None = None
+            tasks: list[asyncio.Task[None]] = []
             try:
+                channel, sub = event_hub.subscribe(project)
+
+                async def delivery_loop():
+                    assert sub is not None
+                    while True:
+                        await sub.wakeup.wait()
+                        sub.wakeup.clear()
+                        if sub.error is not None:
+                            raise sub.error
+                        if sub.pending_metrics is not None:
+                            msg = sub.pending_metrics
+                            sub.pending_metrics = None
+                            await send(msg)
+                            sub.metrics_delivered = True
+                        if sub.metrics_delivered and sub.pending_workspace is not None:
+                            ws_msg = sub.pending_workspace
+                            sub.pending_workspace = None
+                            await send(ws_msg)
+
+                async def heartbeat_producer():
+                    """Periodic heartbeat detects dead/half-open SSH tunnels promptly."""
+                    while True:
+                        await asyncio.sleep(1)
+                        if time.monotonic() - last_sent >= 15.0:
+                            await send({"type": "ping", "project": project})
+
+                tasks = [
+                    asyncio.create_task(delivery_loop()),
+                    asyncio.create_task(heartbeat_producer()),
+                    asyncio.create_task(disconnected()),
+                ]
                 done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
                 for task in done:
                     task.result()
@@ -1010,8 +1046,10 @@ def create_app(*, token=None, lock=True, allowed_hosts=None):
                 with anyio.CancelScope(shield=True):
                     for task in tasks:
                         task.cancel()
-                    await asyncio.gather(*tasks, return_exceptions=True)
-                    await event_hub.unsubscribe(project, channel, sub)
+                    if tasks:
+                        await asyncio.gather(*tasks, return_exceptions=True)
+                    if channel is not None and sub is not None:
+                        await event_hub.unsubscribe(project, channel, sub)
         except (WebSocketDisconnect, asyncio.TimeoutError):
             pass
         except (ValueError, KeyError, FileNotFoundError):

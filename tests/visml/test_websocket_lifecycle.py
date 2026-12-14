@@ -300,3 +300,150 @@ def test_multiple_websockets_share_single_project_poller(experiment, monkeypatch
             await asyncio.gather(task1, task2, task3, return_exceptions=True)
 
     asyncio.run(exercise())
+
+
+def test_producer_error_evicts_channel_so_new_subscriber_recovers(
+    experiment, monkeypatch
+):
+    """When _metrics_producer fails, the dying channel is evicted immediately so
+    a new subscriber never binds to a zombie channel and keeps receiving live updates."""
+    import sqlite3
+
+    import trackio
+
+    async def exercise():
+        app = create_app(lock=False)
+        endpoint = next(
+            route.endpoint for route in app.routes if route.path == API + "/events"
+        )
+        orig_poll = subscriptions.MetricWatch.poll
+        poll_calls = 0
+        first_delivered = asyncio.Event()
+        fail_triggered = asyncio.Event()
+
+        def flaky_poll(self):
+            nonlocal poll_calls
+            poll_calls += 1
+            if poll_calls == 2:
+                fail_triggered.set()
+                raise sqlite3.OperationalError("simulated transient lock")
+            return orig_poll(self)
+
+        monkeypatch.setattr(subscriptions.MetricWatch, "poll", flaky_poll)
+
+        q1: asyncio.Queue = asyncio.Queue()
+        q2: asyncio.Queue = asyncio.Queue()
+        for q in (q1, q2):
+            q.put_nowait({"type": "websocket.connect"})
+            q.put_nowait(
+                {
+                    "type": "websocket.receive",
+                    "text": json.dumps({"project": "test-project"}),
+                }
+            )
+
+        release_c1 = asyncio.Event()
+
+        async def send1(message):
+            if message["type"] == "websocket.send":
+                first_delivered.set()
+                await release_c1.wait()
+
+        rec2: list[dict] = []
+        c2_saw_new_run = asyncio.Event()
+
+        async def send2(message):
+            if message["type"] == "websocket.send":
+                payload = json.loads(message["text"])
+                rec2.append(payload)
+                if payload[
+                    "type"
+                ] == "metrics.changed" and "recovered-run" in payload.get(
+                    "revisions", {}
+                ):
+                    c2_saw_new_run.set()
+
+        before = asyncio.all_tasks()
+        ws1 = WebSocket({"type": "websocket", "path": API + "/events"}, q1.get, send1)
+        ws2 = WebSocket({"type": "websocket", "path": API + "/events"}, q2.get, send2)
+        t1 = asyncio.create_task(endpoint(ws1))
+        t2 = None
+        try:
+            await asyncio.wait_for(first_delivered.wait(), 3)
+            await asyncio.wait_for(fail_triggered.wait(), 3)
+            await asyncio.sleep(0.05)
+
+            # Client 2 connects while Client 1 is still stuck; it must get a fresh channel.
+            t2 = asyncio.create_task(endpoint(ws2))
+            release_c1.set()
+            with pytest.raises(sqlite3.OperationalError, match="transient lock"):
+                await asyncio.wait_for(t1, 3)
+
+            # Write a new run; Client 2's fresh channel must deliver metrics.changed.
+            with trackio.init(
+                project="test-project",
+                id="recovered-run",
+                name="recovered-run",
+                auto_log_cpu=False,
+                auto_log_gpu=False,
+                settings=trackio.Settings(disable_git=True),
+            ) as run:
+                run.log({"loss": 0.42}, step=0)
+
+            await asyncio.wait_for(c2_saw_new_run.wait(), 3)
+            q2.put_nowait({"type": "websocket.disconnect", "code": 1000})
+            await asyncio.wait_for(t2, 3)
+            assert not (asyncio.all_tasks() - before)
+        finally:
+            release_c1.set()
+            for task in (t1, t2):
+                if task is not None:
+                    task.cancel()
+            await asyncio.gather(
+                *(task for task in (t1, t2) if task is not None),
+                return_exceptions=True,
+            )
+
+    asyncio.run(exercise())
+
+
+def test_workspace_producer_unexpected_error_fails_and_evicts_channel(
+    experiment, monkeypatch
+):
+    """Unexpected bugs in _workspace_producer must fail/evict rather than dying silently."""
+
+    async def exercise():
+        app = create_app(lock=False)
+        endpoint = next(
+            route.endpoint for route in app.routes if route.path == API + "/events"
+        )
+
+        def boom(*_args, **_kwargs):
+            raise RuntimeError("unexpected workspace bug")
+
+        monkeypatch.setattr(subscriptions, "resilient_state", boom)
+
+        q: asyncio.Queue = asyncio.Queue()
+        q.put_nowait({"type": "websocket.connect"})
+        q.put_nowait(
+            {
+                "type": "websocket.receive",
+                "text": json.dumps({"project": "test-project"}),
+            }
+        )
+
+        async def send(_message):
+            pass
+
+        before = asyncio.all_tasks()
+        ws = WebSocket({"type": "websocket", "path": API + "/events"}, q.get, send)
+        task = asyncio.create_task(endpoint(ws))
+        try:
+            with pytest.raises(RuntimeError, match="unexpected workspace bug"):
+                await asyncio.wait_for(task, 3)
+            assert not (asyncio.all_tasks() - before)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(exercise())
