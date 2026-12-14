@@ -60,18 +60,21 @@ def _scratch(pid):
     return tempfile.TemporaryDirectory(prefix="visml-rollouts-")
 
 
+def _configure_write_conn(conn: sqlite3.Connection) -> None:
+    conn.row_factory = sqlite3.Row
+    read_guard.install_progress_handler(conn)
+
+
 def _prepare(project, kind, db_fn, populate, *, temporary):
     path = (
         Path(_scratch(os.getpid()).name) / f"{kind}-{digest(project)}.sqlite"
         if temporary
         else _path(project, kind, create=True)
     )
-    conn = sqlite3.connect(path, timeout=1)
+    conn = open_sidecar_sqlite(
+        path, write=True, timeout_s=1.0, on_open=_configure_write_conn
+    )
     try:
-        conn.row_factory = sqlite3.Row
-        read_guard.install_progress_handler(conn)
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA synchronous=NORMAL")
         # Serialize publication before opening a source snapshot, including across
         # processes. Release both the writer and source before filtering/sorting.
         conn.execute("BEGIN IMMEDIATE")

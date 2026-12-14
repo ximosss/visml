@@ -28,6 +28,7 @@ from visml.rollout_media import (
     is_media_dict,
     normalize_media,
 )
+from visml.sidecar import sidecar_dir
 from visml.storage import (
     data_root,
     db,
@@ -1171,7 +1172,10 @@ def read_media_preview(
     file_fd, size, mime, mtime_ns, safe_path = open_media_file(project, relative_path)
     try:
         width = max(64, min(int(max_width or 480), 2048))
-        cache_dir = data_root() / ".visml-cache" / "media-previews"
+        try:
+            cache_dir = sidecar_dir(data_root(), "media-previews", create=False)
+        except OSError:
+            return None
         key = digest([project, relative_path, size, mtime_ns, preview or "", width])
 
         if preview == "poster":
@@ -1192,7 +1196,10 @@ def read_media_preview(
                 or path_info.st_dev != fd_info.st_dev
             ):
                 return None
-            cache_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                cache_dir = sidecar_dir(data_root(), "media-previews", create=True)
+            except OSError:
+                return None
             tmp_fd, tmp_name = tempfile.mkstemp(
                 prefix=".poster-", suffix=".jpg", dir=cache_dir
             )
@@ -1256,17 +1263,20 @@ def read_media_preview(
                         data = buf.getvalue()
                 except Exception:
                     return None
-            cache_dir.mkdir(parents=True, exist_ok=True)
-            tmp_fd, tmp_name = tempfile.mkstemp(
-                prefix=".thumb-", suffix=".webp", dir=cache_dir
-            )
             try:
-                with os.fdopen(tmp_fd, "wb") as out:
-                    out.write(data)
-                os.replace(tmp_name, cached)
-                _prune_preview_cache(cache_dir)
+                cache_dir = sidecar_dir(data_root(), "media-previews", create=True)
+                tmp_fd, tmp_name = tempfile.mkstemp(
+                    prefix=".thumb-", suffix=".webp", dir=cache_dir
+                )
+                try:
+                    with os.fdopen(tmp_fd, "wb") as out:
+                        out.write(data)
+                    os.replace(tmp_name, cached)
+                    _prune_preview_cache(cache_dir)
+                except OSError:
+                    Path(tmp_name).unlink(missing_ok=True)
             except OSError:
-                Path(tmp_name).unlink(missing_ok=True)
+                pass
             return data, "image/webp"
 
         return None

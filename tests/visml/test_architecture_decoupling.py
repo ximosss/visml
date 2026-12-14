@@ -117,6 +117,76 @@ def test_visml_module_import_graph_is_strict_dag():
         for name in notes_imported_names
     ), f"notes.py must remain DB-free; found {sorted(notes_imported_names)}"
 
+    # `.visml-cache` substrate must be centralized in Layer-0 `visml/sidecar.py`:
+    # sidecar SQLite modules must not bypass `open_sidecar_sqlite` with raw `sqlite3.connect`.
+    pkg_dir = Path(__file__).resolve().parents[2] / "visml"
+    raw_cache_literals: list[str] = []
+    for path in sorted(pkg_dir.glob("*.py")):
+        if path.stem == "sidecar":
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Constant)
+                and isinstance(node.value, str)
+                and node.value == ".visml-cache"
+            ):
+                raw_cache_literals.append(path.name)
+                break
+    assert raw_cache_literals == [], (
+        f"Hardcoded '.visml-cache' must use visml.sidecar: {raw_cache_literals}"
+    )
+
+    for mod_name in ("query_cache.py", "series_cache.py", "rollout_index.py"):
+        tree = ast.parse((pkg_dir / mod_name).read_text(encoding="utf-8"))
+        raw_connects = [
+            node.lineno
+            for node in ast.walk(tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "connect"
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "sqlite3"
+        ]
+        assert raw_connects == [], (
+            f"{mod_name} must use visml.sidecar.open_sidecar_sqlite (lines {raw_connects})"
+        )
+
+
+def test_sidecar_open_sqlite_closes_connection_on_setup_failure(tmp_path):
+    """If on_open or PRAGMA fails, open_sidecar_sqlite must close the connection."""
+    from visml.sidecar import open_sidecar_sqlite, sidecar_path
+
+    db_file = sidecar_path(tmp_path, "leak-check.sqlite", create=True)
+    captured: list[sqlite3.Connection] = []
+
+    def boom(conn: sqlite3.Connection) -> None:
+        captured.append(conn)
+        raise RuntimeError("setup failure")
+
+    with pytest.raises(RuntimeError, match="setup failure"):
+        open_sidecar_sqlite(db_file, write=True, on_open=boom)
+
+    assert len(captured) == 1
+    with pytest.raises(sqlite3.ProgrammingError):
+        captured[0].execute("SELECT 1")
+
+
+def test_trackio_spi_dynamic_attrs_reflect_reset_and_reregister():
+    """trackio.Config / trackio.Settings must not stale-cache across SPI reset."""
+    import trackio
+    from trackio._spi import DefaultSettings, get_spi, register_spi, reset_spi
+
+    original = get_spi()
+    try:
+        reset_spi(allow_autodiscovery=False)
+        assert trackio.Config is dict
+        assert trackio.Settings is DefaultSettings
+    finally:
+        register_spi(original)
+    assert trackio.Config is original.config_cls
+    assert trackio.Settings is original.settings_cls
+
 
 @pytest.mark.parametrize("serial", [True, False])
 @pytest.mark.parametrize("incremental", [True, False])

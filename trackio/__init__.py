@@ -138,13 +138,9 @@ Settings: type
 
 def __getattr__(name: str):
     if name == "Config":
-        val = _get_spi().config_cls
-        globals()["Config"] = val
-        return val
+        return _get_spi().config_cls
     if name == "Settings":
-        val = _get_spi().settings_cls
-        globals()["Settings"] = val
-        return val
+        return _get_spi().settings_cls
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 config = {}

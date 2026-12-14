@@ -35,6 +35,7 @@ from pathlib import Path, PurePosixPath
 
 from visml.admission import BackupError, admission, alive
 from visml.admission import safe_path as _path
+from visml.sidecar import CACHE_DIRNAME
 
 FORMAT_VERSION = 1
 MAX_FILES = 100_000
@@ -83,7 +84,7 @@ def _tree(root: Path):
         for path in sorted(directory.iterdir()):
             if (
                 directory == root
-                and path.name == ".visml-cache"
+                and path.name == CACHE_DIRNAME
                 and path.is_dir()
                 and not path.is_symlink()
             ):

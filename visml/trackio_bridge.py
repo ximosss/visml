@@ -13,11 +13,35 @@ from pathlib import Path
 from typing import Any
 
 from trackio._spi import TrackioSPI, register_spi
-from visml import admission, columnar, lifecycle, sdk, shared, storage
+from visml import admission, columnar, sdk, storage
 
 
 def _admit_connection(db_path: Path):
     return admission.admission(data_dir=Path(db_path).parent)
+
+
+def _project_deletion(project: str):
+    from visml import lifecycle  # noqa: PLC0415
+
+    return lifecycle.project_deletion(project)
+
+
+def _preflight_shared(project: str, run_id: str | None, settings: Any):
+    from visml import shared  # noqa: PLC0415
+
+    return shared.preflight(project, run_id, settings)
+
+
+def _refresh_metric_definitions(run: Any) -> None:
+    from visml import shared  # noqa: PLC0415
+
+    shared.refresh_metric_definitions(run)
+
+
+def _summary_values(metrics: dict[str, Any]) -> dict[str, Any]:
+    from visml import shared  # noqa: PLC0415
+
+    return shared.summary_values(metrics)
 
 
 def _on_metrics_inserted(
@@ -124,13 +148,14 @@ def _before_move_run(
 
 
 def build_visml_spi() -> TrackioSPI:
-    # Delegate through module attributes at call time (late binding) so runtime hooks
-    # and test monkeypatches on visml.{storage,admission,sdk,shared,lifecycle} take effect.
+    # Delegate cold/lifecycle hooks through module attributes at call time (late binding)
+    # so runtime hooks and test monkeypatches take effect, while binding the per-scalar
+    # hot-loop helpers directly to avoid extra lambda frames inside `Run._log_impl`.
     return TrackioSPI(
         stale_write_cls=storage.StaleWrite,
         admit_connection=_admit_connection,
-        assert_no_pending_run_moves=lambda **kw: admission.assert_no_pending_run_moves(
-            **kw
+        assert_no_pending_run_moves=lambda *a, **kw: (
+            admission.assert_no_pending_run_moves(*a, **kw)
         ),
         migrate_db=lambda conn: storage.migrate(conn),
         validate_writer=lambda conn, run_id, token: storage.validate_writer(
@@ -144,26 +169,24 @@ def build_visml_spi() -> TrackioSPI:
             project, run_id
         ),
         before_move_run=_before_move_run,
-        project_deletion=lambda project: lifecycle.project_deletion(project),
+        project_deletion=_project_deletion,
         open_project_db=lambda project: storage.db(project),
         config_cls=sdk.Config,
         settings_cls=sdk.Settings,
         tracked_summary_cls=sdk.TrackedSummary,
         disabled_run_cls=sdk.DisabledRun,
-        preflight_shared=lambda project, run_id, settings: shared.preflight(
-            project, run_id, settings
-        ),
+        preflight_shared=_preflight_shared,
         check_nonshared_run=lambda conn, run_id: sdk.check_nonshared_run(conn, run_id),
         register_run=lambda run: sdk.register_run(run),
         persist_state=lambda run, **kw: sdk.persist_state(run, **kw),
-        safe=lambda fn, *a, **kw: sdk.safe(fn, *a, **kw),
+        safe=sdk.safe,
         metric_definition=lambda run, name, **kw: sdk.metric_definition(
             run, name, **kw
         ),
         record_origins=lambda run, payload: sdk.record_origins(run, payload),
-        defined_axis=lambda run, key: sdk.defined_axis(run, key),
-        refresh_metric_definitions=lambda run: shared.refresh_metric_definitions(run),
-        summary_values=lambda metrics: shared.summary_values(metrics),
+        defined_axis=sdk.defined_axis,
+        refresh_metric_definitions=_refresh_metric_definitions,
+        summary_values=_summary_values,
     )
 
 

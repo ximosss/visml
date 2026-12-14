@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import sqlite3
 import threading
+from collections.abc import Callable
 from pathlib import Path
 
 CACHE_DIRNAME = ".visml-cache"
@@ -30,6 +31,23 @@ class StripedLocks:
         return self._locks[slot]
 
 
+def sidecar_dir(root: Path, *parts: str, create: bool = False) -> Path:
+    """Resolve a symlink-safe directory inside `<root>/.visml-cache/`."""
+    folder = root / CACHE_DIRNAME
+    if folder.is_symlink() or (folder.exists() and not folder.is_dir()):
+        raise FileNotFoundError(folder)
+    if create:
+        folder.mkdir(mode=0o700, exist_ok=True)
+    current = folder
+    for part in parts:
+        current = current / part
+        if current.is_symlink() or (current.exists() and not current.is_dir()):
+            raise FileNotFoundError(current)
+        if create:
+            current.mkdir(mode=0o700, exist_ok=True)
+    return current
+
+
 def sidecar_path(
     root: Path,
     filename: str,
@@ -38,9 +56,7 @@ def sidecar_path(
     require_existing_file: bool = False,
 ) -> Path:
     """Resolve a symlink-safe regular file path inside `<root>/.visml-cache/`."""
-    folder = root / CACHE_DIRNAME
-    if create:
-        folder.mkdir(mode=0o700, exist_ok=True)
+    folder = sidecar_dir(root, create=create)
     path = folder / filename
     if (
         folder.is_symlink()
@@ -58,17 +74,27 @@ def open_sidecar_sqlite(
     write: bool = False,
     timeout_s: float = 0.05,
     max_pages: int | None = None,
+    on_open: Callable[[sqlite3.Connection], None] | None = None,
 ) -> sqlite3.Connection:
-    """Open a disposable sidecar SQLite file in ro or rwc WAL mode."""
+    """Open a disposable sidecar SQLite file in ro or rwc WAL mode.
+
+    Closes the connection automatically if post-open setup or PRAGMAs fail.
+    """
     mode = "rwc" if write else "ro"
     conn = sqlite3.connect(
         f"{path.absolute().as_uri()}?mode={mode}",
         uri=True,
         timeout=timeout_s,
     )
-    if write:
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute("PRAGMA synchronous=NORMAL")
-        if max_pages is not None:
-            conn.execute(f"PRAGMA max_page_count={int(max_pages)}")
+    try:
+        if on_open is not None:
+            on_open(conn)
+        if write:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            if max_pages is not None:
+                conn.execute(f"PRAGMA max_page_count={int(max_pages)}")
+    except BaseException:
+        conn.close()
+        raise
     return conn

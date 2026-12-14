@@ -142,6 +142,16 @@ def _autodiscover() -> None:
         "yes",
     ):
         return
+    # Explicit provider override or co-installed default provider resolves directly
+    # without paying a ~25ms importlib.metadata.entry_points() scan on every worker start.
+    explicit = os.environ.get("TRACKIO_EXTENSION_PROVIDER")
+    if explicit is not None:
+        spec = explicit.strip()
+        if spec:
+            _load_provider_spec(spec)
+        return
+    if _load_provider_spec(_DEFAULT_PROVIDER_SPEC):
+        return
     try:
         eps: Sequence[Any] = tuple(
             importlib.metadata.entry_points(group=_ENTRY_POINT_GROUP)
@@ -154,9 +164,6 @@ def _autodiscover() -> None:
             registrar()
         if _ACTIVE_SPI is not None:
             return
-    spec = os.environ.get("TRACKIO_EXTENSION_PROVIDER", _DEFAULT_PROVIDER_SPEC).strip()
-    if spec:
-        _load_provider_spec(spec)
 
 
 def get_spi() -> TrackioSPI:
