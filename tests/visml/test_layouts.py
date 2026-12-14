@@ -318,3 +318,63 @@ def test_explorer_seed_distinguishes_unset_group_by_from_explicit_empty(experime
     seeded = layouts.get_layout("test-project", "explorer")
     assert seeded["generated"] is True
     assert seeded["payload"]["group_by"] == ""
+
+
+def test_legacy_large_layout_migrates_losslessly_and_invalid_migration_aborts(
+    experiment,
+):
+    """Legacy `runs` layouts up to 1 MB migrate losslessly; unmigratable legacy rows abort the save."""
+    from visml.storage import db, dumps
+
+    large_legacy = {
+        "panels": [],
+        "pinned_runs": ["pin"],
+        "group_by": "groups",
+        "run_colors": {str(i).zfill(160): "#101010" for i in range(1600)},
+    }
+    assert len(dumps(large_legacy).encode()) > 256_000
+    layouts.commit_layout("test-project", large_legacy, 0, name="runs")
+    initial = layouts.get_saved_layout("test-project", "explorer")["payload"]
+    assert len(initial["run_colors"]) == 1600
+
+    # Panel-only runs save must materialize the full 1,600 colors + pins + group_by into `explorer`.
+    layouts.commit_layout(
+        "test-project", {"panels": [], "grid_cols": 4}, 1, name="runs"
+    )
+    final = layouts.get_saved_layout("test-project", "explorer")
+    assert final["generated"] is False
+    assert final["revision"] == 1
+    assert final["payload"] == initial
+
+    # Subsequent edits on the migrated large explorer preferences must also succeed.
+    edited = layouts.commit_layout(
+        "test-project",
+        {**final["payload"], "pinned_runs": ["pin", "pin2"]},
+        1,
+        name="explorer",
+    )
+    assert edited["revision"] == 2
+    assert edited["payload"]["pinned_runs"] == ["pin", "pin2"]
+
+    # If a legacy `runs` row contains invalid explorer data before migration, abort the
+    # entire transaction and preserve the original `runs` row intact.
+    with db("test-project") as conn:
+        conn.execute("DELETE FROM vis_layouts WHERE id='explorer'")
+        conn.execute(
+            "UPDATE vis_layouts SET payload=?, revision=5 WHERE id='runs'",
+            (
+                dumps(
+                    {
+                        "panels": [],
+                        "run_colors": {"r1": "not-a-hex-color"},
+                    }
+                ),
+            ),
+        )
+    with pytest.raises(ValueError, match="Invalid run_colors"):
+        layouts.commit_layout(
+            "test-project", {"panels": [], "grid_cols": 2}, 5, name="runs"
+        )
+    preserved = layouts.get_saved_layout("test-project", "runs")
+    assert preserved["revision"] == 5
+    assert preserved["payload"]["run_colors"] == {"r1": "not-a-hex-color"}

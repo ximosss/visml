@@ -1211,3 +1211,269 @@ def test_cold_start_catalog_and_queries_skip_full_history_json_and_handle_mutati
                 ).fetchone()[0]
                 == 0
             )
+
+
+def test_trackio_package_has_zero_visml_table_dependencies():
+    """SQL schema boundary: `trackio/` must never reference `vis_*` extension tables directly."""
+    import re
+
+    from visml import projections
+
+    vis_tables = set(projections.declared_run_tables()) | {
+        "vis_layouts",
+        "vis_groups",
+        "vis_project_info",
+        "vis_migrations",
+        "vis_db_instance",
+        "vis_run_instances",
+        "vis_revision_clock",
+        "vis_trace_clock",
+        "vis_context_snapshots",
+        "vis_metrics_replace_probe",
+        "vis_metrics_replace_id_probe",
+    }
+    root = Path(__file__).resolve().parents[2] / "trackio"
+    pattern = re.compile(r"\b(vis_[a-z0-9_]+)\b")
+    offenders: list[tuple[str, int, str]] = []
+    for path in sorted(root.rglob("*.py")):
+        if "frontend" in path.parts:
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                for match in pattern.findall(node.value):
+                    if match in vis_tables:
+                        offenders.append(
+                            (str(path.relative_to(root)), node.lineno, match)
+                        )
+    assert offenders == [], (
+        f"Found direct vis_* SQL table refs in trackio/: {offenders}"
+    )
+
+
+def test_spi_bootstrap_state_explicit_provider_failure_and_shared_guard(
+    isolated_storage, monkeypatch
+):
+    """Explicit invalid provider raises; failed bootstrap does not downgrade; shared requires extension."""
+    import trackio
+    from trackio import _spi
+
+    original = _spi.get_spi()
+    try:
+        # 1. Explicit nonexistent provider fails immediately instead of silent fallback.
+        monkeypatch.setenv(
+            "TRACKIO_EXTENSION_PROVIDER", "missing_visml_provider_xyz:register"
+        )
+        _spi.reset_spi(allow_autodiscovery=True)
+        with pytest.raises(ImportError):
+            trackio.init(
+                project="spi-missing-provider",
+                id="r1",
+                mode="shared",
+                auto_log_cpu=False,
+                auto_log_gpu=False,
+            )
+        assert _spi.spi_bootstrap_state() == "failed"
+
+        # 2. Failed autodiscovery must keep reporting the original error on subsequent calls.
+        monkeypatch.delenv("TRACKIO_EXTENSION_PROVIDER", raising=False)
+
+        def broken():
+            raise RuntimeError("provider startup failed")
+
+        monkeypatch.setattr(_spi, "_autodiscover", broken)
+        _spi.reset_spi(allow_autodiscovery=True)
+        for _ in range(2):
+            with pytest.raises(RuntimeError, match="provider startup failed"):
+                _spi.get_spi()
+        assert _spi.spi_bootstrap_state() == "failed"
+
+        # 3. Unconfigured (disabled extensions): normal mode works, shared mode raises.
+        _spi.reset_spi(allow_autodiscovery=False)
+        assert _spi.spi_bootstrap_state() == "unconfigured"
+        with pytest.raises(NotImplementedError, match="Shared mode"):
+            trackio.init(
+                project="spi-unconfigured-shared",
+                id="r1",
+                mode="shared",
+                auto_log_cpu=False,
+                auto_log_gpu=False,
+            )
+    finally:
+        _spi.register_spi(original)
+
+
+def test_direct_run_registration_propagates_move_guard(isolated_storage):
+    """Direct `Run(...)` construction must propagate `RunIdentityMoved` via explicit error policy."""
+    import trackio
+    from trackio.run import Run
+    from visml import admission, run_moves
+
+    src, dst = "move-guard-src", "move-guard-dst"
+    run = trackio.init(
+        project=src,
+        id="moved-id",
+        auto_log_cpu=False,
+        auto_log_gpu=False,
+        settings=trackio.Settings(disable_git=True),
+    )
+    run.log({"z": 1.0})
+    run.finish()
+    t.create_project(dst)
+    run_moves.move_run(src, "moved-id", dst, offline=True)
+
+    with pytest.raises(admission.RunIdentityMoved):
+        Run(
+            url=None,
+            project=src,
+            client=None,
+            name="moved-id",
+            run_id="moved-id",
+            capture_git=False,
+        )
+
+
+def test_projection_fact_parity_duplicates_replace_legacy_and_partial_sidecar(
+    isolated_storage,
+):
+    """Fact-table parity across intra-batch duplicate log_ids, external REPLACE, legacy v1 columnar, and partial sidecar corruption."""
+    from contextlib import closing
+
+    from trackio.sqlite_storage import SQLiteStorage
+    from visml import query_cache
+    from visml.storage import data_root
+
+    def qvals(proj: str, keys: list[str], budget: int) -> dict[str, list]:
+        res = t.metric_query(proj, ["r"], keys, max_points=budget)
+        return {
+            item["metric_key"]: [pt["y"] for pt in item["points"]]
+            for item in res["series"]
+        }
+
+    # 1. Intra-batch duplicate log_id: SQLite INSERT OR IGNORE keeps first row; projections must match.
+    p_dup = "parity-dup"
+    t.create_project(p_dup)
+    rec = SQLiteStorage.bulk_log(
+        p_dup,
+        "r",
+        [{"loss": 1.0, "first": 1}, {"loss": 9.0, "other": 9}],
+        steps=[0, 1],
+        run_id="r",
+        log_ids=["same", "same"],
+    )
+    assert rec["inserted_count"] == 1
+    expected_dup = {"loss": [1.0], "first": [1], "other": []}
+    for budget in (256, 1000):
+        assert qvals(p_dup, ["loss", "first", "other"], budget) == expected_dup
+
+    # 2. Legacy v1 columnar tables (missing format_version) are ignored on read even if poisoned.
+    p_leg = "parity-legacy-col"
+    t.create_project(p_leg)
+    SQLiteStorage.bulk_log(p_leg, "r", [{"loss": 2.0}], steps=[0], run_id="r")
+    with db(p_leg) as conn:
+        conn.execute("DROP TABLE vis_run_columnar_meta")
+        conn.execute(
+            "CREATE TABLE vis_run_columnar_meta("
+            "run_id TEXT PRIMARY KEY, last_metric_id INTEGER NOT NULL, "
+            "chunk_last_id INTEGER NOT NULL, chunk_batches INTEGER NOT NULL DEFAULT 0, "
+            "row_count INTEGER NOT NULL, total_bytes INTEGER NOT NULL, "
+            "mutation_seq INTEGER NOT NULL) WITHOUT ROWID"
+        )
+        conn.execute("INSERT INTO vis_run_columnar_meta VALUES('r', 1, 1, 1, 1, 10, 0)")
+        conn.execute("DELETE FROM vis_run_metric_keys WHERE run_id='r'")
+        conn.execute("INSERT INTO vis_run_metric_keys VALUES('r', 'ghost', 1, 1, 0)")
+    assert [m["key"] for m in t.catalog(p_leg)] == ["loss"]
+    assert qvals(p_leg, ["loss", "ghost"], 256) == {"loss": [2.0], "ghost": []}
+
+    # 3. External SQL INSERT OR REPLACE bumps mutation_seq; benign INSERT OR IGNORE does not.
+    p_rep = "parity-replace"
+    t.create_project(p_rep)
+    SQLiteStorage.bulk_log(
+        p_rep, "r", [{"old": 11.0}], run_id="r", log_ids=["a"], steps=[1]
+    )
+    # Benign duplicate INSERT OR IGNORE must not spuriously bump mutation_seq.
+    dup_rec = SQLiteStorage.bulk_log(
+        p_rep, "r", [{"old": 99.0}], run_id="r", log_ids=["a"], steps=[1]
+    )
+    assert dup_rec["inserted_count"] == 0
+    with db(p_rep, readonly=True) as conn:
+        row = conn.execute(
+            "SELECT mutation_seq FROM vis_metrics_mutations WHERE run_id='r'"
+        ).fetchone()
+        assert (int(row[0]) if row else 0) == 0
+
+    with db(p_rep) as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO metrics(run_id,run_name,timestamp,step,metrics,log_id) "
+            "VALUES('r','r','2026-01-01T00:00:00',1,'{\"new\":4.0}','a')"
+        )
+    assert [m["key"] for m in t.catalog(p_rep)] == ["new"]
+    for budget in (256, 1000):
+        assert qvals(p_rep, ["old", "new"], budget) == {"old": [], "new": [4.0]}
+
+    # 4. Partial sidecar corruption: both dropped table AND truncated rows are detected & recovered.
+    p_sc = "parity-sidecar"
+    t.create_project(p_sc)
+    SQLiteStorage.bulk_log(p_sc, "r", [{"a": 11.0}], run_id="r", steps=[0])
+    assert [m["key"] for m in t.catalog(p_sc)] == ["a"]
+    sc_path = query_cache.cache_path(data_root(), p_sc)
+    with closing(sqlite3.connect(sc_path)) as sc, sc:
+        sc.execute("DROP TABLE run_catalog_keys")
+    SQLiteStorage.bulk_log(p_sc, "r", [{"b": 22.0}], run_id="r", steps=[1])
+    assert sorted(m["key"] for m in t.catalog(p_sc)) == ["a", "b"]
+    for budget in (256, 1000):
+        assert qvals(p_sc, ["a", "b"], budget) == {"a": [11.0], "b": [22.0]}
+
+    # Table exists, but a row is deleted from `run_catalog_keys` while meta stays intact:
+    # integrity digest rejects the truncated negative hint so `a` is still returned!
+    with closing(sqlite3.connect(sc_path)) as sc, sc:
+        sc.execute("DELETE FROM run_catalog_keys WHERE metric_key='a'")
+        sc.execute("DELETE FROM query_blobs")
+    for budget in (256, 1000):
+        assert qvals(p_sc, ["a", "b"], budget) == {"a": [11.0], "b": [22.0]}
+    assert sorted(m["key"] for m in t.catalog(p_sc)) == ["a", "b"]
+
+
+def test_samples_digest_tracks_reused_run_id_and_cross_project_layout_avoids_idea_recompute(
+    isolated_storage,
+):
+    """Samples digest distinguishes same-ID delete+recreate; external layout edits do not recompute ideas."""
+    from trackio.sqlite_storage import SQLiteStorage
+
+    # 1. Samples digest changes on delete + recreate with same ID, stays stable on scalar append.
+    p = "samples-reused-id"
+    t.create_project(p)
+    versions: list[str] = []
+    for key in ("old_key", "new_key"):
+        payload = {key: {"_type": "trackio.table", "_value": [{"text": key}]}}
+        SQLiteStorage.bulk_log(p, "r", [payload], run_id="r", config={"seed": 1})
+        versions.append(subscriptions.state(p)["sections"]["samples"])
+        if key == "old_key":
+            assert SQLiteStorage.delete_run(p, "r", "r")
+    assert versions[0] != versions[1]
+    # Pure scalar append must NOT churn samples digest.
+    SQLiteStorage.bulk_log(p, "r", [{"loss": 0.5}], run_id="r", steps=[1])
+    assert subscriptions.state(p)["sections"]["samples"] == versions[1]
+
+    # 2. Cross-project layout edits must not trigger `ideas.snapshot` recomputation.
+    for proj in ("ext-inner", "ext-outer"):
+        t.create_project(proj)
+    SQLiteStorage.bulk_log("ext-inner", "r", [{"loss": 1.0}], run_id="r")
+    ideas.create_card("ext-outer", "ref", runs=["vis://ext-inner/run/r"])
+    subscriptions.invalidate_cache()
+    with patch.object(ideas, "snapshot", wraps=ideas.snapshot) as snap:
+        baseline = subscriptions.state("ext-outer")["sections"]["ideas"]
+        assert snap.call_count == 1
+        layouts.commit_layout("ext-outer", {"panels": []}, 0)
+        assert subscriptions.state("ext-outer")["sections"]["ideas"] == baseline
+        assert snap.call_count == 1
+        layouts.commit_layout("ext-inner", {"panels": []}, 0)
+        assert subscriptions.state("ext-outer")["sections"]["ideas"] == baseline
+        assert snap.call_count == 1
+        # Real factual change in inner DOES recompute and advance ideas digest.
+        SQLiteStorage.bulk_log(
+            "ext-inner", "r", [{"loss": 0.25}], run_id="r", steps=[1]
+        )
+        updated = subscriptions.state("ext-outer")["sections"]["ideas"]
+        assert snap.call_count == 2
+        assert updated != baseline

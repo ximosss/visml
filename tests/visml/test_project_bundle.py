@@ -562,7 +562,9 @@ def test_frozen_history_external_data_warning(source, tmp_path):
         )
 
 
-def test_legacy_workspace_db_not_exported_and_rejected_on_import(source, tmp_path):
+def test_legacy_workspace_db_not_exported_and_strictly_validated_on_v1_import(
+    source, tmp_path
+):
     # Even if a legacy global vis-workspace.db exists on disk, project export ignores it
     # (notes are pure Markdown + Git; legacy proposal DB is decoupled from single-project bundles).
     with sqlite3.connect(source / "vis-workspace.db") as conn:
@@ -576,15 +578,42 @@ def test_legacy_workspace_db_not_exported_and_rejected_on_import(source, tmp_pat
     bundles.import_project(bundle, destination)
     assert not (destination / "vis-workspace.db").exists()
 
-    # Injecting a vis-workspace.db into a bundle must be rejected as an unexpected path.
+    # 1. Legacy v1 bundle with owned `vis_note_changes` imports cleanly, strips deprecated DB, and warns.
+    valid_stage = tmp_path / "legacy-valid-stage"
+    bundles.import_project(bundle, valid_stage)
+    with sqlite3.connect(valid_stage / "vis-workspace.db") as conn:
+        conn.execute("CREATE TABLE vis_note_changes(id TEXT PRIMARY KEY, path TEXT)")
+        conn.execute("INSERT INTO vis_note_changes VALUES('ok','a.md')")
+    legacy_ok = tmp_path / "legacy-ok.tar"
+    backup.create_backup(legacy_ok, data_dir=valid_stage)
+    restored = tmp_path / "restored-legacy"
+    res = bundles.import_project(legacy_ok, restored)
+    assert res["project"] == "A"
+    assert res["ignored_legacy_proposals"] == 1
+    assert any("vis-workspace.db" in w for w in res["warnings"])
+    assert not (restored / "vis-workspace.db").exists()
+
+    # 2. Legacy v1 bundle with non-project proposal (`b.md`) MUST be rejected.
     with sqlite3.connect(destination / "vis-workspace.db") as conn:
         conn.execute("CREATE TABLE vis_note_changes(id TEXT PRIMARY KEY, path TEXT)")
         conn.execute("INSERT INTO vis_note_changes VALUES('x','b.md')")
     tampered = tmp_path / "tampered-workspace.tar"
     backup.create_backup(tampered, data_dir=destination)
-    with pytest.raises(backup.BackupError, match="Unexpected project bundle path"):
+    with pytest.raises(backup.BackupError, match="non-project workspace proposals"):
         bundles.import_project(tampered, tmp_path / "rejected")
     assert not (tmp_path / "rejected").exists()
+
+    # 3. Legacy v1 bundle with extra tables in `vis-workspace.db` MUST be rejected.
+    extra_stage = tmp_path / "legacy-extra-stage"
+    bundles.import_project(bundle, extra_stage)
+    with sqlite3.connect(extra_stage / "vis-workspace.db") as conn:
+        conn.execute("CREATE TABLE vis_note_changes(id TEXT PRIMARY KEY, path TEXT)")
+        conn.execute("CREATE TABLE vis_threads(id TEXT PRIMARY KEY)")
+    tampered_extra = tmp_path / "tampered-extra.tar"
+    backup.create_backup(tampered_extra, data_dir=extra_stage)
+    with pytest.raises(backup.BackupError, match="non-project workspace data"):
+        bundles.import_project(tampered_extra, tmp_path / "rejected-extra")
+    assert not (tmp_path / "rejected-extra").exists()
 
 
 def test_import_rejects_other_project_payload(source, tmp_path):

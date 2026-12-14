@@ -236,12 +236,12 @@ Metrics 与 Rollouts 共享同一份左侧 `RunExplorerSidebar` 与 4 层筛选�
 以下边界基于当前实现与测试事实明确记录，便于后续迭代优先处理：
 
 1. **A0–A5 本机架构边界与验证范围**
-   - **依赖图严格无环且跨包单向（A5 + SPI）**：`visml/` 包内 0 个多节点强连通分量；`trackio/` 对 `visml/` 静态依赖边严格为 **0**（通过 `trackio/_spi.py` + 零入度组合根 `visml/trackio_bridge.py` 单向倒置）；`visml/notes.py` 零 SQLite / 零 `trackio` 依赖；`.visml-cache/` 侧车统一复用零依赖 `visml/sidecar.py`。
-   - **正交布局与单 Broker 广播**：`vis_layouts('explorer')` 与 `vis_layouts('runs')` 独立 CAS 与前端队列（`explorerPrefsStore` vs `runsLayoutStore`），消除侧栏与面板编辑锁争抢；WS `/events` 收口为每项目单例 `_ProjectEventHub` 扇出，消除多标签 $O(N_{\text{ws}})$ 重复轮询。
-   - **提交与摘要（A0）**　普通写入、恢复和两条导入路径共享 Trackio 行操作。原生事务确认实际新增行，SDK 状态保存另行维护摘要检查点。
-   - **投影与追赶（A1、A2）**　按键分块追赶，页面写回仅访问可丢弃的本机缓存。旧版本、历史变更和库实例轮换分别验证。
-   - **只读摘要与跨项目双检（A3）**：`tables.read_table_summary` 提供 `current / stale / unknown` 三态纯只读摘要（绝不将未知伪装成 0），`overview` 支持 `allow_partial` / `?partial=true`；`subscriptions` 在 `ideas.snapshot` 前后双检本地与跨项目签名避免并发窗口污染缓存，并通过 WS 透出 `degraded` 分区。
-   - **布局与草稿（A4）**　布局提交与目录分析独立。同一项目的侧栏和 Runs 保存串行执行。冲突按字段合并，未解决的同字段冲突暂停 Runs 自动保存。
+   - **依赖图严格无环且跨包单向（A5 + SPI）**：`visml/` 包内 0 个多节点强连通分量；`trackio/` 对 `visml/` 静态依赖边与直接 `vis_*` 表结构引用均严格为 **0**（通过 `trackio/_spi.py` + 零入度组合根 `visml/trackio_bridge.py` 单向倒置，并区分必需写钩子与可丢弃投影钩子的失败策略）；`visml/notes.py` 零 SQLite / 零 `trackio` 依赖；`.visml-cache/` 侧车统一复用零依赖 `visml/sidecar.py`；前端 `web/src/`（含 `import type`）依赖图同样严格无环（公共 DTO 下沉至零依赖 `coreTypes.ts`）。
+   - **正交布局与单 Broker 广播**：`vis_layouts('explorer')` 与 `vis_layouts('runs')` 独立 CAS 与前端队列（`explorerPrefsStore` vs `runsLayoutStore`），消除侧栏与面板编辑的逻辑锁争抢；WS `/events` 收口为每项目单例 `_ProjectEventHub` 扇出，异常通道即时驱逐，消除多标签 $O(N_{\text{ws}})$ 重复轮询。
+   - **提交与摘要（A0）**　普通写入、恢复和两条导入路径共享 Trackio 行操作。原生事务确认实际新增行（同批重复 `log_id` 走事实行读取以保证列式投影与主表严格一致），SDK 状态保存另行维护摘要检查点。
+   - **投影与追赶（A1、A2）**　按键分块追赶，页面写回仅访问可丢弃的本机缓存。旧版本（v1 列式投影与侧车）、历史变更（含外部 SQL `INSERT OR REPLACE`）和库实例轮换分别验证；目录侧车游标与键集合按原子计数 + 摘要校验，未经验证的负结果绝不跳过事实读取。
+   - **只读摘要与跨项目双检（A3）**：`tables.read_table_summary` 提供 `current / stale / unknown` 三态纯只读摘要（绝不将未知伪装成 0），`overview` 支持 `allow_partial` / `?partial=true`；`subscriptions` 在 `ideas.snapshot` 前后双检本地与跨项目事实摘要（外部非事实写入如布局保存不触发重算），并通过 WS 透出 `degraded` 分区；`samples` 摘要同时编码 run 代次（`vis_run_instances`）以区分同 ID 删除重建。
+   - **布局与草稿（A4）**　布局提交与目录分析独立。同一域内（`explorer` 队列内或 `runs` 队列内）的保存串行执行，域间各自独立 CAS（底层 SQLite 仍为单写者事务串行化）；旧版大布局迁移与 `explorer` 同享 1 MB 上限且校验失败直接中止事务保留旧行；筛选仅生成可见子集，不截断持久化 `section_order`。冲突按字段合并，未解决的同字段冲突暂停 Runs 自动保存。
 2. **冷启动宽表扫描**：紧凑序列投影覆盖默认 `max_points <= 512` 路径；冷库首次提取仍需扫描该 run 原始行，可信基线建立后的纯追加已改为分块增量追赶。
 3. **本机单用户安全边界**：已移除本机 `service.token`，仅依赖 loopback 绑定与 `Host`/`Origin` 校验。严禁直接暴露到不可信网络；远程使用须通过 SSH 隧道或在受保护反向代理前加鉴权层。
 4. **前端组件体量与持续演进**　`RunsView.tsx` 仍承担编辑控件与页面装配。只有在新增交互能明确独立验证时再提取组件，避免跨组件传递大批状态设置函数。

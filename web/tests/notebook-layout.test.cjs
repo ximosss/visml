@@ -163,3 +163,108 @@ test('explorerPrefsStore commits first group_by change from auto-defaulted group
     assert.equal(res.payload.group_by, 'status');
   }
 });
+
+test('resolveExplorerGroupBy preserves groups default across pin/color saves and respects explicit empty string', async () => {
+  const { resolveExplorerGroupBy } = require('../.test-build/lib/notebookLayout.js');
+  const base = { revision: 0, generated: true, payload: { pinned_runs: [], run_colors: {} } };
+  let record = base;
+  const api = {
+    getExplorerPrefs: async () => record,
+    commitExplorerPrefs: async (_, { expected_revision, payload }) => {
+      record = { revision: expected_revision + 1, generated: false, payload };
+      return record;
+    },
+  };
+  assert.equal(resolveExplorerGroupBy(base, 1), 'groups');
+  const afterPin = await explorerPrefsStore(api, 'p').patch({ kind: 'pin', id: 'r1', to: true });
+  assert.equal(afterPin.generated, false);
+  assert.equal(afterPin.payload.group_by, undefined);
+  assert.equal(resolveExplorerGroupBy(afterPin, 1), 'groups');
+  assert.equal(resolveExplorerGroupBy(afterPin, 0), '');
+
+  // Switching explicitly to Ungrouped ('') after pin must commit group_by: '' and stay ungrouped.
+  const afterUngroup = await explorerPrefsStore(api, 'p').patch({ kind: 'group', from: 'groups', to: '' });
+  assert.equal(afterUngroup.payload.group_by, '');
+  assert.equal(resolveExplorerGroupBy(afterUngroup, 1), '');
+});
+
+test('web/src TypeScript dependency graph (value + type imports) is a strict DAG with zero cycles', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const ts = require('typescript');
+  const srcRoot = path.resolve(__dirname, '..', 'src');
+
+  const files = [];
+  function walk(dir) {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) walk(full);
+      else if (/\.(ts|tsx)$/.test(entry.name) && !entry.name.endsWith('.d.ts')) files.push(full);
+    }
+  }
+  walk(srcRoot);
+  const fileSet = new Set(files);
+
+  function resolveImport(fromFile, spec) {
+    if (!spec.startsWith('.')) return null;
+    const base = path.resolve(path.dirname(fromFile), spec);
+    for (const cand of [
+      base,
+      `${base}.ts`,
+      `${base}.tsx`,
+      path.join(base, 'index.ts'),
+      path.join(base, 'index.tsx'),
+    ]) {
+      if (fileSet.has(cand)) return cand;
+    }
+    return null;
+  }
+
+  const edges = new Map(files.map(f => [f, new Set()]));
+  for (const file of files) {
+    const sf = ts.createSourceFile(file, fs.readFileSync(file, 'utf8'), ts.ScriptTarget.Latest, true);
+    function visit(node) {
+      if (
+        (ts.isImportDeclaration(node) || ts.isExportDeclaration(node))
+        && node.moduleSpecifier
+        && ts.isStringLiteral(node.moduleSpecifier)
+      ) {
+        const target = resolveImport(file, node.moduleSpecifier.text);
+        if (target && target !== file) edges.get(file).add(target);
+      } else if (
+        ts.isCallExpression(node)
+        && node.expression.kind === ts.SyntaxKind.ImportKeyword
+        && node.arguments.length === 1
+        && ts.isStringLiteral(node.arguments[0])
+      ) {
+        const target = resolveImport(file, node.arguments[0].text);
+        if (target && target !== file) edges.get(file).add(target);
+      }
+      ts.forEachChild(node, visit);
+    }
+    visit(sf);
+  }
+
+  // Tarjan / reachability check for multi-node SCCs
+  const reach = new Map([...edges.entries()].map(([k, v]) => [k, new Set([k, ...v])]));
+  for (const k of files) {
+    for (const i of files) {
+      if (reach.get(i).has(k)) {
+        for (const dst of reach.get(k)) reach.get(i).add(dst);
+      }
+    }
+  }
+  const seen = new Set();
+  const cycles = [];
+  for (const k of files) {
+    const comp = files.filter(j => reach.get(k).has(j) && reach.get(j).has(k)).sort();
+    if (comp.length > 1) {
+      const key = comp.join('|');
+      if (!seen.has(key)) {
+        seen.add(key);
+        cycles.push(comp.map(f => path.relative(srcRoot, f)));
+      }
+    }
+  }
+  assert.deepEqual(cycles, []);
+});
