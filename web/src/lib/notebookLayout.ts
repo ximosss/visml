@@ -208,6 +208,7 @@ export function isSameExplorerPrefs(
 export function applyExplorerPrefEdit(
   base: ExplorerPrefsPayload,
   edit: SidebarEdit,
+  opts?: { generated?: boolean },
 ): ExplorerPrefsPayload | null {
   if (edit.kind === 'pin') {
     const pins = new Set(base.pinned_runs ?? []);
@@ -223,6 +224,7 @@ export function applyExplorerPrefEdit(
     else colors[edit.id] = edit.to;
     return { ...base, run_colors: colors };
   }
-  if (base.group_by !== undefined && base.group_by !== edit.from && base.group_by !== edit.to) return null;
+  const baseGroupBy = opts?.generated && base.group_by === '' ? undefined : base.group_by;
+  if (baseGroupBy !== undefined && baseGroupBy !== edit.from && baseGroupBy !== edit.to) return null;
   return { ...base, group_by: edit.to };
 }

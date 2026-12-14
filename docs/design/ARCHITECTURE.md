@@ -61,19 +61,19 @@ Vis-ML 采用**单进程本机服务 + 本地 SQLite/Markdown 双源存储 + Rea
 | `facts.py` | 公共事实与版本读端口（T02 Facts）：`db_identity`、`project_info`、`run_data_revisions`、历史 `UPDATE`/`DELETE` 变更追踪器（`vis_metrics_mutations`）、表格/媒体专用变更追踪器（`vis_table_revisions`）与共享查询内存缓存 |
 | `storage.py` | `vis_migrations`（v1–v7，校验 v1 checksum，自包含 DDL 不反向导入领域模块）、项目 DB 上下文管理（SQLite PRAGMA 调优、只读连接隔离、`section="cache"` 派生写隔离与短 busy timeout）、`register_commit_hook` / `register_run_cleanup` 注册机制与安全的 `delete_run_extensions` / `delete_run_files`（`O_NOFOLLOW`） |
 | `metric_projection.py` | T06 曲线计算。使用调用方固定的事实快照，按键复用可信前缀，合并同一次追加扫描并限制采样点数。 |
-| `sidecar.py` | 零依赖 Layer-0 侧车基座：统一 `.visml-cache/` 防符号链接路径解析、64 分片锁与只读/WAL 侧车 SQLite 连接配置，被 `query_cache`、`series_cache`、`rollout_index` 复用 |
+| `sidecar.py` | 零依赖 Layer-0 侧车基座：统一 `.visml-cache/` 防符号链接目录/路径解析、64 分片锁与异常自动关闭的只读/WAL 侧车 SQLite 连接配置，被 `query_cache`、`series_cache`、`rollout_index`、`tables`（媒体预览缓存）与 `backup` 统一复用 |
 | `trackio_bridge.py` | 入度为 0 的组合根适配器：向 `trackio._spi` 注册 Vis-ML 存储、列式物化、准入、生命周期与 SDK 扩展钩子，使 `trackio -> visml` 静态依赖边为 0 |
 | `series_cache.py` | T06 本机缓存。只接收来源标识与不可变的检查点，基于 `sidecar.py` 负责有界内存、独立 SQLite 文件和异步发布，不持有项目连接。 |
 | `query_cache.py` | 读路径派生缓存侧车（`.visml-cache/query-v1-<hash>.sqlite`）。基于 `sidecar.py` 隔离目录索引、run 聚合、非标查询缓存与读侧自动摘要检查点，使全部读路径对项目 `.db` 严格只读、与训练零写锁竞争。 |
 | `columnar.py` | 写入期按 key 目录（`vis_run_metric_keys`）与紧凑二进制列式分块（`vis_metric_chunks`），在 `SQLiteStorage._insert_metric_rows` 事务内通过 `SAVEPOINT` 原子追加。使冷启动目录、曲线及 `smooth`/`range` 查询无需解析完整历史 JSON，并按 `mutation_seq` 与水位在历史改写或原始 SQL 写入时自动回退。 |
-| `app.py` | Starlette ASGI 组装、`Security`（Host/Origin 校验）、单 worker `service.lock`、`poll_inbox`（带文件签名跳过空闲项目）、`/api/vis/v1/*` HTTP 路由、`/api/vis/v1/events` WebSocket（项目级单例 `_ProjectEventHub` Pub-Sub 扇出 Broker，多连接共享单路 `metrics_producer` / `workspace_producer`，零泄漏引用计数回收与 15s `ping` 心跳）与 `orjson` 响应序列化 |
+| `app.py` | Starlette ASGI 组装、`Security`（Host/Origin 校验）、单 worker `service.lock`、`poll_inbox`（带文件签名跳过空闲项目）、`/api/vis/v1/*` HTTP 路由、`/api/vis/v1/events` WebSocket（项目级单例 `_ProjectEventHub` Pub-Sub 扇出 Broker，多连接共享单路 `metrics_producer` / `workspace_producer`，生产者异常立即摘除通道避免僵尸绑定，零泄漏引用计数回收与 15s `ping` 心跳）与 `orjson` 响应序列化 |
 | `contracts.py` | 全部请求体 Pydantic 契约（`extra="forbid"`），含规模上限（如 `MetricQuery` 最多 200 run × 200 key、`RunQuery`/`TableQuery`/`EpisodeQuery` 单页上限 500） |
 | `read_guard.py` | 重读/指标读的并发信号量（`metric_read_slots=4`、`heavy_read_slots=2`）与客户端断连监听；通过 SQLite `set_progress_handler` 在断连时及时中断长查询并返回 `499` |
 | `tracking.py` | 项目与 Run CRUD/查询/排序/分组、指标目录、曲线真值查询协调（T04/T05），将紧凑曲线提取委托给 `metric_projection.py` |
 | `tables.py` | `trackio.Table` 与独立 `Image/Audio/Video` 归一化为统一 `MediaRef` 与表格行；维护 `vis_table_rows` / `vis_table_key_columns` / `vis_run_table_*` 增量索引，仅通过 `facts.py` 与 `vis_table_revisions` 追踪表/媒体变化（不依赖 `tracking` 内部实现，纯标量追加不重扫表格），并提供轻量 `table_summary` 摘要端口 |
 | `episodes.py` | 原生多模态 Rollout 轨迹（`vis_episodes`）写入、只读分页/过滤/动态排序、详情读取与轻量 `episode_count` 摘要端口 |
 | `comparison.py` | 两 Run 对比（指标差、配置 diff、可选历史 Git 代码 diff）与 Replicate 组按精确公共 x 对齐的原始点聚合（n/mean/sample std/min/max），仅复用 `definitions.py` 纯规则，绝不消费降采样图表缓存 |
-| `layouts.py` | 正交工作区布局持久化（`vis_layouts`）：拆分为 `runs`（面板/分区/分析图）与 `explorer`（跨 Metrics/Rollouts 共享的 `pinned_runs` / `run_colors` / `group_by`，0 `catalog` 依赖，独立 CAS 版本，首次读取无损继承旧 `runs` 种子）；`RunsView` 搜索过滤保持纯临时态不触发布局写盘 |
+| `layouts.py` | 正交工作区布局持久化（`vis_layouts`）：拆分为 `runs`（面板/分区/分析图）与 `explorer`（跨 Metrics/Rollouts/Overview 共享的 `pinned_runs` / `run_colors` / `group_by`，0 `catalog` 依赖，独立 CAS 版本，首次读取无损继承并在首次覆写旧 `runs` 时同事务惰性迁移落盘）；`RunsView` 搜索过滤保持纯临时态不触发布局写盘 |
 | `overview.py` | 一站式项目摘要，组合 `tables.table_summary`、`episodes.episode_count`、`ideas.card_summaries` 与 `notes.list_notes` |
 | `notes.py` & `ideas.py` | `<data_dir>/notes/` 下的纯文件系统 + Git Markdown 笔记与 Idea 卡片直接读写、重命名、删除、全文搜索、文件树、谱系与孤立 run 分析；`notes.py` 彻底零 SQLite / 零 `trackio` / 零 `ideas` 依赖（旧 `vis_note_changes` 提案状态机已移除）；每次写入自动提交到本地 Git，支持可选 `expected_hash` CAS |
 | `address.py` & `context_index.py` | 规范 `vis://` 对象解析（复用 `uri.py` 纯语法与 `admission.py` 只读重定向）与跨对象搜索 |

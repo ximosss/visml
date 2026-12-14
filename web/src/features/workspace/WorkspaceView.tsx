@@ -3,7 +3,7 @@ import {
   ChevronsLeft, ChevronsRight, GitBranch, GitCompare, LineChart,
   MessageSquareText, Package, Plus, Sparkles,
 } from 'lucide-react';
-import { type Api, type LayoutRecord, type Metric, type Project, type Run, type RunGroup } from '../../lib/api';
+import { type Api, type ExplorerPrefsRecord, type LayoutRecord, type Metric, type Project, type Run, type RunGroup } from '../../lib/api';
 import { explorerPrefsStore } from '../../lib/layoutCommit';
 import { type SidebarEdit } from '../../lib/notebookLayout';
 import type { ArtifactSubTab, ViewTarget, WorkspaceTab } from '../../lib/liveRoute';
@@ -29,6 +29,8 @@ interface WorkspaceViewProps {
   initialRunsLayout?: LayoutRecord | null;
   initialRunsLayoutLoading?: boolean;
   onSyncRunsLayout?: (record: LayoutRecord) => void;
+  initialExplorerPrefs?: ExplorerPrefsRecord | null;
+  onSyncExplorerPrefs?: (record: ExplorerPrefsRecord) => void;
   revision: number;
   metricsRevision?: number;
   episodesRevision?: number;
@@ -64,6 +66,8 @@ export function WorkspaceView({
   initialRunsLayout = null,
   initialRunsLayoutLoading = false,
   onSyncRunsLayout,
+  initialExplorerPrefs = null,
+  onSyncExplorerPrefs,
   revision,
   metricsRevision = 0,
   episodesRevision = 0,
@@ -102,13 +106,13 @@ export function WorkspaceView({
   const previousGroup = useRef<string | null>(null);
   const preGroupSelectionRef = useRef<Set<string> | null>(null);
   const [pinnedRunIds, setPinnedRunIds] = useState<Set<string>>(
-    () => new Set(initialRunsLayout?.payload.pinned_runs ?? []),
+    () => new Set(initialExplorerPrefs?.payload.pinned_runs ?? []),
   );
   const [runGroupBy, setRunGroupBy] = useState(() =>
-    initialRunsLayout
-      ? (initialRunsLayout.generated && initialRunsLayout.payload.group_by === undefined && groups.length > 0
+    initialExplorerPrefs
+      ? (initialExplorerPrefs.generated && initialExplorerPrefs.payload.group_by === undefined && groups.length > 0
           ? 'groups'
-          : (initialRunsLayout.payload.group_by ?? ''))
+          : (initialExplorerPrefs.payload.group_by ?? ''))
       : '',
   );
   const [sidebarWidth, setSidebarWidth] = useState(276);
@@ -120,8 +124,9 @@ export function WorkspaceView({
   const groupsCountRef = useRef(groups.length);
   groupsCountRef.current = groups.length;
   const userTouchedGroupByRef = useRef(false);
-  const loadedLayoutGeneratedRef = useRef(Boolean(initialRunsLayout?.generated));
-  const loadedLayoutHasGroupByRef = useRef(initialRunsLayout?.payload.group_by !== undefined);
+  const loadedLayoutGeneratedRef = useRef(Boolean(initialExplorerPrefs?.generated));
+  const loadedLayoutHasGroupByRef = useRef(initialExplorerPrefs?.payload.group_by !== undefined);
+  const hydratedExplorerProjectRef = useRef(initialExplorerPrefs ? project.id : '');
 
   const groupNameMap = useMemo(() => {
     const map = new Map<string, string>();
@@ -143,6 +148,7 @@ export function WorkspaceView({
       userTouchedGroupByRef.current = false;
       loadedLayoutGeneratedRef.current = false;
       loadedLayoutHasGroupByRef.current = false;
+      hydratedExplorerProjectRef.current = '';
     }
   }, [project.id, runs]);
 
@@ -199,35 +205,40 @@ export function WorkspaceView({
     });
   }, [activeGroup, runs]);
 
-  // Hydrate orthogonal Run Explorer preferences (`layouts/explorer`) independently of `runs` panels
+  // Hydrate orthogonal Run Explorer preferences (`layouts/explorer`) strictly independently of `runs` panels
   useEffect(() => {
+    if (hydratedExplorerProjectRef.current === project.id) return;
+    const applyExplorerRecord = (record: ExplorerPrefsRecord) => {
+      hydratedExplorerProjectRef.current = project.id;
+      const payload = record.payload ?? {};
+      setPinnedRunIds(new Set(payload.pinned_runs ?? []));
+      loadedLayoutGeneratedRef.current = Boolean(record.generated);
+      loadedLayoutHasGroupByRef.current = payload.group_by !== undefined;
+      const defaultGrp = record.generated && payload.group_by === undefined && groupsCountRef.current > 0
+        ? 'groups'
+        : (payload.group_by ?? '');
+      setRunGroupBy(defaultGrp);
+      if (payload.run_colors) {
+        onSyncCustomRunColors(payload.run_colors);
+      }
+    };
+    if (initialExplorerPrefs) {
+      applyExplorerRecord(initialExplorerPrefs);
+      return;
+    }
     const ctrl = new AbortController();
     api
       .getExplorerPrefs(project.id, ctrl.signal)
       .then(record => {
         if (ctrl.signal.aborted) return;
-        const payload = record.payload ?? {};
-        setPinnedRunIds(new Set(payload.pinned_runs ?? []));
-        loadedLayoutGeneratedRef.current = Boolean(record.generated);
-        loadedLayoutHasGroupByRef.current = payload.group_by !== undefined && payload.group_by !== '';
-        const defaultGrp = record.generated && !payload.group_by && groupsCountRef.current > 0
-          ? 'groups'
-          : (payload.group_by ?? '');
-        setRunGroupBy(defaultGrp);
-        if (payload.run_colors) {
-          onSyncCustomRunColors(payload.run_colors);
-        }
+        applyExplorerRecord(record);
+        onSyncExplorerPrefs?.(record);
       })
       .catch(() => {
-        // Fallback to any preloaded legacy fields when explorer endpoint is unreachable
-        if (!initialRunsLayout || ctrl.signal.aborted) return;
-        setPinnedRunIds(new Set(initialRunsLayout.payload.pinned_runs ?? []));
-        if (initialRunsLayout.payload.run_colors) {
-          onSyncCustomRunColors(initialRunsLayout.payload.run_colors);
-        }
+        // Non-blocking fallback when explorer endpoint is unreachable
       });
     return () => ctrl.abort();
-  }, [api, project.id, initialRunsLayout, onSyncCustomRunColors]);
+  }, [api, project.id, initialExplorerPrefs, onSyncCustomRunColors, onSyncExplorerPrefs]);
 
   // If groups arrive after an auto-generated layout with no saved group_by, default to grouping by Group (W&B UX)
   useEffect(() => {
@@ -277,12 +288,13 @@ export function WorkspaceView({
   const persistExplorerPref = useCallback(
     async (edit: SidebarEdit) => {
       try {
-        await explorerPrefsStore(api, project.id).patch(edit);
+        const saved = await explorerPrefsStore(api, project.id).patch(edit);
+        onSyncExplorerPrefs?.(saved);
       } catch {
         // Best-effort orthogonal persistence for sidebar preferences
       }
     },
-    [api, project.id],
+    [api, project.id, onSyncExplorerPrefs],
   );
 
   const handleChangeWorkingSetIds = useCallback(

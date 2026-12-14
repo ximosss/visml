@@ -269,3 +269,52 @@ def test_explorer_prefs_domain_is_orthogonal_to_runs_layout(experiment, monkeypa
             1,
             name="explorer",
         )
+
+
+def test_runs_save_losslessly_migrates_legacy_explorer_prefs(experiment):
+    """Overwriting legacy `runs` with panel-only payload preserves sidebar prefs in `explorer`."""
+    layouts.save_layout(
+        "test-project",
+        {
+            "panels": [],
+            "pinned_runs": ["r1"],
+            "run_colors": {"r1": "#2563eb"},
+            "group_by": "groups",
+        },
+        0,
+        name="runs",
+    )
+    # Before any explorer write, saving panel-only `runs` must lazily materialize `explorer`.
+    runs2 = layouts.commit_layout(
+        "test-project",
+        {"panels": [], "grid_cols": 4},
+        1,
+        name="runs",
+    )
+    assert runs2["revision"] == 2
+    migrated = layouts.get_layout("test-project", "explorer")
+    assert migrated["generated"] is False
+    assert migrated["revision"] == 1
+    assert migrated["payload"] == {
+        "pinned_runs": ["r1"],
+        "run_colors": {"r1": "#2563eb"},
+        "group_by": "groups",
+    }
+
+
+def test_explorer_seed_distinguishes_unset_group_by_from_explicit_empty(experiment):
+    """Unset `group_by` stays omitted in generated explorer seed; explicit empty string is kept."""
+    fresh = layouts.get_layout("test-project", "explorer")
+    assert fresh["generated"] is True
+    assert fresh["payload"] == {"pinned_runs": [], "run_colors": {}}
+    assert "group_by" not in fresh["payload"]
+
+    layouts.save_layout(
+        "test-project",
+        {"panels": [], "group_by": ""},
+        0,
+        name="runs",
+    )
+    seeded = layouts.get_layout("test-project", "explorer")
+    assert seeded["generated"] is True
+    assert seeded["payload"]["group_by"] == ""

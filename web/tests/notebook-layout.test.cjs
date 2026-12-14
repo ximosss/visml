@@ -136,3 +136,30 @@ test('explorerPrefsStore persists sidebar edits orthogonally to runsLayoutStore 
   assert.deepEqual(expRes.payload.pinned_runs, ['run-1']);
   assert.equal(runsRecord.payload.pinned_runs, undefined);
 });
+
+test('explorerPrefsStore commits first group_by change from auto-defaulted groups', async () => {
+  // Both omitted group_by (current backend) and generated empty string (legacy seed) must persist.
+  for (const initialPayload of [
+    { pinned_runs: [], run_colors: {} },
+    { pinned_runs: [], run_colors: {}, group_by: '' },
+  ]) {
+    let explorerRecord = { revision: 0, generated: true, payload: initialPayload };
+    let commits = 0;
+    const api = {
+      getExplorerPrefs: async () => explorerRecord,
+      commitExplorerPrefs: async (_, { expected_revision, payload }) => {
+        commits += 1;
+        explorerRecord = { revision: expected_revision + 1, generated: false, payload };
+        return explorerRecord;
+      },
+    };
+    const res = await explorerPrefsStore(api, 'p').patch({
+      kind: 'group',
+      from: 'groups',
+      to: 'status',
+    });
+    assert.equal(commits, 1);
+    assert.equal(res.revision, 1);
+    assert.equal(res.payload.group_by, 'status');
+  }
+});

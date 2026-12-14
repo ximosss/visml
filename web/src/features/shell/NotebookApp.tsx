@@ -1,6 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Api, type ConnectionStatus,
+  Api, type ConnectionStatus, type ExplorerPrefsRecord,
   type IdeaSnapshot, type LayoutRecord, type Metric,
   type Project, type ProjectEvent, type ProjectPatchRequest, type Run, type RunGroup,
 } from '../../lib/api';
@@ -39,6 +39,7 @@ interface ProjectSnapshotCacheEntry {
   groups: RunGroup[];
   catalog: Metric[];
   initialRunsLayout: LayoutRecord | null;
+  initialExplorerPrefs: ExplorerPrefsRecord | null;
   customRunColors: Record<string, string>;
   ideaSnapshot: IdeaSnapshot | null;
 }
@@ -112,6 +113,9 @@ export function NotebookApp() {
   const [catalog, setCatalog] = useState<Metric[]>([]);
   const [initialRunsLayout, setInitialRunsLayout] = useState<LayoutRecord | null>(null);
   const [initialRunsLayoutLoading, setInitialRunsLayoutLoading] = useState(false);
+  const [initialExplorerPrefsState, setInitialExplorerPrefsState] = useState<
+    { projectId: string; record: ExplorerPrefsRecord } | null
+  >(null);
   const [ideaSnapshot, setIdeaSnapshot] = useState<IdeaSnapshot | null>(null);
   const [customRunColors, setCustomRunColors] = useState<Record<string, string>>({});
   const [revision, setRevision] = useState(0);
@@ -224,6 +228,7 @@ export function NotebookApp() {
       groups: [],
       catalog: [],
       initialRunsLayout: null,
+      initialExplorerPrefs: null,
       customRunColors: {},
       ideaSnapshot: null,
     };
@@ -239,11 +244,16 @@ export function NotebookApp() {
 
   function clearProjectData(nextProjectId?: string) {
     const cached = nextProjectId ? projectCacheRef.current.get(nextProjectId) : undefined;
-    if (cached) {
+    if (cached && nextProjectId) {
       setRuns(cached.runs);
       setGroups(cached.groups);
       setCatalog(cached.catalog);
       setInitialRunsLayout(cached.initialRunsLayout);
+      setInitialExplorerPrefsState(
+        cached.initialExplorerPrefs
+          ? { projectId: nextProjectId, record: cached.initialExplorerPrefs }
+          : null,
+      );
       setIdeaSnapshot(cached.ideaSnapshot);
       setCustomRunColors(cached.customRunColors);
     } else {
@@ -251,6 +261,7 @@ export function NotebookApp() {
       setGroups([]);
       setCatalog([]);
       setInitialRunsLayout(null);
+      setInitialExplorerPrefsState(null);
       setIdeaSnapshot(null);
       setCustomRunColors({});
     }
@@ -353,19 +364,23 @@ export function NotebookApp() {
           api.getLayout(projectId, 'runs', signal).then(runsLayout => {
             if (!current()) return;
             setInitialRunsLayout(runsLayout);
-            if (runsLayout?.payload.run_colors) {
-              setCustomRunColors(runsLayout.payload.run_colors);
-              updateProjectCache(projectId, {
-                initialRunsLayout: runsLayout,
-                customRunColors: runsLayout.payload.run_colors,
-              });
-            } else {
-              updateProjectCache(projectId, { initialRunsLayout: runsLayout });
-            }
+            updateProjectCache(projectId, { initialRunsLayout: runsLayout });
           }).catch(() => {
             // Non-blocking layout fallback
           }).finally(() => {
             if (current()) setInitialRunsLayoutLoading(false);
+          }),
+          api.getExplorerPrefs(projectId, signal).then(explorerPrefs => {
+            if (!current()) return;
+            const nextColors = explorerPrefs.payload?.run_colors ?? {};
+            setInitialExplorerPrefsState({ projectId, record: explorerPrefs });
+            setCustomRunColors(nextColors);
+            updateProjectCache(projectId, {
+              initialExplorerPrefs: explorerPrefs,
+              customRunColors: nextColors,
+            });
+          }).catch(() => {
+            // Non-blocking explorer prefs fallback
           }),
         );
       }
@@ -740,13 +755,24 @@ export function NotebookApp() {
       if (projectScope.current.projectId === projectId) {
         setInitialRunsLayout(record);
         setInitialRunsLayoutLoading(false);
-        if (record.payload.run_colors) {
-          setCustomRunColors(record.payload.run_colors);
+      }
+      updateProjectCache(projectId, { initialRunsLayout: record });
+    },
+    [updateProjectCache],
+  );
+
+  const handleSyncExplorerPrefs = useCallback(
+    (projectId: string, record: ExplorerPrefsRecord) => {
+      const nextColors = record.payload?.run_colors;
+      if (projectScope.current.projectId === projectId) {
+        setInitialExplorerPrefsState({ projectId, record });
+        if (nextColors) {
+          setCustomRunColors(nextColors);
         }
       }
       updateProjectCache(projectId, {
-        initialRunsLayout: record,
-        ...(record.payload.run_colors ? { customRunColors: record.payload.run_colors } : {}),
+        initialExplorerPrefs: record,
+        ...(nextColors ? { customRunColors: nextColors } : {}),
       });
     },
     [updateProjectCache],
@@ -908,6 +934,12 @@ export function NotebookApp() {
                     initialRunsLayout={initialRunsLayout}
                     initialRunsLayoutLoading={initialRunsLayoutLoading}
                     onSyncRunsLayout={record => handleSyncRunsLayout(activeProject.id, record)}
+                    initialExplorerPrefs={
+                      initialExplorerPrefsState?.projectId === activeProject.id
+                        ? initialExplorerPrefsState.record
+                        : null
+                    }
+                    onSyncExplorerPrefs={record => handleSyncExplorerPrefs(activeProject.id, record)}
                     revision={revision}
                     metricsRevision={metricsRevision}
                     episodesRevision={episodesRevision}

@@ -58,6 +58,30 @@ def _validate_explorer(value) -> None:
         raise ValueError("Explorer preferences exceed 256 KB")
 
 
+def _extract_explorer_seed_from_payload(raw) -> tuple[dict, bool]:
+    """Extract legacy explorer prefs from a decoded `runs` layout payload.
+
+    Leaves `group_by` omitted when unset so callers can distinguish an explicit
+    empty-string "Ungrouped" choice from a never-configured default.
+    """
+    seed: dict = {"pinned_runs": [], "run_colors": {}}
+    if not isinstance(raw, dict):
+        return seed, False
+    has_legacy = False
+    if isinstance(raw.get("pinned_runs"), list):
+        seed["pinned_runs"] = raw["pinned_runs"]
+        if raw["pinned_runs"]:
+            has_legacy = True
+    if isinstance(raw.get("run_colors"), dict):
+        seed["run_colors"] = raw["run_colors"]
+        if raw["run_colors"]:
+            has_legacy = True
+    if isinstance(raw.get("group_by"), str):
+        seed["group_by"] = raw["group_by"]
+        has_legacy = True
+    return seed, has_legacy
+
+
 def _extract_explorer_seed(conn) -> dict:
     """Seed explorer prefs from legacy runs layout when no explorer row exists yet."""
     try:
@@ -69,21 +93,13 @@ def _extract_explorer_seed(conn) -> dict:
             legacy = None
         else:
             raise
-    seed: dict = {"pinned_runs": [], "run_colors": {}, "group_by": ""}
     if not legacy:
-        return seed
+        return {"pinned_runs": [], "run_colors": {}}
     try:
         raw = json.loads(legacy["payload"])
     except Exception:
-        return seed
-    if not isinstance(raw, dict):
-        return seed
-    if isinstance(raw.get("pinned_runs"), list):
-        seed["pinned_runs"] = raw["pinned_runs"]
-    if isinstance(raw.get("run_colors"), dict):
-        seed["run_colors"] = raw["run_colors"]
-    if isinstance(raw.get("group_by"), str):
-        seed["group_by"] = raw["group_by"]
+        return {"pinned_runs": [], "run_colors": {}}
+    seed, _ = _extract_explorer_seed_from_payload(raw)
     return seed
 
 
@@ -581,10 +597,33 @@ def commit_layout(project, payload, expected_revision, name="runs"):
         ensure_schema(conn)
         conn.execute("BEGIN IMMEDIATE")
         row = conn.execute(
-            "SELECT revision FROM vis_layouts WHERE id=?", (name,)
+            "SELECT revision, payload FROM vis_layouts WHERE id=?", (name,)
         ).fetchone()
-        if (row[0] if row else 0) != expected_revision:
+        if (row["revision"] if row else 0) != expected_revision:
             raise Conflict("Layout changed; reload and merge")
+        # Lossless lazy migration: before a panel-only `runs` save overwrites a
+        # legacy `runs` row that still holds sidebar prefs, materialize `explorer`
+        # in the same transaction so pinned runs, colors, and group_by are never lost.
+        if name == "runs" and row is not None:
+            has_explorer = conn.execute(
+                "SELECT 1 FROM vis_layouts WHERE id=?", (EXPLORER_LAYOUT_ID,)
+            ).fetchone()
+            if not has_explorer:
+                try:
+                    old_raw = json.loads(row["payload"])
+                except Exception:
+                    old_raw = None
+                seed, has_legacy = _extract_explorer_seed_from_payload(old_raw)
+                if has_legacy:
+                    try:
+                        _validate_explorer(seed)
+                    except ValueError:
+                        pass
+                    else:
+                        conn.execute(
+                            "INSERT OR IGNORE INTO vis_layouts VALUES(?,?,?,?)",
+                            (EXPLORER_LAYOUT_ID, dumps(seed), 1, updated_at),
+                        )
         conn.execute(
             "INSERT INTO vis_layouts VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload,revision=excluded.revision,updated_at=excluded.updated_at",
             (name, serialized, next_revision, updated_at),

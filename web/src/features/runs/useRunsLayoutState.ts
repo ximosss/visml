@@ -179,7 +179,9 @@ export function useRunsLayoutState({
     setTableSectionOverrides(payload.table_section_overrides ?? {});
     setSummaryTableOrder(payload.summary_table_order ?? []);
     setXAxis(payload.x_axis ?? 'defined');
-    setSearch(payload.filter_regex ?? '');
+    if (!explorerManaged) {
+      setSearch(payload.filter_regex ?? '');
+    }
     setCollapsedSections(new Set(payload.collapsed_sections ?? []));
     autoCollapseAppliedRef.current = !record.generated && record.revision > 0;
     setSectionOrder(payload.section_order ?? []);

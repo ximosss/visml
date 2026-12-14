@@ -124,7 +124,7 @@ export function explorerPrefsStore(api: ExplorerPrefsApi, project: string, signa
       const attempt = async () => {
         signal?.throwIfAborted();
         const base = await api.getExplorerPrefs(project, signal);
-        const draft = applyExplorerPrefEdit(base.payload ?? {}, edit);
+        const draft = applyExplorerPrefEdit(base.payload ?? {}, edit, { generated: base.generated });
         return draft ? commit(base, draft) : base;
       };
       try {
