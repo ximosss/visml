@@ -444,6 +444,26 @@ def test_cross_package_trackio_visml_has_zero_sccs():
     assert cross_sccs == []
 
 
+def test_trackio_package_has_zero_static_visml_imports():
+    """Unidirectional package boundary: `trackio/` must never statically import `visml`."""
+    root = Path(__file__).resolve().parents[2] / "trackio"
+    offenders: list[tuple[str, str]] = []
+    for path in sorted(root.rglob("*.py")):
+        if "frontend" in path.parts:
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == "visml" or alias.name.startswith("visml."):
+                        offenders.append((str(path.relative_to(root)), alias.name))
+            elif isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                if mod == "visml" or mod.startswith("visml."):
+                    offenders.append((str(path.relative_to(root)), mod))
+    assert offenders == [], f"Found static trackio->visml imports: {offenders}"
+
+
 def test_a0_commit_boundary_failed_write_replay_idempotency_and_idle_skip(
     isolated_storage,
 ):

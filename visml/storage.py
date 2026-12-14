@@ -27,6 +27,7 @@ from visml.projections import (
 __all__ = [
     "Conflict",
     "SCHEMA",
+    "StaleWrite",
     "data_root",
     "db",
     "delete_run_extensions",

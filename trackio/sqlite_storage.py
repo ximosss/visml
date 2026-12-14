@@ -27,6 +27,7 @@ import huggingface_hub as hf
 import orjson
 
 from trackio import cas, references
+from trackio._spi import get_spi
 from trackio.commit_scheduler import CommitScheduler
 from trackio.dummy_commit_scheduler import DummyCommitScheduler
 from trackio.typehints import (
@@ -583,10 +584,7 @@ class SQLiteStorage:
         ],
     }
 
-    from visml.admission import admitted_connection as _move_admitted_connection
-
     @staticmethod
-    @_move_admitted_connection
     @contextmanager
     def _get_connection(
         db_path: Path,
@@ -595,36 +593,37 @@ class SQLiteStorage:
         configure_pragmas: bool = True,
         row_factory=sqlite3.Row,
     ) -> Iterator[sqlite3.Connection]:
-        if on_spaces():
-            # On Spaces, all callers share a single persistent connection
-            # that is pragma-configured at creation time. The `configure_pragmas`
-            # flag is intentionally ignored here — the pragmas (journal mode,
-            # synchronous, locking mode) don't affect query semantics.
-            access_lock = _get_db_access_lock(db_path)
-            access_lock.acquire()
-            try:
-                conn = _get_or_create_persistent_conn(db_path, timeout=timeout)
-                conn.row_factory = row_factory
-                changes_before = conn.total_changes
+        with get_spi().admit_connection(db_path):
+            if on_spaces():
+                # On Spaces, all callers share a single persistent connection
+                # that is pragma-configured at creation time. The `configure_pragmas`
+                # flag is intentionally ignored here — the pragmas (journal mode,
+                # synchronous, locking mode) don't affect query semantics.
+                access_lock = _get_db_access_lock(db_path)
+                access_lock.acquire()
                 try:
+                    conn = _get_or_create_persistent_conn(db_path, timeout=timeout)
+                    conn.row_factory = row_factory
+                    changes_before = conn.total_changes
+                    try:
+                        with conn:
+                            yield conn
+                    finally:
+                        if conn.total_changes != changes_before:
+                            _bump_db_write_generation(db_path)
+                finally:
+                    access_lock.release()
+            else:
+                conn = sqlite3.connect(str(db_path), timeout=timeout)
+                try:
+                    if configure_pragmas:
+                        _configure_sqlite_pragmas(conn)
+                    if row_factory is not None:
+                        conn.row_factory = row_factory
                     with conn:
                         yield conn
                 finally:
-                    if conn.total_changes != changes_before:
-                        _bump_db_write_generation(db_path)
-            finally:
-                access_lock.release()
-        else:
-            conn = sqlite3.connect(str(db_path), timeout=timeout)
-            try:
-                if configure_pragmas:
-                    _configure_sqlite_pragmas(conn)
-                if row_factory is not None:
-                    conn.row_factory = row_factory
-                with conn:
-                    yield conn
-            finally:
-                conn.close()
+                    conn.close()
 
     @staticmethod
     def _get_process_lock(project: str) -> ProcessLock:
@@ -659,9 +658,7 @@ class SQLiteStorage:
         Initialize the SQLite database with required tables.
         Returns the database path.
         """
-        from visml.admission import assert_no_pending_run_moves
-
-        assert_no_pending_run_moves(data_dir=TRACKIO_DIR)
+        get_spi().assert_no_pending_run_moves(data_dir=TRACKIO_DIR)
         SQLiteStorage._ensure_hub_loaded()
         db_path = SQLiteStorage.get_project_db_path(project)
         db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -985,8 +982,7 @@ class SQLiteStorage:
                     )
 
                 SQLiteStorage._apply_schema_migrations(cursor)
-                from visml.storage import migrate
-                migrate(conn)
+                get_spi().migrate_db(conn)
                 if SQLiteStorage._supports_run_ids(conn):
                     cursor.execute(
                         "CREATE INDEX IF NOT EXISTS idx_metrics_run_id_cursor ON metrics(run_id, id)"
@@ -2042,15 +2038,13 @@ class SQLiteStorage:
             timestamps = [datetime.now(timezone.utc).isoformat()] * len(metrics_list)
 
         if writer_token and not SQLiteStorage.get_project_db_path(project).is_file():
-            from visml.storage import StaleWrite
-            raise StaleWrite("Original local project no longer exists")
+            raise get_spi().stale_write_cls("Original local project no longer exists")
         db_path = SQLiteStorage.init_db(project)
         with SQLiteStorage._get_process_lock(project):
             with SQLiteStorage._get_connection(db_path) as conn:
                 conn.execute("BEGIN IMMEDIATE")
                 if writer_token is not None:
-                    from visml.storage import validate_writer
-                    validate_writer(conn, run_id or run, writer_token)
+                    get_spi().validate_writer(conn, run_id or run, writer_token)
                 receipt = SQLiteStorage._insert_metric_rows(
                     conn,
                     project=project,
@@ -2269,68 +2263,19 @@ class SQLiteStorage:
                 (resolved_run_id, before_max_id),
             ).fetchone()
             if inserted_count and first_rowid is not None and last_rowid is not None:
-                try:
-                    from visml import columnar as _vis_columnar
-
-                    cursor.execute("SAVEPOINT vis_columnar")
-                    try:
-                        if (
-                            inserted_count == len(metrics_list)
-                            and (last_rowid - first_rowid + 1) == inserted_count
-                        ):
-                            _vis_columnar.append_batch(
-                                cursor,
-                                resolved_run_id,
-                                before_max_id=before_max_id,
-                                row_ids=range(first_rowid, last_rowid + 1),
-                                steps=steps,
-                                timestamps=timestamps,
-                                metrics_list=indexed_metrics,
-                                payload_sizes=payload_sizes,
-                            )
-                        elif log_ids:
-                            by_lid = {
-                                lid: (indexed_metrics[idx], payload_sizes[idx])
-                                for idx, lid in enumerate(log_ids)
-                                if lid is not None
-                            }
-                            r_ids: list[int] = []
-                            r_steps: list[int] = []
-                            r_ts: list[str] = []
-                            r_metrics: list[dict] = []
-                            r_sizes: list[int] = []
-                            matched = True
-                            for rec in cursor.execute(
-                                "SELECT id, step, timestamp, log_id FROM metrics "
-                                "WHERE run_id=? AND id>? ORDER BY id",
-                                (resolved_run_id, before_max_id),
-                            ):
-                                hit = by_lid.get(rec[3])
-                                if hit is None:
-                                    matched = False
-                                    break
-                                r_ids.append(int(rec[0]))
-                                r_steps.append(int(rec[1]))
-                                r_ts.append(str(rec[2]) if rec[2] is not None else "")
-                                r_metrics.append(hit[0])
-                                r_sizes.append(hit[1])
-                            if matched and r_ids:
-                                _vis_columnar.append_batch(
-                                    cursor,
-                                    resolved_run_id,
-                                    before_max_id=before_max_id,
-                                    row_ids=r_ids,
-                                    steps=r_steps,
-                                    timestamps=r_ts,
-                                    metrics_list=r_metrics,
-                                    payload_sizes=r_sizes,
-                                )
-                        cursor.execute("RELEASE SAVEPOINT vis_columnar")
-                    except Exception:
-                        cursor.execute("ROLLBACK TO SAVEPOINT vis_columnar")
-                        cursor.execute("RELEASE SAVEPOINT vis_columnar")
-                except Exception:
-                    pass
+                get_spi().on_metrics_inserted(
+                    cursor,
+                    resolved_run_id,
+                    before_max_id=before_max_id,
+                    first_rowid=first_rowid,
+                    last_rowid=last_rowid,
+                    inserted_count=inserted_count,
+                    metrics_list=indexed_metrics,
+                    steps=steps,
+                    timestamps=timestamps,
+                    payload_sizes=payload_sizes,
+                    log_ids=log_ids,
+                )
         revision = 0
         if supports_run_ids:
             rev_table = cursor.execute(
@@ -2381,15 +2326,13 @@ class SQLiteStorage:
             raise ValueError("metrics_list and timestamps must have the same length")
 
         if writer_token and not SQLiteStorage.get_project_db_path(project).is_file():
-            from visml.storage import StaleWrite
-            raise StaleWrite("Original local project no longer exists")
+            raise get_spi().stale_write_cls("Original local project no longer exists")
         db_path = SQLiteStorage.init_db(project)
         with SQLiteStorage._get_process_lock(project):
             with SQLiteStorage._get_connection(db_path) as conn:
                 conn.execute("BEGIN IMMEDIATE")
                 if writer_token is not None:
-                    from visml.storage import validate_writer
-                    validate_writer(conn, run_id or run, writer_token)
+                    get_spi().validate_writer(conn, run_id or run, writer_token)
                 cursor = conn.cursor()
                 supports_run_ids = SQLiteStorage._supports_run_ids(
                     conn, "system_metrics"
@@ -2460,15 +2403,13 @@ class SQLiteStorage:
             timestamps = [datetime.now(timezone.utc).isoformat()] * len(titles)
 
         if writer_token and not SQLiteStorage.get_project_db_path(project).is_file():
-            from visml.storage import StaleWrite
-            raise StaleWrite("Original local project no longer exists")
+            raise get_spi().stale_write_cls("Original local project no longer exists")
         db_path = SQLiteStorage.init_db(project)
         with SQLiteStorage._get_process_lock(project):
             with SQLiteStorage._get_connection(db_path) as conn:
                 conn.execute("BEGIN IMMEDIATE")
                 if writer_token is not None:
-                    from visml.storage import validate_writer
-                    validate_writer(conn, run_id or run, writer_token)
+                    get_spi().validate_writer(conn, run_id or run, writer_token)
                 cursor = conn.cursor()
                 supports_run_ids = SQLiteStorage._supports_run_ids(conn, "alerts")
                 resolved_run_id = run_id or run
@@ -4014,11 +3955,10 @@ class SQLiteStorage:
                     SQLiteStorage._detach_run_artifact_refs(
                         cursor, run_identity[0], run_identity[1], run
                     )
-                    from visml.storage import delete_run_extensions
-                    delete_run_extensions(cursor, run_identity[1])
+                    spi = get_spi()
+                    spi.delete_run_extensions(cursor, run_identity[1])
                     conn.commit()
-                    from visml.storage import delete_run_files
-                    delete_run_files(project,run_identity[1])
+                    spi.delete_run_files(project, run_identity[1])
                     return True
                 except sqlite3.Error:
                     conn.rollback()
@@ -4407,10 +4347,7 @@ class SQLiteStorage:
             return False
 
         with SQLiteStorage._get_connection(source_db_path) as check_conn:
-            if check_conn.execute("SELECT 1 FROM sqlite_master WHERE name='vis_run_state'").fetchone():
-                identity = SQLiteStorage._resolve_run_identity(check_conn, run_name=run, run_id=run_id)
-                if identity and check_conn.execute('SELECT 1 FROM vis_run_state WHERE run_id=?', (identity[1],)).fetchone():
-                    raise NotImplementedError('Use visml.run_moves.move_run(source_project, run_id, target_project, offline=True) with the service and all writers stopped')
+            get_spi().before_move_run(check_conn, run, run_id)
         target_db_path = SQLiteStorage.init_db(new_project)
 
         first_lock, second_lock = sorted(

@@ -130,7 +130,22 @@ Html = TrackioHtml
 Object3D = TrackioObject3D
 
 
-from visml.sdk import Config, Settings
+from trackio._spi import get_spi as _get_spi
+
+Config: type
+Settings: type
+
+
+def __getattr__(name: str):
+    if name == "Config":
+        val = _get_spi().config_cls
+        globals()["Config"] = val
+        return val
+    if name == "Settings":
+        val = _get_spi().settings_cls
+        globals()["Settings"] = val
+        return val
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 config = {}
 
@@ -433,11 +448,18 @@ def init(
         id = os.environ['VISML_RUN_ID']
         resume = 'allow'
 
-    from visml.sdk import Settings as VisSettings
-    resolved_mode = mode or (settings.mode if isinstance(settings, VisSettings) else None) or os.environ.get('TRACKIO_MODE') or os.environ.get('WANDB_MODE') or 'online'
+    spi = _get_spi()
+    VisSettings = spi.settings_cls
+    resolved_mode = (
+        mode
+        or (settings.mode if VisSettings is not None and isinstance(settings, VisSettings) else None)
+        or os.environ.get('TRACKIO_MODE')
+        or os.environ.get('WANDB_MODE')
+        or 'online'
+    )
     if resolved_mode not in ('online', 'offline', 'disabled', 'shared'):
         raise ValueError('mode must be online, offline, disabled or shared')
-    if settings is not None and not isinstance(settings, VisSettings):
+    if settings is not None and (VisSettings is None or not isinstance(settings, VisSettings)):
         _emit_nonfatal_warning(
             "* Warning: settings is not used. Provided for compatibility with wandb.init(). Please create an issue at: https://github.com/gradio-app/trackio/issues if you need a specific feature implemented."
         )
@@ -453,14 +475,16 @@ def init(
         context_vars.current_run.set(None)
 
     if resolved_mode == 'disabled':
-        from visml.sdk import DisabledRun
+        DisabledRun = spi.disabled_run_cls
+        if DisabledRun is None:
+            raise NotImplementedError('Disabled mode requires an active Trackio SDK extension')
         disabled = DisabledRun(project, name=name, id=id, config=config, entity=entity, tags=tags, notes=notes)
         context_vars.current_run.set(disabled)
         context_vars.current_project.set(project)
         globals()['config'] = disabled.config
         return disabled
 
-    if isinstance(settings, VisSettings) and settings.options.get('x_disable_stats'):
+    if VisSettings is not None and isinstance(settings, VisSettings) and settings.options.get('x_disable_stats'):
         auto_log_cpu = auto_log_gpu = False
     bucket_id_was_explicit = bucket_id is not None
     space_id, server_url = utils.resolve_space_id_and_server_url(space_id, server_url)
@@ -468,9 +492,12 @@ def init(
     if resolved_mode == 'shared':
         if space_id or server_url or bucket_id or dataset_id:
             raise NotImplementedError('Shared mode currently supports local SQLite only, not remote transport')
-        from visml.shared import preflight
-        shared_settings = settings if isinstance(settings, VisSettings) else VisSettings(mode='shared')
-        shared_spec = preflight(project,id,shared_settings)
+        shared_settings = (
+            settings
+            if VisSettings is not None and isinstance(settings, VisSettings)
+            else (VisSettings(mode='shared') if VisSettings is not None else None)
+        )
+        shared_spec = spi.preflight_shared(project, id, shared_settings)
     if bucket_id is None and utils.on_spaces():
         bucket_id = os.environ.get("TRACKIO_BUCKET_ID")
     if server_url is not None and not server_url.startswith(("http://", "https://")):
@@ -659,11 +686,11 @@ def init(
     if id is not None:
         existing_run = next((record for record in existing_run_records if isinstance(record, dict) and record['id'] == id), None)
         if existing_run is None and remote_source is None and SQLiteStorage.get_project_db_path(project).exists():
-            from visml.storage import db
-            with db(project) as connection:
-                record = connection.execute('SELECT run_id,run_name FROM configs WHERE run_id=?',(id,)).fetchone()
-                if record:
-                    existing_run = {'id':record[0],'name':record[1]}
+            if spi.open_project_db is not None:
+                with spi.open_project_db(project) as connection:
+                    record = connection.execute('SELECT run_id,run_name FROM configs WHERE run_id=?',(id,)).fetchone()
+                    if record:
+                        existing_run = {'id':record[0],'name':record[1]}
         if existing_run is not None and (name is None or shared_spec):
             name = existing_run['name']
         if existing_run is not None and resume == 'never':
@@ -696,11 +723,9 @@ def init(
         and utils.get_storage_mode() == "sqlite"
         and SQLiteStorage.get_project_db_path(project).exists()
     ):
-        from visml.sdk import check_nonshared_run
-        from visml.storage import db
-
-        with db(project) as connection:
-            check_nonshared_run(connection, resolved_run_id)
+        if spi.open_project_db is not None:
+            with spi.open_project_db(project) as connection:
+                spi.check_nonshared_run(connection, resolved_run_id)
 
     if resumed and remote_source is None and existing_run and name != existing_run['name']:
         SQLiteStorage.rename_run(project, existing_run['name'], name, run_id=resolved_run_id)
@@ -803,13 +828,12 @@ def init(
 
     context_vars.current_run.set(run)
     globals()["config"] = run.config
-    from visml.sdk import persist_state, safe
     if tags is not None:
         run.tags = tags
     if notes is not None:
         run.notes = notes
     run.entity = entity
-    safe(persist_state, run)
+    spi.safe(spi.persist_state, run)
 
     # NOTE: trackio.init() deliberately does NOT mutate any logbook that happens
     # to live in the current directory. Auto-noting a dashboard cell here used to
@@ -1067,9 +1091,7 @@ def alert(
 
 def delete_project(project: str, force: bool = False) -> bool:
     """Delete a local project, refusing pending moves and retained move dependencies."""
-    from visml.lifecycle import project_deletion
-
-    with project_deletion(project):
+    with _get_spi().project_deletion(project):
         return _delete_project_unlocked(project, force)
 
 

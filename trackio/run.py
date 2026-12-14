@@ -178,9 +178,10 @@ class Run:
         if command is not None:
             self.config["_Command"] = command
 
-        from visml.sdk import Config, TrackedSummary
-        self.config = Config(self.config)
-        self.summary = TrackedSummary()
+        from trackio._spi import get_spi as _get_spi
+        _spi = _get_spi()
+        self.config = _spi.config_cls(self.config)
+        self.summary = _spi.tracked_summary_cls()
         self.tags = []
         self.notes = ''
         self._vis_metric_defs = {}
@@ -217,11 +218,10 @@ class Run:
             webhook_min_level or os.environ.get("TRACKIO_WEBHOOK_MIN_LEVEL")
         )
 
-        from visml.sdk import register_run, safe
         if self._vis_shared:
-            register_run(self)  # Claim the producer before starting any logging/monitor threads.
+            _spi.register_run(self)  # Claim the producer before starting any logging/monitor threads.
         else:
-            safe(register_run, self)
+            _spi.safe(_spi.register_run, self)
 
         if self._is_local:
             self._start_background_thread(
@@ -288,8 +288,8 @@ class Run:
         return False
 
     def define_metric(self, name, **kwargs):
-        from visml.sdk import metric_definition
-        return metric_definition(self, name, **kwargs)
+        from trackio._spi import get_spi
+        return get_spi().metric_definition(self, name, **kwargs)
 
     def flush(self, timeout=30):
         """Drain the current local queue; return False if persistence times out."""
@@ -428,8 +428,9 @@ class Run:
         for batch in batches:
             batch.persist()
         self._complete_batch(batches)
-        from visml.sdk import persist_state, safe
-        safe(persist_state, self)
+        from trackio._spi import get_spi
+        spi = get_spi()
+        spi.safe(spi.persist_state, self)
 
     def _local_batch_sender(self):
         while (
@@ -1335,15 +1336,14 @@ class Run:
                 if step is not None:
                     self._next_step = step
                 return
-            from visml.sdk import record_origins, safe
+            from trackio._spi import get_spi
 
+            spi = get_spi()
             if self._vis_shared:
-                from visml.shared import refresh_metric_definitions
-
-                safe(refresh_metric_definitions, self)
+                spi.safe(spi.refresh_metric_definitions, self)
             payload = self._vis_pending
             self._vis_pending = {}
-            safe(record_origins, self, payload)
+            spi.safe(spi.record_origins, self, payload)
             self._log_impl(payload, step)
 
     def _log_impl(self, metrics: dict, step: int | None = None):
@@ -1423,16 +1423,15 @@ class Run:
                             f"trackio.log() skipped metric {key!r}: {e}"
                         )
             metrics = serialized
-            from visml.sdk import defined_axis
+            from trackio._spi import get_spi
+            spi = get_spi()
             summary_metrics = metrics
             if self._vis_shared:
-                from visml.shared import summary_values
-
-                summary_metrics = summary_values(metrics)
+                summary_metrics = spi.summary_values(metrics)
             for metric_key, value in summary_metrics.items():
                 if self._vis_shared:
                     self._vis_summary_versions[metric_key] = self._vis_summary_versions.get(metric_key, 0) + 1
-                reducer = defined_axis(self, metric_key).get('summary') or 'last'
+                reducer = spi.defined_axis(self, metric_key).get('summary') or 'last'
                 if reducer == 'none':
                     if hasattr(self.summary, '_pop_auto'):
                         self.summary._pop_auto(metric_key)
@@ -2120,5 +2119,6 @@ class Run:
         except Exception as e:
             _emit_nonfatal_warning(f"trackio.finish() failed: {e}")
         finally:
-            from visml.sdk import persist_state, safe
-            safe(persist_state, self, exit_code=exit_code)
+            from trackio._spi import get_spi
+            spi = get_spi()
+            spi.safe(spi.persist_state, self, exit_code=exit_code)

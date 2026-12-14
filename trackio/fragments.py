@@ -189,13 +189,15 @@ def _group_by_run(records: list[dict]) -> dict[tuple, list[dict]]:
 
 
 def import_records(records: list[dict]) -> int:
+    from trackio._spi import get_spi  # noqa: PLC0415
     from trackio.sqlite_storage import SQLiteStorage  # noqa: PLC0415
-    from visml.storage import StaleWrite
+
+    stale_write_cls = get_spi().stale_write_cls
 
     def replay(write, group, token, **kwargs):
         try:
             return write(writer_token=token, **kwargs)
-        except StaleWrite:
+        except stale_write_cls:
             # Preserve the entire group before acknowledging inbox files. A
             # quarantine I/O error leaves the originals available for retry.
             import warnings
