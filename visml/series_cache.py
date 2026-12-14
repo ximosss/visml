@@ -66,7 +66,7 @@ def remember(scope: str, entries: dict[str | None, Checkpoint]):
 def connection(root: Path, *, write=False, timeout_ms=0):
     path = sidecar_path(
         root,
-        "series-v3.sqlite",
+        "series-v4.sqlite",
         create=write,
         require_existing_file=not write,
     )

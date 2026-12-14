@@ -214,22 +214,23 @@ def _autodiscover() -> None:
 
 def get_spi() -> TrackioSPI:
     """Return the active Trackio extension SPI, auto-discovering once if enabled."""
-    global _STATE, _LOAD_ERROR
+    global _ACTIVE_SPI, _STATE, _LOAD_ERROR
     spi = _ACTIVE_SPI
-    if spi is not None:
+    if spi is not None and _STATE == "loaded":
         return spi
     with _SPI_LOCK:
-        if _ACTIVE_SPI is not None:
+        if _STATE == "failed" and _LOAD_ERROR is not None:
+            raise _LOAD_ERROR
+        if _ACTIVE_SPI is not None and _STATE == "loaded":
             return _ACTIVE_SPI
         if _STATE == "loading":
             return _DEFAULT_SPI
-        if _STATE == "failed" and _LOAD_ERROR is not None:
-            raise _LOAD_ERROR
         if _STATE == "uninitialized":
             _STATE = "loading"
             try:
                 _autodiscover()
             except BaseException as exc:
+                _ACTIVE_SPI = None
                 _STATE = "failed"
                 _LOAD_ERROR = exc
                 raise

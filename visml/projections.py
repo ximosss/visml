@@ -39,8 +39,6 @@ FACT_RUN_TABLES: tuple[str, ...] = (
     "vis_resource_imports",
     "vis_resources",
     "vis_metrics_mutations",
-    "vis_metrics_replace_probe",
-    "vis_metrics_replace_id_probe",
     "vis_table_revisions",
     "vis_committed_summaries",
 )
@@ -85,7 +83,8 @@ DERIVED_PROJECTIONS: tuple[ProjectionSpec, ...] = (
 PROJECT_CACHE_TABLES: tuple[str, ...] = ("vis_query_cache",)
 
 # Current algorithm/format generation for series projections (A1).
-SERIES_PROJECTION_GENERATION = 3
+# v4 supersedes pre-fix v3 series checkpoints that could have been built from v1 columnar data.
+SERIES_PROJECTION_GENERATION = 4
 
 
 def declared_run_tables() -> tuple[str, ...]:
@@ -175,54 +174,14 @@ def ensure_mutation_tracker(conn) -> None:
         "ON CONFLICT(run_id) DO UPDATE SET mutation_seq = mutation_seq + 1; "
         "END"
     )
-    # Detect external `INSERT OR REPLACE` even when PRAGMA recursive_triggers=OFF:
-    # BEFORE INSERT records an active PK/(run_id,log_id) conflict; AFTER INSERT only
-    # fires if the row was actually replaced (INSERT OR IGNORE never fires AFTER INSERT).
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS vis_metrics_replace_probe("
-        "run_id TEXT NOT NULL, log_id TEXT NOT NULL, "
-        "PRIMARY KEY(run_id, log_id)) WITHOUT ROWID"
-    )
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS vis_metrics_replace_id_probe("
-        "metric_id INTEGER PRIMARY KEY, run_id TEXT NOT NULL) WITHOUT ROWID"
-    )
-    conn.execute(
-        "CREATE TRIGGER IF NOT EXISTS vis_metrics_mut_pre_replace_log "
-        "BEFORE INSERT ON metrics "
-        "WHEN NEW.log_id IS NOT NULL "
-        "AND EXISTS(SELECT 1 FROM metrics WHERE run_id = NEW.run_id AND log_id = NEW.log_id) "
-        "BEGIN "
-        "INSERT OR IGNORE INTO vis_metrics_replace_probe(run_id, log_id) "
-        "VALUES(NEW.run_id, NEW.log_id); "
-        "END"
-    )
-    conn.execute(
-        "CREATE TRIGGER IF NOT EXISTS vis_metrics_mut_pre_replace_id "
-        "BEFORE INSERT ON metrics "
-        "WHEN NEW.id IS NOT NULL AND EXISTS(SELECT 1 FROM metrics WHERE id = NEW.id) "
-        "BEGIN "
-        "INSERT OR REPLACE INTO vis_metrics_replace_id_probe(metric_id, run_id) "
-        "SELECT id, run_id FROM metrics WHERE id = NEW.id; "
-        "END"
-    )
-    conn.execute(
-        "CREATE TRIGGER IF NOT EXISTS vis_metrics_mut_post_replace "
-        "AFTER INSERT ON metrics "
-        "WHEN (NEW.log_id IS NOT NULL "
-        "AND EXISTS(SELECT 1 FROM vis_metrics_replace_probe WHERE run_id = NEW.run_id AND log_id = NEW.log_id)) "
-        "OR EXISTS(SELECT 1 FROM vis_metrics_replace_id_probe WHERE metric_id = NEW.id) "
-        "BEGIN "
-        "INSERT INTO vis_metrics_mutations(run_id, mutation_seq) VALUES(NEW.run_id, 1) "
-        "ON CONFLICT(run_id) DO UPDATE SET mutation_seq = mutation_seq + 1; "
-        "INSERT INTO vis_metrics_mutations(run_id, mutation_seq) "
-        "SELECT run_id, 1 FROM vis_metrics_replace_id_probe "
-        "WHERE metric_id = NEW.id AND run_id != NEW.run_id "
-        "ON CONFLICT(run_id) DO UPDATE SET mutation_seq = mutation_seq + 1; "
-        "DELETE FROM vis_metrics_replace_probe WHERE run_id = NEW.run_id AND log_id = NEW.log_id; "
-        "DELETE FROM vis_metrics_replace_id_probe WHERE metric_id = NEW.id; "
-        "END"
-    )
+    # Clean up any legacy replace-probe objects if present; the supported write
+    # protocol is append-only (`INSERT` / `INSERT OR IGNORE`) plus `UPDATE` / `DELETE`
+    # (out-of-band `INSERT OR REPLACE` with `recursive_triggers=OFF` is unsupported).
+    conn.execute("DROP TRIGGER IF EXISTS vis_metrics_mut_pre_replace_log")
+    conn.execute("DROP TRIGGER IF EXISTS vis_metrics_mut_pre_replace_id")
+    conn.execute("DROP TRIGGER IF EXISTS vis_metrics_mut_post_replace")
+    conn.execute("DROP TABLE IF EXISTS vis_metrics_replace_probe")
+    conn.execute("DROP TABLE IF EXISTS vis_metrics_replace_id_probe")
 
 
 def ensure_table_change_tracker(conn) -> None:

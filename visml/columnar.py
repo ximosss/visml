@@ -108,13 +108,10 @@ def _current_mutation_seq(cursor: sqlite3.Cursor, run_id: str) -> int | None:
         for r in cursor.execute(
             "SELECT name FROM sqlite_master WHERE name IN ("
             "'vis_metrics_mutations','vis_metrics_mut_update',"
-            "'vis_metrics_mut_delete','vis_metrics_mut_backfill',"
-            "'vis_metrics_replace_probe','vis_metrics_replace_id_probe',"
-            "'vis_metrics_mut_pre_replace_log','vis_metrics_mut_pre_replace_id',"
-            "'vis_metrics_mut_post_replace')"
+            "'vis_metrics_mut_delete','vis_metrics_mut_backfill')"
         )
     }
-    if len(names) < 9:
+    if len(names) < 4:
         return None
     row = cursor.execute(
         "SELECT mutation_seq FROM vis_metrics_mutations WHERE run_id=?",

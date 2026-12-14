@@ -98,11 +98,6 @@ _MUTATION_SCHEMA = frozenset(
         "vis_metrics_mut_update",
         "vis_metrics_mut_delete",
         "vis_metrics_mut_backfill",
-        "vis_metrics_replace_probe",
-        "vis_metrics_replace_id_probe",
-        "vis_metrics_mut_pre_replace_log",
-        "vis_metrics_mut_pre_replace_id",
-        "vis_metrics_mut_post_replace",
     }
 )
 

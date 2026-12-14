@@ -8,8 +8,11 @@ never contend on SQLite write locks with UI/CLI read paths (`runs`, `catalog`,
 from __future__ import annotations
 
 import hashlib
+import os
 import sqlite3
+import threading
 import time
+from collections import OrderedDict
 from collections.abc import Iterable, Mapping
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
@@ -27,7 +30,49 @@ from visml.sidecar import (
 
 _MAX_PAGES = DEFAULT_MAX_PAGES
 _MAX_METRICS_BLOBS = 64
+_MAX_VERIFIED_CATALOG_RUNS = 1024
 _LOCKS = StripedLocks(64)
+_VERIFIED_LOCK = threading.Lock()
+_VERIFIED_CATALOG_RUNS: OrderedDict[tuple[Any, ...], None] = OrderedDict()
+
+
+def _stat_sig(path: Path) -> tuple[int, int, int]:
+    try:
+        st = os.stat(path)
+        return (st.st_ino, st.st_mtime_ns, st.st_size)
+    except OSError:
+        return (0, 0, 0)
+
+
+def _sidecar_change_token(path: Path) -> tuple[Any, ...]:
+    """Cheap file-level change token catching both main-DB and WAL-mode writes."""
+    main_sig = _stat_sig(path)
+    wal_sig = _stat_sig(path.with_name(path.name + "-wal"))
+    change_counter = b""
+    try:
+        with path.open("rb") as fh:
+            hdr = fh.read(28)
+            if len(hdr) >= 28:
+                change_counter = hdr[24:28]
+    except OSError:
+        pass
+    return (main_sig, wal_sig, change_counter)
+
+
+def _verified_catalog_has(key: tuple[Any, ...]) -> bool:
+    with _VERIFIED_LOCK:
+        if key in _VERIFIED_CATALOG_RUNS:
+            _VERIFIED_CATALOG_RUNS.move_to_end(key)
+            return True
+    return False
+
+
+def _verified_catalog_add(key: tuple[Any, ...]) -> None:
+    with _VERIFIED_LOCK:
+        _VERIFIED_CATALOG_RUNS[key] = None
+        _VERIFIED_CATALOG_RUNS.move_to_end(key)
+        while len(_VERIFIED_CATALOG_RUNS) > _MAX_VERIFIED_CATALOG_RUNS:
+            _VERIFIED_CATALOG_RUNS.popitem(last=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -567,6 +612,7 @@ def publish_catalog_bundle(
     """Persist per-run catalog index & catalog blob to the sidecar DB."""
     if not prov.valid:
         return
+    published_runs: list[tuple[str, int, int, int, int, str]] = []
     try:
         with _open_write(root, project, prov) as conn:
             if deleted_runs:
@@ -627,6 +673,7 @@ def publish_catalog_bundle(
                             for mk, (cnt, hnum, hnon) in rkeys.items()
                         ],
                     )
+                published_runs.append((rid, gen, rev, mut_seq, key_count, keys_digest))
             conn.execute(
                 "INSERT INTO query_blobs(kind, watermark, payload, touched_at) "
                 "VALUES('catalog',?,?,?) "
@@ -635,7 +682,28 @@ def publish_catalog_bundle(
                 (watermark, result_bytes, time.time()),
             )
     except (OSError, sqlite3.Error):
-        pass
+        return
+    if published_runs:
+        try:
+            sc_path = cache_path(root, project)
+            token = _sidecar_change_token(sc_path)
+            sc_key = str(sc_path)
+            for rid, gen, rev, mut_seq, key_count, keys_digest in published_runs:
+                _verified_catalog_add(
+                    (
+                        sc_key,
+                        token,
+                        prov.db_instance,
+                        rid,
+                        gen,
+                        rev,
+                        mut_seq,
+                        key_count,
+                        keys_digest,
+                    )
+                )
+        except OSError:
+            pass
 
 
 def read_run_query_hints(
@@ -650,19 +718,28 @@ def read_run_query_hints(
 ) -> tuple[dict[str, list[str]], dict[str, dict[str, Any]]]:
     """Read optional per-run bounds and verified key-presence hints from the sidecar DB.
 
-    Negative key-presence hints are returned ONLY for runs whose full key set
-    passes `(key_count, keys_digest)` verification, preventing a truncated or
-    partially corrupted sidecar from skipping fact reads.
+    Hot queries perform an O(len(metric_keys)) point lookup:
+    - Positive hits (all requested keys present) never skip fact reads and need no full scan.
+    - Negative hints (which would skip fact reads for absent keys) require `(key_count,
+      keys_digest)` verification, memoized per `(sidecar_change_token, run_id, version)`
+      so unchanged sidecars stay O(1) while any external edit/truncation immediately
+      re-validates and falls back to facts.
     """
     rids = list(run_ids)
     if not rids or not prov.valid:
         return {}, {}
     keys: dict[str, list[str]] = {}
     bounds: dict[str, dict[str, Any]] = {}
+    try:
+        sc_path = cache_path(root, project)
+    except OSError:
+        return {}, {}
     with open_read(root, project, prov) as conn:
         if conn is None:
             return {}, {}
         try:
+            token = _sidecar_change_token(sc_path)
+            sc_key = str(sc_path)
             placeholders = ",".join("?" for _ in rids)
             for row in conn.execute(
                 "SELECT run_id, generation, revision, row_count, min_id, max_id, mutation_seq "
@@ -683,14 +760,16 @@ def read_run_query_hints(
                         "max_id": row["max_id"],
                         "n": int(row["row_count"]),
                     }
-            expected_integrity: dict[str, tuple[int, str]] = {}
+            expected_integrity: dict[str, tuple[int, int, int, int, str]] = {}
             for row in conn.execute(
                 "SELECT run_id, generation, revision, mutation_seq, key_count, keys_digest "
                 f"FROM run_catalog_meta WHERE run_id IN ({placeholders})",
                 rids,
             ):
                 rid = row["run_id"]
+                gen = int(row["generation"])
                 rev = int(row["revision"])
+                mut = int(row["mutation_seq"])
                 key_count = int(row["key_count"])
                 keys_digest = str(row["keys_digest"])
                 if (
@@ -698,34 +777,74 @@ def read_run_query_hints(
                     and key_count >= 0
                     and keys_digest
                     and revisions.get(rid) == rev
-                    and int(row["generation"]) == generations.get(rid, 0)
-                    and int(row["mutation_seq"]) == mutations.get(rid, 0)
+                    and gen == generations.get(rid, 0)
+                    and mut == mutations.get(rid, 0)
                 ):
-                    expected_integrity[rid] = (key_count, keys_digest)
+                    expected_integrity[rid] = (gen, rev, mut, key_count, keys_digest)
             if expected_integrity and metric_keys:
                 valid_rids = sorted(expected_integrity)
                 valid_marks = ",".join("?" for _ in valid_rids)
-                loaded: dict[str, dict[str, list[int]]] = {
-                    rid: {} for rid in valid_rids
-                }
+                unique_wanted = list(dict.fromkeys(metric_keys))
+                wanted_marks = ",".join("?" for _ in unique_wanted)
+                present: dict[str, set[str]] = {rid: set() for rid in valid_rids}
                 for row in conn.execute(
-                    "SELECT run_id, metric_key, count, has_numeric, has_non_numeric "
-                    f"FROM run_catalog_keys WHERE run_id IN ({valid_marks})",
-                    valid_rids,
+                    "SELECT run_id, metric_key FROM run_catalog_keys "
+                    f"WHERE run_id IN ({valid_marks}) AND metric_key IN ({wanted_marks})",
+                    (*valid_rids, *unique_wanted),
                 ):
-                    rid = row["run_id"]
-                    loaded[rid][row["metric_key"]] = [
-                        int(row["count"]),
-                        int(row["has_numeric"]),
-                        int(row["has_non_numeric"]),
-                    ]
-                for rid, (exp_count, exp_digest) in expected_integrity.items():
-                    rkeys = loaded.get(rid, {})
-                    if (
-                        len(rkeys) == exp_count
-                        and _catalog_keys_digest(rkeys) == exp_digest
-                    ):
-                        keys[rid] = [k for k in metric_keys if k in rkeys]
+                    present[row["run_id"]].add(row["metric_key"])
+                wanted_count = len(unique_wanted)
+                for rid, (
+                    gen,
+                    rev,
+                    mut,
+                    exp_count,
+                    exp_digest,
+                ) in expected_integrity.items():
+                    found = present[rid]
+                    if len(found) == wanted_count:
+                        # Positive hit for every requested key: no negative pruning.
+                        keys[rid] = list(metric_keys)
+                        continue
+                    vkey = (
+                        sc_key,
+                        token,
+                        prov.db_instance,
+                        rid,
+                        gen,
+                        rev,
+                        mut,
+                        exp_count,
+                        exp_digest,
+                    )
+                    if not _verified_catalog_has(vkey):
+                        actual_count = int(
+                            conn.execute(
+                                "SELECT COUNT(*) FROM run_catalog_keys WHERE run_id=?",
+                                (rid,),
+                            ).fetchone()[0]
+                        )
+                        if actual_count != exp_count:
+                            continue
+                        rkeys: dict[str, list[int]] = {}
+                        for krow in conn.execute(
+                            "SELECT metric_key, count, has_numeric, has_non_numeric "
+                            "FROM run_catalog_keys WHERE run_id=?",
+                            (rid,),
+                        ):
+                            rkeys[krow["metric_key"]] = [
+                                int(krow["count"]),
+                                int(krow["has_numeric"]),
+                                int(krow["has_non_numeric"]),
+                            ]
+                        if (
+                            len(rkeys) != exp_count
+                            or _catalog_keys_digest(rkeys) != exp_digest
+                        ):
+                            continue
+                        if _sidecar_change_token(sc_path) == token:
+                            _verified_catalog_add(vkey)
+                    keys[rid] = [k for k in metric_keys if k in found]
         except sqlite3.Error:
             return {}, {}
     return keys, bounds
