@@ -1,5 +1,5 @@
 import type {
-  ConnectionStatus, Metric, MetricQuery, MetricQueryResult,
+  ConnectionStatus, IndexingProgress, Metric, MetricQuery, MetricQueryResult,
   Project, ProjectEvent, Run, RunDetail, RunQueryResult,
 } from './coreTypes';
 import type {
@@ -100,6 +100,10 @@ export class Api {
 
   catalog(project: string, signal?: AbortSignal): Promise<Metric[]> {
     return this.request(`${projectPath(project)}/metrics/catalog`, signal);
+  }
+
+  indexingStatus(project: string, signal?: AbortSignal): Promise<IndexingProgress> {
+    return this.request(`${projectPath(project)}/indexing`, signal);
   }
 
   query(project: string, query: MetricQuery, signal?: AbortSignal): Promise<MetricQueryResult> {
@@ -456,7 +460,11 @@ export class Api {
           }
           return;
         }
-        if (message.type !== 'metrics.changed' && message.type !== 'workspace.changed') return;
+        if (
+          message.type !== 'metrics.changed'
+          && message.type !== 'workspace.changed'
+          && message.type !== 'indexing.progress'
+        ) return;
         lastActivityAt = Date.now();
         if (!live) {
           live = true;

@@ -121,6 +121,19 @@ export interface MetricQueryResult {
 
 export type ConnectionStatus = 'connecting' | 'live' | 'reconnecting' | 'forbidden';
 
+export interface IndexingProgress {
+  project: string;
+  active: boolean;
+  phase: 'idle' | 'catalog' | 'materializing' | string;
+  runs_done: number;
+  runs_total: number;
+  rows_scanned: number;
+  rows_total: number | null;
+  started_at: number | null;
+  updated_at: number | null;
+  seq: number;
+}
+
 export type ProjectEvent =
   | {
       type: 'connected';
@@ -137,4 +150,7 @@ export type ProjectEvent =
       project?: string;
       revision?: string;
       sections?: Record<string, string>;
-    };
+    }
+  | ({
+      type: 'indexing.progress';
+    } & IndexingProgress);

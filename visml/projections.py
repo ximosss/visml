@@ -35,6 +35,7 @@ FACT_RUN_TABLES: tuple[str, ...] = (
     "vis_run_producers",
     "vis_metric_producers",
     "vis_episodes",
+    "vis_episode_payloads",
     "vis_import_jobs",
     "vis_resource_imports",
     "vis_resources",

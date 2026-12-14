@@ -261,6 +261,9 @@ _RUNTIME_SCHEMA = frozenset(
         "vis_table_record_ids",
         "vis_table_ptr_watermarks",
         "vis_metrics_tbl_ptr_insert",
+        "vis_episode_payloads",
+        "vis_episode_payloads_run",
+        "vis_episodes_payload_delete",
     }
 )
 
@@ -292,6 +295,26 @@ def _ensure_runtime_schema(conn: sqlite3.Connection) -> None:
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_vis_metric_producers_run "
             "ON vis_metric_producers(run_id)"
+        )
+    if conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='vis_episodes'"
+    ).fetchone():
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS vis_episode_payloads(
+                episode_id TEXT PRIMARY KEY,
+                run_id TEXT NOT NULL,
+                payload BLOB NOT NULL
+            ) WITHOUT ROWID"""
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS vis_episode_payloads_run "
+            "ON vis_episode_payloads(run_id)"
+        )
+        conn.execute(
+            "CREATE TRIGGER IF NOT EXISTS vis_episodes_payload_delete "
+            "AFTER DELETE ON vis_episodes BEGIN "
+            "DELETE FROM vis_episode_payloads WHERE episode_id = OLD.id; "
+            "END"
         )
     if conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='vis_committed_summaries'"

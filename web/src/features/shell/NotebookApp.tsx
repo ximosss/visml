@@ -1,7 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Api, type ConnectionStatus, type ExplorerPrefsRecord,
-  type IdeaSnapshot, type LayoutRecord, type Metric,
+  type IdeaSnapshot, type IndexingProgress, type LayoutRecord, type Metric,
   type Project, type ProjectEvent, type ProjectPatchRequest, type Run, type RunGroup,
 } from '../../lib/api';
 import {
@@ -111,6 +111,8 @@ export function NotebookApp() {
   const [runs, setRuns] = useState<Run[]>([]);
   const [groups, setGroups] = useState<RunGroup[]>([]);
   const [catalog, setCatalog] = useState<Metric[]>([]);
+  const [catalogLoading, setCatalogLoading] = useState(false);
+  const [indexingProgress, setIndexingProgress] = useState<IndexingProgress | null>(null);
   const [initialRunsLayout, setInitialRunsLayout] = useState<LayoutRecord | null>(null);
   const [initialRunsLayoutLoading, setInitialRunsLayoutLoading] = useState(false);
   const [initialExplorerPrefsState, setInitialExplorerPrefsState] = useState<
@@ -266,6 +268,8 @@ export function NotebookApp() {
       setCustomRunColors({});
     }
     setPendingUpdates(false);
+    setCatalogLoading(false);
+    setIndexingProgress(null);
     setInitialRunsLayoutLoading(false);
     setLiveRunRevisions(new Map());
     setInspectRunId(null);
@@ -320,6 +324,8 @@ export function NotebookApp() {
     const { signal } = ctrl;
     const current = () => !signal.aborted && projectScope.current.projectId === projectId;
     const includeLayout = opts?.includeLayout ?? false;
+    const hasCachedCatalog = Boolean(projectCacheRef.current.get(projectId)?.catalog.length);
+    if (!hasCachedCatalog) setCatalogLoading(true);
     try {
       // Progressive hydration: commit each endpoint as soon as it resolves so
       // Runs / Groups / Catalog / Layout never block one another on large projects.
@@ -355,6 +361,8 @@ export function NotebookApp() {
           updateProjectCache(projectId, { catalog: metricCatalog });
         }).catch(err => {
           if (current() && !firstErr) firstErr = err;
+        }).finally(() => {
+          if (current()) setCatalogLoading(false);
         }),
       ];
       if (includeLayout) {
@@ -497,6 +505,10 @@ export function NotebookApp() {
     }, 2000);
 
     const handleWsEvent = (event: ProjectEvent) => {
+      if (event.type === 'indexing.progress') {
+        setIndexingProgress(event.active ? event : null);
+        return;
+      }
       if (event.type === 'connected') {
         if (event.reconnect) {
           dirtyFlagsRef.current.runs = true;
@@ -931,6 +943,8 @@ export function NotebookApp() {
                     onSyncCustomRunColors={handleSyncCustomRunColors}
                     groups={groups}
                     catalog={catalog}
+                    catalogLoading={catalogLoading}
+                    indexingProgress={indexingProgress}
                     initialRunsLayout={initialRunsLayout}
                     initialRunsLayoutLoading={initialRunsLayoutLoading}
                     onSyncRunsLayout={record => handleSyncRunsLayout(activeProject.id, record)}

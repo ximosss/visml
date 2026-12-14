@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useRolloutPage } from '../../lib/useRolloutPage';
 import { buildChartData, prettyMetricTitle, type NotebookBandSeries } from '../../lib/lineChart';
 import type {
-  Api, GroupAggregateResult, LayoutPanel, LayoutRecord, Metric,
+  Api, GroupAggregateResult, IndexingProgress, LayoutPanel, LayoutRecord, Metric,
   Run, RunGroup, TableCatalogEntry, TableRowRecord, XAxis,
 } from '../../lib/api';
 import type { PanelGroupAggMode } from '../../lib/extendedTypes';
@@ -49,6 +49,8 @@ export interface RunsViewProps {
   runs: Run[];
   groups: RunGroup[];
   catalog: Metric[];
+  catalogLoading?: boolean;
+  indexingProgress?: IndexingProgress | null;
   initialLayout?: LayoutRecord | null;
   initialLayoutLoading?: boolean;
   onSyncLayout?: (record: LayoutRecord) => void;
@@ -94,6 +96,8 @@ export function RunsView({
   runs,
   groups,
   catalog,
+  catalogLoading = false,
+  indexingProgress = null,
   initialLayout = null,
   initialLayoutLoading = false,
   onSyncLayout,
@@ -795,6 +799,7 @@ export function RunsView({
           <div ref={canvasScrollRef} onScroll={onScroll} className="flex-1 overflow-y-auto px-4 py-3">
             <RunsSectionList
               api={api} projectId={projectId} runs={runs} catalog={catalog}
+              catalogLoading={catalogLoading} indexingProgress={indexingProgress}
               selectedRunList={selectedRunList} selectedRunsObj={selectedRunsObj} runColorMap={runColorMap}
               samplesRevision={samplesRevision} theme={theme} showLegend={layout.showLegend}
               syncCrosshair={layout.syncCrosshair} tooltipMode={layout.tooltipMode}

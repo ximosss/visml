@@ -17,6 +17,7 @@ import orjson
 from visml import (
     columnar,
     facts,
+    indexing,
     metric_projection,
     query_cache,
     read_guard,
@@ -1142,303 +1143,379 @@ def catalog(project):
             deleted_runs: list[str] = []
             flushed_rows = 0
             last_flush = time.monotonic()
+            progress_active = False
+            progress_runs_done = 0
+            progress_runs_total = 0
+            progress_rows_scanned = 0
+            progress_rows_total: int | None = None
+            last_progress_emit = 0.0
 
-            with db(project, readonly=True, streaming_scan=True) as conn:
-                conn.execute("BEGIN")
-                (
-                    prov,
-                    revisions,
-                    generations,
-                    tracker_ready,
-                    mut_seqs,
-                    watermark,
-                    mem_key,
-                ) = _read_catalog_header(conn, db_id)
-                mem_hit = _query_mem_get(mem_key)
-                if mem_hit is not None:
-                    return mem_hit
-
-                sidecar = (
-                    query_cache.read_catalog_bundle(root, project, prov, watermark)
-                    if prov.valid and tracker_ready
-                    else {
-                        "blob": None,
-                        "meta_by_run": {},
-                        "keys_by_run": {},
-                        "agg_bounds": {},
-                    }
+            def _emit_catalog_progress(*, force: bool = False) -> None:
+                nonlocal last_progress_emit
+                if not progress_active:
+                    return
+                now = time.monotonic()
+                if not force and (now - last_progress_emit) < 0.2:
+                    return
+                last_progress_emit = now
+                indexing.update(
+                    project,
+                    "catalog",
+                    runs_done=progress_runs_done,
+                    runs_total=progress_runs_total,
+                    rows_scanned=progress_rows_scanned,
+                    rows_total=progress_rows_total,
                 )
-                if sidecar["blob"] is not None:
-                    parsed = sidecar["blob"]
-                    _query_mem_put(mem_key, parsed)
-                    return parsed
 
-                meta_by_run: dict[str, tuple[int, int, int, int, int, int]] = sidecar[
-                    "meta_by_run"
-                ]
-                keys_by_run: dict[str, dict[str, list[int]]] = sidecar["keys_by_run"]
-                raw_agg_bounds: dict[str, tuple[int, int, int, int, int, int]] = (
-                    sidecar.get("agg_bounds", {})
-                )
-                agg_bounds: dict[str, tuple[int, int, int]] = {}
-                for rid, (
-                    ag_gen,
-                    ag_rev,
-                    ag_mut,
-                    mn,
-                    mx,
-                    cnt,
-                ) in raw_agg_bounds.items():
-                    rev = revisions.get(rid, 0)
-                    if (
-                        tracker_ready
-                        and rev > 0
-                        and ag_gen == generations.get(rid, 0)
-                        and ag_rev == rev
-                        and ag_mut == mut_seqs.get(rid, 0)
-                    ):
-                        agg_bounds[rid] = (mn, mx, cnt)
+            try:
+                with db(project, readonly=True, streaming_scan=True) as conn:
+                    conn.execute("BEGIN")
+                    (
+                        prov,
+                        revisions,
+                        generations,
+                        tracker_ready,
+                        mut_seqs,
+                        watermark,
+                        mem_key,
+                    ) = _read_catalog_header(conn, db_id)
+                    mem_hit = _query_mem_get(mem_key)
+                    if mem_hit is not None:
+                        return mem_hit
 
-                pending_cold: list[str] = []
-                pending_incremental: list[str] = []
-                for rid, rev in revisions.items():
-                    read_guard.check_cancelled()
-                    meta = meta_by_run.get(rid)
-                    run_gen = generations.get(rid, 0)
-                    run_mut = mut_seqs.get(rid, 0)
-                    if (
-                        meta is not None
-                        and tracker_ready
-                        and rev > 0
-                        and meta[0] == run_gen
-                        and meta[1] == rev
-                        and meta[5] == run_mut
-                    ):
-                        continue
-                    can_incremental = (
-                        meta is not None
-                        and tracker_ready
-                        and meta[0] == run_gen
-                        and 0 < meta[1] < rev
-                        and meta[2] > 0
-                        and meta[3] > 0
-                        and meta[5] == run_mut
+                    sidecar = (
+                        query_cache.read_catalog_bundle(root, project, prov, watermark)
+                        if prov.valid and tracker_ready
+                        else {
+                            "blob": None,
+                            "meta_by_run": {},
+                            "keys_by_run": {},
+                            "agg_bounds": {},
+                        }
                     )
-                    if can_incremental:
-                        pending_incremental.append(rid)
-                    else:
-                        pending_cold.append(rid)
+                    if sidecar["blob"] is not None:
+                        parsed = sidecar["blob"]
+                        _query_mem_put(mem_key, parsed)
+                        return parsed
 
-                def _record_run(
-                    rid: str,
-                    last_id: int,
-                    row_count: int,
-                    total_bytes: int,
-                    rkeys: dict[str, list[int]],
-                    scanned_rows: int,
-                ) -> None:
-                    nonlocal flushed_rows, last_flush
-                    keys_by_run[rid] = rkeys
-                    run_gen = generations.get(rid, 0)
-                    run_mut = mut_seqs.get(rid, 0)
-                    rev = revisions[rid]
-                    updated_meta.append(
-                        (rid, run_gen, rev, last_id, row_count, total_bytes, run_mut)
+                    meta_by_run: dict[str, tuple[int, int, int, int, int, int]] = (
+                        sidecar["meta_by_run"]
                     )
-                    updated_keys[rid] = rkeys
-                    flushed_rows += scanned_rows
-                    now = time.monotonic()
-                    if (
-                        tracker_ready
-                        and prov.valid
-                        and updated_meta
-                        and (
-                            flushed_rows >= _CATALOG_CHECKPOINT_ROWS
-                            or (
-                                flushed_rows > 0
-                                and now - last_flush >= _CATALOG_CHECKPOINT_INTERVAL_S
-                            )
+                    keys_by_run: dict[str, dict[str, list[int]]] = sidecar[
+                        "keys_by_run"
+                    ]
+                    raw_agg_bounds: dict[str, tuple[int, int, int, int, int, int]] = (
+                        sidecar.get("agg_bounds", {})
+                    )
+                    agg_bounds: dict[str, tuple[int, int, int]] = {}
+                    for rid, (
+                        ag_gen,
+                        ag_rev,
+                        ag_mut,
+                        mn,
+                        mx,
+                        cnt,
+                    ) in raw_agg_bounds.items():
+                        rev = revisions.get(rid, 0)
+                        if (
+                            tracker_ready
+                            and rev > 0
+                            and ag_gen == generations.get(rid, 0)
+                            and ag_rev == rev
+                            and ag_mut == mut_seqs.get(rid, 0)
+                        ):
+                            agg_bounds[rid] = (mn, mx, cnt)
+
+                    pending_cold: list[str] = []
+                    pending_incremental: list[str] = []
+                    for rid, rev in revisions.items():
+                        read_guard.check_cancelled()
+                        meta = meta_by_run.get(rid)
+                        run_gen = generations.get(rid, 0)
+                        run_mut = mut_seqs.get(rid, 0)
+                        if (
+                            meta is not None
+                            and tracker_ready
+                            and rev > 0
+                            and meta[0] == run_gen
+                            and meta[1] == rev
+                            and meta[5] == run_mut
+                        ):
+                            continue
+                        can_incremental = (
+                            meta is not None
+                            and tracker_ready
+                            and meta[0] == run_gen
+                            and 0 < meta[1] < rev
+                            and meta[2] > 0
+                            and meta[3] > 0
+                            and meta[5] == run_mut
                         )
-                    ):
-                        query_cache.publish_catalog_progress(
-                            root,
-                            project,
-                            prov,
-                            updated_meta=updated_meta,
-                            updated_keys=updated_keys,
-                        )
-                        updated_meta.clear()
-                        updated_keys.clear()
-                        flushed_rows = 0
-                        last_flush = now
-
-                # 1. Incremental appends (fast index tail scans).
-                for rid in pending_incremental:
-                    read_guard.check_cancelled()
-                    meta = meta_by_run[rid]
-                    _, _, prev_last_id, prev_rows, prev_bytes, _ = meta
-                    last_id, row_count, total_bytes, rkeys = _scan_run_catalog_rows(
-                        conn,
-                        rid,
-                        after_id=prev_last_id,
-                        seed_keys=keys_by_run.get(rid),
-                        seed_rows=prev_rows,
-                        seed_bytes=prev_bytes,
-                    )
-                    _record_run(
-                        rid,
-                        last_id,
-                        row_count,
-                        total_bytes,
-                        rkeys,
-                        max(0, row_count - prev_rows),
-                    )
-
-                # 2. Cold runs: try columnar first; collect remaining non-columnar runs.
-                non_columnar_cold: list[str] = []
-                for rid in pending_cold:
-                    read_guard.check_cancelled()
-                    run_mut = mut_seqs.get(rid, 0)
-                    col_hit = (
-                        columnar.read_run_catalog(conn, rid, mut_seq=run_mut)
-                        if tracker_ready
-                        else None
-                    )
-                    if col_hit is not None:
-                        col_last_id, col_rows, col_bytes, col_keys = col_hit
-                        max_row = conn.execute(
-                            "SELECT MAX(id) FROM metrics WHERE run_id=?", (rid,)
-                        ).fetchone()
-                        actual_max_id = int(max_row[0] or 0) if max_row else 0
-                        if actual_max_id <= col_last_id:
-                            last_id, row_count, total_bytes, rkeys = (
-                                col_last_id,
-                                col_rows,
-                                col_bytes,
-                                col_keys,
-                            )
-                            scanned = 0
+                        if can_incremental:
+                            pending_incremental.append(rid)
                         else:
-                            last_id, row_count, total_bytes, rkeys = (
-                                _scan_run_catalog_rows(
-                                    conn,
-                                    rid,
-                                    after_id=col_last_id,
-                                    seed_keys=col_keys,
-                                    seed_rows=col_rows,
-                                    seed_bytes=col_bytes,
+                            pending_cold.append(rid)
+
+                    progress_runs_total = len(revisions)
+                    progress_runs_done = (
+                        progress_runs_total
+                        - len(pending_incremental)
+                        - len(pending_cold)
+                    )
+                    if pending_cold:
+                        progress_active = True
+                        _emit_catalog_progress(force=True)
+
+                    def _record_run(
+                        rid: str,
+                        last_id: int,
+                        row_count: int,
+                        total_bytes: int,
+                        rkeys: dict[str, list[int]],
+                        scanned_rows: int,
+                    ) -> None:
+                        nonlocal flushed_rows, last_flush
+                        nonlocal progress_runs_done, progress_rows_scanned
+                        keys_by_run[rid] = rkeys
+                        run_gen = generations.get(rid, 0)
+                        run_mut = mut_seqs.get(rid, 0)
+                        rev = revisions[rid]
+                        updated_meta.append(
+                            (
+                                rid,
+                                run_gen,
+                                rev,
+                                last_id,
+                                row_count,
+                                total_bytes,
+                                run_mut,
+                            )
+                        )
+                        updated_keys[rid] = rkeys
+                        flushed_rows += scanned_rows
+                        progress_runs_done += 1
+                        progress_rows_scanned += scanned_rows
+                        _emit_catalog_progress()
+                        now = time.monotonic()
+                        if (
+                            tracker_ready
+                            and prov.valid
+                            and updated_meta
+                            and (
+                                flushed_rows >= _CATALOG_CHECKPOINT_ROWS
+                                or (
+                                    flushed_rows > 0
+                                    and now - last_flush
+                                    >= _CATALOG_CHECKPOINT_INTERVAL_S
                                 )
                             )
-                            scanned = max(0, row_count - col_rows)
-                        _record_run(
-                            rid, last_id, row_count, total_bytes, rkeys, scanned
-                        )
-                    else:
-                        non_columnar_cold.append(rid)
-
-                # 3. Non-columnar cold runs: resolve PK bounds from covering index
-                #    so contiguous runs scan sequentially in physical PK order and
-                #    multiple interleaved runs share one single sequential table pass.
-                if non_columnar_cold:
-                    missing_bounds = [
-                        rid for rid in non_columnar_cold if rid not in agg_bounds
-                    ]
-                    if missing_bounds:
-                        if len(missing_bounds) >= 4:
-                            for r in conn.execute(
-                                "SELECT run_id, COUNT(*), MIN(id), MAX(id) "
-                                "FROM metrics GROUP BY run_id"
-                            ):
-                                read_guard.check_cancelled()
-                                if r[1] and r[2] is not None and r[3] is not None:
-                                    agg_bounds[r[0]] = (
-                                        int(r[2]),
-                                        int(r[3]),
-                                        int(r[1]),
-                                    )
-                        else:
-                            for rid in missing_bounds:
-                                read_guard.check_cancelled()
-                                r = conn.execute(
-                                    "SELECT COUNT(*), MIN(id), MAX(id) "
-                                    "FROM metrics WHERE run_id=?",
-                                    (rid,),
-                                ).fetchone()
-                                if r and r[0] and r[1] is not None and r[2] is not None:
-                                    agg_bounds[rid] = (
-                                        int(r[1]),
-                                        int(r[2]),
-                                        int(r[0]),
-                                    )
-
-                    contiguous_cold: list[tuple[int, str, tuple[int, int, int]]] = []
-                    interleaved_cold: list[str] = []
-                    empty_cold: list[str] = []
-                    for rid in non_columnar_cold:
-                        b = agg_bounds.get(rid)
-                        if b is None or b[2] == 0:
-                            empty_cold.append(rid)
-                        elif _is_contiguous_bounds(b):
-                            contiguous_cold.append((b[0], rid, b))
-                        else:
-                            interleaved_cold.append(rid)
-
-                    for rid in empty_cold:
-                        _record_run(rid, 0, 0, 0, {}, 0)
-
-                    # Scan contiguous runs in ascending min_id order for linear disk I/O.
-                    contiguous_cold.sort(key=lambda item: item[0])
-                    for _, rid, b in contiguous_cold:
-                        read_guard.check_cancelled()
-                        last_id, row_count, total_bytes, rkeys = _scan_run_catalog_rows(
-                            conn, rid, bounds=b
-                        )
-                        _record_run(
-                            rid, last_id, row_count, total_bytes, rkeys, row_count
-                        )
-
-                    if len(interleaved_cold) >= 2:
-                        lo = min(agg_bounds[rid][0] for rid in interleaved_cold)
-                        hi = max(agg_bounds[rid][1] for rid in interleaved_cold)
-                        batch_res = _scan_interleaved_catalog_rows(
-                            conn, set(interleaved_cold), lo, hi
-                        )
-                        for rid in interleaved_cold:
-                            last_id, row_count, total_bytes, rkeys = batch_res[rid]
-                            _record_run(
-                                rid, last_id, row_count, total_bytes, rkeys, row_count
+                        ):
+                            query_cache.publish_catalog_progress(
+                                root,
+                                project,
+                                prov,
+                                updated_meta=updated_meta,
+                                updated_keys=updated_keys,
                             )
-                    else:
-                        for rid in interleaved_cold:
+                            updated_meta.clear()
+                            updated_keys.clear()
+                            flushed_rows = 0
+                            last_flush = now
+
+                    # 1. Incremental appends (fast index tail scans).
+                    for rid in pending_incremental:
+                        read_guard.check_cancelled()
+                        meta = meta_by_run[rid]
+                        _, _, prev_last_id, prev_rows, prev_bytes, _ = meta
+                        last_id, row_count, total_bytes, rkeys = _scan_run_catalog_rows(
+                            conn,
+                            rid,
+                            after_id=prev_last_id,
+                            seed_keys=keys_by_run.get(rid),
+                            seed_rows=prev_rows,
+                            seed_bytes=prev_bytes,
+                        )
+                        _record_run(
+                            rid,
+                            last_id,
+                            row_count,
+                            total_bytes,
+                            rkeys,
+                            max(0, row_count - prev_rows),
+                        )
+
+                    # 2. Cold runs: try columnar first; collect remaining non-columnar runs.
+                    non_columnar_cold: list[str] = []
+                    for rid in pending_cold:
+                        read_guard.check_cancelled()
+                        run_mut = mut_seqs.get(rid, 0)
+                        col_hit = (
+                            columnar.read_run_catalog(conn, rid, mut_seq=run_mut)
+                            if tracker_ready
+                            else None
+                        )
+                        if col_hit is not None:
+                            col_last_id, col_rows, col_bytes, col_keys = col_hit
+                            max_row = conn.execute(
+                                "SELECT MAX(id) FROM metrics WHERE run_id=?", (rid,)
+                            ).fetchone()
+                            actual_max_id = int(max_row[0] or 0) if max_row else 0
+                            if actual_max_id <= col_last_id:
+                                last_id, row_count, total_bytes, rkeys = (
+                                    col_last_id,
+                                    col_rows,
+                                    col_bytes,
+                                    col_keys,
+                                )
+                                scanned = 0
+                            else:
+                                last_id, row_count, total_bytes, rkeys = (
+                                    _scan_run_catalog_rows(
+                                        conn,
+                                        rid,
+                                        after_id=col_last_id,
+                                        seed_keys=col_keys,
+                                        seed_rows=col_rows,
+                                        seed_bytes=col_bytes,
+                                    )
+                                )
+                                scanned = max(0, row_count - col_rows)
+                            _record_run(
+                                rid, last_id, row_count, total_bytes, rkeys, scanned
+                            )
+                        else:
+                            non_columnar_cold.append(rid)
+
+                    # 3. Non-columnar cold runs: resolve PK bounds from covering index
+                    #    so contiguous runs scan sequentially in physical PK order and
+                    #    multiple interleaved runs share one single sequential table pass.
+                    if non_columnar_cold:
+                        missing_bounds = [
+                            rid for rid in non_columnar_cold if rid not in agg_bounds
+                        ]
+                        if missing_bounds:
+                            if len(missing_bounds) >= 4:
+                                for r in conn.execute(
+                                    "SELECT run_id, COUNT(*), MIN(id), MAX(id) "
+                                    "FROM metrics GROUP BY run_id"
+                                ):
+                                    read_guard.check_cancelled()
+                                    if r[1] and r[2] is not None and r[3] is not None:
+                                        agg_bounds[r[0]] = (
+                                            int(r[2]),
+                                            int(r[3]),
+                                            int(r[1]),
+                                        )
+                            else:
+                                for rid in missing_bounds:
+                                    read_guard.check_cancelled()
+                                    r = conn.execute(
+                                        "SELECT COUNT(*), MIN(id), MAX(id) "
+                                        "FROM metrics WHERE run_id=?",
+                                        (rid,),
+                                    ).fetchone()
+                                    if (
+                                        r
+                                        and r[0]
+                                        and r[1] is not None
+                                        and r[2] is not None
+                                    ):
+                                        agg_bounds[rid] = (
+                                            int(r[1]),
+                                            int(r[2]),
+                                            int(r[0]),
+                                        )
+
+                        progress_rows_total = progress_rows_scanned + sum(
+                            agg_bounds[rid][2]
+                            for rid in non_columnar_cold
+                            if rid in agg_bounds
+                        )
+                        _emit_catalog_progress(force=True)
+
+                        contiguous_cold: list[
+                            tuple[int, str, tuple[int, int, int]]
+                        ] = []
+                        interleaved_cold: list[str] = []
+                        empty_cold: list[str] = []
+                        for rid in non_columnar_cold:
+                            b = agg_bounds.get(rid)
+                            if b is None or b[2] == 0:
+                                empty_cold.append(rid)
+                            elif _is_contiguous_bounds(b):
+                                contiguous_cold.append((b[0], rid, b))
+                            else:
+                                interleaved_cold.append(rid)
+
+                        for rid in empty_cold:
+                            _record_run(rid, 0, 0, 0, {}, 0)
+
+                        # Scan contiguous runs in ascending min_id order for linear disk I/O.
+                        contiguous_cold.sort(key=lambda item: item[0])
+                        for _, rid, b in contiguous_cold:
                             read_guard.check_cancelled()
                             last_id, row_count, total_bytes, rkeys = (
-                                _scan_run_catalog_rows(conn, rid)
+                                _scan_run_catalog_rows(conn, rid, bounds=b)
                             )
                             _record_run(
                                 rid, last_id, row_count, total_bytes, rkeys, row_count
                             )
 
-                deleted_runs = [rid for rid in meta_by_run if rid not in revisions]
-                for rid in deleted_runs:
-                    keys_by_run.pop(rid, None)
+                        if len(interleaved_cold) >= 2:
+                            lo = min(agg_bounds[rid][0] for rid in interleaved_cold)
+                            hi = max(agg_bounds[rid][1] for rid in interleaved_cold)
+                            batch_res = _scan_interleaved_catalog_rows(
+                                conn, set(interleaved_cold), lo, hi
+                            )
+                            for rid in interleaved_cold:
+                                last_id, row_count, total_bytes, rkeys = batch_res[rid]
+                                _record_run(
+                                    rid,
+                                    last_id,
+                                    row_count,
+                                    total_bytes,
+                                    rkeys,
+                                    row_count,
+                                )
+                        else:
+                            for rid in interleaved_cold:
+                                read_guard.check_cancelled()
+                                last_id, row_count, total_bytes, rkeys = (
+                                    _scan_run_catalog_rows(conn, rid)
+                                )
+                                _record_run(
+                                    rid,
+                                    last_id,
+                                    row_count,
+                                    total_bytes,
+                                    rkeys,
+                                    row_count,
+                                )
 
-                result = _build_catalog_entries(keys_by_run)
+                    deleted_runs = [rid for rid in meta_by_run if rid not in revisions]
+                    for rid in deleted_runs:
+                        keys_by_run.pop(rid, None)
 
-            # Persist remaining per-run index entries & final catalog blob to sidecar DB.
-            read_guard.check_cancelled()
-            if tracker_ready and prov.valid:
-                query_cache.publish_catalog_bundle(
-                    root,
-                    project,
-                    prov,
-                    watermark=watermark,
-                    result_bytes=orjson.dumps(result),
-                    updated_meta=updated_meta,
-                    updated_keys=updated_keys,
-                    deleted_runs=deleted_runs,
-                )
-            _query_mem_put(mem_key, result)
-            return result
+                    result = _build_catalog_entries(keys_by_run)
+
+                # Persist remaining per-run index entries & final catalog blob to sidecar DB.
+                read_guard.check_cancelled()
+                if tracker_ready and prov.valid:
+                    query_cache.publish_catalog_bundle(
+                        root,
+                        project,
+                        prov,
+                        watermark=watermark,
+                        result_bytes=orjson.dumps(result),
+                        updated_meta=updated_meta,
+                        updated_keys=updated_keys,
+                        deleted_runs=deleted_runs,
+                    )
+                _query_mem_put(mem_key, result)
+                return result
+            finally:
+                if progress_active:
+                    indexing.finish(project, "catalog")
 
 
 def _empty_series(rid: str, key: str, rev: int) -> dict[str, Any]:

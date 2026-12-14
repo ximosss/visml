@@ -266,3 +266,28 @@ test('WS server ping heartbeat marks live and resets backoff without emitting on
   assert.deepEqual(env.delays, [1000, 1000]); // backoff reset by ping
   stop();
 });
+
+test('WS indexing.progress events forward live cold-boot progress and mark connection live', t => {
+  const env = sockets(t);
+  const events = [];
+  const statuses = [];
+  const stop = new Api().subscribe('p', ev => events.push(ev), s => statuses.push(s));
+  env.instances[0].open();
+  env.instances[0].message({
+    type: 'indexing.progress',
+    project: 'p',
+    active: true,
+    phase: 'catalog',
+    runs_done: 12,
+    runs_total: 100,
+    rows_scanned: 50000,
+    rows_total: 500000,
+    started_at: 100,
+    updated_at: 101,
+    seq: 1,
+  });
+  assert.equal(statuses.at(-1), 'live');
+  assert.equal(events.at(-1).type, 'indexing.progress');
+  assert.equal(events.at(-1).runs_done, 12);
+  stop();
+});

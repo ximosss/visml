@@ -100,7 +100,11 @@ def test_cancel_by_default_gate_on_all_get_routes(monkeypatch, tmp_path):
             fast_meta = bool(getattr(route, "_visml_fast_meta", False))
             get_routes[route.path] = cancellable
             if fast_meta:
-                assert route.path in ("/api/vis/v1/health", "/api/vis/v1/schema")
+                assert route.path in (
+                    "/api/vis/v1/health",
+                    "/api/vis/v1/schema",
+                    "/api/vis/v1/projects/{p}/indexing",
+                )
             else:
                 assert cancellable, f"GET route missing cancellable guard: {route.path}"
 

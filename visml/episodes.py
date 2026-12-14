@@ -34,6 +34,7 @@ from pathlib import Path
 import orjson
 
 from visml import read_guard, rollout_index, trace_index
+from visml.rollout_media import decode_episode_blob, encode_episode_blob
 from visml.storage import StaleWrite, data_root, db, digest, dumps
 
 MAX_BYTES = 16_000_000
@@ -92,6 +93,17 @@ def ensure_schema(conn: sqlite3.Connection):
         ON vis_episodes(sample_id,step,run_id)""")
     conn.execute("""CREATE INDEX IF NOT EXISTS vis_episodes_reward
         ON vis_episodes(reward,id)""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS vis_episode_payloads(
+        episode_id TEXT PRIMARY KEY,
+        run_id TEXT NOT NULL,
+        payload BLOB NOT NULL
+    ) WITHOUT ROWID""")
+    conn.execute("""CREATE INDEX IF NOT EXISTS vis_episode_payloads_run
+        ON vis_episode_payloads(run_id)""")
+    conn.execute("""CREATE TRIGGER IF NOT EXISTS vis_episodes_payload_delete
+        AFTER DELETE ON vis_episodes BEGIN
+            DELETE FROM vis_episode_payloads WHERE episode_id = OLD.id;
+        END""")
 
 
 def _text(value, name, *, maximum=512):
@@ -414,6 +426,33 @@ def commit_episodes(project, run_id, prepared, *, writer_token):
         return [_insert_episode(conn, tables, run_id, *entry) for entry in prepared]
 
 
+def _header_payload_json(payload: dict, encoded: str) -> str:
+    """Build a compact hot-header JSON for `vis_episodes.payload` (no overflow pages)."""
+    scores = payload.get("scores")
+    if scores is None and '"scores"' in encoded:
+        try:
+            scores = orjson.loads(encoded).get("scores")
+        except ValueError:
+            scores = None
+    if scores is not None:
+        return dumps({"_ext": 1, "scores": scores})
+    return '{"_ext":1}'
+
+
+def _load_stored_payload(
+    conn: sqlite3.Connection, episode_id: str, inline_payload: str
+) -> str:
+    """Resolve full episode payload from cold `vis_episode_payloads`, falling back to legacy inline."""
+    if '"_ext":1' in inline_payload:
+        blob_row = conn.execute(
+            "SELECT payload FROM vis_episode_payloads WHERE episode_id=?",
+            (episode_id,),
+        ).fetchone()
+        if blob_row is not None and blob_row[0] is not None:
+            return decode_episode_blob(blob_row[0])
+    return inline_payload
+
+
 def _insert_episode(conn, tables, run_id, payload, encoded, identity):
     episode_id = payload["id"]
     if (
@@ -437,6 +476,7 @@ def _insert_episode(conn, tables, run_id, payload, encoded, identity):
         ):
             raise Conflict("Episode ID is reserved by historical move aliases")
     created_at = time.time()
+    header_json = _header_payload_json(payload, encoded)
     result = conn.execute(
         """INSERT INTO vis_episodes
             (id,run_id,step,split,sample_id,sampling_group,sample_index,identity,
@@ -448,11 +488,16 @@ def _insert_episode(conn, tables, run_id, payload, encoded, identity):
             payload,
             identity=identity,
             components=dumps(payload["reward_components"]),
-            encoded=encoded,
+            encoded=header_json,
             created_at=created_at,
         ),
     )
     if result.rowcount:
+        conn.execute(
+            "INSERT OR REPLACE INTO vis_episode_payloads(episode_id, run_id, payload) "
+            "VALUES(?,?,?)",
+            (episode_id, run_id, encode_episode_blob(encoded)),
+        )
         return dict(payload, created_at=created_at)
     existing = conn.execute(
         "SELECT payload,created_at FROM vis_episodes WHERE id=?", (episode_id,)
@@ -461,7 +506,7 @@ def _insert_episode(conn, tables, run_id, payload, encoded, identity):
         raise Conflict(
             "Episode ID or sampling identity already has different content/ownership"
         )
-    stored = existing["payload"]
+    stored = _load_stored_payload(conn, episode_id, existing["payload"])
     if stored != encoded:
         if (
             "_packed_streams" not in stored and "_packed_streams" not in encoded
@@ -645,7 +690,17 @@ def get_episode(project, episode_id, *, run_id=None):
             "SELECT * FROM vis_episodes WHERE id=?", (episode_id,)
         ).fetchone()
         if row is not None and (run_id is None or row["run_id"] == run_id):
-            return _detail(row)
+            raw_payload = row["payload"]
+            if (
+                '"_ext":1' in raw_payload
+                and conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='vis_episode_payloads'"
+                ).fetchone()
+            ):
+                raw_payload = _load_stored_payload(conn, episode_id, raw_payload)
+            data = _decode_payload(raw_payload)
+            data["created_at"] = row["created_at"]
+            return data
     if episode_id.startswith("trackio-"):
         with rollout_index.snapshot(
             project, "traces", db, trace_index.populate

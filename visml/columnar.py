@@ -197,6 +197,251 @@ def _parse_ts_epoch(values: dict[str, Any], iso_ts: str) -> tuple[float, int]:
     return math.nan, _TAG_NONE
 
 
+def _aggregate_key_stats(
+    metrics_list: Sequence[dict[str, Any]],
+) -> dict[str, list[int]]:
+    key_stats: dict[str, list[int]] = {}
+    nonfinite_strs = _NONFINITE_STRS
+    for payload in metrics_list:
+        if type(payload) is not dict:
+            continue
+        for key, value in payload.items():
+            info = key_stats.get(key)
+            if info is None:
+                info = [0, 0, 0]
+                key_stats[key] = info
+            info[0] += 1
+            if value is None:
+                continue
+            vt = type(value)
+            if vt is float or vt is int or (vt is str and value in nonfinite_strs):
+                info[1] = 1
+            else:
+                info[2] = 1
+    return key_stats
+
+
+def _build_chunk_rows(
+    run_id: str,
+    row_ids: Sequence[int],
+    steps: Sequence[int],
+    timestamps: Sequence[str],
+    metrics_list: Sequence[dict[str, Any]],
+) -> tuple[list[tuple[Any, ...]], int]:
+    """Pack contiguous metric rows into binary columnar chunks (pure CPU, no DB I/O)."""
+    n_rows = len(row_ids)
+    isfinite = math.isfinite
+    nonfinite_strs = _NONFINITE_STRS
+    chunk_rows: list[tuple[Any, ...]] = []
+    slices = 0
+    for start in range(0, n_rows, CHUNK_MAX_ROWS):
+        end = min(start + CHUNK_MAX_ROWS, n_rows)
+        slices += 1
+        # Per-key accumulators for this slice:
+        # [ids, steps, vals, tags, has_tags, has_bigint, raw_vals,
+        #  min_step, max_step, stat_count, stat_min, stat_max, stat_sum]
+        per_key: dict[str, list[Any]] = {}
+        ts_ids: list[int] = []
+        ts_steps: list[int] = []
+        ts_vals: list[float] = []
+        ts_tags: list[int] = []
+        ts_has_tags = False
+        ts_min_step = int(steps[start])
+        ts_max_step = ts_min_step
+        ts_sc = 0
+        ts_smin: float | None = None
+        ts_smax: float | None = None
+        ts_ssum = 0.0
+
+        for idx in range(start, end):
+            rec_id = int(row_ids[idx])
+            rec_step = int(steps[idx])
+            payload = metrics_list[idx]
+            if type(payload) is not dict:
+                continue
+            if rec_step < ts_min_step:
+                ts_min_step = rec_step
+            if rec_step > ts_max_step:
+                ts_max_step = rec_step
+            ts_val, ts_tag = _parse_ts_epoch(payload, timestamps[idx])
+            ts_ids.append(rec_id)
+            ts_steps.append(rec_step)
+            ts_vals.append(ts_val)
+            ts_tags.append(ts_tag)
+            if ts_tag != _TAG_FLOAT:
+                ts_has_tags = True
+            else:
+                ts_sc += 1
+                ts_ssum += ts_val
+                if ts_smin is None or ts_val < ts_smin:
+                    ts_smin = ts_val
+                if ts_smax is None or ts_val > ts_smax:
+                    ts_smax = ts_val
+
+            for key, value in payload.items():
+                vt = type(value)
+                if vt is float:
+                    if isfinite(value):
+                        fval = value
+                        tag = _TAG_FLOAT
+                        is_num = True
+                        is_big = False
+                    elif math.isnan(value):
+                        fval = math.nan
+                        tag = _TAG_NAN
+                        is_num = False
+                        is_big = False
+                    else:
+                        fval = value
+                        tag = _TAG_INF if value > 0 else _TAG_NINF
+                        is_num = False
+                        is_big = False
+                elif vt is int:
+                    fval = float(value)
+                    tag = _TAG_INT
+                    is_num = True
+                    is_big = abs(value) > _MAX_SAFE_INT
+                elif value is None:
+                    fval = math.nan
+                    tag = _TAG_NONE
+                    is_num = False
+                    is_big = False
+                elif vt is str and value in nonfinite_strs:
+                    if value == "NaN":
+                        fval = math.nan
+                        tag = _TAG_NAN
+                    elif value == "Infinity":
+                        fval = math.inf
+                        tag = _TAG_INF
+                    else:
+                        fval = -math.inf
+                        tag = _TAG_NINF
+                    is_num = False
+                    is_big = False
+                else:
+                    continue
+
+                acc = per_key.get(key)
+                if acc is None:
+                    acc = [
+                        [rec_id],
+                        [rec_step],
+                        [fval],
+                        [tag],
+                        tag != _TAG_FLOAT,
+                        is_big,
+                        [value] if is_big else None,
+                        rec_step,
+                        rec_step,
+                        1 if is_num else 0,
+                        fval if is_num else None,
+                        fval if is_num else None,
+                        fval if is_num else 0.0,
+                    ]
+                    per_key[key] = acc
+                else:
+                    acc[0].append(rec_id)
+                    acc[1].append(rec_step)
+                    acc[2].append(fval)
+                    acc[3].append(tag)
+                    if tag != _TAG_FLOAT:
+                        acc[4] = True
+                    if is_big and not acc[5]:
+                        acc[5] = True
+                        prev_vals = [
+                            int(v)
+                            if t == _TAG_INT
+                            else (None if t != _TAG_FLOAT else v)
+                            for v, t in zip(acc[2][:-1], acc[3][:-1])
+                        ]
+                        prev_vals.append(value)
+                        acc[6] = prev_vals
+                    elif acc[6] is not None:
+                        acc[6].append(value if is_num else None)
+                    if rec_step < acc[7]:
+                        acc[7] = rec_step
+                    if rec_step > acc[8]:
+                        acc[8] = rec_step
+                    if is_num:
+                        acc[9] += 1
+                        if acc[10] is None or fval < acc[10]:
+                            acc[10] = fval
+                        if acc[11] is None or fval > acc[11]:
+                            acc[11] = fval
+                        acc[12] += fval
+
+        if ts_ids:
+            codec, blob = _pack_chunk(
+                ts_ids,
+                ts_steps,
+                ts_vals,
+                ts_tags,
+                has_tags=ts_has_tags,
+                has_bigint=False,
+            )
+            chunk_rows.append(
+                (
+                    run_id,
+                    TS_KEY,
+                    ts_ids[0],
+                    ts_ids[-1],
+                    ts_min_step,
+                    ts_max_step,
+                    len(ts_ids),
+                    ts_sc,
+                    ts_smin,
+                    ts_smax,
+                    ts_ssum,
+                    codec,
+                    blob,
+                )
+            )
+        for key, acc in per_key.items():
+            codec, blob = _pack_chunk(
+                acc[0],
+                acc[1],
+                acc[2],
+                acc[3],
+                has_tags=acc[4],
+                has_bigint=acc[5],
+                raw_vals=acc[6],
+            )
+            chunk_rows.append(
+                (
+                    run_id,
+                    key,
+                    acc[0][0],
+                    acc[0][-1],
+                    acc[7],
+                    acc[8],
+                    len(acc[0]),
+                    acc[9],
+                    acc[10],
+                    acc[11],
+                    acc[12],
+                    codec,
+                    blob,
+                )
+            )
+    return chunk_rows, slices
+
+
+def pack_rows_for_columnar(
+    run_id: str,
+    row_ids: Sequence[int],
+    steps: Sequence[int],
+    timestamps: Sequence[str],
+    metrics_list: Sequence[dict[str, Any]],
+    payload_sizes: Sequence[int],
+) -> tuple[dict[str, list[int]], list[tuple[Any, ...]], int, int]:
+    """Pack a contiguous slice of metric rows outside any SQLite write lock."""
+    key_stats = _aggregate_key_stats(metrics_list)
+    chunk_rows, slices = _build_chunk_rows(
+        run_id, row_ids, steps, timestamps, metrics_list
+    )
+    return key_stats, chunk_rows, slices, sum(payload_sizes)
+
+
 def append_batch(
     cursor: sqlite3.Cursor,
     run_id: str,
@@ -247,27 +492,8 @@ def append_batch(
         prev_bytes = int(meta[4])
 
     # Aggregate catalog key counts across this batch.
-    key_stats: dict[str, list[int]] = {}
+    key_stats = _aggregate_key_stats(metrics_list)
     batch_bytes = sum(payload_sizes)
-    isfinite = math.isfinite
-    nonfinite_strs = _NONFINITE_STRS
-
-    for payload in metrics_list:
-        if type(payload) is not dict:
-            continue
-        for key, value in payload.items():
-            info = key_stats.get(key)
-            if info is None:
-                info = [0, 0, 0]
-                key_stats[key] = info
-            info[0] += 1
-            if value is None:
-                continue
-            vt = type(value)
-            if vt is float or vt is int or (vt is str and value in nonfinite_strs):
-                info[1] = 1
-            else:
-                info[2] = 1
 
     if key_stats:
         cursor.executemany(
@@ -293,198 +519,9 @@ def append_batch(
         or prev_chunk_batches < 8
     )
     if allow_chunks:
-        chunk_rows: list[tuple[Any, ...]] = []
-        slices = 0
-        for start in range(0, n_rows, CHUNK_MAX_ROWS):
-            end = min(start + CHUNK_MAX_ROWS, n_rows)
-            slices += 1
-            # Per-key accumulators for this slice:
-            # [ids, steps, vals, tags, has_tags, has_bigint, raw_vals,
-            #  min_step, max_step, stat_count, stat_min, stat_max, stat_sum]
-            per_key: dict[str, list[Any]] = {}
-            ts_ids: list[int] = []
-            ts_steps: list[int] = []
-            ts_vals: list[float] = []
-            ts_tags: list[int] = []
-            ts_has_tags = False
-            ts_min_step = int(steps[start])
-            ts_max_step = ts_min_step
-            ts_sc = 0
-            ts_smin: float | None = None
-            ts_smax: float | None = None
-            ts_ssum = 0.0
-
-            for idx in range(start, end):
-                rec_id = int(row_ids[idx])
-                rec_step = int(steps[idx])
-                payload = metrics_list[idx]
-                if type(payload) is not dict:
-                    continue
-                if rec_step < ts_min_step:
-                    ts_min_step = rec_step
-                if rec_step > ts_max_step:
-                    ts_max_step = rec_step
-                ts_val, ts_tag = _parse_ts_epoch(payload, timestamps[idx])
-                ts_ids.append(rec_id)
-                ts_steps.append(rec_step)
-                ts_vals.append(ts_val)
-                ts_tags.append(ts_tag)
-                if ts_tag != _TAG_FLOAT:
-                    ts_has_tags = True
-                else:
-                    ts_sc += 1
-                    ts_ssum += ts_val
-                    if ts_smin is None or ts_val < ts_smin:
-                        ts_smin = ts_val
-                    if ts_smax is None or ts_val > ts_smax:
-                        ts_smax = ts_val
-
-                for key, value in payload.items():
-                    vt = type(value)
-                    if vt is float:
-                        if isfinite(value):
-                            fval = value
-                            tag = _TAG_FLOAT
-                            is_num = True
-                            is_big = False
-                        elif math.isnan(value):
-                            fval = math.nan
-                            tag = _TAG_NAN
-                            is_num = False
-                            is_big = False
-                        else:
-                            fval = value
-                            tag = _TAG_INF if value > 0 else _TAG_NINF
-                            is_num = False
-                            is_big = False
-                    elif vt is int:
-                        fval = float(value)
-                        tag = _TAG_INT
-                        is_num = True
-                        is_big = abs(value) > _MAX_SAFE_INT
-                    elif value is None:
-                        fval = math.nan
-                        tag = _TAG_NONE
-                        is_num = False
-                        is_big = False
-                    elif vt is str and value in nonfinite_strs:
-                        if value == "NaN":
-                            fval = math.nan
-                            tag = _TAG_NAN
-                        elif value == "Infinity":
-                            fval = math.inf
-                            tag = _TAG_INF
-                        else:
-                            fval = -math.inf
-                            tag = _TAG_NINF
-                        is_num = False
-                        is_big = False
-                    else:
-                        continue
-
-                    acc = per_key.get(key)
-                    if acc is None:
-                        acc = [
-                            [rec_id],
-                            [rec_step],
-                            [fval],
-                            [tag],
-                            tag != _TAG_FLOAT,
-                            is_big,
-                            [value] if is_big else None,
-                            rec_step,
-                            rec_step,
-                            1 if is_num else 0,
-                            fval if is_num else None,
-                            fval if is_num else None,
-                            fval if is_num else 0.0,
-                        ]
-                        per_key[key] = acc
-                    else:
-                        acc[0].append(rec_id)
-                        acc[1].append(rec_step)
-                        acc[2].append(fval)
-                        acc[3].append(tag)
-                        if tag != _TAG_FLOAT:
-                            acc[4] = True
-                        if is_big and not acc[5]:
-                            acc[5] = True
-                            prev_vals = [
-                                int(v)
-                                if t == _TAG_INT
-                                else (None if t != _TAG_FLOAT else v)
-                                for v, t in zip(acc[2][:-1], acc[3][:-1])
-                            ]
-                            prev_vals.append(value)
-                            acc[6] = prev_vals
-                        elif acc[6] is not None:
-                            acc[6].append(value if is_num else None)
-                        if rec_step < acc[7]:
-                            acc[7] = rec_step
-                        if rec_step > acc[8]:
-                            acc[8] = rec_step
-                        if is_num:
-                            acc[9] += 1
-                            if acc[10] is None or fval < acc[10]:
-                                acc[10] = fval
-                            if acc[11] is None or fval > acc[11]:
-                                acc[11] = fval
-                            acc[12] += fval
-
-            if ts_ids:
-                codec, blob = _pack_chunk(
-                    ts_ids,
-                    ts_steps,
-                    ts_vals,
-                    ts_tags,
-                    has_tags=ts_has_tags,
-                    has_bigint=False,
-                )
-                chunk_rows.append(
-                    (
-                        run_id,
-                        TS_KEY,
-                        ts_ids[0],
-                        ts_ids[-1],
-                        ts_min_step,
-                        ts_max_step,
-                        len(ts_ids),
-                        ts_sc,
-                        ts_smin,
-                        ts_smax,
-                        ts_ssum,
-                        codec,
-                        blob,
-                    )
-                )
-            for key, acc in per_key.items():
-                codec, blob = _pack_chunk(
-                    acc[0],
-                    acc[1],
-                    acc[2],
-                    acc[3],
-                    has_tags=acc[4],
-                    has_bigint=acc[5],
-                    raw_vals=acc[6],
-                )
-                chunk_rows.append(
-                    (
-                        run_id,
-                        key,
-                        acc[0][0],
-                        acc[0][-1],
-                        acc[7],
-                        acc[8],
-                        len(acc[0]),
-                        acc[9],
-                        acc[10],
-                        acc[11],
-                        acc[12],
-                        codec,
-                        blob,
-                    )
-                )
-
+        chunk_rows, slices = _build_chunk_rows(
+            run_id, row_ids, steps, timestamps, metrics_list
+        )
         if chunk_rows:
             cursor.executemany(
                 """INSERT INTO vis_metric_chunks(
@@ -520,6 +557,205 @@ def append_batch(
             COLUMNAR_FORMAT_VERSION,
         ),
     )
+
+
+def plan_run_materialization(
+    conn: sqlite3.Connection, run_id: str
+) -> dict[str, Any] | None:
+    """Inspect a run read-only and decide whether background columnar materialization is needed."""
+    cursor = conn.cursor()
+    mut_seq = _current_mutation_seq(cursor, run_id)
+    if mut_seq is None:
+        return None
+    max_row = cursor.execute(
+        "SELECT MAX(id) FROM metrics WHERE run_id=?", (run_id,)
+    ).fetchone()
+    actual_max_id = int(max_row[0] or 0) if max_row else 0
+    if actual_max_id <= 0:
+        return None
+    if not has_columnar_tables(conn):
+        return {
+            "status": "rebuild",
+            "after_id": 0,
+            "mut_seq": mut_seq,
+            "target_max_id": actual_max_id,
+            "reset": False,
+        }
+    meta = cursor.execute(
+        "SELECT last_metric_id, chunk_last_id, mutation_seq, format_version "
+        "FROM vis_run_columnar_meta WHERE run_id=?",
+        (run_id,),
+    ).fetchone()
+    if meta is None:
+        return {
+            "status": "rebuild",
+            "after_id": 0,
+            "mut_seq": mut_seq,
+            "target_max_id": actual_max_id,
+            "reset": False,
+        }
+    last_id = int(meta[0])
+    chunk_last_id = int(meta[1])
+    meta_mut = int(meta[2])
+    meta_ver = int(meta[3])
+    if (
+        meta_mut == mut_seq
+        and meta_ver == COLUMNAR_FORMAT_VERSION
+        and chunk_last_id == last_id
+        and last_id > 0
+    ):
+        if last_id >= actual_max_id:
+            return {
+                "status": "complete",
+                "after_id": last_id,
+                "mut_seq": mut_seq,
+                "target_max_id": actual_max_id,
+                "reset": False,
+            }
+        return {
+            "status": "resume",
+            "after_id": last_id,
+            "mut_seq": mut_seq,
+            "target_max_id": actual_max_id,
+            "reset": False,
+        }
+    return {
+        "status": "rebuild",
+        "after_id": 0,
+        "mut_seq": mut_seq,
+        "target_max_id": actual_max_id,
+        "reset": True,
+    }
+
+
+def commit_materialized_batch(
+    cursor: sqlite3.Cursor,
+    run_id: str,
+    *,
+    expected_prev_last_id: int,
+    expected_mut_seq: int,
+    reset_existing: bool,
+    batch_first_id: int,
+    batch_last_id: int,
+    batch_rows: int,
+    batch_bytes: int,
+    key_stats: dict[str, list[int]],
+    chunk_rows: Sequence[tuple[Any, ...]],
+    chunk_slices: int,
+) -> bool:
+    """Atomically commit one pre-packed columnar batch inside caller's write transaction.
+
+    Re-checks mutation_seq, run existence, and contiguous cursor before writing so
+    concurrent training appends, updates, or run deletes can never produce stale chunks.
+    """
+    if batch_rows <= 0:
+        return False
+    cur_mut = _current_mutation_seq(cursor, run_id)
+    if cur_mut is None or cur_mut != expected_mut_seq:
+        return False
+    # Verify the run and batch boundary rows still exist (run was not deleted mid-flight).
+    if (
+        cursor.execute(
+            "SELECT 1 FROM metrics WHERE run_id=? AND id=?", (run_id, batch_last_id)
+        ).fetchone()
+        is None
+    ):
+        return False
+    ensure_schema(cursor)
+    meta = cursor.execute(
+        "SELECT last_metric_id, chunk_last_id, chunk_batches, row_count, total_bytes, "
+        "mutation_seq, format_version "
+        "FROM vis_run_columnar_meta WHERE run_id=?",
+        (run_id,),
+    ).fetchone()
+    if reset_existing:
+        if expected_prev_last_id != 0:
+            return False
+        # Do not clobber if another writer already materialized cleanly while we packed.
+        if (
+            meta is not None
+            and int(meta[5]) == cur_mut
+            and int(meta[6]) == COLUMNAR_FORMAT_VERSION
+            and int(meta[1]) == int(meta[0])
+            and int(meta[0]) >= batch_last_id
+        ):
+            return False
+        cursor.execute("DELETE FROM vis_metric_chunks WHERE run_id=?", (run_id,))
+        cursor.execute("DELETE FROM vis_run_metric_keys WHERE run_id=?", (run_id,))
+        cursor.execute("DELETE FROM vis_run_columnar_meta WHERE run_id=?", (run_id,))
+        prev_chunk_batches = 0
+        prev_rows = 0
+        prev_bytes = 0
+    elif expected_prev_last_id == 0:
+        if meta is not None:
+            return False
+        # Guard against missing earlier rows when starting from scratch.
+        earlier = cursor.execute(
+            "SELECT 1 FROM metrics WHERE run_id=? AND id<? LIMIT 1",
+            (run_id, batch_first_id),
+        ).fetchone()
+        if earlier is not None:
+            return False
+        prev_chunk_batches = 0
+        prev_rows = 0
+        prev_bytes = 0
+    else:
+        if (
+            meta is None
+            or int(meta[0]) != expected_prev_last_id
+            or int(meta[1]) != expected_prev_last_id
+            or int(meta[5]) != cur_mut
+            or int(meta[6]) != COLUMNAR_FORMAT_VERSION
+        ):
+            return False
+        prev_chunk_batches = int(meta[2])
+        prev_rows = int(meta[3])
+        prev_bytes = int(meta[4])
+
+    if key_stats:
+        cursor.executemany(
+            """INSERT INTO vis_run_metric_keys(
+                run_id, metric_key, count, has_numeric, has_non_numeric
+            ) VALUES(?,?,?,?,?)
+            ON CONFLICT(run_id, metric_key) DO UPDATE SET
+                count = vis_run_metric_keys.count + excluded.count,
+                has_numeric = vis_run_metric_keys.has_numeric | excluded.has_numeric,
+                has_non_numeric = vis_run_metric_keys.has_non_numeric | excluded.has_non_numeric""",
+            [(run_id, k, info[0], info[1], info[2]) for k, info in key_stats.items()],
+        )
+    if chunk_rows:
+        cursor.executemany(
+            """INSERT INTO vis_metric_chunks(
+                run_id, metric_key, first_id, last_id, min_step, max_step,
+                point_count, stat_count, stat_min, stat_max, stat_sum, codec, payload
+            ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            chunk_rows,
+        )
+    cursor.execute(
+        """INSERT INTO vis_run_columnar_meta(
+            run_id, last_metric_id, chunk_last_id, chunk_batches,
+            row_count, total_bytes, mutation_seq, format_version
+        ) VALUES(?,?,?,?,?,?,?,?)
+        ON CONFLICT(run_id) DO UPDATE SET
+            last_metric_id=excluded.last_metric_id,
+            chunk_last_id=excluded.chunk_last_id,
+            chunk_batches=excluded.chunk_batches,
+            row_count=excluded.row_count,
+            total_bytes=excluded.total_bytes,
+            mutation_seq=excluded.mutation_seq,
+            format_version=excluded.format_version""",
+        (
+            run_id,
+            batch_last_id,
+            batch_last_id,
+            prev_chunk_batches + chunk_slices,
+            prev_rows + batch_rows,
+            prev_bytes + batch_bytes,
+            cur_mut,
+            COLUMNAR_FORMAT_VERSION,
+        ),
+    )
+    return True
 
 
 def has_columnar_tables(conn: sqlite3.Connection) -> bool:

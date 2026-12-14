@@ -9,7 +9,7 @@ from datetime import datetime
 import orjson
 
 from visml import read_guard, rollout_index
-from visml.rollout_media import is_media_dict, normalize_media
+from visml.rollout_media import decode_episode_blob, is_media_dict, normalize_media
 from visml.storage import digest, dumps
 
 COLUMNS = "id,run_id,step,split,sample_id,sampling_group,sample_index,reward,reward_components,status,num_turns,num_tokens,created_at,scores_json"
@@ -435,6 +435,12 @@ def populate_search(src, conn, reset):
         "CREATE VIRTUAL TABLE IF NOT EXISTS conversation_text_fts "
         "USING fts5(body, tokenize='trigram')"
     )
+    has_payloads = (
+        src.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='vis_episode_payloads'"
+        ).fetchone()
+        is not None
+    )
     after = conn.execute(
         "SELECT coalesce(max(rowid),0) FROM conversation_text_fts"
     ).fetchone()[0]
@@ -451,6 +457,27 @@ def populate_search(src, conn, reset):
                 "SELECT search_text FROM traces WHERE rowid=?", (source_id,)
             ).fetchone()
             text = row[0] if row and row[0] is not None else ""
+        elif has_payloads:
+            row = src.execute(
+                "SELECT e.payload, p.payload FROM vis_episodes e "
+                "LEFT JOIN vis_episode_payloads p ON p.episode_id = e.id "
+                "WHERE e.rowid=?",
+                (source_id,),
+            ).fetchone()
+            if row is None:
+                text = ""
+            elif row[1] is not None:
+                decoded = orjson.loads(decode_episode_blob(row[1]))
+                text = orjson.dumps(
+                    [decoded.get("messages"), decoded.get("tool_events")]
+                ).decode("utf-8")
+            elif row[0] is not None:
+                decoded = orjson.loads(row[0])
+                text = orjson.dumps(
+                    [decoded.get("messages"), decoded.get("tool_events")]
+                ).decode("utf-8")
+            else:
+                text = ""
         else:
             row = src.execute(
                 "SELECT json_extract(payload,'$.messages','$.tool_events') FROM vis_episodes WHERE rowid=?",

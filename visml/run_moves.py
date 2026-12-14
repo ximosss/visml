@@ -95,6 +95,7 @@ from visml.admission import (
     resolve_run_redirect as _resolve_run_redirect,
 )
 from visml.projections import DERIVED_PROJECTIONS
+from visml.rollout_media import decode_episode_blob
 from visml.storage import dumps
 
 _VERSION = 1
@@ -267,6 +268,7 @@ _RUN_TABLES = (
     "vis_run_producers",
     "vis_metric_producers",
     "vis_episodes",
+    "vis_episode_payloads",
     "vis_import_jobs",
     "vis_resource_imports",
     "vis_resources",
@@ -377,12 +379,17 @@ def _transform(source, target, source_project, run_id, target_project, move_id, 
         for original in rows:
             row = dict(original)
             for value in row.values():
-                # SQLite accepts SDK JSON bytes as BLOB even in TEXT columns.
+                # SQLite accepts SDK JSON bytes as BLOB even in TEXT columns,
+                # and `vis_episode_payloads.payload` stores zlib-compressed JSON.
                 # Decode only for scanning; preserve the original stored bytes.
                 if isinstance(value, bytes):
                     try:
-                        value = value.decode("utf-8")
-                    except UnicodeDecodeError:
+                        value = (
+                            decode_episode_blob(value)
+                            if table == "vis_episode_payloads"
+                            else value.decode("utf-8")
+                        )
+                    except (UnicodeDecodeError, ValueError, Exception):
                         continue
                 if isinstance(value, str) and value.lstrip().startswith(("{", "[")):
                     try:

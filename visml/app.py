@@ -29,8 +29,10 @@ from visml import (
     episodes,
     ideas,
     import_jobs,
+    indexing,
     layouts,
     lifecycle,
+    materializer,
     notes,
     overview,
     read_guard,
@@ -79,7 +81,9 @@ class Security:
         return await self.app(scope, receive, send)
 
 
-def create_app(*, token=None, lock=True, allowed_hosts=None):
+def create_app(
+    *, token=None, lock=True, allowed_hosts=None, materialize_legacy: bool | None = None
+):
     del token
     from trackio.asgi_app import create_trackio_starlette_app
     from trackio.server import WRITE_APIS, _api_registry
@@ -171,9 +175,23 @@ def create_app(*, token=None, lock=True, allowed_hosts=None):
                     ) from None
             await asyncio.to_thread(SQLiteStorage.migrate_all_projects)
             poller = asyncio.create_task(poll_inbox())
+            enable_mat = (
+                (lock and os.environ.get("VISML_BACKGROUND_MATERIALIZE", "1") != "0")
+                if materialize_legacy is None
+                else bool(materialize_legacy)
+            )
+            bg_materializer = (
+                materializer.BackgroundMaterializer(tracking.projects)
+                if enable_mat
+                else None
+            )
+            if bg_materializer is not None:
+                bg_materializer.start()
             try:
                 yield
             finally:
+                if bg_materializer is not None:
+                    await asyncio.to_thread(bg_materializer.stop)
                 poller.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await poller
@@ -416,6 +434,26 @@ def create_app(*, token=None, lock=True, allowed_hosts=None):
         bounded_read=True,
     )
     route("/projects/{p}/state", "GET", lambda req, p: subscriptions.state(p))
+    route(
+        "/projects/{p}/indexing",
+        "GET",
+        lambda req, p: indexing.snapshot(p),
+        fast_meta=True,
+    )
+    route(
+        "/projects/{p}/columnar/status",
+        "GET",
+        lambda req, p: materializer.project_columnar_status(p),
+    )
+    route(
+        "/projects/{p}/columnar/materialize",
+        "POST",
+        lambda req, p: materializer.materialize_project_step(
+            p,
+            max_runs=max(1, min(16, int(req.query_params.get("max_runs", "1")))),
+            max_batches=max(1, min(32, int(req.query_params.get("max_batches", "4")))),
+        ),
+    )
     route("/projects/{p}/open", "POST", lambda req, p: tracking.open_project(p))
     route(
         "/projects/{p}",
@@ -819,6 +857,7 @@ def create_app(*, token=None, lock=True, allowed_hosts=None):
         def __init__(self) -> None:
             self.pending_metrics: dict[str, object] | None = None
             self.pending_workspace: dict[str, object] | None = None
+            self.pending_indexing: dict[str, object] | None = None
             self.metrics_delivered = False
             self.error: BaseException | None = None
             self.wakeup = asyncio.Event()
@@ -829,6 +868,10 @@ def create_app(*, token=None, lock=True, allowed_hosts=None):
 
         def deliver_workspace(self, message: dict[str, object]) -> None:
             self.pending_workspace = message
+            self.wakeup.set()
+
+        def deliver_indexing(self, message: dict[str, object]) -> None:
+            self.pending_indexing = message
             self.wakeup.set()
 
         def fail(self, exc: BaseException) -> None:
@@ -848,6 +891,7 @@ def create_app(*, token=None, lock=True, allowed_hosts=None):
             self.subscribers: set[_Subscriber] = set()
             self.latest_metrics: dict[str, object] | None = None
             self.latest_workspace: dict[str, object] | None = None
+            self.latest_indexing: dict[str, object] | None = None
             self.initial_metrics_sent = asyncio.Event()
             self.failed: BaseException | None = None
             self.tasks: list[asyncio.Task[None]] = []
@@ -856,6 +900,7 @@ def create_app(*, token=None, lock=True, allowed_hosts=None):
             self.tasks = [
                 asyncio.create_task(self._metrics_producer()),
                 asyncio.create_task(self._workspace_producer()),
+                asyncio.create_task(self._indexing_producer()),
             ]
 
         def add(self, sub: _Subscriber) -> None:
@@ -863,6 +908,8 @@ def create_app(*, token=None, lock=True, allowed_hosts=None):
             if self.failed is not None:
                 sub.fail(self.failed)
                 return
+            if self.latest_indexing is not None and self.latest_indexing.get("active"):
+                sub.deliver_indexing(self.latest_indexing)
             if self.latest_metrics is not None:
                 sub.deliver_metrics(self.latest_metrics)
             if self.latest_workspace is not None:
@@ -963,6 +1010,32 @@ def create_app(*, token=None, lock=True, allowed_hosts=None):
             except Exception as exc:
                 self._fail_channel(exc)
 
+        async def _indexing_producer(self) -> None:
+            """Lightweight in-memory progress broadcaster for cold catalog / materialization."""
+            try:
+                last_seq = -1
+                was_active = False
+                while True:
+                    cur_seq = indexing.version(self.project)
+                    if cur_seq != last_seq:
+                        snap = indexing.snapshot(self.project)
+                        last_seq = int(snap["seq"])
+                        is_active = bool(snap["active"])
+                        if is_active or was_active:
+                            msg: dict[str, object] = {
+                                "type": "indexing.progress",
+                                **snap,
+                            }
+                            self.latest_indexing = msg
+                            for sub in tuple(self.subscribers):
+                                sub.deliver_indexing(msg)
+                        was_active = is_active
+                    await asyncio.sleep(0.3 if was_active else 0.5)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self._fail_channel(exc)
+
     class _ProjectEventHub:
         """Per-app singleton pub-sub broker eliminating O(N_ws) duplicate project polling."""
 
@@ -1041,6 +1114,10 @@ def create_app(*, token=None, lock=True, allowed_hosts=None):
                         sub.wakeup.clear()
                         if sub.error is not None:
                             raise sub.error
+                        if sub.pending_indexing is not None:
+                            idx_msg = sub.pending_indexing
+                            sub.pending_indexing = None
+                            await send(idx_msg)
                         if sub.pending_metrics is not None:
                             msg = sub.pending_metrics
                             sub.pending_metrics = None

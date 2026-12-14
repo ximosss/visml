@@ -19,6 +19,27 @@ T = TypeVar("T")
 _cancellation: ContextVar[threading.Event | None] = ContextVar(
     "visml_read_cancellation", default=None
 )
+_foreground_reads_lock = threading.Lock()
+_foreground_reads = 0
+
+
+@contextlib.contextmanager
+def track_foreground_read() -> Iterator[None]:
+    """Mark an interactive foreground read active so background workers yield."""
+    global _foreground_reads
+    with _foreground_reads_lock:
+        _foreground_reads += 1
+    try:
+        yield
+    finally:
+        with _foreground_reads_lock:
+            _foreground_reads = max(0, _foreground_reads - 1)
+
+
+def has_active_foreground_reads() -> bool:
+    """Return True if any foreground interactive read or heavy scan is active."""
+    with _foreground_reads_lock:
+        return _foreground_reads > 0
 
 
 class ReadCancelled(Exception):
@@ -106,7 +127,8 @@ class Bulkhead:
             check_cancelled()
         try:
             check_cancelled()
-            yield
+            with track_foreground_read():
+                yield
         finally:
             self._sem.release()
 
@@ -181,10 +203,11 @@ async def run_cancellable(
     def run_sync() -> T:
         token = _cancellation.set(stopped)
         try:
-            check_cancelled()
-            result = operation()
-            check_cancelled()
-            return result
+            with track_foreground_read():
+                check_cancelled()
+                result = operation()
+                check_cancelled()
+                return result
         except sqlite3.OperationalError:
             check_cancelled()
             raise

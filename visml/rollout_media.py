@@ -1,8 +1,31 @@
 """Normalize Trackio media for both sample cells and trace messages."""
 
 import math
+import zlib
 from pathlib import Path
 from typing import Any
+
+EPISODE_BLOB_ZLIB_PREFIX = b"Z1"
+_EPISODE_BLOB_COMPRESS_MIN_BYTES = 512
+
+
+def encode_episode_blob(encoded: str) -> bytes:
+    """Encode an episode payload JSON string for cold storage in `vis_episode_payloads`."""
+    raw = encoded.encode("utf-8")
+    if len(raw) >= _EPISODE_BLOB_COMPRESS_MIN_BYTES:
+        return EPISODE_BLOB_ZLIB_PREFIX + zlib.compress(raw, 1)
+    return raw
+
+
+def decode_episode_blob(raw: bytes | memoryview | str) -> str:
+    """Decode a cold episode payload blob (zlib-prefixed or raw UTF-8) back to JSON text."""
+    if isinstance(raw, str):
+        return raw
+    data = bytes(raw)
+    if data.startswith(EPISODE_BLOB_ZLIB_PREFIX):
+        return zlib.decompress(data[len(EPISODE_BLOB_ZLIB_PREFIX) :]).decode("utf-8")
+    return data.decode("utf-8")
+
 
 _IMAGE_MIME = {
     ".png": "image/png",

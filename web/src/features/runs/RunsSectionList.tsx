@@ -15,7 +15,7 @@ import {
   RotateCcw,
   Trash2,
 } from 'lucide-react';
-import type { Api, LayoutPanel, Metric, Run, TableCatalogEntry, TableRowRecord, XAxis } from '../../lib/api';
+import type { Api, IndexingProgress, LayoutPanel, Metric, Run, TableCatalogEntry, TableRowRecord, XAxis } from '../../lib/api';
 import type { TooltipMode } from '../../lib/extendedTypes';
 import type { CrosshairSyncBus, HoverSyncBus } from '../../lib/chartSync';
 import { prettyMetricTitle } from '../../lib/lineChart';
@@ -55,6 +55,8 @@ export interface RunsSectionListProps {
   projectId: string;
   runs: Run[];
   catalog: Metric[];
+  catalogLoading?: boolean;
+  indexingProgress?: IndexingProgress | null;
   selectedRunList: string[];
   selectedRunsObj: Run[];
   runColorMap: Map<string, string>;
@@ -140,6 +142,8 @@ export function RunsSectionList({
   projectId,
   runs,
   catalog,
+  catalogLoading = false,
+  indexingProgress = null,
   selectedRunList,
   selectedRunsObj,
   runColorMap,
@@ -215,9 +219,44 @@ export function RunsSectionList({
   onOpenRolloutsAt,
 }: RunsSectionListProps) {
   const { t } = useI18n();
+  const formatCompactCount = (n: number): string => {
+    if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+    if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
+    return String(n);
+  };
+  const isCatalogIndexing =
+    catalogLoading || Boolean(indexingProgress?.active && indexingProgress.phase === 'catalog');
+  const isMaterializing =
+    Boolean(indexingProgress?.active && indexingProgress.phase === 'materializing');
+  const progressPct = (() => {
+    if (!indexingProgress?.active) return null;
+    if (indexingProgress.rows_total && indexingProgress.rows_total > 0) {
+      return Math.min(100, Math.round((indexingProgress.rows_scanned / indexingProgress.rows_total) * 100));
+    }
+    if (indexingProgress.runs_total > 0) {
+      return Math.min(100, Math.round((indexingProgress.runs_done / indexingProgress.runs_total) * 100));
+    }
+    return null;
+  })();
 
   return (
     <>
+      {isMaterializing && indexingProgress && (
+        <div
+          role="status"
+          className="mb-3 flex items-center justify-between gap-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs text-[var(--ink-secondary)]"
+        >
+          <span>
+            {t('metrics.materializingBackground', {
+              done: indexingProgress.runs_done,
+              total: indexingProgress.runs_total,
+            })}
+          </span>
+          {progressPct !== null && (
+            <span className="tabular-nums text-[11px] text-[var(--ink-muted)]">{progressPct}%</span>
+          )}
+        </div>
+      )}
       {layoutError && (
         <div role="alert" className="mb-3 flex flex-wrap items-center gap-2 text-xs text-[var(--status-err)]">
           <span>{layoutError}</span>
@@ -259,20 +298,66 @@ export function RunsSectionList({
           {t('metrics.selectRunHint')}
         </div>
       ) : sections.length === 0 && customPanelsCount === 0 && vizPanelsCount === 0 && summaryTableEntriesCount === 0 ? (
-        <div className="py-16 text-center text-sm text-[var(--ink-muted)] space-y-3">
-          <div>{catalog.length === 0 && summaryTableEntriesCount === 0 ? t('metrics.noNumericMetrics') : t('metrics.noMatchingMetrics')}</div>
-          {sampleTableEntriesCount > 0 && onOpenRolloutsAt && (
-            <Button
-              size="sm"
-              variant="outline"
-              onClick={() => onOpenRolloutsAt({ rolloutTab: 'samples' })}
-            >
-              <GalleryThumbnails className="h-3.5 w-3.5" />
-              <span>{t('metrics.samplesInRollouts', { n: sampleTableEntriesCount })}</span>
-              <ArrowUpRight className="h-3.5 w-3.5" />
-            </Button>
-          )}
-        </div>
+        isCatalogIndexing ? (
+          <div
+            role="status"
+            aria-live="polite"
+            className="mx-auto my-12 max-w-md rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-5 py-5 text-center shadow-xs"
+          >
+            <div className="text-sm font-medium text-[var(--ink-primary)]">
+              {t('metrics.indexingCatalogTitle')}
+            </div>
+            {indexingProgress?.active && indexingProgress.runs_total > 0 && (
+              <div className="mt-1.5 flex items-center justify-center gap-2 text-xs text-[var(--ink-secondary)] tabular-nums">
+                <span>
+                  {t('metrics.indexingCatalogRuns', {
+                    done: indexingProgress.runs_done,
+                    total: indexingProgress.runs_total,
+                  })}
+                </span>
+                {indexingProgress.rows_total !== null && indexingProgress.rows_total > 0 && (
+                  <>
+                    <span className="text-[var(--ink-faint)]">·</span>
+                    <span>
+                      {t('metrics.indexingCatalogRows', {
+                        done: formatCompactCount(indexingProgress.rows_scanned),
+                        total: formatCompactCount(indexingProgress.rows_total),
+                      })}
+                    </span>
+                  </>
+                )}
+              </div>
+            )}
+            <div className="mt-3 h-1.5 w-full overflow-hidden rounded-full bg-[var(--bg-subtle)]">
+              {progressPct !== null ? (
+                <div
+                  className="h-full rounded-full bg-[var(--accent)] transition-[width] duration-300"
+                  style={{ width: `${Math.max(4, progressPct)}%` }}
+                />
+              ) : (
+                <div className="h-full w-1/3 animate-pulse rounded-full bg-[var(--accent)]/70" />
+              )}
+            </div>
+            <div className="mt-2.5 text-[11px] leading-relaxed text-[var(--ink-muted)]">
+              {t('metrics.indexingCatalogHint')}
+            </div>
+          </div>
+        ) : (
+          <div className="py-16 text-center text-sm text-[var(--ink-muted)] space-y-3">
+            <div>{catalog.length === 0 && summaryTableEntriesCount === 0 ? t('metrics.noNumericMetrics') : t('metrics.noMatchingMetrics')}</div>
+            {sampleTableEntriesCount > 0 && onOpenRolloutsAt && (
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => onOpenRolloutsAt({ rolloutTab: 'samples' })}
+              >
+                <GalleryThumbnails className="h-3.5 w-3.5" />
+                <span>{t('metrics.samplesInRollouts', { n: sampleTableEntriesCount })}</span>
+                <ArrowUpRight className="h-3.5 w-3.5" />
+              </Button>
+            )}
+          </div>
+        )
       ) : (
         <div className="flex flex-col gap-3">
           {/* Section Controls */}

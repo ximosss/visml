@@ -3,7 +3,7 @@ import {
   ChevronsLeft, ChevronsRight, GitBranch, GitCompare, LineChart,
   MessageSquareText, Package, Plus, Sparkles,
 } from 'lucide-react';
-import { type Api, type ExplorerPrefsRecord, type LayoutRecord, type Metric, type Project, type Run, type RunGroup } from '../../lib/api';
+import { type Api, type ExplorerPrefsRecord, type IndexingProgress, type LayoutRecord, type Metric, type Project, type Run, type RunGroup } from '../../lib/api';
 import { explorerPrefsStore } from '../../lib/layoutCommit';
 import { resolveExplorerGroupBy, type SidebarEdit } from '../../lib/notebookLayout';
 import type { ArtifactSubTab, ViewTarget, WorkspaceTab } from '../../lib/liveRoute';
@@ -26,6 +26,8 @@ interface WorkspaceViewProps {
   onSyncCustomRunColors: (next: Record<string, string>) => void;
   groups: RunGroup[];
   catalog: Metric[];
+  catalogLoading?: boolean;
+  indexingProgress?: IndexingProgress | null;
   initialRunsLayout?: LayoutRecord | null;
   initialRunsLayoutLoading?: boolean;
   onSyncRunsLayout?: (record: LayoutRecord) => void;
@@ -63,6 +65,8 @@ export function WorkspaceView({
   onSyncCustomRunColors,
   groups,
   catalog,
+  catalogLoading = false,
+  indexingProgress = null,
   initialRunsLayout = null,
   initialRunsLayoutLoading = false,
   onSyncRunsLayout,
@@ -517,6 +521,8 @@ export function WorkspaceView({
               runs={runs}
               groups={groups}
               catalog={catalog}
+              catalogLoading={catalogLoading}
+              indexingProgress={indexingProgress}
               initialLayout={initialRunsLayout}
               initialLayoutLoading={initialRunsLayoutLoading}
               onSyncLayout={onSyncRunsLayout}
