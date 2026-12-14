@@ -236,7 +236,7 @@ def publish(root, scope, entries, budget: PublishBudget, *, background: bool):
         if len(keys) > 8192:
             keys.intersection_update(k for s, k in _memory if s == scope)
         _pending.move_to_end(token)
-        if len(_pending) > 16:
+        if len(_pending) > 256:
             _pending.popitem(last=False)
         if not _draining:
             try:

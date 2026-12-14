@@ -25,6 +25,7 @@ _EXTRACT_INFLIGHT: dict[tuple[Any, ...], threading.Event] = {}
 
 
 _SCOPED_MIN_ROWS = 10_000
+_JSON_OPPORTUNISTIC_MAX_KEYS = 256
 
 
 def minmax_sample_tuples(points, budget):
@@ -680,6 +681,7 @@ def extract_run_series_cache(
     cursors: dict[str, int] | None = None,
     chunk_size: int = 2048,
     include_producers: bool = False,
+    extra_key_budget: int = 0,
     _allow_columnar: bool = True,
 ) -> dict[str, tuple[int, int, float | None, float | None, float, list[list[Any]]]]:
     """Extract a complete run or one explicitly scoped set of scalar keys."""
@@ -721,9 +723,15 @@ def extract_run_series_cache(
     compiled = compile_definitions(run_defs) if is_defined else None
     resolved_axes: dict[str, str | None] = {}
     est_rows = int(bounds.get("n", 0)) if bounds else 0
-    use_streaming = est_rows >= streaming_run_threshold
+    # Bound RAM strictly to O(1) per key whenever opportunistically caching
+    # sibling keys on a large non-columnar JSON run.
+    use_streaming = est_rows >= streaming_run_threshold or (
+        extra_key_budget > 0 and est_rows >= _SCOPED_MIN_ROWS
+    )
     buckets: dict[str, list[tuple[Any, ...]]] = {}
     accs: dict[str, StreamingSeriesAccumulator] = {}
+    extra_keys: set[str] = set()
+    extra_truncated = False
 
     isfinite = math.isfinite
     loads = orjson.loads
@@ -800,8 +808,15 @@ def extract_run_series_cache(
                     continue
 
             for key, value in values.items():
+                is_extra = False
                 if requested is not None and key not in requested:
-                    continue
+                    if extra_key_budget <= 0:
+                        continue
+                    if key not in extra_keys:
+                        if extra_truncated or len(extra_keys) >= extra_key_budget:
+                            extra_truncated = True
+                            continue
+                        is_extra = True
                 if cursors and rec_id <= cursors[key]:
                     continue
                 vt = type(value)
@@ -823,6 +838,8 @@ def extract_run_series_cache(
                     nonfinite = value
                 else:
                     continue
+                if is_extra:
+                    extra_keys.add(key)
 
                 if not is_defined:
                     x = row_x
@@ -970,6 +987,19 @@ def _build_missing(
         extra_kwargs: dict[str, Any] = {}
         if scoped:
             extra_kwargs["requested"] = frozenset(cold)
+            # Without columnar storage we must decode every JSON row anyway:
+            # opportunistically cache up to 256 sibling scalar keys in O(1)
+            # streaming memory so subsequent charts hit series-v4 in ~2ms
+            # instead of rescanning multi-million-row runs once per panel.
+            if (
+                col_info is None
+                and not include_producers
+                and (
+                    extract_fn is extract_run_series_cache
+                    or getattr(extract_fn, "_supports_extra_key_budget", False)
+                )
+            ):
+                extra_kwargs["extra_key_budget"] = _JSON_OPPORTUNISTIC_MAX_KEYS
         if include_producers:
             extra_kwargs["include_producers"] = True
         changed = extract_fn(

@@ -341,8 +341,18 @@ def create_app(*, token=None, lock=True, allowed_hosts=None):
         *,
         bounded_read=False,
         metric_read=False,
-        cancellable=False,
+        cancellable: bool | None = None,
+        fast_meta: bool = False,
     ):
+        # Cancel-by-Default for all GET read routes unless explicitly exempted
+        # as trivial in-memory metadata (`fast_meta=True`), preventing zombie
+        # scans from outliving disconnected clients.
+        effective_cancellable = (
+            (method == "GET" and not fast_meta)
+            if cancellable is None
+            else bool(cancellable)
+        )
+
         async def handler(request):
             return await endpoint(
                 request,
@@ -350,10 +360,15 @@ def create_app(*, token=None, lock=True, allowed_hosts=None):
                 model,
                 bounded_read=bounded_read,
                 metric_read=metric_read,
-                cancellable=cancellable,
+                cancellable=effective_cancellable,
             )
 
-        routes.append(Route(API + path, handler, methods=[method]))
+        route_obj = Route(API + path, handler, methods=[method])
+        route_obj._visml_cancellable = bool(  # type: ignore[attr-defined]
+            effective_cancellable or bounded_read or metric_read
+        )
+        route_obj._visml_fast_meta = bool(fast_meta)  # type: ignore[attr-defined]
+        routes.append(route_obj)
 
     route(
         "/health",
@@ -363,6 +378,7 @@ def create_app(*, token=None, lock=True, allowed_hosts=None):
             "version": "0.1.0",
             "backend": "trackio-0.45.1",
         },
+        fast_meta=True,
     )
     route(
         "/schema",
@@ -372,6 +388,7 @@ def create_app(*, token=None, lock=True, allowed_hosts=None):
             for name, value in vars(c).items()
             if isinstance(value, type) and issubclass(value, c.RequestModel)
         },
+        fast_meta=True,
     )
     route(
         "/diagnostics",
@@ -659,12 +676,19 @@ def create_app(*, token=None, lock=True, allowed_hosts=None):
         "DELETE",
         lambda req, p, g, r: tracking.group_member(p, g, r, False),
     )
-    route("/resolve", "POST", lambda req, **kw: resolve(**kw), c.Resolve)
+    route(
+        "/resolve",
+        "POST",
+        lambda req, **kw: resolve(**kw),
+        c.Resolve,
+        cancellable=True,
+    )
     route(
         "/projects/{p}/contexts/search",
         "POST",
         lambda req, p, **kw: context_index.search(p, **kw),
         c.ContextSearch,
+        cancellable=True,
     )
     route(
         "/projects/{p}/runs/{r}/resources",

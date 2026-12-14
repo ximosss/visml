@@ -484,6 +484,7 @@ def db(
     readonly: bool = False,
     section: str | None = None,
     busy_timeout_ms: int = 15000,
+    streaming_scan: bool = False,
 ):
     from visml import read_guard
 
@@ -504,8 +505,12 @@ def db(
         conn.execute(f"PRAGMA busy_timeout={int(busy_timeout_ms)}")
         conn.execute("PRAGMA synchronous=NORMAL")
         conn.execute("PRAGMA temp_store=MEMORY")
-        conn.execute("PRAGMA cache_size=-64000")
-        conn.execute("PRAGMA mmap_size=268435456")
+        if streaming_scan:
+            conn.execute("PRAGMA cache_size=-16000")
+            conn.execute("PRAGMA mmap_size=0")
+        else:
+            conn.execute("PRAGMA cache_size=-64000")
+            conn.execute("PRAGMA mmap_size=268435456")
         try:
             if not already_migrated:
                 # Preserve applied migrations, including migration 7 (and any newer migrations).

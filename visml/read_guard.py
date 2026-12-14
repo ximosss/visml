@@ -5,8 +5,10 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import sqlite3
+import subprocess
 import threading
-from collections.abc import Callable
+import time
+from collections.abc import Callable, Hashable, Iterator
 from contextvars import ContextVar
 from typing import TypeVar
 
@@ -46,6 +48,112 @@ def install_progress_handler(conn: sqlite3.Connection, *, steps: int = 4000) -> 
 
 def clear_progress_handler(conn: sqlite3.Connection) -> None:
     conn.set_progress_handler(None, 0)
+
+
+class KeyedGate:
+    """Per-key singleflight serialization with cooperative waiter cancellation.
+
+    Only one caller executes the critical section for a given key at a time;
+    concurrent callers wait in 50ms slices and raise ``ReadCancelled`` promptly
+    if their HTTP client disconnects. When the leader finishes (or cancels),
+    waiting callers wake up and re-check their cache before electing a new
+    leader if still needed.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._inflight: dict[Hashable, threading.Event] = {}
+
+    @contextlib.contextmanager
+    def acquire(self, key: Hashable) -> Iterator[bool]:
+        """Acquire exclusive leadership for ``key``.
+
+        Yields ``waited`` (True if this caller waited behind an earlier leader,
+        meaning it should re-check caches before recomputing).
+        """
+        waited = False
+        while True:
+            check_cancelled()
+            with self._lock:
+                event = self._inflight.get(key)
+                if event is None:
+                    self._inflight[key] = threading.Event()
+                    break
+            waited = True
+            while not event.wait(0.05):
+                check_cancelled()
+        try:
+            yield waited
+        finally:
+            with self._lock:
+                done = self._inflight.pop(key, None)
+            if done is not None:
+                done.set()
+
+
+class Bulkhead:
+    """Bounded concurrency bulkhead with cooperative cancellation while queued."""
+
+    def __init__(self, limit: int) -> None:
+        if limit < 1:
+            raise ValueError("Bulkhead limit must be >= 1")
+        self.limit = limit
+        self._sem = threading.BoundedSemaphore(limit)
+
+    @contextlib.contextmanager
+    def acquire(self) -> Iterator[None]:
+        while not self._sem.acquire(timeout=0.05):
+            check_cancelled()
+        try:
+            check_cancelled()
+            yield
+        finally:
+            self._sem.release()
+
+
+# Shared runtime bulkheads isolating heavy cold scans and media transcoding
+# from lightweight interactive reads and preventing CPU/memory saturation.
+HEAVY_SCAN_BULKHEAD = Bulkhead(2)
+MEDIA_TRANSCODE_BULKHEAD = Bulkhead(2)
+
+
+def run_cancellable_subprocess(
+    args: list[str],
+    *,
+    timeout: float,
+    poll_interval: float = 0.05,
+) -> int:
+    """Run an external helper (e.g. ffmpeg) and kill it promptly on disconnect or timeout."""
+    check_cancelled()
+    proc = subprocess.Popen(
+        args,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    deadline = time.monotonic() + timeout
+    try:
+        while True:
+            rc = proc.poll()
+            if rc is not None:
+                return rc
+            if is_cancelled():
+                proc.kill()
+                proc.wait()
+                raise ReadCancelled
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                proc.kill()
+                proc.wait()
+                raise subprocess.TimeoutExpired(args, timeout)
+            try:
+                return proc.wait(timeout=min(poll_interval, remaining))
+            except subprocess.TimeoutExpired:
+                continue
+    except BaseException:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        raise
 
 
 async def run_cancellable(

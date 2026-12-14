@@ -15,6 +15,8 @@ import sqlite3
 import stat
 import subprocess
 import tempfile
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -1146,7 +1148,26 @@ def read_media(project: str, relative_path: str) -> tuple[bytes, str]:
     return data, mime
 
 
+_MEDIA_PREVIEW_GATE = read_guard.KeyedGate()
+_PREVIEW_PRUNE_LOCK = threading.Lock()
+_PREVIEW_PRUNE_WRITES = 0
+_PREVIEW_PRUNE_LAST_TS = 0.0
+_PREVIEW_PRUNE_INTERVAL_S = 30.0
+_PREVIEW_PRUNE_BATCH = 64
+
+
 def _prune_preview_cache(cache_dir: Path) -> None:
+    global _PREVIEW_PRUNE_WRITES, _PREVIEW_PRUNE_LAST_TS
+    now = time.monotonic()
+    with _PREVIEW_PRUNE_LOCK:
+        _PREVIEW_PRUNE_WRITES += 1
+        if (
+            _PREVIEW_PRUNE_WRITES < _PREVIEW_PRUNE_BATCH
+            and now - _PREVIEW_PRUNE_LAST_TS < _PREVIEW_PRUNE_INTERVAL_S
+        ):
+            return
+        _PREVIEW_PRUNE_WRITES = 0
+        _PREVIEW_PRUNE_LAST_TS = now
     try:
         entries = list(cache_dir.iterdir())
         if len(entries) <= _PREVIEW_CACHE_MAX_FILES:
@@ -1196,52 +1217,59 @@ def read_media_preview(
                 or path_info.st_dev != fd_info.st_dev
             ):
                 return None
-            try:
-                cache_dir = sidecar_dir(data_root(), "media-previews", create=True)
-            except OSError:
-                return None
-            tmp_fd, tmp_name = tempfile.mkstemp(
-                prefix=".poster-", suffix=".jpg", dir=cache_dir
-            )
-            os.close(tmp_fd)
-            tmp_path = Path(tmp_name)
-            try:
-                proc = subprocess.run(
-                    [
-                        ffmpeg,
-                        "-hide_banner",
-                        "-loglevel",
-                        "error",
-                        "-y",
-                        "-i",
-                        str(safe_path),
-                        "-frames:v",
-                        "1",
-                        "-vf",
-                        f"scale='min({width},iw)':-2",
-                        "-q:v",
-                        "5",
-                        str(tmp_path),
-                    ],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=6.0,
-                    check=False,
-                )
-                if (
-                    proc.returncode != 0
-                    or not tmp_path.is_file()
-                    or tmp_path.stat().st_size == 0
-                ):
-                    tmp_path.unlink(missing_ok=True)
+            with _MEDIA_PREVIEW_GATE.acquire(("poster", key)):
+                if cached.is_file() and not cached.is_symlink():
+                    return cached.read_bytes(), "image/jpeg"
+                try:
+                    cache_dir = sidecar_dir(data_root(), "media-previews", create=True)
+                except OSError:
                     return None
-                data = tmp_path.read_bytes()
-                os.replace(tmp_path, cached)
-                _prune_preview_cache(cache_dir)
-                return data, "image/jpeg"
-            except (OSError, subprocess.SubprocessError):
-                tmp_path.unlink(missing_ok=True)
-                return None
+                cached = cache_dir / f"{key}.jpg"
+                with read_guard.MEDIA_TRANSCODE_BULKHEAD.acquire():
+                    if cached.is_file() and not cached.is_symlink():
+                        return cached.read_bytes(), "image/jpeg"
+                    tmp_fd, tmp_name = tempfile.mkstemp(
+                        prefix=".poster-", suffix=".jpg", dir=cache_dir
+                    )
+                    os.close(tmp_fd)
+                    tmp_path = Path(tmp_name)
+                    try:
+                        rc = read_guard.run_cancellable_subprocess(
+                            [
+                                ffmpeg,
+                                "-hide_banner",
+                                "-loglevel",
+                                "error",
+                                "-y",
+                                "-i",
+                                str(safe_path),
+                                "-frames:v",
+                                "1",
+                                "-vf",
+                                f"scale='min({width},iw)':-2",
+                                "-q:v",
+                                "5",
+                                str(tmp_path),
+                            ],
+                            timeout=6.0,
+                        )
+                        if (
+                            rc != 0
+                            or not tmp_path.is_file()
+                            or tmp_path.stat().st_size == 0
+                        ):
+                            tmp_path.unlink(missing_ok=True)
+                            return None
+                        data = tmp_path.read_bytes()
+                        os.replace(tmp_path, cached)
+                        _prune_preview_cache(cache_dir)
+                        return data, "image/jpeg"
+                    except (OSError, subprocess.SubprocessError):
+                        tmp_path.unlink(missing_ok=True)
+                        return None
+                    except BaseException:
+                        tmp_path.unlink(missing_ok=True)
+                        raise
 
         if max_width is not None and mime.startswith("image/") and mime != "image/gif":
             cached = cache_dir / f"{key}.webp"
@@ -1251,33 +1279,43 @@ def read_media_preview(
                 from PIL import Image
             except ImportError:
                 return None
-            with os.fdopen(file_fd, "rb") as handle:
-                file_fd = -1
-                try:
-                    with Image.open(handle) as img:
-                        if img.width <= width:
+            with _MEDIA_PREVIEW_GATE.acquire(("thumb", key)):
+                if cached.is_file() and not cached.is_symlink():
+                    return cached.read_bytes(), "image/webp"
+                with read_guard.MEDIA_TRANSCODE_BULKHEAD.acquire():
+                    if cached.is_file() and not cached.is_symlink():
+                        return cached.read_bytes(), "image/webp"
+                    with os.fdopen(file_fd, "rb") as handle:
+                        file_fd = -1
+                        try:
+                            with Image.open(handle) as img:
+                                if img.width <= width:
+                                    return None
+                                img.thumbnail((width, width * 4))
+                                buf = io.BytesIO()
+                                img.save(buf, format="WEBP", quality=80)
+                                data = buf.getvalue()
+                        except Exception:
                             return None
-                        img.thumbnail((width, width * 4))
-                        buf = io.BytesIO()
-                        img.save(buf, format="WEBP", quality=80)
-                        data = buf.getvalue()
-                except Exception:
-                    return None
-            try:
-                cache_dir = sidecar_dir(data_root(), "media-previews", create=True)
-                tmp_fd, tmp_name = tempfile.mkstemp(
-                    prefix=".thumb-", suffix=".webp", dir=cache_dir
-                )
-                try:
-                    with os.fdopen(tmp_fd, "wb") as out:
-                        out.write(data)
-                    os.replace(tmp_name, cached)
-                    _prune_preview_cache(cache_dir)
-                except OSError:
-                    Path(tmp_name).unlink(missing_ok=True)
-            except OSError:
-                pass
-            return data, "image/webp"
+                    read_guard.check_cancelled()
+                    try:
+                        cache_dir = sidecar_dir(
+                            data_root(), "media-previews", create=True
+                        )
+                        cached = cache_dir / f"{key}.webp"
+                        tmp_fd, tmp_name = tempfile.mkstemp(
+                            prefix=".thumb-", suffix=".webp", dir=cache_dir
+                        )
+                        try:
+                            with os.fdopen(tmp_fd, "wb") as out:
+                                out.write(data)
+                            os.replace(tmp_name, cached)
+                            _prune_preview_cache(cache_dir)
+                        except OSError:
+                            Path(tmp_name).unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    return data, "image/webp"
 
         return None
     finally:

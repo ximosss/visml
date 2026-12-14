@@ -533,6 +533,7 @@ def read_catalog_bundle(
         "blob": None,
         "meta_by_run": {},
         "keys_by_run": {},
+        "agg_bounds": {},
     }
     with open_read(root, project, prov) as conn:
         if conn is None:
@@ -547,6 +548,7 @@ def read_catalog_bundle(
                     "blob": orjson.loads(blob_row[0]),
                     "meta_by_run": {},
                     "keys_by_run": {},
+                    "agg_bounds": {},
                 }
             raw_meta: dict[str, tuple[int, int, int, int, int, int, int, str]] = {}
             for r in conn.execute(
@@ -574,6 +576,20 @@ def read_catalog_bundle(
                     int(r["has_numeric"]),
                     int(r["has_non_numeric"]),
                 ]
+            agg_bounds: dict[str, tuple[int, int, int, int, int, int]] = {}
+            for r in conn.execute(
+                "SELECT run_id, generation, revision, mutation_seq, min_id, max_id, row_count "
+                "FROM run_agg_meta "
+                "WHERE min_id IS NOT NULL AND max_id IS NOT NULL AND row_count > 0"
+            ):
+                agg_bounds[r["run_id"]] = (
+                    int(r["generation"]),
+                    int(r["revision"]),
+                    int(r["mutation_seq"]),
+                    int(r["min_id"]),
+                    int(r["max_id"]),
+                    int(r["row_count"]),
+                )
         except (sqlite3.Error, orjson.JSONDecodeError, ValueError, KeyError):
             return empty
 
@@ -595,22 +611,24 @@ def read_catalog_bundle(
         "blob": None,
         "meta_by_run": verified_meta,
         "keys_by_run": verified_keys,
+        "agg_bounds": agg_bounds,
     }
 
 
-def publish_catalog_bundle(
+def _publish_catalog_entries(
     root: Path,
     project: str,
     prov: Provenance,
     *,
-    watermark: str,
-    result_bytes: bytes,
+    watermark: str | None,
+    result_bytes: bytes | None,
     updated_meta: list[tuple[str, int, int, int, int, int, int]],
     updated_keys: Mapping[str, Mapping[str, list[int]]],
     deleted_runs: list[str],
 ) -> None:
-    """Persist per-run catalog index & catalog blob to the sidecar DB."""
     if not prov.valid:
+        return
+    if not updated_meta and not deleted_runs and result_bytes is None:
         return
     published_runs: list[tuple[str, int, int, int, int, str]] = []
     try:
@@ -674,13 +692,14 @@ def publish_catalog_bundle(
                         ],
                     )
                 published_runs.append((rid, gen, rev, mut_seq, key_count, keys_digest))
-            conn.execute(
-                "INSERT INTO query_blobs(kind, watermark, payload, touched_at) "
-                "VALUES('catalog',?,?,?) "
-                "ON CONFLICT(kind) DO UPDATE SET watermark=excluded.watermark, "
-                "payload=excluded.payload, touched_at=excluded.touched_at",
-                (watermark, result_bytes, time.time()),
-            )
+            if watermark is not None and result_bytes is not None:
+                conn.execute(
+                    "INSERT INTO query_blobs(kind, watermark, payload, touched_at) "
+                    "VALUES('catalog',?,?,?) "
+                    "ON CONFLICT(kind) DO UPDATE SET watermark=excluded.watermark, "
+                    "payload=excluded.payload, touched_at=excluded.touched_at",
+                    (watermark, result_bytes, time.time()),
+                )
     except (OSError, sqlite3.Error):
         return
     if published_runs:
@@ -704,6 +723,51 @@ def publish_catalog_bundle(
                 )
         except OSError:
             pass
+
+
+def publish_catalog_progress(
+    root: Path,
+    project: str,
+    prov: Provenance,
+    *,
+    updated_meta: list[tuple[str, int, int, int, int, int, int]],
+    updated_keys: Mapping[str, Mapping[str, list[int]]],
+) -> None:
+    """Checkpoint completed per-run catalog entries without publishing the final blob."""
+    _publish_catalog_entries(
+        root,
+        project,
+        prov,
+        watermark=None,
+        result_bytes=None,
+        updated_meta=updated_meta,
+        updated_keys=updated_keys,
+        deleted_runs=[],
+    )
+
+
+def publish_catalog_bundle(
+    root: Path,
+    project: str,
+    prov: Provenance,
+    *,
+    watermark: str,
+    result_bytes: bytes,
+    updated_meta: list[tuple[str, int, int, int, int, int, int]],
+    updated_keys: Mapping[str, Mapping[str, list[int]]],
+    deleted_runs: list[str],
+) -> None:
+    """Persist per-run catalog index & catalog blob to the sidecar DB."""
+    _publish_catalog_entries(
+        root,
+        project,
+        prov,
+        watermark=watermark,
+        result_bytes=result_bytes,
+        updated_meta=updated_meta,
+        updated_keys=updated_keys,
+        deleted_runs=deleted_runs,
+    )
 
 
 def read_run_query_hints(
