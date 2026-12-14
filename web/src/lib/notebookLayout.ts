@@ -1,4 +1,4 @@
-import type { LayoutPanel, LayoutRecord, Metric } from './api';
+import type { ExplorerPrefsPayload, LayoutPanel, LayoutRecord, Metric } from './api';
 
 /** Returns true if a panel carries explicit user edits or overrides. */
 export function hasExplicitPanelEdits(panel: LayoutPanel): boolean {
@@ -186,6 +186,37 @@ export function applySidebarEdit(
   }
   if (edit.kind === 'color') {
     const colors = { ...base.run_colors };
+    const existing = colors[edit.id];
+    if (existing !== edit.from && existing !== edit.to) return null;
+    if (edit.to === undefined) delete colors[edit.id];
+    else colors[edit.id] = edit.to;
+    return { ...base, run_colors: colors };
+  }
+  if (base.group_by !== undefined && base.group_by !== edit.from && base.group_by !== edit.to) return null;
+  return { ...base, group_by: edit.to };
+}
+
+export function isSameExplorerPrefs(
+  a: ExplorerPrefsPayload | null | undefined,
+  b: ExplorerPrefsPayload | null | undefined,
+): boolean {
+  if (!a || !b) return false;
+  return stableStringify(a) === stableStringify(b);
+}
+
+/** Orthogonal explorer-domain edit: mutates only pinned_runs/run_colors/group_by without touching runs panels. */
+export function applyExplorerPrefEdit(
+  base: ExplorerPrefsPayload,
+  edit: SidebarEdit,
+): ExplorerPrefsPayload | null {
+  if (edit.kind === 'pin') {
+    const pins = new Set(base.pinned_runs ?? []);
+    if (edit.to) pins.add(edit.id);
+    else pins.delete(edit.id);
+    return { ...base, pinned_runs: [...pins] };
+  }
+  if (edit.kind === 'color') {
+    const colors = { ...(base.run_colors ?? {}) };
     const existing = colors[edit.id];
     if (existing !== edit.from && existing !== edit.to) return null;
     if (edit.to === undefined) delete colors[edit.id];

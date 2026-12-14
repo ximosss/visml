@@ -49,7 +49,7 @@ test('rebase edits made during layout save over the acknowledged remote smoothin
   assert.equal(reconcileLayoutConflict(sent, { ...draft, global_smooth: 0.8 }, confirmed).status, 'conflict');
 });
 
-const { runsLayoutStore } = require('../.test-build/lib/layoutCommit.js');
+const { runsLayoutStore, explorerPrefsStore } = require('../.test-build/lib/layoutCommit.js');
 const { ApiError } = require('../.test-build/lib/api.js');
 
 test('a lost receipt verifies the actual persisted revision without repeating a write', async () => {
@@ -108,4 +108,31 @@ test('layout CAS retries once on disjoint edits and freezes divergent edits', as
   assert.deepEqual(conflict.conflictingFields, ['grid_cols']);
   assert.deepEqual(conflict.localPayload, draft);
   assert.deepEqual(writes, [1, 2, 1]);
+});
+
+test('explorerPrefsStore persists sidebar edits orthogonally to runsLayoutStore without CAS contention', async () => {
+  let runsRecord = { revision: 1, payload: { panels: [], grid_cols: 3 } };
+  let explorerRecord = { revision: 0, generated: true, payload: { pinned_runs: [], run_colors: {}, group_by: '' } };
+  const api = {
+    getSavedLayout: async () => runsRecord,
+    commitLayout: async (_, __, { expected_revision, payload }) => {
+      if (expected_revision !== runsRecord.revision) throw new ApiError(409, 'revision', 'stale');
+      runsRecord = { revision: expected_revision + 1, payload };
+      return runsRecord;
+    },
+    getExplorerPrefs: async () => explorerRecord,
+    commitExplorerPrefs: async (_, { expected_revision, payload }) => {
+      if (expected_revision !== explorerRecord.revision) throw new ApiError(409, 'revision', 'stale');
+      explorerRecord = { revision: expected_revision + 1, generated: false, payload };
+      return explorerRecord;
+    },
+  };
+  const [runsRes, expRes] = await Promise.all([
+    runsLayoutStore(api, 'p').save(runsRecord, { panels: [], grid_cols: 4 }),
+    explorerPrefsStore(api, 'p').patch({ kind: 'pin', id: 'run-1', to: true }),
+  ]);
+  assert.equal(runsRes.saved.revision, 2);
+  assert.equal(expRes.revision, 1);
+  assert.deepEqual(expRes.payload.pinned_runs, ['run-1']);
+  assert.equal(runsRecord.payload.pinned_runs, undefined);
 });

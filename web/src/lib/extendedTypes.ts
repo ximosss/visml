@@ -241,6 +241,25 @@ export interface LayoutSaveRequest {
   expected_revision: number;
 }
 
+export interface ExplorerPrefsPayload {
+  pinned_runs?: string[];
+  run_colors?: Record<string, string>;
+  group_by?: string;
+}
+
+export interface ExplorerPrefsRecord {
+  id: string;
+  revision: number;
+  updated_at: number | null;
+  generated: boolean;
+  payload: ExplorerPrefsPayload;
+}
+
+export interface ExplorerPrefsSaveRequest {
+  payload: ExplorerPrefsPayload;
+  expected_revision: number;
+}
+
 export type ContextSearchKind =
   | 'run'
   | 'group'

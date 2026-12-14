@@ -7,6 +7,7 @@ import type {
 import type {
   ArtifactCatalogEntry, ContextSearchRequest, ContextSearchResult, DiagnosticsReport,
   EpisodeDetail, EpisodeQueryRequest, EpisodeQueryResult, EpisodeWriteRequest,
+  ExplorerPrefsRecord, ExplorerPrefsSaveRequest,
   GroupAggregateRequest, GroupAggregateResult, ImportJobRecord, LayoutRecord, LayoutSaveRequest,
   ProjectOverviewRecord, ProjectStateResult, ResolveRequest, ResolveResult,
   RunArtifactsResult, RunCompareRequest, RunCompareResult, RunConsoleResult, RunQueryRequest,
@@ -426,6 +427,23 @@ export class Api {
   ): Promise<Omit<LayoutRecord, 'new_metrics' | 'missing_metrics'>> {
     return this.request(
       `${projectPath(project)}/layouts/${encodeURIComponent(name)}?include_catalog=false`,
+      signal,
+      body,
+      'PUT',
+    );
+  }
+
+  getExplorerPrefs(project: string, signal?: AbortSignal): Promise<ExplorerPrefsRecord> {
+    return this.request(`${projectPath(project)}/layouts/explorer?include_catalog=false`, signal);
+  }
+
+  commitExplorerPrefs(
+    project: string,
+    body: ExplorerPrefsSaveRequest,
+    signal?: AbortSignal,
+  ): Promise<ExplorerPrefsRecord> {
+    return this.request(
+      `${projectPath(project)}/layouts/explorer?include_catalog=false`,
       signal,
       body,
       'PUT',

@@ -67,10 +67,13 @@ export interface RunsViewProps {
   groupColorMap?: Map<string, string>;
   customRunColors?: Record<string, string>;
   onSyncCustomRunColors?: (next: Record<string, string>) => void;
+  onChangeRunColor?: (runId: string, color: string | null) => void;
   pinnedRunIds?: Set<string>;
   onSyncPinnedRunIds?: (next: Set<string>) => void;
+  onTogglePinRun?: (runId: string) => void;
   runGroupBy?: string;
   onSyncRunGroupBy?: (field: string) => void;
+  onChangeRunGroupBy?: (field: string) => void;
   sidebarWidth?: number;
   onChangeSidebarWidth?: (width: number) => void;
   onSelectGroup: (groupId: string | null) => void;
@@ -109,10 +112,13 @@ export function RunsView({
   groupColorMap: controlledGroupColorMap,
   customRunColors: controlledCustomRunColors,
   onSyncCustomRunColors,
+  onChangeRunColor: controlledChangeRunColor,
   pinnedRunIds: controlledPinnedRunIds,
   onSyncPinnedRunIds,
+  onTogglePinRun: controlledTogglePinRun,
   runGroupBy: controlledRunGroupBy,
   onSyncRunGroupBy,
+  onChangeRunGroupBy: controlledChangeRunGroupBy,
   sidebarWidth,
   onChangeSidebarWidth,
   onSelectGroup,
@@ -154,11 +160,15 @@ export function RunsView({
   const expandedBarHandleRef = useRef<PanelChartHandle | null>(null);
   const expandedVizHandleRef = useRef<PanelChartHandle | null>(null);
 
-  // Persisted workspace layout state & autosave
+  // Persisted workspace layout state & autosave (orthogonal to explorer prefs when controlled)
+  const explorerManaged = Boolean(
+    controlledChangeRunColor || controlledTogglePinRun || controlledChangeRunGroupBy,
+  );
   const layout = useRunsLayoutState({
     api, projectId, catalog, groupsCount: groups.length, initialLayout, initialLayoutLoading,
     onSyncLayout, controlledCustomRunColors, onSyncCustomRunColors,
     controlledPinnedRunIds, onSyncPinnedRunIds, controlledRunGroupBy, onSyncRunGroupBy,
+    explorerManaged,
   });
 
   // Ephemeral UI interaction states
@@ -723,9 +733,14 @@ export function RunsView({
         onHoverRun={rid => hoverBus.emit(rid)}
         onOpenCompare={pair => { setCompareInitial(pair); setCompareOpen(true); }}
         onGroupsChanged={onGroupsChanged} runGroupBy={layout.runGroupBy}
-        onChangeRunGroupBy={field => { layout.setRunGroupBy(field); layout.markLayoutDirty(800); }}
-        pinnedRunIds={layout.pinnedRunIds} onTogglePinRun={layout.handleTogglePinRun}
-        customRunColors={layout.customRunColors} onChangeRunColor={layout.handleChangeRunColor}
+        onChangeRunGroupBy={
+          controlledChangeRunGroupBy
+            ?? (field => { layout.setRunGroupBy(field); layout.markLayoutDirty(800); })
+        }
+        pinnedRunIds={layout.pinnedRunIds}
+        onTogglePinRun={controlledTogglePinRun ?? layout.handleTogglePinRun}
+        customRunColors={layout.customRunColors}
+        onChangeRunColor={controlledChangeRunColor ?? layout.handleChangeRunColor}
         groupColorMap={groupColorMap} sidebarWidth={sidebarWidth} onChangeSidebarWidth={onChangeSidebarWidth}
         onMatchedRunIdsChange={setSidebarMatchedRunIds}
       />
@@ -734,7 +749,7 @@ export function RunsView({
         <section className="flex min-w-0 flex-1 flex-col overflow-hidden">
           <RunsToolbar
             search={layout.search}
-            onChangeSearch={val => { layout.setSearch(val); layout.markLayoutDirty(val ? 1500 : 800); }}
+            onChangeSearch={val => layout.setSearch(val)}
             activeGroup={activeGroup} xAxis={layout.xAxis} relativeTime={layout.relativeTime}
             onChangeXAxis={(axis, nextRel) => {
               layout.setXAxis(axis);

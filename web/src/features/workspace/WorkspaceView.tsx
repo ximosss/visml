@@ -4,7 +4,7 @@ import {
   MessageSquareText, Package, Plus, Sparkles,
 } from 'lucide-react';
 import { type Api, type LayoutRecord, type Metric, type Project, type Run, type RunGroup } from '../../lib/api';
-import { runsLayoutStore } from '../../lib/layoutCommit';
+import { explorerPrefsStore } from '../../lib/layoutCommit';
 import { type SidebarEdit } from '../../lib/notebookLayout';
 import type { ArtifactSubTab, ViewTarget, WorkspaceTab } from '../../lib/liveRoute';
 import { buildGroupColorMap, buildRunColorMap } from '../../lib/colors';
@@ -199,47 +199,35 @@ export function WorkspaceView({
     });
   }, [activeGroup, runs]);
 
-  // Hydrate shared sidebar preferences from preloaded initialRunsLayout (no duplicate GET!)
+  // Hydrate orthogonal Run Explorer preferences (`layouts/explorer`) independently of `runs` panels
   useEffect(() => {
-    if (initialRunsLayout) {
-      setPinnedRunIds(new Set(initialRunsLayout.payload.pinned_runs ?? []));
-      loadedLayoutGeneratedRef.current = Boolean(initialRunsLayout.generated);
-      loadedLayoutHasGroupByRef.current = initialRunsLayout.payload.group_by !== undefined;
-      const defaultGrp = initialRunsLayout.generated && initialRunsLayout.payload.group_by === undefined && groupsCountRef.current > 0
-        ? 'groups'
-        : (initialRunsLayout.payload.group_by ?? '');
-      setRunGroupBy(defaultGrp);
-      if (initialRunsLayout.payload.run_colors) {
-        onSyncCustomRunColors(initialRunsLayout.payload.run_colors);
-      }
-      return;
-    }
-    // Avoid firing a duplicate GET /layouts/runs while NotebookApp or RunsView is already loading it.
-    if (initialRunsLayoutLoading || activeTab === 'metrics') {
-      return;
-    }
     const ctrl = new AbortController();
     api
-      .getLayout(project.id, 'runs', ctrl.signal)
+      .getExplorerPrefs(project.id, ctrl.signal)
       .then(record => {
         if (ctrl.signal.aborted) return;
-        setPinnedRunIds(new Set(record.payload.pinned_runs ?? []));
+        const payload = record.payload ?? {};
+        setPinnedRunIds(new Set(payload.pinned_runs ?? []));
         loadedLayoutGeneratedRef.current = Boolean(record.generated);
-        loadedLayoutHasGroupByRef.current = record.payload.group_by !== undefined;
-        const defaultGrp = record.generated && record.payload.group_by === undefined && groupsCountRef.current > 0
+        loadedLayoutHasGroupByRef.current = payload.group_by !== undefined && payload.group_by !== '';
+        const defaultGrp = record.generated && !payload.group_by && groupsCountRef.current > 0
           ? 'groups'
-          : (record.payload.group_by ?? '');
+          : (payload.group_by ?? '');
         setRunGroupBy(defaultGrp);
-        if (record.payload.run_colors) {
-          onSyncCustomRunColors(record.payload.run_colors);
+        if (payload.run_colors) {
+          onSyncCustomRunColors(payload.run_colors);
         }
-        onSyncRunsLayout?.(record);
       })
       .catch(() => {
-        // Non-blocking fallback
+        // Fallback to any preloaded legacy fields when explorer endpoint is unreachable
+        if (!initialRunsLayout || ctrl.signal.aborted) return;
+        setPinnedRunIds(new Set(initialRunsLayout.payload.pinned_runs ?? []));
+        if (initialRunsLayout.payload.run_colors) {
+          onSyncCustomRunColors(initialRunsLayout.payload.run_colors);
+        }
       });
     return () => ctrl.abort();
-  }, [api, project.id, initialRunsLayout, initialRunsLayoutLoading, activeTab, onSyncCustomRunColors, onSyncRunsLayout]);
+  }, [api, project.id, initialRunsLayout, onSyncCustomRunColors]);
 
   // If groups arrive after an auto-generated layout with no saved group_by, default to grouping by Group (W&B UX)
   useEffect(() => {
@@ -286,16 +274,15 @@ export function WorkspaceView({
     return buildGroupColorMap(labels, theme);
   }, [runs, runGroupBy, groupNameMap, theme]);
 
-  const persistSidebarPatch = useCallback(
+  const persistExplorerPref = useCallback(
     async (edit: SidebarEdit) => {
       try {
-        const record = await runsLayoutStore(api, project.id).patchSidebar(edit, initialRunsLayout);
-        onSyncRunsLayout?.(record);
+        await explorerPrefsStore(api, project.id).patch(edit);
       } catch {
-        // Best-effort sync when edited from Rollouts tab
+        // Best-effort orthogonal persistence for sidebar preferences
       }
     },
-    [api, project.id, initialRunsLayout, onSyncRunsLayout],
+    [api, project.id],
   );
 
   const handleChangeWorkingSetIds = useCallback(
@@ -335,35 +322,35 @@ export function WorkspaceView({
     });
   }, []);
 
-  const handleChangeRunColorFromRollouts = useCallback(
+  const handleChangeRunColor = useCallback(
     (runId: string, color: string | null) => {
       const next = { ...customRunColors };
       if (!color) delete next[runId];
       else next[runId] = color;
       onSyncCustomRunColors(next);
-      void persistSidebarPatch({ kind: 'color', id: runId, from: customRunColors[runId], to: next[runId] });
+      void persistExplorerPref({ kind: 'color', id: runId, from: customRunColors[runId], to: next[runId] });
     },
-    [customRunColors, onSyncCustomRunColors, persistSidebarPatch],
+    [customRunColors, onSyncCustomRunColors, persistExplorerPref],
   );
 
-  const handleTogglePinRunFromRollouts = useCallback(
+  const handleTogglePinRun = useCallback(
     (runId: string) => {
       const next = new Set(pinnedRunIds);
       if (next.has(runId)) next.delete(runId);
       else next.add(runId);
       setPinnedRunIds(next);
-      void persistSidebarPatch({ kind: 'pin', id: runId, to: next.has(runId) });
+      void persistExplorerPref({ kind: 'pin', id: runId, to: next.has(runId) });
     },
-    [persistSidebarPatch, pinnedRunIds],
+    [persistExplorerPref, pinnedRunIds],
   );
 
-  const handleChangeRunGroupByFromRollouts = useCallback(
+  const handleChangeRunGroupBy = useCallback(
     (field: string) => {
       userTouchedGroupByRef.current = true;
       setRunGroupBy(field);
-      void persistSidebarPatch({ kind: 'group', from: runGroupBy, to: field });
+      void persistExplorerPref({ kind: 'group', from: runGroupBy, to: field });
     },
-    [persistSidebarPatch, runGroupBy],
+    [persistExplorerPref, runGroupBy],
   );
 
   const railItems: { id: WorkspaceTab; label: string; icon: typeof LineChart }[] = [
@@ -524,14 +511,11 @@ export function WorkspaceView({
               runColorMap={effectiveRunColorMap}
               groupColorMap={groupColorMap}
               customRunColors={customRunColors}
-              onSyncCustomRunColors={onSyncCustomRunColors}
+              onChangeRunColor={handleChangeRunColor}
               pinnedRunIds={pinnedRunIds}
-              onSyncPinnedRunIds={setPinnedRunIds}
+              onTogglePinRun={handleTogglePinRun}
               runGroupBy={runGroupBy}
-              onSyncRunGroupBy={field => {
-                userTouchedGroupByRef.current = true;
-                setRunGroupBy(field);
-              }}
+              onChangeRunGroupBy={handleChangeRunGroupBy}
               sidebarWidth={sidebarWidth}
               onChangeSidebarWidth={setSidebarWidth}
               onSelectGroup={onSelectGroup}
@@ -564,11 +548,11 @@ export function WorkspaceView({
               runColorMap={effectiveRunColorMap}
               groupColorMap={groupColorMap}
               customRunColors={customRunColors}
-              onChangeRunColor={handleChangeRunColorFromRollouts}
+              onChangeRunColor={handleChangeRunColor}
               pinnedRunIds={pinnedRunIds}
-              onTogglePinRun={handleTogglePinRunFromRollouts}
+              onTogglePinRun={handleTogglePinRun}
               runGroupBy={runGroupBy}
-              onChangeRunGroupBy={handleChangeRunGroupByFromRollouts}
+              onChangeRunGroupBy={handleChangeRunGroupBy}
               sidebarWidth={sidebarWidth}
               onChangeSidebarWidth={setSidebarWidth}
               initialRunId={episodeFilter.runId}

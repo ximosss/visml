@@ -11,11 +11,80 @@ from visml import facts, tracking
 from visml.admission import Conflict
 from visml.storage import db, digest, dumps
 
+EXPLORER_LAYOUT_ID = "explorer"
+EXPLORER_FIELDS = frozenset({"pinned_runs", "run_colors", "group_by"})
+
 
 def ensure_schema(conn):
     conn.execute(
         "CREATE TABLE IF NOT EXISTS vis_layouts(id TEXT PRIMARY KEY,payload TEXT NOT NULL,revision INTEGER NOT NULL,updated_at REAL NOT NULL)"
     )
+
+
+def _validate_run_colors(rc) -> None:
+    if (
+        not isinstance(rc, dict)
+        or len(rc) > 5000
+        or any(
+            not isinstance(k, str)
+            or not k
+            or len(k) > 200
+            or not isinstance(v, str)
+            or not re.fullmatch(r"#[0-9a-fA-F]{6}", v)
+            for k, v in rc.items()
+        )
+    ):
+        raise ValueError("Invalid run_colors")
+
+
+def _validate_explorer(value) -> None:
+    if not isinstance(value, dict) or set(value) - EXPLORER_FIELDS:
+        raise ValueError("Invalid explorer preferences fields")
+    if "pinned_runs" in value:
+        items = value["pinned_runs"]
+        if (
+            not isinstance(items, list)
+            or len(items) > 5000
+            or any(not isinstance(item, str) or len(item) > 2000 for item in items)
+        ):
+            raise ValueError("Invalid pinned_runs")
+    if "run_colors" in value:
+        _validate_run_colors(value["run_colors"])
+    if "group_by" in value and (
+        not isinstance(value["group_by"], str) or len(value["group_by"]) > 500
+    ):
+        raise ValueError("Invalid group_by")
+    if len(dumps(value).encode()) > 256_000:
+        raise ValueError("Explorer preferences exceed 256 KB")
+
+
+def _extract_explorer_seed(conn) -> dict:
+    """Seed explorer prefs from legacy runs layout when no explorer row exists yet."""
+    try:
+        legacy = conn.execute(
+            "SELECT payload FROM vis_layouts WHERE id='runs'"
+        ).fetchone()
+    except Exception as exc:
+        if "no such table" in str(exc).lower():
+            legacy = None
+        else:
+            raise
+    seed: dict = {"pinned_runs": [], "run_colors": {}, "group_by": ""}
+    if not legacy:
+        return seed
+    try:
+        raw = json.loads(legacy["payload"])
+    except Exception:
+        return seed
+    if not isinstance(raw, dict):
+        return seed
+    if isinstance(raw.get("pinned_runs"), list):
+        seed["pinned_runs"] = raw["pinned_runs"]
+    if isinstance(raw.get("run_colors"), dict):
+        seed["run_colors"] = raw["run_colors"]
+    if isinstance(raw.get("group_by"), str):
+        seed["group_by"] = raw["group_by"]
+    return seed
 
 
 def _finite_number(value, name: str):
@@ -314,20 +383,7 @@ def _validate(value):
     if "tooltip_mode" in value and value["tooltip_mode"] not in ("all", "closest"):
         raise ValueError("Invalid tooltip_mode")
     if "run_colors" in value:
-        rc = value["run_colors"]
-        if (
-            not isinstance(rc, dict)
-            or len(rc) > 5000
-            or any(
-                not isinstance(k, str)
-                or not k
-                or len(k) > 200
-                or not isinstance(v, str)
-                or not re.fullmatch(r"#[0-9a-fA-F]{6}", v)
-                for k, v in rc.items()
-            )
-        ):
-            raise ValueError("Invalid run_colors")
+        _validate_run_colors(value["run_colors"])
     if "table_section_overrides" in value:
         tso = value["table_section_overrides"]
         if (
@@ -434,6 +490,7 @@ def get_saved_layout(project, name="runs"):
     """Read only the persisted layout revision and payload without touching metric catalog (A4).
 
     Never synthesizes a fake empty default layout or empty catalog diff arrays.
+    For the orthogonal `explorer` domain, seeds from legacy `runs` prefs when absent.
     """
     _name(name)
     facts.project_info(project)
@@ -447,14 +504,22 @@ def get_saved_layout(project, name="runs"):
                 row = None
             else:
                 raise
-    if row:
-        return {
-            "id": name,
-            "revision": row["revision"],
-            "updated_at": row["updated_at"],
-            "generated": False,
-            "payload": json.loads(row["payload"]),
-        }
+        if row:
+            return {
+                "id": name,
+                "revision": row["revision"],
+                "updated_at": row["updated_at"],
+                "generated": False,
+                "payload": json.loads(row["payload"]),
+            }
+        if name == EXPLORER_LAYOUT_ID:
+            return {
+                "id": name,
+                "revision": 0,
+                "updated_at": None,
+                "generated": True,
+                "payload": _extract_explorer_seed(conn),
+            }
     return {
         "id": name,
         "revision": 0,
@@ -466,6 +531,8 @@ def get_saved_layout(project, name="runs"):
 
 def get_layout(project, name="runs"):
     _name(name)
+    if name == EXPLORER_LAYOUT_ID:
+        return get_saved_layout(project, name)
     catalog = tracking.catalog(project)
     with db(project, readonly=True) as conn:
         try:
@@ -500,7 +567,10 @@ def get_layout(project, name="runs"):
 def commit_layout(project, payload, expected_revision, name="runs"):
     """Pure CAS layout commit command (T13 Layout), independent of metric catalog health."""
     _name(name)
-    _validate(payload)
+    if name == EXPLORER_LAYOUT_ID:
+        _validate_explorer(payload)
+    else:
+        _validate(payload)
     if type(expected_revision) is not int or expected_revision < 0:
         raise ValueError("Invalid expected layout revision")
     facts.project_info(project)
@@ -531,6 +601,8 @@ def commit_layout(project, payload, expected_revision, name="runs"):
 def save_layout(project, payload, expected_revision, name="runs"):
     """Validate, capture catalog snapshot BEFORE commit, then build v1 receipt from committed values."""
     _name(name)
+    if name == EXPLORER_LAYOUT_ID:
+        return commit_layout(project, payload, expected_revision, name=name)
     _validate(payload)
     if type(expected_revision) is not int or expected_revision < 0:
         raise ValueError("Invalid expected layout revision")

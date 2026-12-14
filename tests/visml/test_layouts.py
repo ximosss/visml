@@ -208,3 +208,64 @@ def test_unassigned_metrics_and_concurrent_cas(experiment):
 def test_bad_layout_is_rejected(experiment, payload):
     with pytest.raises(ValueError):
         layouts.save_layout("test-project", payload, 0)
+
+
+def test_explorer_prefs_domain_is_orthogonal_to_runs_layout(experiment, monkeypatch):
+    from visml import tracking
+
+    # Legacy runs layout seeds explorer prefs on first read before explorer is written.
+    runs_saved = layouts.save_layout(
+        "test-project",
+        {
+            "panels": [],
+            "pinned_runs": ["r1"],
+            "run_colors": {"r1": "#2563eb"},
+            "group_by": "groups",
+        },
+        0,
+    )
+    assert runs_saved["revision"] == 1
+
+    # Explorer domain never touches metric catalog even if catalog fails.
+    def _boom(*_args, **_kwargs):
+        raise RuntimeError("catalog unavailable")
+
+    monkeypatch.setattr(tracking, "catalog", _boom)
+    seeded = layouts.get_layout("test-project", "explorer")
+    assert seeded["generated"] is True
+    assert seeded["revision"] == 0
+    assert seeded["payload"] == {
+        "pinned_runs": ["r1"],
+        "run_colors": {"r1": "#2563eb"},
+        "group_by": "groups",
+    }
+
+    # Commit explorer prefs independently (revision 0 -> 1); runs revision stays untouched at 1.
+    exp1 = layouts.commit_layout(
+        "test-project",
+        {"pinned_runs": ["r1", "r2"], "run_colors": {"r1": "#2563eb"}, "group_by": ""},
+        0,
+        name="explorer",
+    )
+    assert exp1["revision"] == 1
+    assert exp1["generated"] is False
+    assert layouts.get_saved_layout("test-project", "runs")["revision"] == 1
+
+    # Committing runs panel layout does not bump or conflict with explorer revision.
+    runs2 = layouts.commit_layout(
+        "test-project",
+        {"panels": [], "grid_cols": 4},
+        1,
+        name="runs",
+    )
+    assert runs2["revision"] == 2
+    assert layouts.get_saved_layout("test-project", "explorer")["revision"] == 1
+
+    # Explorer rejects dashboard/panel fields.
+    with pytest.raises(ValueError):
+        layouts.commit_layout(
+            "test-project",
+            {"panels": [], "pinned_runs": []},
+            1,
+            name="explorer",
+        )

@@ -31,6 +31,7 @@ export interface UseRunsLayoutStateArgs {
   onSyncPinnedRunIds?: (next: Set<string>) => void;
   controlledRunGroupBy?: string;
   onSyncRunGroupBy?: (field: string) => void;
+  explorerManaged?: boolean;
 }
 
 export function useRunsLayoutState({
@@ -47,6 +48,7 @@ export function useRunsLayoutState({
   onSyncPinnedRunIds,
   controlledRunGroupBy,
   onSyncRunGroupBy,
+  explorerManaged = false,
 }: UseRunsLayoutStateArgs) {
   const initialSplitRef = useRef<ReturnType<typeof splitNotebookPanels> | null | undefined>(undefined);
   if (initialSplitRef.current === undefined) {
@@ -148,12 +150,14 @@ export function useRunsLayoutState({
     setPointAggregation(payload.point_aggregation ?? 'full');
     setMaxRuns(payload.max_runs ?? DEFAULT_MAX_RUNS);
     setUseGrouping(payload.use_grouping ?? false);
-    const loadedGroupBy = record.generated && payload.group_by === undefined && groupsCountRef.current > 0
-      ? 'groups'
-      : (payload.group_by ?? '');
-    setInternalRunGroupBy(loadedGroupBy);
-    if (payload.group_by !== undefined || !record.generated) {
-      onSyncRunGroupBy?.(loadedGroupBy);
+    if (!explorerManaged) {
+      const loadedGroupBy = record.generated && payload.group_by === undefined && groupsCountRef.current > 0
+        ? 'groups'
+        : (payload.group_by ?? '');
+      setInternalRunGroupBy(loadedGroupBy);
+      if (payload.group_by !== undefined || !record.generated) {
+        onSyncRunGroupBy?.(loadedGroupBy);
+      }
     }
     setGroupAgg(payload.group_agg ?? 'mean');
     setGroupShading(payload.group_shading ?? 'minmax');
@@ -164,12 +168,14 @@ export function useRunsLayoutState({
     const loadedCols = payload.grid_cols ?? 3;
     setGridCols(loadedCols);
     setSectionPageSize(loadedCols === 4 ? 8 : 6);
-    const loadedColors = payload.run_colors ?? {};
-    setInternalCustomRunColors(loadedColors);
-    onSyncCustomRunColors?.(loadedColors);
-    const loadedPinned = new Set(payload.pinned_runs ?? []);
-    setInternalPinnedRunIds(loadedPinned);
-    onSyncPinnedRunIds?.(loadedPinned);
+    if (!explorerManaged) {
+      const loadedColors = payload.run_colors ?? {};
+      setInternalCustomRunColors(loadedColors);
+      onSyncCustomRunColors?.(loadedColors);
+      const loadedPinned = new Set(payload.pinned_runs ?? []);
+      setInternalPinnedRunIds(loadedPinned);
+      onSyncPinnedRunIds?.(loadedPinned);
+    }
     setTableSectionOverrides(payload.table_section_overrides ?? {});
     setSummaryTableOrder(payload.summary_table_order ?? []);
     setXAxis(payload.x_axis ?? 'defined');
@@ -178,7 +184,7 @@ export function useRunsLayoutState({
     autoCollapseAppliedRef.current = !record.generated && record.revision > 0;
     setSectionOrder(payload.section_order ?? []);
     setPinnedSections(payload.pinned_sections ?? []);
-  }, [onSyncRunGroupBy, onSyncCustomRunColors, onSyncPinnedRunIds]);
+  }, [explorerManaged, onSyncRunGroupBy, onSyncCustomRunColors, onSyncPinnedRunIds]);
 
   const editedMetricPanels = [...autoPanels.values()].filter(hasExplicitPanelEdits).length;
 
@@ -208,7 +214,6 @@ export function useRunsLayoutState({
       point_aggregation: pointAggregation,
       max_runs: maxRuns,
       use_grouping: useGrouping,
-      group_by: runGroupBy,
       group_agg: groupAgg,
       group_shading: groupShading,
       show_legend: showLegend,
@@ -217,11 +222,16 @@ export function useRunsLayoutState({
       relative_time: relativeTime,
       grid_cols: gridCols,
       x_axis: xAxis,
-      filter_regex: notebookMetricSearch(search)?.source ?? '',
-      run_colors: customRunColors,
-      pinned_runs: [...pinnedRunIds],
       table_section_overrides: tableSectionOverrides,
       summary_table_order: summaryTableOrder,
+      ...(explorerManaged
+        ? {}
+        : {
+            group_by: runGroupBy,
+            filter_regex: notebookMetricSearch(search)?.source ?? '',
+            run_colors: customRunColors,
+            pinned_runs: [...pinnedRunIds],
+          }),
     };
   }
 

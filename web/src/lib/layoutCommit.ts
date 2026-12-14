@@ -1,6 +1,13 @@
-import { ApiError, type Api, type LayoutRecord } from './api';
 import {
-  applySidebarEdit, isSameLayoutPayload, reconcileLayoutConflict, serializeProjectLayoutWrite,
+  ApiError,
+  type Api,
+  type ExplorerPrefsPayload,
+  type ExplorerPrefsRecord,
+  type LayoutRecord,
+} from './api';
+import {
+  applyExplorerPrefEdit, applySidebarEdit, isSameExplorerPrefs, isSameLayoutPayload,
+  reconcileLayoutConflict, serializeProjectLayoutWrite,
   type LayoutConflictState, type SidebarEdit,
 } from './notebookLayout';
 
@@ -83,4 +90,51 @@ export function runsLayoutStore(api: LayoutApi, project: string, signal?: AbortS
     });
   }
   return { save, patchSidebar };
+}
+
+type ExplorerPrefsApi = Pick<Api, 'getExplorerPrefs' | 'commitExplorerPrefs'>;
+
+/**
+ * Orthogonal Run Explorer preferences store (`layouts/explorer`).
+ * Uses an independent queue and CAS revision from `runs` panel layouts so
+ * sidebar edits (pin/color/group_by) in Metrics or Rollouts never contend with panel saves.
+ */
+export function explorerPrefsStore(api: ExplorerPrefsApi, project: string, signal?: AbortSignal) {
+  const queue = project + ':explorer';
+
+  async function commit(base: ExplorerPrefsRecord, payload: ExplorerPrefsPayload): Promise<ExplorerPrefsRecord> {
+    signal?.throwIfAborted();
+    try {
+      return await api.commitExplorerPrefs(project, {
+        expected_revision: base.revision,
+        payload,
+      }, signal);
+    } catch (err) {
+      if (signal?.aborted || err instanceof ApiError) throw err;
+      const verified = await api.getExplorerPrefs(project, signal).catch(() => null);
+      if (verified && verified.revision > base.revision && isSameExplorerPrefs(verified.payload, payload)) {
+        return verified;
+      }
+      throw err;
+    }
+  }
+
+  function patch(edit: SidebarEdit): Promise<ExplorerPrefsRecord> {
+    return serializeProjectLayoutWrite(queue, async () => {
+      const attempt = async () => {
+        signal?.throwIfAborted();
+        const base = await api.getExplorerPrefs(project, signal);
+        const draft = applyExplorerPrefEdit(base.payload ?? {}, edit);
+        return draft ? commit(base, draft) : base;
+      };
+      try {
+        return await attempt();
+      } catch (err) {
+        if (!(err instanceof ApiError && err.status === 409)) throw err;
+        return attempt();
+      }
+    });
+  }
+
+  return { patch };
 }
