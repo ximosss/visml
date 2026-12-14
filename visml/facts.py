@@ -203,6 +203,30 @@ def read_table_revisions(conn) -> tuple[bool, dict[str, int]]:
     return True, revs
 
 
+def read_table_pointer_watermark(conn) -> int | None:
+    """Return `covered_after_id` if sparse table/media row pointers are active, else None.
+
+    Every metric row with `id > covered_after_id` whose JSON contains `"_type"` is
+    guaranteed to be indexed in `vis_table_record_ids(run_id, metric_id)`.
+    """
+    names = {
+        r[0]
+        for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE name IN ("
+            "'vis_table_record_ids','vis_table_ptr_watermarks',"
+            "'vis_metrics_tbl_ptr_insert','vis_metrics_tbl_ptr_update','vis_metrics_tbl_ptr_delete')"
+        )
+    }
+    if len(names) < 5:
+        return None
+    row = conn.execute(
+        "SELECT covered_after_id FROM vis_table_ptr_watermarks WHERE id=1"
+    ).fetchone()
+    if row is None:
+        return None
+    return int(row[0])
+
+
 def resolve_write_table_rev(
     write_conn,
     rid: str,

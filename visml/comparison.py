@@ -18,6 +18,7 @@ import subprocess
 import threading
 from pathlib import Path
 
+from visml import columnar, facts, read_guard
 from visml.definitions import resolve_definition
 from visml.storage import dumps, project_path
 
@@ -34,10 +35,12 @@ def _snapshot(project):
     )
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA query_only=ON")
+    read_guard.install_progress_handler(conn)
     conn.execute("BEGIN")
     try:
         yield conn
     finally:
+        read_guard.clear_progress_handler(conn)
         conn.rollback()
         conn.close()
 
@@ -172,11 +175,134 @@ def _definition(run, key):
     return {"status": "known" if value else "unknown", "value": value}
 
 
+def _points_from_columnar(conn, rid, key, axis, xkey):
+    """Read exact `(x, y)` observations from columnar chunks when provably exact.
+
+    Returns `None` if columnar storage is absent/untracked or if the target key
+    (or axis key) contains non-numeric observations that require JSON inspection.
+    """
+    if not facts.tracked_schema(conn):
+        return None
+    mut_row = conn.execute(
+        "SELECT mutation_seq FROM vis_metrics_mutations WHERE run_id=?", (rid,)
+    ).fetchone()
+    mut_seq = int(mut_row[0]) if mut_row else 0
+    col_watermark = columnar.read_chunk_watermark(conn, rid, mut_seq=mut_seq)
+    if col_watermark <= 0:
+        return None
+
+    needed_meta = [key] if axis == "step" else sorted({key, xkey})
+    marks = ",".join("?" for _ in needed_meta)
+    key_meta = {
+        r[0]: (int(r[1]), int(r[2]))
+        for r in conn.execute(
+            f"SELECT metric_key, count, has_non_numeric FROM vis_run_metric_keys "
+            f"WHERE run_id=? AND metric_key IN ({marks})",
+            (rid, *needed_meta),
+        )
+    }
+    key_info = key_meta.get(key)
+    if key_info is not None and key_info[1]:
+        return None
+    if axis != "step":
+        x_info = key_meta.get(xkey)
+        if x_info is not None and x_info[1]:
+            return None
+
+    needed_chunks = {key} if axis == "step" else {key, xkey}
+    chunks_by_key = columnar.read_chunks_raw(
+        conn, rid, needed_chunks, max_id=col_watermark
+    )
+
+    points: list[tuple[int | float, int | float]] = []
+    invalid = 0
+    raw_obs = 0
+
+    aux_x: dict[int, int | float] | None = None
+    if axis != "step":
+        aux_x = {}
+        for _, _, pc, _, _, _, _, codec, payload in chunks_by_key.get(xkey, ()):
+            read_guard.check_cancelled()
+            c_ids, _, c_vals, c_tags = columnar.unpack_chunk(codec, payload, pc)
+            if c_tags is None:
+                for i, raw_id in enumerate(c_ids):
+                    v = float(c_vals[i])
+                    if _number(v):
+                        aux_x[int(raw_id)] = v
+            else:
+                for i, raw_id in enumerate(c_ids):
+                    v_out, _ = columnar.decode_point_value(c_vals[i], c_tags[i])
+                    if _number(v_out):
+                        aux_x[int(raw_id)] = v_out
+
+    for _, _, pc, _, _, _, _, codec, payload in chunks_by_key.get(key, ()):
+        read_guard.check_cancelled()
+        raw_obs += pc
+        if raw_obs > MAX_ROWS:
+            raise ValueError("Raw row budget exceeded; statistics were not computed")
+        c_ids, c_steps, c_vals, c_tags = columnar.unpack_chunk(codec, payload, pc)
+        if c_tags is None and aux_x is None:
+            for i in range(pc):
+                x_val = int(c_steps[i])
+                y_val = float(c_vals[i])
+                if not _number(y_val):
+                    invalid += 1
+                    continue
+                points.append((x_val, y_val))
+        else:
+            for i in range(pc):
+                rec_id = int(c_ids[i])
+                x_cand = int(c_steps[i]) if aux_x is None else aux_x.get(rec_id)
+                if c_tags is None:
+                    y_cand: object = float(c_vals[i])
+                else:
+                    y_cand, _ = columnar.decode_point_value(c_vals[i], c_tags[i])
+                if not _number(y_cand) or not _number(x_cand):
+                    invalid += 1
+                    continue
+                points.append((x_cand, y_cand))  # type: ignore[arg-type]
+
+    # Scan only the small unchunked tail above col_watermark, if any.
+    max_row = conn.execute(
+        "SELECT MAX(id) FROM metrics WHERE run_id=?", (rid,)
+    ).fetchone()
+    actual_max_id = int(max_row[0] or 0) if max_row else 0
+    if actual_max_id > col_watermark:
+        path_k = "$." + json.dumps(key, ensure_ascii=False)
+        path_x = "$." + json.dumps(xkey, ensure_ascii=False)
+        tail_rows = conn.execute(
+            "SELECT id,step,json_extract(metrics,?) y,json_type(metrics,?) kind,"
+            "json_extract(metrics,?) axis_value FROM metrics "
+            "WHERE run_id=? AND id>? AND json_type(metrics,?) IS NOT NULL ORDER BY id",
+            (path_k, path_k, path_x, rid, col_watermark, path_k),
+        ).fetchmany(MAX_ROWS - raw_obs + 1)
+        if raw_obs + len(tail_rows) > MAX_ROWS:
+            raise ValueError("Raw row budget exceeded; statistics were not computed")
+        raw_obs += len(tail_rows)
+        for row in tail_rows:
+            x = row["step"] if axis == "step" else row["axis_value"]
+            y = row["y"]
+            if (
+                row["kind"] not in ("integer", "real")
+                or not _number(y)
+                or not _number(x)
+            ):
+                invalid += 1
+                continue
+            points.append((x, y))
+
+    return points, {"raw_observations": raw_obs, "invalid_or_missing_axis": invalid}
+
+
 def _points(conn, rid, key, axis, definition):
     step_key = definition["value"].get("step_metric")
     if axis == "defined" and not step_key:
         raise ValueError(f"Explicit step_metric required for defined axis: {rid}/{key}")
     xkey = step_key if axis == "defined" else "_timestamp"
+
+    col_hit = _points_from_columnar(conn, rid, key, axis, xkey)
+    if col_hit is not None:
+        return col_hit
 
     def path(k):
         return "$." + json.dumps(k, ensure_ascii=False)

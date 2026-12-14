@@ -17,6 +17,7 @@ from pathlib import Path
 from visml import facts, read_guard
 from visml.sidecar import StripedLocks, open_sidecar_sqlite, sidecar_path
 from visml.storage import data_root, digest, read_db_instance
+from visml.storage import db as _storage_db
 
 _LOCKS = StripedLocks(64)
 
@@ -54,6 +55,12 @@ def invalidate_pages(conn):
     conn.execute("UPDATE provenance SET generation=?", (uuid.uuid4().hex,))
 
 
+def checkpoint(conn: sqlite3.Connection) -> None:
+    """Commit completed per-run rollout index progress and reopen the write txn."""
+    conn.commit()
+    conn.execute("BEGIN IMMEDIATE")
+
+
 @lru_cache(maxsize=1)
 def _scratch(pid):
     # Keep opaque cursors usable across requests on a read-only data volume.
@@ -81,7 +88,12 @@ def _prepare(project, kind, db_fn, populate, *, temporary):
         conn.execute(
             "CREATE TABLE IF NOT EXISTS provenance(instance TEXT PRIMARY KEY,generation TEXT)"
         )
-        with db_fn(project, readonly=True) as src:
+        db_kwargs = (
+            {"readonly": True, "streaming_scan": True}
+            if db_fn is _storage_db
+            else {"readonly": True}
+        )
+        with db_fn(project, **db_kwargs) as src:
             src.execute("BEGIN")
             instance = identity(project, src)
             reset = not conn.execute(

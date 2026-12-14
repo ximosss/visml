@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import time
 from datetime import datetime
 
 import orjson
@@ -156,9 +157,111 @@ def _native_alias(src, native_id):
     return candidate
 
 
+def _has_fts(conn) -> bool:
+    return (
+        conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='conversation_text_fts'"
+        ).fetchone()
+        is not None
+    )
+
+
+def _delete_run_from_sidecar(conn, rid: str) -> None:
+    if _has_fts(conn):
+        conn.execute(
+            "DELETE FROM conversation_text_fts WHERE rowid IN "
+            "(SELECT seq FROM vis_episodes WHERE run_id=?)",
+            (rid,),
+        )
+    conn.execute("DELETE FROM vis_episodes WHERE run_id=?", (rid,))
+    conn.execute("DELETE FROM run_checkpoints WHERE run_id=?", (rid,))
+
+
+def _insert_source_rows(src, conn, table: str, rows) -> int:
+    native = table == "traces"
+    max_source_id = 0
+    for row in rows:
+        read_guard.check_cancelled()
+        sid = int(row["source_id"])
+        if sid > max_source_id:
+            max_source_id = sid
+        if native:
+            data = native_summary(row)
+            data["id"] = _native_alias(src, row["id"])
+            data.update(
+                scores_json=dumps(data.pop("scores")),
+                reward_components=dumps(data["reward_components"]),
+            )
+            values = tuple(data[k] for k in COLUMNS.split(","))
+        else:
+            values = tuple(row)[1:]
+            if row["id"].startswith("trackio-"):
+                collision = conn.execute(
+                    "SELECT native_id FROM vis_episodes WHERE id=? AND native_id IS NOT NULL",
+                    (row["id"],),
+                ).fetchone()
+                if collision:
+                    conn.execute(
+                        "UPDATE vis_episodes SET id=? WHERE id=?",
+                        (_native_alias(src, collision[0]), row["id"]),
+                    )
+                    rollout_index.invalidate_pages(conn)
+        conn.execute(
+            f"INSERT INTO vis_episodes({COLUMNS},native_id,source_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (*values, row["id"] if native else None, sid),
+        )
+    return max_source_id
+
+
+def _query_source_rows(
+    src, table: str, *, run_id: str | None = None, after_rowid: int | None = None
+):
+    clauses: list[str] = []
+    args: list[object] = []
+    if run_id is not None:
+        clauses.append("run_id=?")
+        args.append(run_id)
+    if after_rowid is not None and after_rowid > 0:
+        clauses.append("rowid>?")
+        args.append(after_rowid)
+    where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+    if table == "traces":
+        return src.execute(
+            "SELECT rowid AS source_id,id,run_id,step,timestamp,key,trace_index,metadata,"
+            "json_array_length(messages) AS turns FROM traces"
+            + where
+            + " ORDER BY rowid",
+            args,
+        )
+    return src.execute(
+        "SELECT rowid AS source_id,"
+        + COLUMNS.replace(
+            "scores_json", "json_extract(payload,'$.scores') AS scores_json"
+        )
+        + " FROM vis_episodes"
+        + where
+        + " ORDER BY rowid",
+        args,
+    )
+
+
 def populate(src, conn, reset):
+    # Ensure monotonic AUTOINCREMENT seq so per-run delete + rebuild never reuses
+    # an earlier FTS5 rowid. Upgrade pre-existing sidecars cleanly on first open.
+    ep_sql_row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type='table' AND name='vis_episodes'"
+    ).fetchone()
+    upgraded_schema = False
+    if ep_sql_row is not None and "AUTOINCREMENT" not in (ep_sql_row[0] or "").upper():
+        conn.execute("DROP TABLE IF EXISTS vis_episodes")
+        conn.execute("DROP TABLE IF EXISTS conversation_text")
+        conn.execute("DROP TABLE IF EXISTS conversation_text_fts")
+        conn.execute("DROP TABLE IF EXISTS run_checkpoints")
+        conn.execute("DROP TABLE IF EXISTS checkpoint")
+        upgraded_schema = True
+
     conn.execute("""CREATE TABLE IF NOT EXISTS vis_episodes(
-        seq INTEGER PRIMARY KEY,id TEXT UNIQUE,run_id TEXT,step INTEGER,split TEXT,sample_id TEXT,
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT UNIQUE,run_id TEXT,step INTEGER,split TEXT,sample_id TEXT,
         sampling_group TEXT,sample_index INTEGER,reward REAL,reward_components TEXT,status TEXT,
         num_turns INTEGER,num_tokens INTEGER,created_at REAL,scores_json TEXT,native_id TEXT,source_id INTEGER)""")
     for name, cols in (
@@ -172,6 +275,15 @@ def populate(src, conn, reset):
         conn.execute(f"CREATE INDEX IF NOT EXISTS ep_{name} ON vis_episodes({cols})")
     conn.execute(
         "CREATE TABLE IF NOT EXISTS checkpoint(revision INTEGER,epoch INTEGER)"
+    )
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS run_checkpoints(
+            run_id TEXT PRIMARY KEY,
+            revision INTEGER NOT NULL,
+            epoch INTEGER NOT NULL,
+            max_vis_rowid INTEGER NOT NULL,
+            max_native_rowid INTEGER NOT NULL
+        ) WITHOUT ROWID"""
     )
     names = {r[0] for r in src.execute("SELECT name FROM sqlite_master")}
     sources = [t for t in ("vis_episodes", "traces") if t in names]
@@ -190,78 +302,144 @@ def populate(src, conn, reset):
         else (-1, -1)
     )
     old = conn.execute("SELECT revision,epoch FROM checkpoint").fetchone()
-    if reset or not tracked or not old or old[1] != stamp[1] or old[0] > stamp[0]:
+    if not reset and not upgraded_schema and tracked and old and tuple(old) == stamp:
+        return
+
+    run_tracked = (
+        tracked
+        and "vis_trace_run_clocks" in names
+        and all(
+            f"vis_watch_run_{t}_{event}" in names
+            for t in sources
+            for event in ("insert", "update", "delete")
+        )
+    )
+
+    if run_tracked:
+        old_run_cps = {
+            r[0]: (int(r[1]), int(r[2]), int(r[3]), int(r[4]))
+            for r in conn.execute(
+                "SELECT run_id, revision, epoch, max_vis_rowid, max_native_rowid "
+                "FROM run_checkpoints"
+            )
+        }
+        has_untracked_sidecar_rows = (
+            not old_run_cps
+            and conn.execute("SELECT 1 FROM vis_episodes LIMIT 1").fetchone()
+            is not None
+        )
+        if reset or upgraded_schema or has_untracked_sidecar_rows:
+            conn.execute("DELETE FROM vis_episodes")
+            conn.execute("DROP TABLE IF EXISTS conversation_text")
+            conn.execute("DROP TABLE IF EXISTS conversation_text_fts")
+            conn.execute("DELETE FROM run_checkpoints")
+            conn.execute("DELETE FROM checkpoint")
+            rollout_index.invalidate_pages(conn)
+            old_run_cps = {}
+
+        run_clocks = {
+            r[0]: (int(r[1]), int(r[2]))
+            for r in src.execute(
+                "SELECT run_id, revision, epoch FROM vis_trace_run_clocks"
+            )
+        }
+        active_rids: set[str] = set()
+        for table in sources:
+            for (rid,) in src.execute(f"SELECT DISTINCT run_id FROM {table}"):
+                read_guard.check_cancelled()
+                active_rids.add(rid)
+
+        dirty_runs = 0
+        last_ckpt = time.monotonic()
+        for rid in sorted(old_run_cps.keys() | active_rids):
+            read_guard.check_cancelled()
+            old_cp = old_run_cps.get(rid)
+            if rid not in active_rids:
+                if old_cp is not None:
+                    _delete_run_from_sidecar(conn, rid)
+                    rollout_index.invalidate_pages(conn)
+                    dirty_runs += 1
+                continue
+            cur_rev, cur_epoch = run_clocks.get(rid, (0, 0))
+            if old_cp is not None and old_cp[0] == cur_rev and old_cp[1] == cur_epoch:
+                continue
+            append_only = (
+                old_cp is not None and old_cp[1] == cur_epoch and old_cp[0] < cur_rev
+            )
+            if append_only and old_cp is not None:
+                max_vis, max_nat = old_cp[2], old_cp[3]
+            else:
+                if old_cp is not None:
+                    _delete_run_from_sidecar(conn, rid)
+                    rollout_index.invalidate_pages(conn)
+                max_vis, max_nat = 0, 0
+
+            for table in sources:
+                after = max_nat if table == "traces" else max_vis
+                rows = _query_source_rows(src, table, run_id=rid, after_rowid=after)
+                new_max = _insert_source_rows(src, conn, table, rows)
+                if table == "traces":
+                    if new_max > max_nat:
+                        max_nat = new_max
+                elif new_max > max_vis:
+                    max_vis = new_max
+
+            conn.execute(
+                "INSERT OR REPLACE INTO run_checkpoints"
+                "(run_id, revision, epoch, max_vis_rowid, max_native_rowid) "
+                "VALUES(?,?,?,?,?)",
+                (rid, cur_rev, cur_epoch, max_vis, max_nat),
+            )
+            dirty_runs += 1
+            now = time.monotonic()
+            if dirty_runs >= 16 or (now - last_ckpt >= 0.5):
+                rollout_index.checkpoint(conn)
+                dirty_runs = 0
+                last_ckpt = now
+
+        conn.execute("DELETE FROM checkpoint")
+        conn.execute("INSERT INTO checkpoint VALUES(?,?)", stamp)
+        return
+
+    # Legacy fallback (pre-vis_trace_run_clocks DBs).
+    if (
+        reset
+        or upgraded_schema
+        or not tracked
+        or not old
+        or old[1] != stamp[1]
+        or old[0] > stamp[0]
+    ):
         conn.execute("DELETE FROM vis_episodes")
         conn.execute("DROP TABLE IF EXISTS conversation_text")
+        conn.execute("DROP TABLE IF EXISTS conversation_text_fts")
+        conn.execute("DELETE FROM run_checkpoints")
         rollout_index.invalidate_pages(conn)
-    elif tuple(old) == stamp:
-        return
     for table in sources:
         native = table == "traces"
         high = conn.execute(
             "SELECT max(source_id) FROM vis_episodes WHERE (native_id IS NOT NULL)=?",
             (native,),
         ).fetchone()[0]
-        where = "" if high is None else " WHERE rowid>?"
-        args = () if high is None else (high,)
-        if native:
-            rows = src.execute(
-                "SELECT rowid AS source_id,id,run_id,step,timestamp,key,trace_index,metadata,json_array_length(messages) AS turns FROM traces"
-                + where
-                + " ORDER BY rowid",
-                args,
-            )
-        else:
-            rows = src.execute(
-                "SELECT rowid AS source_id,"
-                + COLUMNS.replace(
-                    "scores_json", "json_extract(payload,'$.scores') AS scores_json"
-                )
-                + " FROM vis_episodes"
-                + where
-                + " ORDER BY rowid",
-                args,
-            )
-        for row in rows:
-            read_guard.check_cancelled()
-            if native:
-                data = native_summary(row)
-                data["id"] = _native_alias(src, row["id"])
-                data.update(
-                    scores_json=dumps(data.pop("scores")),
-                    reward_components=dumps(data["reward_components"]),
-                )
-                values = tuple(data[k] for k in COLUMNS.split(","))
-            else:
-                values = tuple(row)[1:]
-                if row["id"].startswith("trackio-"):
-                    collision = conn.execute(
-                        "SELECT native_id FROM vis_episodes WHERE id=? AND native_id IS NOT NULL",
-                        (row["id"],),
-                    ).fetchone()
-                    if collision:
-                        conn.execute(
-                            "UPDATE vis_episodes SET id=? WHERE id=?",
-                            (_native_alias(src, collision[0]), row["id"]),
-                        )
-                        rollout_index.invalidate_pages(conn)
-            conn.execute(
-                f"INSERT INTO vis_episodes({COLUMNS},native_id,source_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                (*values, row["id"] if native else None, row["source_id"]),
-            )
+        rows = _query_source_rows(src, table, after_rowid=high)
+        _insert_source_rows(src, conn, table, rows)
     conn.execute("DELETE FROM checkpoint")
     conn.execute("INSERT INTO checkpoint VALUES(?,?)", stamp)
 
 
 def populate_search(src, conn, reset):
-    """Build conversation text only on demand. Never index Vis-ML token arrays."""
+    """Build FTS5 trigram conversation index only on demand. Never index token arrays."""
     populate(src, conn, reset)
+    conn.execute("DROP TABLE IF EXISTS conversation_text")
     conn.execute(
-        "CREATE TABLE IF NOT EXISTS conversation_text(seq INTEGER PRIMARY KEY, body TEXT)"
+        "CREATE VIRTUAL TABLE IF NOT EXISTS conversation_text_fts "
+        "USING fts5(body, tokenize='trigram')"
     )
     after = conn.execute(
-        "SELECT coalesce(max(seq),0) FROM conversation_text"
+        "SELECT coalesce(max(rowid),0) FROM conversation_text_fts"
     ).fetchone()[0]
+    indexed = 0
+    last_ckpt = time.monotonic()
     for seq, source_id, native in conn.execute(
         "SELECT seq,source_id,native_id IS NOT NULL FROM vis_episodes WHERE seq>? ORDER BY seq",
         (after,),
@@ -269,12 +447,23 @@ def populate_search(src, conn, reset):
         read_guard.check_cancelled()
         if native:
             # Trackio has already normalized messages, tools, metadata and spans.
-            text = src.execute(
+            row = src.execute(
                 "SELECT search_text FROM traces WHERE rowid=?", (source_id,)
-            ).fetchone()[0]
+            ).fetchone()
+            text = row[0] if row and row[0] is not None else ""
         else:
-            text = src.execute(
+            row = src.execute(
                 "SELECT json_extract(payload,'$.messages','$.tool_events') FROM vis_episodes WHERE rowid=?",
                 (source_id,),
-            ).fetchone()[0]
-        conn.execute("INSERT INTO conversation_text VALUES(?,?)", (seq, text.lower()))
+            ).fetchone()
+            text = row[0] if row and row[0] is not None else ""
+        conn.execute(
+            "INSERT INTO conversation_text_fts(rowid, body) VALUES(?,?)",
+            (seq, text.lower()),
+        )
+        indexed += 1
+        now = time.monotonic()
+        if indexed >= 500 or (now - last_ckpt >= 0.5):
+            rollout_index.checkpoint(conn)
+            indexed = 0
+            last_ckpt = now

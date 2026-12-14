@@ -568,13 +568,8 @@ def _table_row_search_text(item: dict[str, Any]) -> str:
     ).lower()
 
 
-def _scan_run_table_rows(conn, rid, *, after_id=0):
-    """Stream a single source record at a time, even for large media histories."""
-    for row in conn.execute(
-        "SELECT id,step,timestamp,metrics FROM metrics "
-        "WHERE run_id=? AND id>? AND instr(metrics, '\"_type\"')>0 ORDER BY id",
-        (rid, after_id),
-    ):
+def _yield_expanded_rows(rid, cursor):
+    for row in cursor:
         read_guard.check_cancelled()
         payload = orjson.loads(row["metrics"])
         if not isinstance(payload, dict):
@@ -585,6 +580,60 @@ def _scan_run_table_rows(conn, rid, *, after_id=0):
             )
             if kind:
                 yield row, key, kind, expanded
+
+
+def _scan_run_table_rows(conn, rid, *, after_id=0):
+    """Stream table/media rows for one run.
+
+    Uses the sparse `vis_table_record_ids` pointer index for every `id > ptr_watermark`
+    so runs with millions of scalar rows and few media/table rollouts execute in
+    O(media rows) instead of scanning scalar JSON blobs.
+    """
+    ptr_watermark = facts.read_table_pointer_watermark(conn)
+    if ptr_watermark is not None:
+        use_sparse_only = after_id >= ptr_watermark
+        if not use_sparse_only and after_id == 0:
+            min_row = conn.execute(
+                "SELECT MIN(id) FROM metrics WHERE run_id=?", (rid,)
+            ).fetchone()
+            min_id = min_row[0] if min_row else None
+            if min_id is None:
+                return
+            if int(min_id) > ptr_watermark:
+                use_sparse_only = True
+        if use_sparse_only:
+            cursor = conn.execute(
+                "SELECT m.id, m.step, m.timestamp, m.metrics "
+                "FROM vis_table_record_ids AS p "
+                "JOIN metrics AS m ON m.id = p.metric_id "
+                "WHERE p.run_id=? AND p.metric_id>? ORDER BY p.metric_id",
+                (rid, after_id),
+            )
+            yield from _yield_expanded_rows(rid, cursor)
+            return
+        # Pre-upgrade historical prefix (id <= ptr_watermark), followed by sparse tail.
+        hist_cursor = conn.execute(
+            "SELECT id,step,timestamp,metrics FROM metrics "
+            "WHERE run_id=? AND id>? AND id<=? AND instr(metrics, '\"_type\"')>0 ORDER BY id",
+            (rid, after_id, ptr_watermark),
+        )
+        yield from _yield_expanded_rows(rid, hist_cursor)
+        tail_cursor = conn.execute(
+            "SELECT m.id, m.step, m.timestamp, m.metrics "
+            "FROM vis_table_record_ids AS p "
+            "JOIN metrics AS m ON m.id = p.metric_id "
+            "WHERE p.run_id=? AND p.metric_id>? ORDER BY p.metric_id",
+            (rid, ptr_watermark),
+        )
+        yield from _yield_expanded_rows(rid, tail_cursor)
+        return
+
+    cursor = conn.execute(
+        "SELECT id,step,timestamp,metrics FROM metrics "
+        "WHERE run_id=? AND id>? AND instr(metrics, '\"_type\"')>0 ORDER BY id",
+        (rid, after_id),
+    )
+    yield from _yield_expanded_rows(rid, cursor)
 
 
 def _index_entries(conn, rid, entries, payload):
@@ -634,17 +683,33 @@ def _index_entries(conn, rid, entries, payload):
 
 def _sync_table_rows(src, conn, reset):
     _ensure_table_row_schema(conn)
+    if reset:
+        rollout_index.invalidate_pages(conn)
+        for table in (
+            "vis_run_table_meta",
+            "vis_table_key_columns",
+            "vis_table_rows",
+            "sample_steps",
+        ):
+            conn.execute(f"DELETE FROM {table}")
     revisions = facts.run_data_revisions(src)
     tracked, tables = facts.read_table_revisions(src)
     guarded, mutations = facts.read_mutation_seqs(src)
     generations = read_run_instance_generations(src, list(revisions))
-    previous = {
-        r["run_id"]: r
-        for r in conn.execute(
-            "SELECT run_id,revision,table_rev,mutation,generation,last_id FROM vis_run_table_meta"
-        )
-    }
+    previous = (
+        {}
+        if reset
+        else {
+            r["run_id"]: r
+            for r in conn.execute(
+                "SELECT run_id,revision,table_rev,mutation,generation,last_id FROM vis_run_table_meta"
+            )
+        }
+    )
+    dirty_runs = 0
+    last_ckpt = time.monotonic()
     for rid in sorted(previous.keys() | revisions.keys()):
+        read_guard.check_cancelled()
         old = previous.get(rid)
         version = tables.get(rid, 0)
         mutation = mutations.get(rid, 0)
@@ -672,6 +737,7 @@ def _sync_table_rows(src, conn, reset):
             ):
                 conn.execute(f"DELETE FROM {table} WHERE run_id=?", (rid,))
         if rid not in revisions:
+            dirty_runs += 1
             continue
         payload = (
             orjson.loads(
@@ -703,6 +769,12 @@ def _sync_table_rows(src, conn, reset):
                 dumps(payload),
             ),
         )
+        dirty_runs += 1
+        now = time.monotonic()
+        if dirty_runs >= 16 or (now - last_ckpt >= 0.5):
+            rollout_index.checkpoint(conn)
+            dirty_runs = 0
+            last_ckpt = now
 
 
 def _query_tables_indexed(

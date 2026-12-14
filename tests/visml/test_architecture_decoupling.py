@@ -1228,6 +1228,7 @@ def test_trackio_package_has_zero_visml_table_dependencies():
         "vis_run_instances",
         "vis_revision_clock",
         "vis_trace_clock",
+        "vis_table_ptr_watermarks",
         "vis_context_snapshots",
         "vis_metrics_replace_probe",
         "vis_metrics_replace_id_probe",

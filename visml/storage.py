@@ -256,7 +256,11 @@ _RUNTIME_SCHEMA = frozenset(
         "idx_metrics_run_id_cursor",
         "idx_vis_metric_producers_run",
         "vis_trace_clock",
+        "vis_trace_run_clocks",
         "vis_metrics_tbl_insert",
+        "vis_table_record_ids",
+        "vis_table_ptr_watermarks",
+        "vis_metrics_tbl_ptr_insert",
     }
 )
 

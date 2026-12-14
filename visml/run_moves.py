@@ -329,6 +329,8 @@ def _transform(source, target, source_project, run_id, target_project, move_id, 
         *(spec.table for spec in DERIVED_PROJECTIONS),
         "vis_metrics_mutations",
         "vis_table_revisions",
+        "vis_table_record_ids",
+        "vis_trace_run_clocks",
         "vis_run_instances",
         "vis_committed_summaries",
     }

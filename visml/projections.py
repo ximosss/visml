@@ -40,6 +40,8 @@ FACT_RUN_TABLES: tuple[str, ...] = (
     "vis_resources",
     "vis_metrics_mutations",
     "vis_table_revisions",
+    "vis_table_record_ids",
+    "vis_trace_run_clocks",
     "vis_committed_summaries",
 )
 
@@ -195,6 +197,19 @@ def ensure_table_change_tracker(conn) -> None:
         "run_id TEXT PRIMARY KEY, revision INTEGER NOT NULL) WITHOUT ROWID"
     )
     conn.execute(
+        "CREATE TABLE IF NOT EXISTS vis_table_record_ids("
+        "run_id TEXT NOT NULL, metric_id INTEGER NOT NULL, "
+        "PRIMARY KEY(run_id, metric_id)) WITHOUT ROWID"
+    )
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS vis_table_ptr_watermarks("
+        "id INTEGER PRIMARY KEY CHECK(id=1), covered_after_id INTEGER NOT NULL)"
+    )
+    conn.execute(
+        "INSERT OR IGNORE INTO vis_table_ptr_watermarks(id, covered_after_id) "
+        "VALUES(1, COALESCE((SELECT MAX(id) FROM metrics), 0))"
+    )
+    conn.execute(
         "CREATE TRIGGER IF NOT EXISTS vis_metrics_tbl_insert "
         "AFTER INSERT ON metrics WHEN instr(NEW.metrics, '\"_type\"') > 0 BEGIN "
         "INSERT INTO vis_table_revisions(run_id, revision) VALUES(NEW.run_id, 1) "
@@ -218,6 +233,28 @@ def ensure_table_change_tracker(conn) -> None:
         "ON CONFLICT(run_id) DO UPDATE SET revision = revision + 1; "
         "END"
     )
+    conn.execute(
+        "CREATE TRIGGER IF NOT EXISTS vis_metrics_tbl_ptr_insert "
+        "AFTER INSERT ON metrics WHEN instr(NEW.metrics, '\"_type\"') > 0 BEGIN "
+        "INSERT OR IGNORE INTO vis_table_record_ids(run_id, metric_id) "
+        "VALUES(NEW.run_id, NEW.id); "
+        "END"
+    )
+    conn.execute(
+        "CREATE TRIGGER IF NOT EXISTS vis_metrics_tbl_ptr_update "
+        "AFTER UPDATE ON metrics WHEN instr(OLD.metrics, '\"_type\"') > 0 "
+        "OR instr(NEW.metrics, '\"_type\"') > 0 BEGIN "
+        "DELETE FROM vis_table_record_ids WHERE run_id=OLD.run_id AND metric_id=OLD.id; "
+        "INSERT OR IGNORE INTO vis_table_record_ids(run_id, metric_id) "
+        "SELECT NEW.run_id, NEW.id WHERE instr(NEW.metrics, '\"_type\"') > 0; "
+        "END"
+    )
+    conn.execute(
+        "CREATE TRIGGER IF NOT EXISTS vis_metrics_tbl_ptr_delete "
+        "AFTER DELETE ON metrics WHEN instr(OLD.metrics, '\"_type\"') > 0 BEGIN "
+        "DELETE FROM vis_table_record_ids WHERE run_id=OLD.run_id AND metric_id=OLD.id; "
+        "END"
+    )
 
 
 def ensure_rollout_trackers(conn: sqlite3.Connection) -> None:
@@ -233,6 +270,11 @@ def ensure_rollout_trackers(conn: sqlite3.Connection) -> None:
         "CREATE TABLE IF NOT EXISTS vis_trace_clock(id INTEGER PRIMARY KEY, revision INTEGER NOT NULL, epoch INTEGER NOT NULL)"
     )
     conn.execute("INSERT OR IGNORE INTO vis_trace_clock VALUES(1,0,0)")
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS vis_trace_run_clocks("
+        "run_id TEXT PRIMARY KEY, revision INTEGER NOT NULL DEFAULT 0, "
+        "epoch INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID"
+    )
     for table in ("traces", "vis_episodes"):
         if table not in names:
             continue
@@ -247,3 +289,30 @@ def ensure_rollout_trackers(conn: sqlite3.Connection) -> None:
                 AFTER {event} ON {table} BEGIN
                 UPDATE vis_trace_clock SET revision=revision+1,epoch=epoch+({reset}) WHERE id=1;
                 END""")
+            if event == "insert":
+                run_reset = f"EXISTS(SELECT 1 FROM {table} WHERE run_id=NEW.run_id AND rowid>NEW.rowid)"
+                conn.execute(f"""CREATE TRIGGER IF NOT EXISTS vis_watch_run_{table}_insert
+                    AFTER INSERT ON {table} BEGIN
+                    INSERT INTO vis_trace_run_clocks(run_id, revision, epoch)
+                    VALUES(NEW.run_id, 1, ({run_reset}))
+                    ON CONFLICT(run_id) DO UPDATE SET
+                        revision = revision + 1,
+                        epoch = epoch + ({run_reset});
+                    END""")
+            elif event == "update":
+                conn.execute(f"""CREATE TRIGGER IF NOT EXISTS vis_watch_run_{table}_update
+                    AFTER UPDATE ON {table} BEGIN
+                    INSERT INTO vis_trace_run_clocks(run_id, revision, epoch)
+                    VALUES(OLD.run_id, 1, 1)
+                    ON CONFLICT(run_id) DO UPDATE SET revision = revision + 1, epoch = epoch + 1;
+                    INSERT INTO vis_trace_run_clocks(run_id, revision, epoch)
+                    VALUES(NEW.run_id, 1, 1)
+                    ON CONFLICT(run_id) DO UPDATE SET revision = revision + 1, epoch = epoch + 1;
+                    END""")
+            else:
+                conn.execute(f"""CREATE TRIGGER IF NOT EXISTS vis_watch_run_{table}_delete
+                    AFTER DELETE ON {table} BEGIN
+                    INSERT INTO vis_trace_run_clocks(run_id, revision, epoch)
+                    VALUES(OLD.run_id, 1, 1)
+                    ON CONFLICT(run_id) DO UPDATE SET revision = revision + 1, epoch = epoch + 1;
+                    END""")

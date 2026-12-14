@@ -948,12 +948,23 @@ def list_episodes(
         )
         sql_args.append(needle)
         if search_content:
-            sql_clauses[-1] = (
-                "("
-                + sql_clauses[-1]
-                + " OR seq IN (SELECT seq FROM conversation_text WHERE instr(body,?)>0))"
-            )
-            sql_args.append(needle)
+            if len(needle) >= 3:
+                fts_query = '"' + needle.replace('"', '""') + '"'
+                sql_clauses[-1] = (
+                    "("
+                    + sql_clauses[-1]
+                    + " OR seq IN (SELECT rowid FROM conversation_text_fts "
+                    + "WHERE conversation_text_fts MATCH ?))"
+                )
+                sql_args.append(fts_query)
+            else:
+                sql_clauses[-1] = (
+                    "("
+                    + sql_clauses[-1]
+                    + " OR seq IN (SELECT rowid FROM conversation_text_fts "
+                    + "WHERE instr(body,?)>0))"
+                )
+                sql_args.append(needle)
 
     use_sql_fast_path = not remaining_filters and sort_by in _EPISODE_SQL_SORT_KEYS
     populate = (
