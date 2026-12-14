@@ -16,9 +16,13 @@ from pathlib import Path
 
 import orjson
 
+from visml.sidecar import DEFAULT_MAX_PAGES, open_sidecar_sqlite, sidecar_path
+
 _MAX_MEMORY = 64 << 20
 _MAX_ENTRY = 1 << 20
-_MAX_PAGES = 65536  # 256 MiB with default 4 KiB pages, shared by local projects
+_MAX_PAGES = (
+    DEFAULT_MAX_PAGES  # 256 MiB with default 4 KiB pages, shared by local projects
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,29 +64,21 @@ def remember(scope: str, entries: dict[str | None, Checkpoint]):
 
 @contextmanager
 def connection(root: Path, *, write=False, timeout_ms=0):
-    folder = root / ".visml-cache"
-    path = folder / "series-v3.sqlite"
-    if write:
-        folder.mkdir(mode=0o700, exist_ok=True)
-    if (
-        folder.is_symlink()
-        or path.is_symlink()
-        or (path.exists() and not path.is_file())
-        or (not write and not path.is_file())
-    ):
-        raise FileNotFoundError(path)
-    mode = "rwc" if write else "ro"
+    path = sidecar_path(
+        root,
+        "series-v3.sqlite",
+        create=write,
+        require_existing_file=not write,
+    )
     with closing(
-        sqlite3.connect(
-            f"{path.absolute().as_uri()}?mode={mode}",
-            uri=True,
-            timeout=timeout_ms / 1000,
+        open_sidecar_sqlite(
+            path,
+            write=write,
+            timeout_s=timeout_ms / 1000,
+            max_pages=_MAX_PAGES if write else None,
         )
     ) as conn:
         if write:
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("PRAGMA synchronous=NORMAL")
-            conn.execute(f"PRAGMA max_page_count={_MAX_PAGES}")
             conn.execute("BEGIN IMMEDIATE")
             conn.execute("""CREATE TABLE IF NOT EXISTS checkpoints(
                 scope TEXT, metric_key TEXT, revision INTEGER, last_id INTEGER,

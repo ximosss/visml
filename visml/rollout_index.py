@@ -15,9 +15,10 @@ from functools import lru_cache
 from pathlib import Path
 
 from visml import facts, read_guard
+from visml.sidecar import StripedLocks, open_sidecar_sqlite, sidecar_path
 from visml.storage import data_root, digest, read_db_instance
 
-_LOCKS = [threading.Lock() for _ in range(64)]
+_LOCKS = StripedLocks(64)
 
 
 def identity(project, src):
@@ -25,28 +26,19 @@ def identity(project, src):
 
 
 def _path(project, kind, *, create):
-    directory = data_root() / ".visml-cache"
-    if create:
-        directory.mkdir(mode=0o700, exist_ok=True)
-    path = directory / f"{kind}-v1-{digest(project)}.sqlite"
-    if (
-        directory.is_symlink()
-        or path.is_symlink()
-        or (path.exists() and not path.is_file())
-    ):
-        raise FileNotFoundError(path)
-    return path
+    return sidecar_path(
+        data_root(),
+        f"{kind}-v1-{digest(project)}.sqlite",
+        create=create,
+        require_existing_file=False,
+    )
 
 
 def published_meta(project, instance):
     """Read the last complete sample summary. Never initiate a build for Overview."""
     try:
         path = _path(project, "samples", create=False)
-        with closing(
-            sqlite3.connect(
-                path.absolute().as_uri() + "?mode=ro", uri=True, timeout=0.05
-            )
-        ) as conn:
+        with closing(open_sidecar_sqlite(path, write=False, timeout_s=0.05)) as conn:
             conn.row_factory = sqlite3.Row
             conn.execute("BEGIN")
             if conn.execute(
@@ -112,7 +104,7 @@ def _prepare(project, kind, db_fn, populate, *, temporary):
 
 @contextmanager
 def snapshot(project, kind, db_fn, populate):
-    lock = _LOCKS[hash((project, kind)) % len(_LOCKS)]
+    lock = _LOCKS.for_key(f"{project}:{kind}")
     while not lock.acquire(timeout=0.05):
         read_guard.check_cancelled()
     try:

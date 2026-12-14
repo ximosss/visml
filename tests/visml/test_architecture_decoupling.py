@@ -87,14 +87,16 @@ def test_visml_module_import_graph_is_strict_dag():
     # Key architectural boundaries from target design matrix:
     assert all_edges["storage"].issubset({"admission", "projections", "read_guard"})
     assert all_edges["projections"] == set()
-    assert all_edges["series_cache"] == set()
-    assert all_edges["query_cache"] == set()
+    assert all_edges["sidecar"] == set()
+    assert all_edges["series_cache"].issubset({"sidecar"})
+    assert all_edges["query_cache"].issubset({"sidecar"})
     assert all_edges["columnar"] == set()
     assert "tracking" not in all_edges["tables"]
     assert "tracking" not in all_edges["comparison"]
     assert "ideas" not in all_edges["notes"]
     assert all_edges["uri"] == set()
     assert all_edges["admission"] == set()
+    assert all("trackio_bridge" not in deps for deps in all_edges.values())
 
     # Pure Markdown + Git notes layer must have zero SQLite or Trackio DB coupling
     notes_tree = ast.parse(

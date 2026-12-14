@@ -124,32 +124,46 @@ def _before_move_run(
 
 
 def build_visml_spi() -> TrackioSPI:
+    # Delegate through module attributes at call time (late binding) so runtime hooks
+    # and test monkeypatches on visml.{storage,admission,sdk,shared,lifecycle} take effect.
     return TrackioSPI(
         stale_write_cls=storage.StaleWrite,
         admit_connection=_admit_connection,
-        assert_no_pending_run_moves=admission.assert_no_pending_run_moves,
-        migrate_db=storage.migrate,
-        validate_writer=storage.validate_writer,
+        assert_no_pending_run_moves=lambda **kw: admission.assert_no_pending_run_moves(
+            **kw
+        ),
+        migrate_db=lambda conn: storage.migrate(conn),
+        validate_writer=lambda conn, run_id, token: storage.validate_writer(
+            conn, run_id, token
+        ),
         on_metrics_inserted=_on_metrics_inserted,
-        delete_run_extensions=storage.delete_run_extensions,
-        delete_run_files=storage.delete_run_files,
+        delete_run_extensions=lambda cursor, run_id: storage.delete_run_extensions(
+            cursor, run_id
+        ),
+        delete_run_files=lambda project, run_id: storage.delete_run_files(
+            project, run_id
+        ),
         before_move_run=_before_move_run,
-        project_deletion=lifecycle.project_deletion,
-        open_project_db=storage.db,
+        project_deletion=lambda project: lifecycle.project_deletion(project),
+        open_project_db=lambda project: storage.db(project),
         config_cls=sdk.Config,
         settings_cls=sdk.Settings,
         tracked_summary_cls=sdk.TrackedSummary,
         disabled_run_cls=sdk.DisabledRun,
-        preflight_shared=shared.preflight,
-        check_nonshared_run=sdk.check_nonshared_run,
-        register_run=sdk.register_run,
-        persist_state=sdk.persist_state,
-        safe=sdk.safe,
-        metric_definition=sdk.metric_definition,
-        record_origins=sdk.record_origins,
-        defined_axis=sdk.defined_axis,
-        refresh_metric_definitions=shared.refresh_metric_definitions,
-        summary_values=shared.summary_values,
+        preflight_shared=lambda project, run_id, settings: shared.preflight(
+            project, run_id, settings
+        ),
+        check_nonshared_run=lambda conn, run_id: sdk.check_nonshared_run(conn, run_id),
+        register_run=lambda run: sdk.register_run(run),
+        persist_state=lambda run, **kw: sdk.persist_state(run, **kw),
+        safe=lambda fn, *a, **kw: sdk.safe(fn, *a, **kw),
+        metric_definition=lambda run, name, **kw: sdk.metric_definition(
+            run, name, **kw
+        ),
+        record_origins=lambda run, payload: sdk.record_origins(run, payload),
+        defined_axis=lambda run, key: sdk.defined_axis(run, key),
+        refresh_metric_definitions=lambda run: shared.refresh_metric_definitions(run),
+        summary_values=lambda metrics: shared.summary_values(metrics),
     )
 
 

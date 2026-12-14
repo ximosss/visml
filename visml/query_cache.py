@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import hashlib
 import sqlite3
-import threading
 import time
 from collections.abc import Iterable, Mapping
 from contextlib import closing, contextmanager
@@ -19,9 +18,16 @@ from typing import Any
 
 import orjson
 
-_MAX_PAGES = 65536  # ~256 MiB at 4 KiB pages
+from visml.sidecar import (
+    DEFAULT_MAX_PAGES,
+    StripedLocks,
+    open_sidecar_sqlite,
+    sidecar_path,
+)
+
+_MAX_PAGES = DEFAULT_MAX_PAGES
 _MAX_METRICS_BLOBS = 64
-_LOCKS = [threading.Lock() for _ in range(64)]
+_LOCKS = StripedLocks(64)
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,18 +48,12 @@ def _project_hash(project: str) -> str:
 
 
 def cache_path(root: Path, project: str, *, create: bool = False) -> Path:
-    folder = root / ".visml-cache"
-    if create:
-        folder.mkdir(mode=0o700, exist_ok=True)
-    path = folder / f"query-v1-{_project_hash(project)}.sqlite"
-    if (
-        folder.is_symlink()
-        or path.is_symlink()
-        or (path.exists() and not path.is_file())
-        or (not create and not path.is_file())
-    ):
-        raise FileNotFoundError(path)
-    return path
+    return sidecar_path(
+        root,
+        f"query-v1-{_project_hash(project)}.sqlite",
+        create=create,
+        require_existing_file=not create,
+    )
 
 
 def _ensure_schema(conn: sqlite3.Connection) -> None:
@@ -171,11 +171,7 @@ def open_read(root: Path, project: str, prov: Provenance):
         return
     try:
         path = cache_path(root, project, create=False)
-        conn = sqlite3.connect(
-            f"{path.absolute().as_uri()}?mode=ro",
-            uri=True,
-            timeout=0.05,
-        )
+        conn = open_sidecar_sqlite(path, write=False, timeout_s=0.05)
     except (OSError, sqlite3.Error):
         yield None
         return
@@ -194,22 +190,20 @@ def open_read(root: Path, project: str, prov: Provenance):
 
 @contextmanager
 def _open_write(root: Path, project: str, prov: Provenance, *, timeout_ms: int = 50):
-    lock = _LOCKS[hash((str(root), project)) % len(_LOCKS)]
+    lock = _LOCKS.for_key(f"{root}:{project}")
     if not lock.acquire(timeout=max(0.05, timeout_ms / 1000.0)):
         raise sqlite3.OperationalError("query_cache lock busy")
     try:
         path = cache_path(root, project, create=True)
         with closing(
-            sqlite3.connect(
-                f"{path.absolute().as_uri()}?mode=rwc",
-                uri=True,
-                timeout=max(0.01, timeout_ms / 1000.0),
+            open_sidecar_sqlite(
+                path,
+                write=True,
+                timeout_s=max(0.01, timeout_ms / 1000.0),
+                max_pages=_MAX_PAGES,
             )
         ) as conn:
             conn.row_factory = sqlite3.Row
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.execute("PRAGMA synchronous=NORMAL")
-            conn.execute(f"PRAGMA max_page_count={_MAX_PAGES}")
             conn.execute("BEGIN IMMEDIATE")
             _ensure_schema(conn)
             if not _provenance_matches(conn, prov):
