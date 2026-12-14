@@ -52,20 +52,43 @@ def _empty_dict(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
     return {}
 
 
+def _zero_int(*_args: Any, **_kwargs: Any) -> int:
+    return 0
+
+
 def _passthrough_summary_values(metrics: dict[str, Any]) -> dict[str, Any]:
     return metrics
 
 
 @dataclass(frozen=True)
 class TrackioSPI:
-    """Extension hooks invoked by core Trackio storage and SDK lifecycle."""
+    """Extension hooks invoked by core Trackio storage and SDK lifecycle.
 
-    # Storage & lifecycle hooks
+    Hooks fall into two explicit failure policies:
+    - Required write/admission hooks (`admit_connection`, `assert_no_pending_run_moves`,
+      `validate_writer`, `validate_producers`, `record_metric_producers`,
+      `delete_run_extensions`, `preflight_shared`, `check_nonshared_run`,
+      `register_run`) propagate errors so integrity/ownership invariants never silently
+      degrade.
+    - Discardable projection/telemetry hooks (`on_metrics_inserted`, `persist_state`,
+      `record_origins`, `refresh_metric_definitions`) isolate failures so committed
+      training facts are never rolled back.
+    """
+
+    # Extension capability flag
+    supports_shared_mode: bool = False
+
+    # Storage & lifecycle hooks (required write/admission vs discardable projection)
     stale_write_cls: type[Exception] = StaleWrite
     admit_connection: Callable[[Path], AbstractContextManager[Any]] = _identity_ctx
     assert_no_pending_run_moves: Callable[..., None] = _noop
     migrate_db: Callable[[sqlite3.Connection], None] = _noop
     validate_writer: Callable[[sqlite3.Connection, str, str], None] = _noop
+    validate_producers: Callable[[sqlite3.Cursor, str, list[str | None]], None] = _noop
+    record_metric_producers: Callable[
+        [sqlite3.Cursor, str, list[str | None], list[str | None]], None
+    ] = _noop
+    read_run_revision: Callable[[sqlite3.Cursor, str], int] = _zero_int
     on_metrics_inserted: Callable[..., None] = _noop
     delete_run_extensions: Callable[[sqlite3.Cursor, str], None] = _noop
     delete_run_files: Callable[[str, str], None] = _noop
@@ -83,6 +106,7 @@ class TrackioSPI:
     preflight_shared: Callable[..., Any] = _noop
     check_nonshared_run: Callable[[sqlite3.Connection, str], None] = _noop
     register_run: Callable[[Any], None] = _noop
+    register_run_nonshared: Callable[[Any], None] | None = None
     persist_state: Callable[..., None] = _noop
     safe: Callable[..., Any] = _safe_default
     metric_definition: Callable[..., Any] = _noop
@@ -97,42 +121,64 @@ class TrackioSPI:
 _DEFAULT_SPI = TrackioSPI()
 _SPI_LOCK = threading.RLock()
 _ACTIVE_SPI: TrackioSPI | None = None
-_BOOTSTRAPPED = False
+_STATE = "uninitialized"  # uninitialized | loading | loaded | unconfigured | failed
+_LOAD_ERROR: BaseException | None = None
 _ENTRY_POINT_GROUP = "trackio.extensions"
 _DEFAULT_PROVIDER_SPEC = "visml.trackio_bridge:register"
 
 
+def spi_bootstrap_state() -> str:
+    """Return current SPI bootstrap state for diagnostics and tests."""
+    return _STATE
+
+
 def register_spi(spi: TrackioSPI) -> None:
     """Register the active extension SPI implementation."""
-    global _ACTIVE_SPI, _BOOTSTRAPPED
+    global _ACTIVE_SPI, _STATE, _LOAD_ERROR
     with _SPI_LOCK:
         _ACTIVE_SPI = spi
-        _BOOTSTRAPPED = True
+        _LOAD_ERROR = None
+        _STATE = "loaded"
 
 
 def reset_spi(*, allow_autodiscovery: bool = False) -> None:
     """Reset the active SPI (primarily for isolated upstream testing)."""
-    global _ACTIVE_SPI, _BOOTSTRAPPED
+    global _ACTIVE_SPI, _STATE, _LOAD_ERROR
     with _SPI_LOCK:
         _ACTIVE_SPI = None
-        _BOOTSTRAPPED = not allow_autodiscovery
+        _LOAD_ERROR = None
+        _STATE = "uninitialized" if allow_autodiscovery else "unconfigured"
 
 
-def _load_provider_spec(spec: str) -> bool:
-    module_name, sep, attr = spec.partition(":")
+def _load_provider_spec(spec: str, *, required: bool) -> bool:
+    module_name, _sep, attr = spec.partition(":")
     if not module_name:
+        if required:
+            raise ValueError(f"Invalid TRACKIO_EXTENSION_PROVIDER spec: {spec!r}")
         return False
     try:
         module = importlib.import_module(module_name)
     except ModuleNotFoundError as exc:
-        if exc.name == module_name or exc.name == module_name.split(".")[0]:
+        if not required and (
+            exc.name == module_name or exc.name == module_name.split(".")[0]
+        ):
             return False
         raise
     registrar = getattr(module, attr or "register", None)
-    if callable(registrar):
-        registrar()
-        return _ACTIVE_SPI is not None
-    return False
+    if not callable(registrar):
+        if required:
+            raise ImportError(
+                f"Trackio extension provider {spec!r} has no callable registrar"
+            )
+        return False
+    registrar()
+    if _ACTIVE_SPI is None:
+        if required:
+            raise RuntimeError(
+                f"Trackio extension provider {spec!r} did not register an SPI"
+            )
+        return False
+    return True
 
 
 def _autodiscover() -> None:
@@ -148,9 +194,9 @@ def _autodiscover() -> None:
     if explicit is not None:
         spec = explicit.strip()
         if spec:
-            _load_provider_spec(spec)
+            _load_provider_spec(spec, required=True)
         return
-    if _load_provider_spec(_DEFAULT_PROVIDER_SPEC):
+    if _load_provider_spec(_DEFAULT_PROVIDER_SPEC, required=False):
         return
     try:
         eps: Sequence[Any] = tuple(
@@ -168,14 +214,24 @@ def _autodiscover() -> None:
 
 def get_spi() -> TrackioSPI:
     """Return the active Trackio extension SPI, auto-discovering once if enabled."""
-    global _BOOTSTRAPPED
+    global _STATE, _LOAD_ERROR
     spi = _ACTIVE_SPI
     if spi is not None:
         return spi
     with _SPI_LOCK:
         if _ACTIVE_SPI is not None:
             return _ACTIVE_SPI
-        if not _BOOTSTRAPPED:
-            _BOOTSTRAPPED = True
-            _autodiscover()
+        if _STATE == "loading":
+            return _DEFAULT_SPI
+        if _STATE == "failed" and _LOAD_ERROR is not None:
+            raise _LOAD_ERROR
+        if _STATE == "uninitialized":
+            _STATE = "loading"
+            try:
+                _autodiscover()
+            except BaseException as exc:
+                _STATE = "failed"
+                _LOAD_ERROR = exc
+                raise
+            _STATE = "loaded" if _ACTIVE_SPI is not None else "unconfigured"
         return _ACTIVE_SPI if _ACTIVE_SPI is not None else _DEFAULT_SPI

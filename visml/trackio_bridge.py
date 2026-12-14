@@ -12,6 +12,8 @@ import sqlite3
 from pathlib import Path
 from typing import Any
 
+import orjson
+
 from trackio._spi import TrackioSPI, register_spi
 from visml import admission, columnar, sdk, storage
 
@@ -76,12 +78,10 @@ def _on_metrics_inserted(
                     metrics_list=metrics_list,
                     payload_sizes=payload_sizes,
                 )
-            elif log_ids:
-                by_lid = {
-                    lid: (metrics_list[idx], payload_sizes[idx])
-                    for idx, lid in enumerate(log_ids)
-                    if lid is not None
-                }
+            else:
+                # Slow path (intra-batch/cross-batch duplicate log_ids or non-contiguous
+                # rowids): project strictly from the rows actually committed to `metrics`
+                # inside this transaction so columnar projections never diverge from facts.
                 r_ids: list[int] = []
                 r_steps: list[int] = []
                 r_ts: list[str] = []
@@ -89,20 +89,29 @@ def _on_metrics_inserted(
                 r_sizes: list[int] = []
                 matched = True
                 for rec in cursor.execute(
-                    "SELECT id, step, timestamp, log_id FROM metrics "
+                    "SELECT id, step, timestamp, metrics FROM metrics "
                     "WHERE run_id=? AND id>? ORDER BY id",
                     (run_id, before_max_id),
                 ):
-                    hit = by_lid.get(rec[3])
-                    if hit is None:
+                    raw_payload = rec[3]
+                    if raw_payload is None:
+                        matched = False
+                        break
+                    payload_bytes = (
+                        bytes(raw_payload)
+                        if isinstance(raw_payload, (bytes, bytearray, memoryview))
+                        else str(raw_payload).encode("utf-8")
+                    )
+                    parsed = orjson.loads(payload_bytes)
+                    if type(parsed) is not dict:
                         matched = False
                         break
                     r_ids.append(int(rec[0]))
                     r_steps.append(int(rec[1]))
                     r_ts.append(str(rec[2]) if rec[2] is not None else "")
-                    r_metrics.append(hit[0])
-                    r_sizes.append(hit[1])
-                if matched and r_ids:
+                    r_metrics.append(parsed)
+                    r_sizes.append(len(payload_bytes))
+                if matched and len(r_ids) == inserted_count and r_ids:
                     columnar.append_batch(
                         cursor,
                         run_id,
@@ -119,6 +128,59 @@ def _on_metrics_inserted(
             cursor.execute("RELEASE SAVEPOINT vis_columnar")
     except Exception:
         pass
+
+
+def _validate_producers(
+    cursor: sqlite3.Cursor, run_id: str, producer_ids: list[str | None]
+) -> None:
+    """Required write hook: reject unknown or deleted shared producers."""
+    ids = {pid for pid in producer_ids if pid}
+    if not ids:
+        return
+    known = {
+        row[0]
+        for row in cursor.execute(
+            "SELECT id FROM vis_run_producers WHERE run_id=?",
+            (run_id,),
+        )
+    }
+    if ids - known:
+        raise ValueError(
+            "Unknown/deleted shared producer; refusing to resurrect its run"
+        )
+
+
+def _record_metric_producers(
+    cursor: sqlite3.Cursor,
+    run_id: str,
+    log_ids: list[str | None],
+    producer_ids: list[str | None],
+) -> None:
+    """Required write hook: record shared producer attribution for inserted rows."""
+    pairs = [
+        (lid, run_id, pid, lid, run_id)
+        for lid, pid in zip(log_ids, producer_ids)
+        if lid and pid
+    ]
+    if pairs:
+        cursor.executemany(
+            "INSERT OR IGNORE INTO vis_metric_producers(log_id,run_id,producer_id) "
+            "SELECT ?,?,? WHERE EXISTS(SELECT 1 FROM metrics WHERE log_id=? AND run_id=?)",
+            pairs,
+        )
+
+
+def _read_run_revision(cursor: sqlite3.Cursor, run_id: str) -> int:
+    rev_table = cursor.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='vis_data_revisions'"
+    ).fetchone()
+    if not rev_table:
+        return 0
+    rev_row = cursor.execute(
+        "SELECT revision FROM vis_data_revisions WHERE run_id = ?",
+        (run_id,),
+    ).fetchone()
+    return int(rev_row[0]) if rev_row else 0
 
 
 def _before_move_run(
@@ -152,6 +214,7 @@ def build_visml_spi() -> TrackioSPI:
     # so runtime hooks and test monkeypatches take effect, while binding the per-scalar
     # hot-loop helpers directly to avoid extra lambda frames inside `Run._log_impl`.
     return TrackioSPI(
+        supports_shared_mode=True,
         stale_write_cls=storage.StaleWrite,
         admit_connection=_admit_connection,
         assert_no_pending_run_moves=lambda *a, **kw: (
@@ -161,6 +224,9 @@ def build_visml_spi() -> TrackioSPI:
         validate_writer=lambda conn, run_id, token: storage.validate_writer(
             conn, run_id, token
         ),
+        validate_producers=_validate_producers,
+        record_metric_producers=_record_metric_producers,
+        read_run_revision=_read_run_revision,
         on_metrics_inserted=_on_metrics_inserted,
         delete_run_extensions=lambda cursor, run_id: storage.delete_run_extensions(
             cursor, run_id
@@ -178,6 +244,7 @@ def build_visml_spi() -> TrackioSPI:
         preflight_shared=_preflight_shared,
         check_nonshared_run=lambda conn, run_id: sdk.check_nonshared_run(conn, run_id),
         register_run=lambda run: sdk.register_run(run),
+        register_run_nonshared=lambda run: sdk.safe_register_run(run),
         persist_state=lambda run, **kw: sdk.persist_state(run, **kw),
         safe=sdk.safe,
         metric_definition=lambda run, name, **kw: sdk.metric_definition(

@@ -219,7 +219,11 @@ class Run:
         )
 
         if self._vis_shared:
+            if not _spi.supports_shared_mode:
+                raise NotImplementedError('Shared mode requires an active Trackio SDK extension')
             _spi.register_run(self)  # Claim the producer before starting any logging/monitor threads.
+        elif _spi.register_run_nonshared is not None:
+            _spi.register_run_nonshared(self)
         else:
             _spi.safe(_spi.register_run, self)
 

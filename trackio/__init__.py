@@ -486,6 +486,8 @@ def init(
     space_id, server_url = utils.resolve_space_id_and_server_url(space_id, server_url)
     shared_spec = None
     if resolved_mode == 'shared':
+        if not spi.supports_shared_mode:
+            raise NotImplementedError('Shared mode requires an active Trackio SDK extension')
         if space_id or server_url or bucket_id or dataset_id:
             raise NotImplementedError('Shared mode currently supports local SQLite only, not remote transport')
         shared_settings = (

@@ -2092,18 +2092,12 @@ class SQLiteStorage:
         supports_run_ids = SQLiteStorage._supports_run_ids(conn)
         resolved_run_id = run_id or run
         if producer_ids:
-            ids = {pid for pid in producer_ids if pid}
-            known = {
-                row[0]
-                for row in cursor.execute(
-                    "SELECT id FROM vis_run_producers WHERE run_id=?",
-                    (resolved_run_id,),
+            spi = get_spi()
+            if not spi.supports_shared_mode:
+                raise NotImplementedError(
+                    "Shared producers require an active Trackio SDK extension"
                 )
-            }
-            if ids - known:
-                raise ValueError(
-                    "Unknown/deleted shared producer; refusing to resurrect its run"
-                )
+            spi.validate_producers(cursor, resolved_run_id, producer_ids)
 
         if timestamps is None:
             timestamps = [datetime.now(timezone.utc).isoformat()] * len(metrics_list)
@@ -2212,14 +2206,8 @@ class SQLiteStorage:
             )
 
         if producer_ids and log_ids:
-            cursor.executemany(
-                "INSERT OR IGNORE INTO vis_metric_producers(log_id,run_id,producer_id) "
-                "SELECT ?,?,? WHERE EXISTS(SELECT 1 FROM metrics WHERE log_id=? AND run_id=?)",
-                [
-                    (lid, resolved_run_id, pid, lid, resolved_run_id)
-                    for lid, pid in zip(log_ids, producer_ids)
-                    if lid and pid
-                ],
+            get_spi().record_metric_producers(
+                cursor, resolved_run_id, log_ids, producer_ids
             )
         if trace_rows:
             SQLiteStorage._insert_trace_rows(cursor, trace_rows)
@@ -2276,18 +2264,11 @@ class SQLiteStorage:
                     payload_sizes=payload_sizes,
                     log_ids=log_ids,
                 )
-        revision = 0
-        if supports_run_ids:
-            rev_table = cursor.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='vis_data_revisions'"
-            ).fetchone()
-            if rev_table:
-                rev_row = cursor.execute(
-                    "SELECT revision FROM vis_data_revisions WHERE run_id = ?",
-                    (resolved_run_id,),
-                ).fetchone()
-                if rev_row:
-                    revision = int(rev_row[0])
+        revision = (
+            get_spi().read_run_revision(cursor, resolved_run_id)
+            if supports_run_ids
+            else 0
+        )
 
         return {
             "run_id": resolved_run_id,

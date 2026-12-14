@@ -274,14 +274,14 @@ def provenance(capture_git=True):
     return value
 
 
-def safe(fn, *args, **kwargs):
+def safe(fn, *args, propagate: tuple[type[BaseException], ...] = (), **kwargs):
     try:
         return fn(*args, **kwargs)
     except RunModeError:
         raise  # Ownership violations must not degrade into an unregistered writer.
     except Exception as e:
-        if fn is register_run and isinstance(e, RunMoveError):
-            raise  # Never turn a move/identity violation into an unregistered writer.
+        if propagate and isinstance(e, propagate):
+            raise
         from trackio.utils import _emit_nonfatal_warning
 
         _emit_nonfatal_warning(
@@ -289,6 +289,15 @@ def safe(fn, *args, **kwargs):
             RuntimeWarning,
             stacklevel=2,
         )
+
+
+def safe_register_run(run):
+    """Register a non-shared run using an explicit error-propagation policy.
+
+    Ownership (`RunModeError`) and move/identity (`RunMoveError`) errors always
+    propagate regardless of callable wrapping; never inspects function identity.
+    """
+    return safe(register_run, run, propagate=(RunMoveError,))
 
 
 def register_run(run):

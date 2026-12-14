@@ -50,10 +50,18 @@ def _project_hash(project: str) -> str:
 def cache_path(root: Path, project: str, *, create: bool = False) -> Path:
     return sidecar_path(
         root,
-        f"query-v1-{_project_hash(project)}.sqlite",
+        f"query-v2-{_project_hash(project)}.sqlite",
         create=create,
         require_existing_file=not create,
     )
+
+
+def _catalog_keys_digest(keys: Mapping[str, list[int]]) -> str:
+    """Deterministic integrity digest of a run's catalog key-stat map."""
+    canonical = sorted(
+        (str(k), int(v[0]), int(v[1]), int(v[2])) for k, v in keys.items()
+    )
+    return hashlib.blake2b(orjson.dumps(canonical), digest_size=16).hexdigest()
 
 
 def _ensure_schema(conn: sqlite3.Connection) -> None:
@@ -95,7 +103,9 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
             last_metric_id INTEGER NOT NULL,
             row_count INTEGER NOT NULL,
             total_bytes INTEGER NOT NULL,
-            mutation_seq INTEGER NOT NULL DEFAULT -1
+            mutation_seq INTEGER NOT NULL DEFAULT -1,
+            key_count INTEGER NOT NULL DEFAULT -1,
+            keys_digest TEXT NOT NULL DEFAULT ''
         ) WITHOUT ROWID"""
     )
     conn.execute(
@@ -467,47 +477,80 @@ def read_catalog_bundle(
     prov: Provenance,
     watermark: str,
 ) -> dict[str, Any]:
-    """Read catalog blob and per-run catalog index from the sidecar DB."""
-    out: dict[str, Any] = {
+    """Read catalog blob and per-run catalog index from the sidecar DB.
+
+    Cursor metadata (`run_catalog_meta`) and key sets (`run_catalog_keys`) are
+    treated as a single atomic unit with per-run count + digest verification:
+    any table error discards the entire bundle, and any run whose key set fails
+    integrity verification is dropped so the caller recomputes from facts.
+    """
+    empty: dict[str, Any] = {
         "blob": None,
         "meta_by_run": {},
         "keys_by_run": {},
     }
     with open_read(root, project, prov) as conn:
         if conn is None:
-            return out
+            return empty
         try:
             blob_row = conn.execute(
                 "SELECT payload FROM query_blobs WHERE kind='catalog' AND watermark=?",
                 (watermark,),
             ).fetchone()
             if blob_row is not None:
-                out["blob"] = orjson.loads(blob_row[0])
-                return out
+                return {
+                    "blob": orjson.loads(blob_row[0]),
+                    "meta_by_run": {},
+                    "keys_by_run": {},
+                }
+            raw_meta: dict[str, tuple[int, int, int, int, int, int, int, str]] = {}
             for r in conn.execute(
                 "SELECT run_id, generation, revision, last_metric_id, row_count, "
-                "total_bytes, mutation_seq FROM run_catalog_meta"
+                "total_bytes, mutation_seq, key_count, keys_digest "
+                "FROM run_catalog_meta"
             ):
-                out["meta_by_run"][r["run_id"]] = (
+                raw_meta[r["run_id"]] = (
                     int(r["generation"]),
                     int(r["revision"]),
                     int(r["last_metric_id"]),
                     int(r["row_count"]),
                     int(r["total_bytes"]),
                     int(r["mutation_seq"]),
+                    int(r["key_count"]),
+                    str(r["keys_digest"]),
                 )
+            raw_keys: dict[str, dict[str, list[int]]] = {}
             for r in conn.execute(
                 "SELECT run_id, metric_key, count, has_numeric, has_non_numeric "
                 "FROM run_catalog_keys"
             ):
-                out["keys_by_run"].setdefault(r["run_id"], {})[r["metric_key"]] = [
+                raw_keys.setdefault(r["run_id"], {})[r["metric_key"]] = [
                     int(r["count"]),
                     int(r["has_numeric"]),
                     int(r["has_non_numeric"]),
                 ]
-        except (sqlite3.Error, orjson.JSONDecodeError, ValueError):
-            pass
-    return out
+        except (sqlite3.Error, orjson.JSONDecodeError, ValueError, KeyError):
+            return empty
+
+    verified_meta: dict[str, tuple[int, int, int, int, int, int]] = {}
+    verified_keys: dict[str, dict[str, list[int]]] = {}
+    for rid, entry in raw_meta.items():
+        gen, rev, last_id, rc, tb, mut_seq, key_count, keys_digest = entry
+        rkeys = raw_keys.get(rid, {})
+        if (
+            key_count < 0
+            or not keys_digest
+            or len(rkeys) != key_count
+            or _catalog_keys_digest(rkeys) != keys_digest
+        ):
+            continue
+        verified_meta[rid] = (gen, rev, last_id, rc, tb, mut_seq)
+        verified_keys[rid] = rkeys
+    return {
+        "blob": None,
+        "meta_by_run": verified_meta,
+        "keys_by_run": verified_keys,
+    }
 
 
 def publish_catalog_bundle(
@@ -544,31 +587,46 @@ def publish_catalog_bundle(
                     old_gen, old_rev = int(existing[0]), int(existing[1])
                     if (gen, rev) < (old_gen, old_rev):
                         continue
+                rkeys = updated_keys.get(rid)
+                if rkeys is None:
+                    continue
+                key_count = len(rkeys)
+                keys_digest = _catalog_keys_digest(rkeys)
                 conn.execute(
                     """INSERT INTO run_catalog_meta(
                         run_id, generation, revision, last_metric_id,
-                        row_count, total_bytes, mutation_seq
-                    ) VALUES(?,?,?,?,?,?,?)
+                        row_count, total_bytes, mutation_seq, key_count, keys_digest
+                    ) VALUES(?,?,?,?,?,?,?,?,?)
                     ON CONFLICT(run_id) DO UPDATE SET
                         generation=excluded.generation,
                         revision=excluded.revision,
                         last_metric_id=excluded.last_metric_id,
                         row_count=excluded.row_count,
                         total_bytes=excluded.total_bytes,
-                        mutation_seq=excluded.mutation_seq""",
-                    (rid, gen, rev, last_id, rc, tb, mut_seq),
+                        mutation_seq=excluded.mutation_seq,
+                        key_count=excluded.key_count,
+                        keys_digest=excluded.keys_digest""",
+                    (
+                        rid,
+                        gen,
+                        rev,
+                        last_id,
+                        rc,
+                        tb,
+                        mut_seq,
+                        key_count,
+                        keys_digest,
+                    ),
                 )
-                rkeys = updated_keys.get(rid)
-                if rkeys is not None:
-                    conn.execute("DELETE FROM run_catalog_keys WHERE run_id=?", (rid,))
-                    if rkeys:
-                        conn.executemany(
-                            "INSERT INTO run_catalog_keys VALUES(?,?,?,?,?)",
-                            [
-                                (rid, mk, int(cnt), int(hnum), int(hnon))
-                                for mk, (cnt, hnum, hnon) in rkeys.items()
-                            ],
-                        )
+                conn.execute("DELETE FROM run_catalog_keys WHERE run_id=?", (rid,))
+                if rkeys:
+                    conn.executemany(
+                        "INSERT INTO run_catalog_keys VALUES(?,?,?,?,?)",
+                        [
+                            (rid, mk, int(cnt), int(hnum), int(hnon))
+                            for mk, (cnt, hnum, hnon) in rkeys.items()
+                        ],
+                    )
             conn.execute(
                 "INSERT INTO query_blobs(kind, watermark, payload, touched_at) "
                 "VALUES('catalog',?,?,?) "
@@ -590,7 +648,12 @@ def read_run_query_hints(
     generations: Mapping[str, int],
     mutations: Mapping[str, int],
 ) -> tuple[dict[str, list[str]], dict[str, dict[str, Any]]]:
-    """Read optional per-run bounds and key-presence hints from the sidecar DB."""
+    """Read optional per-run bounds and verified key-presence hints from the sidecar DB.
+
+    Negative key-presence hints are returned ONLY for runs whose full key set
+    passes `(key_count, keys_digest)` verification, preventing a truncated or
+    partially corrupted sidecar from skipping fact reads.
+    """
     rids = list(run_ids)
     if not rids or not prov.valid:
         return {}, {}
@@ -620,36 +683,49 @@ def read_run_query_hints(
                         "max_id": row["max_id"],
                         "n": int(row["row_count"]),
                     }
-            valid: set[str] = set()
+            expected_integrity: dict[str, tuple[int, str]] = {}
             for row in conn.execute(
-                "SELECT run_id, generation, revision, mutation_seq "
+                "SELECT run_id, generation, revision, mutation_seq, key_count, keys_digest "
                 f"FROM run_catalog_meta WHERE run_id IN ({placeholders})",
                 rids,
             ):
                 rid = row["run_id"]
                 rev = int(row["revision"])
+                key_count = int(row["key_count"])
+                keys_digest = str(row["keys_digest"])
                 if (
                     rev > 0
+                    and key_count >= 0
+                    and keys_digest
                     and revisions.get(rid) == rev
                     and int(row["generation"]) == generations.get(rid, 0)
                     and int(row["mutation_seq"]) == mutations.get(rid, 0)
                 ):
-                    valid.add(rid)
-            if valid and metric_keys:
-                wanted = ",".join("?" for _ in metric_keys)
-                present: dict[str, set[str]] = {rid: set() for rid in valid}
+                    expected_integrity[rid] = (key_count, keys_digest)
+            if expected_integrity and metric_keys:
+                valid_rids = sorted(expected_integrity)
+                valid_marks = ",".join("?" for _ in valid_rids)
+                loaded: dict[str, dict[str, list[int]]] = {
+                    rid: {} for rid in valid_rids
+                }
                 for row in conn.execute(
-                    "SELECT run_id, metric_key FROM run_catalog_keys "
-                    f"WHERE run_id IN ({placeholders}) AND metric_key IN ({wanted})",
-                    (*rids, *metric_keys),
+                    "SELECT run_id, metric_key, count, has_numeric, has_non_numeric "
+                    f"FROM run_catalog_keys WHERE run_id IN ({valid_marks})",
+                    valid_rids,
                 ):
                     rid = row["run_id"]
-                    if rid in valid:
-                        present[rid].add(row["metric_key"])
-                keys = {
-                    rid: [k for k in metric_keys if k in found]
-                    for rid, found in present.items()
-                }
+                    loaded[rid][row["metric_key"]] = [
+                        int(row["count"]),
+                        int(row["has_numeric"]),
+                        int(row["has_non_numeric"]),
+                    ]
+                for rid, (exp_count, exp_digest) in expected_integrity.items():
+                    rkeys = loaded.get(rid, {})
+                    if (
+                        len(rkeys) == exp_count
+                        and _catalog_keys_digest(rkeys) == exp_digest
+                    ):
+                        keys[rid] = [k for k in metric_keys if k in rkeys]
         except sqlite3.Error:
             return {}, {}
     return keys, bounds

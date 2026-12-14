@@ -21,6 +21,7 @@ import orjson
 
 TS_KEY = "\x00_vis_ts"
 CHUNK_MAX_ROWS = 2048
+COLUMNAR_FORMAT_VERSION = 2
 _MAX_SAFE_INT = 1 << 53
 _NONFINITE_STRS = frozenset(("NaN", "Infinity", "-Infinity"))
 _TAG_FLOAT = 0
@@ -42,7 +43,22 @@ _LITTLE_ENDIAN = sys.byteorder == "little"
 
 
 def ensure_schema(cursor: sqlite3.Cursor) -> None:
-    """Create columnar index tables idempotently inside the caller's transaction."""
+    """Create columnar index tables idempotently inside the caller's transaction.
+
+    Legacy v1 tables (lacking `format_version`) are dropped and recreated because
+    they could have been populated before duplicate-log_id projection fixes.
+    """
+    existing = cursor.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='vis_run_columnar_meta'"
+    ).fetchone()
+    if existing is not None:
+        cols = {
+            row[1] for row in cursor.execute("PRAGMA table_info(vis_run_columnar_meta)")
+        }
+        if "format_version" not in cols:
+            cursor.execute("DROP TABLE IF EXISTS vis_metric_chunks")
+            cursor.execute("DROP TABLE IF EXISTS vis_run_metric_keys")
+            cursor.execute("DROP TABLE IF EXISTS vis_run_columnar_meta")
     cursor.execute(
         """CREATE TABLE IF NOT EXISTS vis_run_columnar_meta(
             run_id TEXT PRIMARY KEY,
@@ -51,7 +67,8 @@ def ensure_schema(cursor: sqlite3.Cursor) -> None:
             chunk_batches INTEGER NOT NULL DEFAULT 0,
             row_count INTEGER NOT NULL,
             total_bytes INTEGER NOT NULL,
-            mutation_seq INTEGER NOT NULL
+            mutation_seq INTEGER NOT NULL,
+            format_version INTEGER NOT NULL DEFAULT 2
         ) WITHOUT ROWID"""
     )
     cursor.execute(
@@ -91,10 +108,13 @@ def _current_mutation_seq(cursor: sqlite3.Cursor, run_id: str) -> int | None:
         for r in cursor.execute(
             "SELECT name FROM sqlite_master WHERE name IN ("
             "'vis_metrics_mutations','vis_metrics_mut_update',"
-            "'vis_metrics_mut_delete','vis_metrics_mut_backfill')"
+            "'vis_metrics_mut_delete','vis_metrics_mut_backfill',"
+            "'vis_metrics_replace_probe','vis_metrics_replace_id_probe',"
+            "'vis_metrics_mut_pre_replace_log','vis_metrics_mut_pre_replace_id',"
+            "'vis_metrics_mut_post_replace')"
         )
     }
-    if len(names) < 4:
+    if len(names) < 9:
         return None
     row = cursor.execute(
         "SELECT mutation_seq FROM vis_metrics_mutations WHERE run_id=?",
@@ -204,7 +224,8 @@ def append_batch(
         return
     ensure_schema(cursor)
     meta = cursor.execute(
-        "SELECT last_metric_id, chunk_last_id, chunk_batches, row_count, total_bytes, mutation_seq "
+        "SELECT last_metric_id, chunk_last_id, chunk_batches, row_count, total_bytes, "
+        "mutation_seq, format_version "
         "FROM vis_run_columnar_meta WHERE run_id=?",
         (run_id,),
     ).fetchone()
@@ -217,7 +238,11 @@ def append_batch(
         prev_rows = 0
         prev_bytes = 0
     else:
-        if int(meta[0]) != before_max_id or int(meta[5]) != mut_seq:
+        if (
+            int(meta[0]) != before_max_id
+            or int(meta[5]) != mut_seq
+            or int(meta[6]) != COLUMNAR_FORMAT_VERSION
+        ):
             return
         prev_chunk_last_id = int(meta[1])
         prev_chunk_batches = int(meta[2])
@@ -477,15 +502,16 @@ def append_batch(
     cursor.execute(
         """INSERT INTO vis_run_columnar_meta(
             run_id, last_metric_id, chunk_last_id, chunk_batches,
-            row_count, total_bytes, mutation_seq
-        ) VALUES(?,?,?,?,?,?,?)
+            row_count, total_bytes, mutation_seq, format_version
+        ) VALUES(?,?,?,?,?,?,?,?)
         ON CONFLICT(run_id) DO UPDATE SET
             last_metric_id=excluded.last_metric_id,
             chunk_last_id=excluded.chunk_last_id,
             chunk_batches=excluded.chunk_batches,
             row_count=excluded.row_count,
             total_bytes=excluded.total_bytes,
-            mutation_seq=excluded.mutation_seq""",
+            mutation_seq=excluded.mutation_seq,
+            format_version=excluded.format_version""",
         (
             run_id,
             new_last_id,
@@ -494,16 +520,18 @@ def append_batch(
             prev_rows + n_rows,
             prev_bytes + batch_bytes,
             mut_seq,
+            COLUMNAR_FORMAT_VERSION,
         ),
     )
 
 
 def has_columnar_tables(conn: sqlite3.Connection) -> bool:
-    return bool(
-        conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='vis_run_columnar_meta'"
-        ).fetchone()
-    )
+    if not conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='vis_run_columnar_meta'"
+    ).fetchone():
+        return False
+    cols = {row[1] for row in conn.execute("PRAGMA table_info(vis_run_columnar_meta)")}
+    return "format_version" in cols
 
 
 def read_run_catalog(
@@ -513,11 +541,16 @@ def read_run_catalog(
     if not has_columnar_tables(conn):
         return None
     meta = conn.execute(
-        "SELECT last_metric_id, row_count, total_bytes, mutation_seq "
+        "SELECT last_metric_id, row_count, total_bytes, mutation_seq, format_version "
         "FROM vis_run_columnar_meta WHERE run_id=?",
         (run_id,),
     ).fetchone()
-    if meta is None or int(meta[3]) != mut_seq or int(meta[0]) <= 0:
+    if (
+        meta is None
+        or int(meta[3]) != mut_seq
+        or int(meta[0]) <= 0
+        or int(meta[4]) != COLUMNAR_FORMAT_VERSION
+    ):
         return None
     keys: dict[str, list[int]] = {}
     for row in conn.execute(
@@ -536,10 +569,16 @@ def read_run_columnar_info(
     if not has_columnar_tables(conn):
         return None
     meta = conn.execute(
-        "SELECT chunk_last_id, row_count, mutation_seq FROM vis_run_columnar_meta WHERE run_id=?",
+        "SELECT chunk_last_id, row_count, mutation_seq, format_version "
+        "FROM vis_run_columnar_meta WHERE run_id=?",
         (run_id,),
     ).fetchone()
-    if meta is None or int(meta[2]) != mut_seq or int(meta[0]) <= 0:
+    if (
+        meta is None
+        or int(meta[2]) != mut_seq
+        or int(meta[0]) <= 0
+        or int(meta[3]) != COLUMNAR_FORMAT_VERSION
+    ):
         return None
     key_count = int(
         conn.execute(
@@ -554,10 +593,15 @@ def read_chunk_watermark(conn: sqlite3.Connection, run_id: str, *, mut_seq: int)
     if not has_columnar_tables(conn):
         return 0
     meta = conn.execute(
-        "SELECT chunk_last_id, mutation_seq FROM vis_run_columnar_meta WHERE run_id=?",
+        "SELECT chunk_last_id, mutation_seq, format_version "
+        "FROM vis_run_columnar_meta WHERE run_id=?",
         (run_id,),
     ).fetchone()
-    if meta is None or int(meta[1]) != mut_seq:
+    if (
+        meta is None
+        or int(meta[1]) != mut_seq
+        or int(meta[2]) != COLUMNAR_FORMAT_VERSION
+    ):
         return 0
     return int(meta[0])
 
