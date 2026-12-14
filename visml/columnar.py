@@ -433,13 +433,37 @@ def pack_rows_for_columnar(
     timestamps: Sequence[str],
     metrics_list: Sequence[dict[str, Any]],
     payload_sizes: Sequence[int],
-) -> tuple[dict[str, list[int]], list[tuple[Any, ...]], int, int]:
-    """Pack a contiguous slice of metric rows outside any SQLite write lock."""
-    key_stats = _aggregate_key_stats(metrics_list)
+    *,
+    keys_after_id: int = 0,
+) -> tuple[dict[str, list[int]], list[tuple[Any, ...]], int, int, int]:
+    """Pack a contiguous slice of metric rows outside any SQLite write lock.
+
+    When `keys_after_id > 0`, `vis_run_metric_keys` / `row_count` / `total_bytes`
+    are aggregated only for rows with `id > keys_after_id` so catching up
+    unchunked tails (where `chunk_last_id < last_metric_id`) never double-counts keys.
+    """
+    if keys_after_id > 0:
+        uncovered_metrics = [
+            m
+            for rid_val, m in zip(row_ids, metrics_list)
+            if int(rid_val) > keys_after_id
+        ]
+        uncovered_sizes = [
+            sz
+            for rid_val, sz in zip(row_ids, payload_sizes)
+            if int(rid_val) > keys_after_id
+        ]
+        key_stats = _aggregate_key_stats(uncovered_metrics)
+        key_rows = len(uncovered_metrics)
+        key_bytes = sum(uncovered_sizes)
+    else:
+        key_stats = _aggregate_key_stats(metrics_list)
+        key_rows = len(row_ids)
+        key_bytes = sum(payload_sizes)
     chunk_rows, slices = _build_chunk_rows(
         run_id, row_ids, steps, timestamps, metrics_list
     )
-    return key_stats, chunk_rows, slices, sum(payload_sizes)
+    return key_stats, chunk_rows, slices, key_rows, key_bytes
 
 
 def append_batch(
@@ -577,6 +601,7 @@ def plan_run_materialization(
         return {
             "status": "rebuild",
             "after_id": 0,
+            "keys_covered_id": 0,
             "mut_seq": mut_seq,
             "target_max_id": actual_max_id,
             "reset": False,
@@ -590,6 +615,7 @@ def plan_run_materialization(
         return {
             "status": "rebuild",
             "after_id": 0,
+            "keys_covered_id": 0,
             "mut_seq": mut_seq,
             "target_max_id": actual_max_id,
             "reset": False,
@@ -601,20 +627,24 @@ def plan_run_materialization(
     if (
         meta_mut == mut_seq
         and meta_ver == COLUMNAR_FORMAT_VERSION
-        and chunk_last_id == last_id
-        and last_id > 0
+        and chunk_last_id > 0
+        and chunk_last_id <= last_id
     ):
-        if last_id >= actual_max_id:
+        if chunk_last_id >= actual_max_id and last_id >= actual_max_id:
             return {
                 "status": "complete",
-                "after_id": last_id,
+                "after_id": chunk_last_id,
+                "keys_covered_id": last_id,
                 "mut_seq": mut_seq,
                 "target_max_id": actual_max_id,
                 "reset": False,
             }
+        # Resume directly from chunk_last_id (even when chunk_last_id < last_metric_id
+        # after wide single-row appends) without rebuilding already-chunked history.
         return {
             "status": "resume",
-            "after_id": last_id,
+            "after_id": chunk_last_id,
+            "keys_covered_id": last_id,
             "mut_seq": mut_seq,
             "target_max_id": actual_max_id,
             "reset": False,
@@ -622,6 +652,7 @@ def plan_run_materialization(
     return {
         "status": "rebuild",
         "after_id": 0,
+        "keys_covered_id": 0,
         "mut_seq": mut_seq,
         "target_max_id": actual_max_id,
         "reset": True,
@@ -642,6 +673,8 @@ def commit_materialized_batch(
     key_stats: dict[str, list[int]],
     chunk_rows: Sequence[tuple[Any, ...]],
     chunk_slices: int,
+    expected_keys_covered_id: int | None = None,
+    key_rows: int | None = None,
 ) -> bool:
     """Atomically commit one pre-packed columnar batch inside caller's write transaction.
 
@@ -650,6 +683,12 @@ def commit_materialized_batch(
     """
     if batch_rows <= 0:
         return False
+    exp_keys_id = (
+        expected_prev_last_id
+        if expected_keys_covered_id is None
+        else int(expected_keys_covered_id)
+    )
+    add_key_rows = batch_rows if key_rows is None else int(key_rows)
     cur_mut = _current_mutation_seq(cursor, run_id)
     if cur_mut is None or cur_mut != expected_mut_seq:
         return False
@@ -676,13 +715,13 @@ def commit_materialized_batch(
             meta is not None
             and int(meta[5]) == cur_mut
             and int(meta[6]) == COLUMNAR_FORMAT_VERSION
-            and int(meta[1]) == int(meta[0])
-            and int(meta[0]) >= batch_last_id
+            and int(meta[1]) >= batch_last_id
         ):
             return False
         cursor.execute("DELETE FROM vis_metric_chunks WHERE run_id=?", (run_id,))
         cursor.execute("DELETE FROM vis_run_metric_keys WHERE run_id=?", (run_id,))
         cursor.execute("DELETE FROM vis_run_columnar_meta WHERE run_id=?", (run_id,))
+        prev_last_metric_id = 0
         prev_chunk_batches = 0
         prev_rows = 0
         prev_bytes = 0
@@ -696,18 +735,20 @@ def commit_materialized_batch(
         ).fetchone()
         if earlier is not None:
             return False
+        prev_last_metric_id = 0
         prev_chunk_batches = 0
         prev_rows = 0
         prev_bytes = 0
     else:
         if (
             meta is None
-            or int(meta[0]) != expected_prev_last_id
+            or int(meta[0]) != exp_keys_id
             or int(meta[1]) != expected_prev_last_id
             or int(meta[5]) != cur_mut
             or int(meta[6]) != COLUMNAR_FORMAT_VERSION
         ):
             return False
+        prev_last_metric_id = int(meta[0])
         prev_chunk_batches = int(meta[2])
         prev_rows = int(meta[3])
         prev_bytes = int(meta[4])
@@ -746,10 +787,10 @@ def commit_materialized_batch(
             format_version=excluded.format_version""",
         (
             run_id,
-            batch_last_id,
+            max(prev_last_metric_id, batch_last_id),
             batch_last_id,
             prev_chunk_batches + chunk_slices,
-            prev_rows + batch_rows,
+            prev_rows + add_key_rows,
             prev_bytes + batch_bytes,
             cur_mut,
             COLUMNAR_FORMAT_VERSION,
@@ -896,6 +937,35 @@ def read_chunks_raw(
                 int(row[8]),
                 row[9],
             )
+        )
+    return out
+
+
+def read_chunk_stats_up_to(
+    conn: sqlite3.Connection,
+    run_id: str,
+    keys: Iterable[str],
+    *,
+    max_last_id: int,
+) -> dict[str, tuple[int, float | None, float | None, float]]:
+    """Aggregate precomputed chunk stats for chunks completely at or before `max_last_id`."""
+    key_list = sorted(set(keys))
+    if not key_list or max_last_id <= 0:
+        return {}
+    placeholders = ",".join("?" for _ in key_list)
+    out: dict[str, tuple[int, float | None, float | None, float]] = {}
+    for row in conn.execute(
+        "SELECT metric_key, SUM(stat_count), MIN(stat_min), MAX(stat_max), SUM(stat_sum) "
+        f"FROM vis_metric_chunks WHERE run_id=? AND metric_key IN ({placeholders}) "
+        "AND last_id<=? GROUP BY metric_key",
+        [run_id, *key_list, max_last_id],
+    ):
+        cnt = int(row[1] or 0)
+        out[row[0]] = (
+            cnt,
+            float(row[2]) if cnt > 0 and row[2] is not None else None,
+            float(row[3]) if cnt > 0 and row[3] is not None else None,
+            float(row[4] or 0.0),
         )
     return out
 

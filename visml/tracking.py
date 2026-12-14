@@ -1544,15 +1544,19 @@ def _finalize_series_tuples(
     smooth: float,
     after: int,
     raw: bool,
+    seed_stats: tuple[int, float | None, float | None, float] | None = None,
 ) -> dict[str, Any]:
     # Bias-corrected EMA over all prior raw observations; never smooth sparse downsampled data.
     # Compute exact statistics and select/downsample over compact tuples before materializing dicts.
     selected: list[tuple[Any, ...]] = []
     last, n = 0.0, 0
-    stat_count = 0
-    stat_min: float | None = None
-    stat_max: float | None = None
-    stat_sum = 0.0
+    if seed_stats is not None:
+        stat_count, stat_min, stat_max, stat_sum = seed_stats
+    else:
+        stat_count = 0
+        stat_min = None
+        stat_max = None
+        stat_sum = 0.0
     for x, y, step, rec_id, ts, nonfinite, prod in source:
         in_range = range_lo is None or range_hi is None or (range_lo <= x <= range_hi)
         y_is_finite = isinstance(y, (int, float)) and math.isfinite(y)
@@ -1887,6 +1891,9 @@ def metric_query(
         points: dict[tuple[str, str], list[tuple[Any, ...]]] = {
             (rid, key): [] for rid in run_ids for key in metric_keys
         }
+        seed_stats: dict[
+            tuple[str, str], tuple[int, float | None, float | None, float]
+        ] = {}
         runs_need_sort: set[str] = set()
 
         for rid in run_ids:
@@ -1941,11 +1948,27 @@ def metric_query(
                         if ax:
                             needed_col_keys.add(ax)
                 can_prune_step = x_axis == "step" and range is not None and not smooth
+                can_skip_prefix = (
+                    raw
+                    and not smooth
+                    and after > 0
+                    and range is None
+                    and x_axis in ("step", "record")
+                )
+                if can_skip_prefix:
+                    prefix_stats = columnar.read_chunk_stats_up_to(
+                        conn,
+                        rid,
+                        run_keys,
+                        max_last_id=min(after, col_watermark),
+                    )
+                    for p_key, p_st in prefix_stats.items():
+                        seed_stats[(rid, p_key)] = p_st
                 chunks_by_key = columnar.read_chunks_raw(
                     conn,
                     rid,
                     needed_col_keys,
-                    after_id=after if (raw and not smooth and after > 0) else 0,
+                    after_id=after if can_skip_prefix else 0,
                     max_id=col_watermark,
                     step_lo=range[0] if can_prune_step and range else None,
                     step_hi=range[1] if can_prune_step and range else None,
@@ -2256,6 +2279,7 @@ def metric_query(
                     smooth=smooth,
                     after=after,
                     raw=raw,
+                    seed_stats=seed_stats.get((rid, key)),
                 )
             )
         missing_ts_ids = [

@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import heapq
 import math
 import time
+from collections.abc import Iterator
 from datetime import datetime
+from typing import Any
 
 import orjson
 
@@ -177,39 +180,44 @@ def _delete_run_from_sidecar(conn, rid: str) -> None:
     conn.execute("DELETE FROM run_checkpoints WHERE run_id=?", (rid,))
 
 
-def _insert_source_rows(src, conn, table: str, rows) -> int:
+def _insert_one_source_row(src, conn, table: str, row) -> int:
     native = table == "traces"
+    sid = int(row["source_id"])
+    if native:
+        data = native_summary(row)
+        data["id"] = _native_alias(src, row["id"])
+        data.update(
+            scores_json=dumps(data.pop("scores")),
+            reward_components=dumps(data["reward_components"]),
+        )
+        values = tuple(data[k] for k in COLUMNS.split(","))
+    else:
+        values = tuple(row)[1:]
+        if row["id"].startswith("trackio-"):
+            collision = conn.execute(
+                "SELECT native_id FROM vis_episodes WHERE id=? AND native_id IS NOT NULL",
+                (row["id"],),
+            ).fetchone()
+            if collision:
+                conn.execute(
+                    "UPDATE vis_episodes SET id=? WHERE id=?",
+                    (_native_alias(src, collision[0]), row["id"]),
+                )
+                rollout_index.invalidate_pages(conn)
+    conn.execute(
+        f"INSERT INTO vis_episodes({COLUMNS},native_id,source_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (*values, row["id"] if native else None, sid),
+    )
+    return sid
+
+
+def _insert_source_rows(src, conn, table: str, rows) -> int:
     max_source_id = 0
     for row in rows:
         read_guard.check_cancelled()
-        sid = int(row["source_id"])
+        sid = _insert_one_source_row(src, conn, table, row)
         if sid > max_source_id:
             max_source_id = sid
-        if native:
-            data = native_summary(row)
-            data["id"] = _native_alias(src, row["id"])
-            data.update(
-                scores_json=dumps(data.pop("scores")),
-                reward_components=dumps(data["reward_components"]),
-            )
-            values = tuple(data[k] for k in COLUMNS.split(","))
-        else:
-            values = tuple(row)[1:]
-            if row["id"].startswith("trackio-"):
-                collision = conn.execute(
-                    "SELECT native_id FROM vis_episodes WHERE id=? AND native_id IS NOT NULL",
-                    (row["id"],),
-                ).fetchone()
-                if collision:
-                    conn.execute(
-                        "UPDATE vis_episodes SET id=? WHERE id=?",
-                        (_native_alias(src, collision[0]), row["id"]),
-                    )
-                    rollout_index.invalidate_pages(conn)
-        conn.execute(
-            f"INSERT INTO vis_episodes({COLUMNS},native_id,source_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (*values, row["id"] if native else None, sid),
-        )
     return max_source_id
 
 
@@ -245,14 +253,71 @@ def _query_source_rows(
     )
 
 
+def _iter_dirty_source_rows_ordered(
+    src,
+    table: str,
+    dirty_after: dict[str, int],
+    *,
+    total_active_runs: int,
+):
+    """Yield new rows for `dirty_after` runs in strict global `source_id` (`rowid`) order.
+
+    Uses per-run index queries for 1 dirty run, k-way heap merge for small dirty
+    subsets (<= 32 runs), and a single sequential scan for full/bulk rebuilds.
+    """
+    if not dirty_after:
+        return
+    if len(dirty_after) == 1:
+        rid, after = next(iter(dirty_after.items()))
+        for row in _query_source_rows(src, table, run_id=rid, after_rowid=after):
+            yield row
+        return
+    if len(dirty_after) <= 32 and len(dirty_after) < total_active_runs:
+        heap: list[tuple[int, str, int, Any, Iterator[Any]]] = []
+        seq_tie = 0
+        for rid, after in sorted(dirty_after.items()):
+            it = iter(_query_source_rows(src, table, run_id=rid, after_rowid=after))
+            first = next(it, None)
+            if first is not None:
+                seq_tie += 1
+                heapq.heappush(heap, (int(first["source_id"]), rid, seq_tie, first, it))
+        while heap:
+            _, rid, _, row, it = heapq.heappop(heap)
+            yield row
+            nxt = next(it, None)
+            if nxt is not None:
+                seq_tie += 1
+                heapq.heappush(heap, (int(nxt["source_id"]), rid, seq_tie, nxt, it))
+        return
+    min_after = min(dirty_after.values())
+    for row in _query_source_rows(src, table, after_rowid=min_after):
+        rid = row["run_id"]
+        cutoff = dirty_after.get(rid)
+        if cutoff is not None and int(row["source_id"]) > cutoff:
+            yield row
+
+
 def populate(src, conn, reset):
-    # Ensure monotonic AUTOINCREMENT seq so per-run delete + rebuild never reuses
-    # an earlier FTS5 rowid. Upgrade pre-existing sidecars cleanly on first open.
+    # Ensure monotonic AUTOINCREMENT seq and generation-aware run_checkpoints so
+    # deleting/recreating the same run_id never matches stale sidecar rows or reuses FTS5 rowids.
     ep_sql_row = conn.execute(
         "SELECT sql FROM sqlite_master WHERE type='table' AND name='vis_episodes'"
     ).fetchone()
+    cp_has_table = (
+        conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='run_checkpoints'"
+        ).fetchone()
+        is not None
+    )
+    cp_cols = (
+        {r[1] for r in conn.execute("PRAGMA table_info(run_checkpoints)")}
+        if cp_has_table
+        else set()
+    )
     upgraded_schema = False
-    if ep_sql_row is not None and "AUTOINCREMENT" not in (ep_sql_row[0] or "").upper():
+    if (
+        ep_sql_row is not None and "AUTOINCREMENT" not in (ep_sql_row[0] or "").upper()
+    ) or (cp_has_table and "generation" not in cp_cols):
         conn.execute("DROP TABLE IF EXISTS vis_episodes")
         conn.execute("DROP TABLE IF EXISTS conversation_text")
         conn.execute("DROP TABLE IF EXISTS conversation_text_fts")
@@ -279,6 +344,7 @@ def populate(src, conn, reset):
     conn.execute(
         """CREATE TABLE IF NOT EXISTS run_checkpoints(
             run_id TEXT PRIMARY KEY,
+            generation INTEGER NOT NULL DEFAULT 0,
             revision INTEGER NOT NULL,
             epoch INTEGER NOT NULL,
             max_vis_rowid INTEGER NOT NULL,
@@ -317,9 +383,9 @@ def populate(src, conn, reset):
 
     if run_tracked:
         old_run_cps = {
-            r[0]: (int(r[1]), int(r[2]), int(r[3]), int(r[4]))
+            r[0]: (int(r[1]), int(r[2]), int(r[3]), int(r[4]), int(r[5]))
             for r in conn.execute(
-                "SELECT run_id, revision, epoch, max_vis_rowid, max_native_rowid "
+                "SELECT run_id, generation, revision, epoch, max_vis_rowid, max_native_rowid "
                 "FROM run_checkpoints"
             )
         }
@@ -343,14 +409,22 @@ def populate(src, conn, reset):
                 "SELECT run_id, revision, epoch FROM vis_trace_run_clocks"
             )
         }
+        run_gens = (
+            {
+                r[0]: int(r[1])
+                for r in src.execute("SELECT run_id, generation FROM vis_run_instances")
+            }
+            if "vis_run_instances" in names
+            else {}
+        )
         active_rids: set[str] = set()
         for table in sources:
             for (rid,) in src.execute(f"SELECT DISTINCT run_id FROM {table}"):
                 read_guard.check_cancelled()
                 active_rids.add(rid)
 
-        dirty_runs = 0
-        last_ckpt = time.monotonic()
+        # 1. Remove deleted runs and reset mutated/reused runs while keeping untouched runs intact.
+        dirty_runs: dict[str, list[int]] = {}
         for rid in sorted(old_run_cps.keys() | active_rids):
             read_guard.check_cancelled()
             old_cp = old_run_cps.get(rid)
@@ -358,44 +432,82 @@ def populate(src, conn, reset):
                 if old_cp is not None:
                     _delete_run_from_sidecar(conn, rid)
                     rollout_index.invalidate_pages(conn)
-                    dirty_runs += 1
                 continue
+            cur_gen = run_gens.get(rid, 0)
             cur_rev, cur_epoch = run_clocks.get(rid, (0, 0))
-            if old_cp is not None and old_cp[0] == cur_rev and old_cp[1] == cur_epoch:
+            if (
+                old_cp is not None
+                and old_cp[0] == cur_gen
+                and old_cp[1] == cur_rev
+                and old_cp[2] == cur_epoch
+            ):
                 continue
             append_only = (
-                old_cp is not None and old_cp[1] == cur_epoch and old_cp[0] < cur_rev
+                old_cp is not None
+                and old_cp[0] == cur_gen
+                and old_cp[2] == cur_epoch
+                and 0 <= old_cp[1] < cur_rev
             )
             if append_only and old_cp is not None:
-                max_vis, max_nat = old_cp[2], old_cp[3]
+                max_vis, max_nat = old_cp[3], old_cp[4]
             else:
                 if old_cp is not None:
                     _delete_run_from_sidecar(conn, rid)
                     rollout_index.invalidate_pages(conn)
                 max_vis, max_nat = 0, 0
+            # [cur_gen, cur_rev, cur_epoch, max_vis, max_nat]
+            dirty_runs[rid] = [cur_gen, cur_rev, cur_epoch, max_vis, max_nat]
 
+        # 2. Insert dirty runs' rows in strict global source_id order per source table
+        #    so live `ORDER BY step DESC, seq DESC` always preserves arrival order across runs.
+        if dirty_runs:
+            inserted_since_ckpt = 0
+            sentinels_written = False
+            last_ckpt = time.monotonic()
             for table in sources:
-                after = max_nat if table == "traces" else max_vis
-                rows = _query_source_rows(src, table, run_id=rid, after_rowid=after)
-                new_max = _insert_source_rows(src, conn, table, rows)
-                if table == "traces":
-                    if new_max > max_nat:
-                        max_nat = new_max
-                elif new_max > max_vis:
-                    max_vis = new_max
+                is_native = table == "traces"
+                idx_slot = 4 if is_native else 3
+                dirty_after = {rid: info[idx_slot] for rid, info in dirty_runs.items()}
+                for row in _iter_dirty_source_rows_ordered(
+                    src,
+                    table,
+                    dirty_after,
+                    total_active_runs=len(active_rids),
+                ):
+                    read_guard.check_cancelled()
+                    rid = row["run_id"]
+                    sid = _insert_one_source_row(src, conn, table, row)
+                    if sid > dirty_runs[rid][idx_slot]:
+                        dirty_runs[rid][idx_slot] = sid
+                    inserted_since_ckpt += 1
+                    now = time.monotonic()
+                    if inserted_since_ckpt >= 1000 or (now - last_ckpt >= 0.5):
+                        if not sentinels_written:
+                            # Mark dirty runs as in-progress (revision=-1) before committing
+                            # partial rows so any interrupted sync cleanly resets them on retry.
+                            conn.executemany(
+                                "INSERT OR REPLACE INTO run_checkpoints"
+                                "(run_id, generation, revision, epoch, max_vis_rowid, max_native_rowid) "
+                                "VALUES(?,?,?,?,?,?)",
+                                [
+                                    (d_rid, info[0], -1, info[2], 0, 0)
+                                    for d_rid, info in dirty_runs.items()
+                                ],
+                            )
+                            sentinels_written = True
+                        rollout_index.checkpoint(conn)
+                        inserted_since_ckpt = 0
+                        last_ckpt = now
 
-            conn.execute(
+            conn.executemany(
                 "INSERT OR REPLACE INTO run_checkpoints"
-                "(run_id, revision, epoch, max_vis_rowid, max_native_rowid) "
-                "VALUES(?,?,?,?,?)",
-                (rid, cur_rev, cur_epoch, max_vis, max_nat),
+                "(run_id, generation, revision, epoch, max_vis_rowid, max_native_rowid) "
+                "VALUES(?,?,?,?,?,?)",
+                [
+                    (rid, info[0], info[1], info[2], info[3], info[4])
+                    for rid, info in dirty_runs.items()
+                ],
             )
-            dirty_runs += 1
-            now = time.monotonic()
-            if dirty_runs >= 16 or (now - last_ckpt >= 0.5):
-                rollout_index.checkpoint(conn)
-                dirty_runs = 0
-                last_ckpt = now
 
         conn.execute("DELETE FROM checkpoint")
         conn.execute("INSERT INTO checkpoint VALUES(?,?)", stamp)

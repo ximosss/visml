@@ -37,15 +37,7 @@ def _stat_sig(path: Path) -> tuple[int, int, int]:
 
 
 def _list_metric_runs(conn: sqlite3.Connection) -> list[str]:
-    """Return all run_ids that have metric rows (fast via `vis_data_revisions` / `metrics`)."""
-    rids = [
-        str(row[0])
-        for row in conn.execute(
-            "SELECT run_id FROM vis_data_revisions WHERE revision > 0 ORDER BY run_id"
-        )
-    ]
-    if rids:
-        return rids
+    """Return all run_ids that have metric rows (authoritative via covering index)."""
     return [
         str(row[0])
         for row in conn.execute("SELECT DISTINCT run_id FROM metrics ORDER BY run_id")
@@ -80,6 +72,7 @@ def _read_and_pack_batch(
     run_id: str,
     *,
     after_id: int,
+    keys_after_id: int,
     batch_rows: int,
     should_yield: Callable[[], bool] | None,
 ) -> dict[str, Any] | None:
@@ -118,14 +111,23 @@ def _read_and_pack_batch(
         return None
     if should_yield is not None and should_yield():
         return None
-    key_stats, chunk_rows, slices, batch_bytes = columnar.pack_rows_for_columnar(
-        run_id, row_ids, steps, timestamps, metrics_list, payload_sizes
+    key_stats, chunk_rows, slices, key_rows, key_bytes = (
+        columnar.pack_rows_for_columnar(
+            run_id,
+            row_ids,
+            steps,
+            timestamps,
+            metrics_list,
+            payload_sizes,
+            keys_after_id=keys_after_id,
+        )
     )
     return {
         "first_id": row_ids[0],
         "last_id": row_ids[-1],
         "n_rows": len(row_ids),
-        "batch_bytes": batch_bytes,
+        "key_rows": key_rows,
+        "batch_bytes": key_bytes,
         "key_stats": key_stats,
         "chunk_rows": chunk_rows,
         "slices": slices,
@@ -230,6 +232,7 @@ def materialize_project_step(
                 break
             runs_touched += 1
             after_id = int(plan["after_id"])
+            keys_covered_id = int(plan.get("keys_covered_id", after_id))
             mut_seq = int(plan["mut_seq"])
             target_max_id = int(plan["target_max_id"])
             reset_existing = bool(plan["reset"])
@@ -242,6 +245,7 @@ def materialize_project_step(
                     project,
                     rid,
                     after_id=after_id,
+                    keys_after_id=keys_covered_id,
                     batch_rows=batch_rows,
                     should_yield=_must_yield,
                 )
@@ -267,11 +271,13 @@ def materialize_project_step(
                             wconn.cursor(),
                             rid,
                             expected_prev_last_id=after_id,
+                            expected_keys_covered_id=keys_covered_id,
                             expected_mut_seq=mut_seq,
                             reset_existing=reset_existing,
                             batch_first_id=packed["first_id"],
                             batch_last_id=packed["last_id"],
                             batch_rows=packed["n_rows"],
+                            key_rows=packed["key_rows"],
                             batch_bytes=packed["batch_bytes"],
                             key_stats=packed["key_stats"],
                             chunk_rows=packed["chunk_rows"],
@@ -284,6 +290,7 @@ def materialize_project_step(
                     # Concurrent mutation/delete/materializer raced us; re-plan next pass.
                     break
                 after_id = int(packed["last_id"])
+                keys_covered_id = max(keys_covered_id, after_id)
                 reset_existing = False
                 rows_done += int(packed["n_rows"])
                 batches_done += 1

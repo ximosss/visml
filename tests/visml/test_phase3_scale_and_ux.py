@@ -378,3 +378,147 @@ def test_progressive_indexing_rest_and_websocket_events(isolated_storage):
             for e in seen_events
         ), seen_events
         assert seen_events[-1].get("active") is False
+
+
+def test_review_2087c00_regressions_reuse_order_cursor_mixed_and_tail_append(
+    isolated_storage,
+):
+    """Permanent regressions for all 5 review-2087c00 findings plus subset k-way merge."""
+    root = Path(isolated_storage)
+
+    # 1. Deleting and recreating the same run_id must invalidate sidecar episodes & FTS5.
+    p_reuse = "rev-reuse"
+
+    def _seed_reuse(label: str) -> None:
+        r = trackio.init(
+            project=p_reuse, id="rr", name="rr", auto_log_gpu=False, auto_log_cpu=False
+        )
+        r.log({"loss": 0.5})
+        r.finish()
+        ep = episodes.record_episode(
+            p_reuse,
+            "rr",
+            step=1,
+            sample_id=label,
+            reward=1.0,
+            messages=[{"turn": 0, "role": "user", "content": "content" + label}],
+        )
+        assert episodes.get_episode(p_reuse, ep["id"])["sample_id"] == label
+
+    _seed_reuse("old")
+    assert [
+        x["sample_id"] for x in episodes.list_episodes(p_reuse, live=True)["items"]
+    ] == ["old"]
+    assert (
+        episodes.list_episodes(p_reuse, search="contentold", search_content=True)[
+            "total"
+        ]
+        == 1
+    )
+    assert SQLiteStorage.delete_run(p_reuse, "rr", run_id="rr") is True
+    _seed_reuse("new")
+    assert [
+        x["sample_id"] for x in episodes.list_episodes(p_reuse, live=True)["items"]
+    ] == ["new"]
+    assert (
+        episodes.list_episodes(p_reuse, search="contentold", search_content=True)[
+            "total"
+        ]
+        == 0
+    )
+    assert (
+        episodes.list_episodes(p_reuse, search="contentnew", search_content=True)[
+            "total"
+        ]
+        == 1
+    )
+
+    # 2. Live arrival ordering across multiple runs (both full build and dirty-subset k-way merge).
+    p_order = "rev-order"
+    tracking.create_project(p_order)
+    with storage.db(p_order) as c:
+        for r in ("zzz", "aaa", "keep"):
+            c.execute(
+                "INSERT INTO configs(run_id,run_name,config,created_at) "
+                "VALUES(?,?,'{}','2026-01-01T00:00:00+00:00')",
+                (r, r),
+            )
+    episodes.record_episode(p_order, "keep", step=1, sample_id="k0", reward=1.0)
+    assert [
+        x["sample_id"] for x in episodes.list_episodes(p_order, live=True)["items"]
+    ] == ["k0"]
+    # Dirty subset (zzz + aaa while keep is untouched) exercises k-way heap merge.
+    for i, r in enumerate(["zzz", "aaa", "zzz", "aaa"]):
+        episodes.record_episode(p_order, r, step=1, sample_id=str(i), reward=1.0)
+    assert [
+        x["sample_id"] for x in episodes.list_episodes(p_order, live=True)["items"]
+    ] == ["3", "2", "1", "0", "k0"]
+
+    # 3. Columnar raw=True with after cursor preserves full-series statistics.
+    p_stats = "rev-stats"
+    tracking.create_project(p_stats)
+    with storage.db(p_stats) as c:
+        c.executemany(
+            "INSERT INTO metrics(run_id,run_name,step,timestamp,metrics) "
+            "VALUES('r','r',?,'2026-01-01T00:00:00+00:00',?)",
+            [(i, '{"loss":%d}' % i) for i in range(1, 5001)],
+        )
+    before = tracking.metric_query(
+        p_stats, ["r"], ["loss"], raw=True, after=2500, max_points=100
+    )["series"][0]
+    assert materializer.materialize_project_step(p_stats)["rows_materialized"] == 5000
+    after = tracking.metric_query(
+        p_stats, ["r"], ["loss"], raw=True, after=2500, max_points=100
+    )["series"][0]
+    assert after["points"] == before["points"]
+    assert after["statistics"] == before["statistics"]
+    assert after["statistics"]["count"] == 5000
+    assert after["statistics"]["min"] == 1.0
+
+    # 4. Pre-trigger legacy runs are still discovered alongside newer runs in vis_data_revisions.
+    p_mixed = "rev-mixed"
+    with sqlite3.connect(root / f"{p_mixed}.db") as c:
+        c.executescript("""
+            CREATE TABLE metrics(id INTEGER PRIMARY KEY AUTOINCREMENT,run_id TEXT NOT NULL,run_name TEXT,step INTEGER,timestamp TEXT,metrics TEXT,log_id TEXT,space_id TEXT);
+            CREATE TABLE configs(id INTEGER PRIMARY KEY,run_id TEXT NOT NULL,run_name TEXT,config TEXT,created_at TEXT);
+            INSERT INTO metrics(run_id,run_name,step,timestamp,metrics) VALUES('old','old',1,'2026-01-01T00:00:00+00:00','{"oldloss":2}');
+        """)
+    with storage.db(p_mixed) as c:
+        c.execute(
+            "INSERT INTO metrics(run_id,run_name,step,timestamp,metrics) "
+            "VALUES('new','new',2,'2026-01-01T00:00:00+00:00','{\"newloss\":4}')"
+        )
+    materializer.materialize_project_step(p_mixed, max_runs=4)
+    st = materializer.project_columnar_status(p_mixed)
+    assert (st["total_runs"], st["columnar_runs"]) == (2, 2)
+
+    # 5. Single wide-row append materializes only the 1-row tail without rebuilding or double-counting keys.
+    p_tail = "rev-tail"
+    tracking.create_project(p_tail)
+
+    def _insert(step: int, metrics_list: list[dict]) -> None:
+        with storage.db(p_tail) as c:
+            c.execute("BEGIN IMMEDIATE")
+            SQLiteStorage._insert_metric_rows(
+                c,
+                project=p_tail,
+                run="r",
+                run_id="r",
+                metrics_list=metrics_list,
+                steps=list(range(step, step + len(metrics_list))),
+            )
+
+    _insert(0, [{"loss": 1.0}] * 16384)
+    work = []
+    for i in range(3):
+        _insert(16384 + i, [{f"key{j}": j for j in range(65)}])
+        work.append(
+            materializer.materialize_project_step(p_tail, max_batches=4)[
+                "rows_materialized"
+            ]
+        )
+    assert work == [1, 1, 1]
+    facts._QUERY_MEM_CACHE.clear()
+    cat_by_key = {m["key"]: m for m in tracking.catalog(p_tail)}
+    assert cat_by_key["loss"]["count"] == 16384
+    assert cat_by_key["key0"]["count"] == 3
