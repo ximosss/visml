@@ -33,7 +33,15 @@ from visml.storage import (
 _STATE_LOCK = threading.Lock()
 _DB_STATE_CACHE: dict[str, tuple[tuple[Any, ...], dict[str, str]]] = {}
 _NOTES_ONLY_CACHE: dict[str, tuple[tuple[Any, ...], str]] = {}
-_IDEAS_STATE_CACHE: dict[str, tuple[tuple[Any, ...], tuple[str, ...], str]] = {}
+_IDEAS_STATE_CACHE: dict[
+    str,
+    tuple[
+        tuple[Any, ...],
+        tuple[str, ...],
+        tuple[tuple[str, str] | None, ...],
+        str,
+    ],
+] = {}
 
 
 def _stat_sig(path: Path) -> tuple[int, int, int]:
@@ -253,8 +261,23 @@ def _compute_db_sections(project: str, db_sig: tuple[Any, ...]) -> dict[str, str
             if tracked
             else db_sig
         )
-        sample_state = facts.read_table_revisions(conn)
-        if not sample_state[0]:
+        table_tracked, table_revs = facts.read_table_revisions(conn)
+        if table_tracked:
+            if "vis_run_instances" in schema and table_revs:
+                marks = ",".join("?" for _ in table_revs)
+                run_gens = dict(
+                    conn.execute(
+                        f"SELECT run_id, generation FROM vis_run_instances WHERE run_id IN ({marks})",
+                        list(table_revs),
+                    )
+                )
+                sample_state: Any = [
+                    (rid, int(run_gens.get(rid, 0)), rev)
+                    for rid, rev in sorted(table_revs.items())
+                ]
+            else:
+                sample_state = sorted(table_revs.items())
+        else:
             sample_state = db_sig
         has_imports = conn.execute(
             "SELECT 1 FROM sqlite_master WHERE name='vis_import_jobs'"
@@ -365,11 +388,35 @@ def _compute_ideas_digest(
     with _STATE_LOCK:
         cached = _IDEAS_STATE_CACHE.get(project)
     if cached is not None:
-        cached_key, ext_projects, cached_rev = cached
+        cached_key, ext_projects, cached_ext_facts, cached_rev = cached
         ext_sigs = tuple(_optional_db_file_sig(p) for p in ext_projects)
         cur_key = (notes_sig, db_sections["runs"], db_sections["groups"], ext_sigs)
         if cur_key == cached_key:
             return cached_rev
+        # Secondary factual check: if only external DB file signatures changed
+        # (e.g. an unrelated layout save in a referenced project), verify each
+        # changed external project's factual `(runs, groups)` digest before
+        # paying for a full `ideas.snapshot(project)` recomputation.
+        if cur_key[:3] == cached_key[:3]:
+            cached_sigs = cached_key[3]
+            facts_unchanged = True
+            for ext_p, old_sig, new_sig, old_fact in zip(
+                ext_projects, cached_sigs, ext_sigs, cached_ext_facts
+            ):
+                if new_sig != old_sig:
+                    if _project_runs_groups_digest(ext_p) != old_fact:
+                        facts_unchanged = False
+                        break
+            if facts_unchanged:
+                with _STATE_LOCK:
+                    if _IDEAS_STATE_CACHE.get(project) is cached:
+                        _IDEAS_STATE_CACHE[project] = (
+                            cur_key,
+                            ext_projects,
+                            cached_ext_facts,
+                            cached_rev,
+                        )
+                return cached_rev
 
     # Double-check local & cross-project factual inputs BEFORE and AFTER computing
     # `ideas.snapshot(project)` (A3): if any external DB or Markdown file changed
@@ -407,9 +454,10 @@ def _compute_ideas_digest(
                 db_sections["groups"],
                 after_ext_sigs,
             )
+            stable_ext_facts = tuple(before_ext_facts.get(p) for p in after_ext)
             if len(_IDEAS_STATE_CACHE) > 64:
                 _IDEAS_STATE_CACHE.clear()
-            _IDEAS_STATE_CACHE[project] = (full_key, after_ext, val)
+            _IDEAS_STATE_CACHE[project] = (full_key, after_ext, stable_ext_facts, val)
         else:
             _IDEAS_STATE_CACHE.pop(project, None)
     return val

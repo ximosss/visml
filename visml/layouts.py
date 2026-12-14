@@ -13,6 +13,7 @@ from visml.storage import db, digest, dumps
 
 EXPLORER_LAYOUT_ID = "explorer"
 EXPLORER_FIELDS = frozenset({"pinned_runs", "run_colors", "group_by"})
+MAX_LAYOUT_BYTES = 1_000_000
 
 
 def ensure_schema(conn):
@@ -54,8 +55,8 @@ def _validate_explorer(value) -> None:
         not isinstance(value["group_by"], str) or len(value["group_by"]) > 500
     ):
         raise ValueError("Invalid group_by")
-    if len(dumps(value).encode()) > 256_000:
-        raise ValueError("Explorer preferences exceed 256 KB")
+    if len(dumps(value).encode()) > MAX_LAYOUT_BYTES:
+        raise ValueError("Explorer preferences exceed 1 MB")
 
 
 def _extract_explorer_seed_from_payload(raw) -> tuple[dict, bool]:
@@ -461,7 +462,7 @@ def _validate(value):
         re.compile(expression)
     except re.error as exc:
         raise ValueError("Invalid metric filter regex") from exc
-    if len(dumps(value).encode()) > 1_000_000:
+    if len(dumps(value).encode()) > MAX_LAYOUT_BYTES:
         raise ValueError("Layout exceeds 1 MB")
 
 
@@ -604,6 +605,8 @@ def commit_layout(project, payload, expected_revision, name="runs"):
         # Lossless lazy migration: before a panel-only `runs` save overwrites a
         # legacy `runs` row that still holds sidebar prefs, materialize `explorer`
         # in the same transaction so pinned runs, colors, and group_by are never lost.
+        # Any migration validation failure aborts the entire transaction and preserves
+        # the existing `runs` row intact.
         if name == "runs" and row is not None:
             has_explorer = conn.execute(
                 "SELECT 1 FROM vis_layouts WHERE id=?", (EXPLORER_LAYOUT_ID,)
@@ -611,19 +614,17 @@ def commit_layout(project, payload, expected_revision, name="runs"):
             if not has_explorer:
                 try:
                     old_raw = json.loads(row["payload"])
-                except Exception:
-                    old_raw = None
+                except Exception as exc:
+                    raise ValueError(
+                        "Existing runs layout is unreadable; refusing to overwrite before explorer migration"
+                    ) from exc
                 seed, has_legacy = _extract_explorer_seed_from_payload(old_raw)
                 if has_legacy:
-                    try:
-                        _validate_explorer(seed)
-                    except ValueError:
-                        pass
-                    else:
-                        conn.execute(
-                            "INSERT OR IGNORE INTO vis_layouts VALUES(?,?,?,?)",
-                            (EXPLORER_LAYOUT_ID, dumps(seed), 1, updated_at),
-                        )
+                    _validate_explorer(seed)
+                    conn.execute(
+                        "INSERT INTO vis_layouts VALUES(?,?,?,?)",
+                        (EXPLORER_LAYOUT_ID, dumps(seed), 1, updated_at),
+                    )
         conn.execute(
             "INSERT INTO vis_layouts VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload,revision=excluded.revision,updated_at=excluded.updated_at",
             (name, serialized, next_revision, updated_at),

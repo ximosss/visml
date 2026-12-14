@@ -31,6 +31,7 @@ from visml import backup
 ProjectBundleError = backup.BackupError
 FORMAT_VERSION = 1
 REPORT = "project-bundle.json"
+LEGACY_WORKSPACE = "vis-workspace.db"
 WARNINGS = [
     "Source paths in provenance, frozen contexts and artifact references are historical references; external checkpoints and repositories are not copied.",
     "After machine migration, reconfigure the project repo and local agent profiles/credentials before starting agents.",
@@ -447,6 +448,36 @@ def _export_project_admitted(project, output, *, data_dir=None) -> dict:
     return {**report, "output": str(output)}
 
 
+def _check_legacy_workspace(stage: Path, owned_notes: set[str]) -> int:
+    """Validate optional legacy v1 `vis-workspace.db` ownership & structure.
+
+    Legacy single-project v1 bundles exported before the Markdown/Git notes
+    migration may include `vis-workspace.db` containing only `vis_note_changes`
+    rows for notes owned by this project. We strictly validate integrity,
+    schema, and ownership, then discard the deprecated file on import.
+    """
+    path = stage / LEGACY_WORKSPACE
+    if not path.exists():
+        return 0
+    with contextlib.closing(backup._connect(path, immutable=True)) as conn:
+        backup._integrity(conn)
+        if (
+            _tables(conn) != {"vis_note_changes"}
+            or conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type IN ('trigger','view')"
+            ).fetchone()
+        ):
+            raise ProjectBundleError("Bundle contains non-project workspace data")
+        count = 0
+        for row in conn.execute("SELECT path FROM vis_note_changes"):
+            if row["path"] not in owned_notes:
+                raise ProjectBundleError(
+                    "Bundle contains non-project workspace proposals"
+                )
+            count += 1
+    return count
+
+
 def import_project(bundle, destination) -> dict:
     """Validate privately, then atomically publish a NEW independent SDK data root.
 
@@ -510,6 +541,7 @@ def import_project(bundle, destination) -> dict:
                     "artifacts",
                     ".visml-resources",
                 )
+                or (name == LEGACY_WORKSPACE and kind == "file")
                 or name.startswith(".visml-resources/sha256/")
                 or name == ".visml-resources/sha256"
                 or name.startswith("notes/")
@@ -526,6 +558,10 @@ def import_project(bundle, destination) -> dict:
             n for n, e in inventory.items() if n.startswith("notes/") and e[0] == "file"
         }:
             raise ProjectBundleError("Bundle contains non-project notes")
+        legacy_workspace_path = stage / LEGACY_WORKSPACE
+        legacy_proposals = _check_legacy_workspace(stage, owned)
+        if legacy_workspace_path.exists():
+            legacy_workspace_path.unlink()
         with contextlib.closing(
             backup._connect(stage / f"{project}.db", immutable=True)
         ) as conn:
@@ -548,4 +584,12 @@ def import_project(bundle, destination) -> dict:
         backup._publish_directory(stage, destination)
         backup._fsync_directory(stage.parent)
         backup._fsync_directory(destination.parent)
-    return {**report, "warnings": WARNINGS, "destination": str(destination)}
+    warnings = list(WARNINGS)
+    if legacy_proposals > 0 or LEGACY_WORKSPACE in inventory:
+        warnings.append(
+            f"Ignored deprecated legacy {LEGACY_WORKSPACE} ({legacy_proposals} historical note proposal row(s)); notes are now stored directly as Markdown + Git."
+        )
+    result = {**report, "warnings": warnings, "destination": str(destination)}
+    if legacy_proposals > 0 or LEGACY_WORKSPACE in inventory:
+        result["ignored_legacy_proposals"] = legacy_proposals
+    return result
