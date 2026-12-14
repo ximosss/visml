@@ -446,7 +446,7 @@ def populate(src, conn, reset):
                 old_cp is not None
                 and old_cp[0] == cur_gen
                 and old_cp[2] == cur_epoch
-                and 0 <= old_cp[1] < cur_rev
+                and (old_cp[1] == -1 or 0 <= old_cp[1] < cur_rev)
             )
             if append_only and old_cp is not None:
                 max_vis, max_nat = old_cp[3], old_cp[4]
@@ -462,7 +462,6 @@ def populate(src, conn, reset):
         #    so live `ORDER BY step DESC, seq DESC` always preserves arrival order across runs.
         if dirty_runs:
             inserted_since_ckpt = 0
-            sentinels_written = False
             last_ckpt = time.monotonic()
             for table in sources:
                 is_native = table == "traces"
@@ -482,19 +481,18 @@ def populate(src, conn, reset):
                     inserted_since_ckpt += 1
                     now = time.monotonic()
                     if inserted_since_ckpt >= 1000 or (now - last_ckpt >= 0.5):
-                        if not sentinels_written:
-                            # Mark dirty runs as in-progress (revision=-1) before committing
-                            # partial rows so any interrupted sync cleanly resets them on retry.
-                            conn.executemany(
-                                "INSERT OR REPLACE INTO run_checkpoints"
-                                "(run_id, generation, revision, epoch, max_vis_rowid, max_native_rowid) "
-                                "VALUES(?,?,?,?,?,?)",
-                                [
-                                    (d_rid, info[0], -1, info[2], 0, 0)
-                                    for d_rid, info in dirty_runs.items()
-                                ],
-                            )
-                            sentinels_written = True
+                        # Persist each dirty run's committed watermark with sentinel
+                        # revision=-1 so an interrupted sync resumes from the exact
+                        # committed rowid without deleting or reordering prior rows.
+                        conn.executemany(
+                            "INSERT OR REPLACE INTO run_checkpoints"
+                            "(run_id, generation, revision, epoch, max_vis_rowid, max_native_rowid) "
+                            "VALUES(?,?,?,?,?,?)",
+                            [
+                                (d_rid, info[0], -1, info[2], info[3], info[4])
+                                for d_rid, info in dirty_runs.items()
+                            ],
+                        )
                         rollout_index.checkpoint(conn)
                         inserted_since_ckpt = 0
                         last_ckpt = now

@@ -363,6 +363,15 @@ def migrate(conn: sqlite3.Connection):
                 "Vis-ML migration checksum mismatch; do not edit applied migrations"
             )
         if not previous:
+            # Backfill revisions for any pre-existing metrics rows in raw Trackio DBs
+            # upgraded to Vis-ML for the first time, before v4 seeds vis_revision_clock.
+            if conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='metrics'"
+            ).fetchone():
+                conn.execute(
+                    "INSERT OR IGNORE INTO vis_data_revisions(run_id, revision) "
+                    "SELECT DISTINCT run_id, 1 FROM metrics"
+                )
             conn.execute(
                 "INSERT OR IGNORE INTO vis_migrations VALUES(1,?,?)",
                 (checksum, time.time()),

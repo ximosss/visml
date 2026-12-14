@@ -7,6 +7,7 @@ import sqlite3
 import threading
 import time
 from pathlib import Path
+from unittest.mock import patch
 
 from starlette.testclient import TestClient
 
@@ -18,7 +19,9 @@ from visml import (
     facts,
     indexing,
     materializer,
+    query_cache,
     read_guard,
+    rollout_index,
     run_moves,
     series_cache,
     storage,
@@ -454,7 +457,7 @@ def test_review_2087c00_regressions_reuse_order_cursor_mixed_and_tail_append(
         x["sample_id"] for x in episodes.list_episodes(p_order, live=True)["items"]
     ] == ["3", "2", "1", "0", "k0"]
 
-    # 3. Columnar raw=True with after cursor preserves full-series statistics.
+    # 3. Columnar raw=True with after cursor preserves full-series statistics (bypassing query_cache).
     p_stats = "rev-stats"
     tracking.create_project(p_stats)
     with storage.db(p_stats) as c:
@@ -463,24 +466,72 @@ def test_review_2087c00_regressions_reuse_order_cursor_mixed_and_tail_append(
             "VALUES('r','r',?,'2026-01-01T00:00:00+00:00',?)",
             [(i, '{"loss":%d}' % i) for i in range(1, 5001)],
         )
-    before = tracking.metric_query(
-        p_stats, ["r"], ["loss"], raw=True, after=2500, max_points=100
-    )["series"][0]
+    with patch.object(query_cache, "read_blob", return_value=None):
+        before = tracking.metric_query(
+            p_stats, ["r"], ["loss"], raw=True, after=2500, max_points=100
+        )["series"][0]
     assert materializer.materialize_project_step(p_stats)["rows_materialized"] == 5000
-    after = tracking.metric_query(
-        p_stats, ["r"], ["loss"], raw=True, after=2500, max_points=100
-    )["series"][0]
+    with patch.object(query_cache, "read_blob", return_value=None):
+        after = tracking.metric_query(
+            p_stats, ["r"], ["loss"], raw=True, after=2500, max_points=100
+        )["series"][0]
     assert after["points"] == before["points"]
     assert after["statistics"] == before["statistics"]
     assert after["statistics"]["count"] == 5000
     assert after["statistics"]["min"] == 1.0
 
-    # 4. Pre-trigger legacy runs are still discovered alongside newer runs in vis_data_revisions.
+    # 3b. Cancelled mid-checkpoint trace_index sync resumes without reordering prior step rows.
+    p_cancel = "rev-cancel-order"
+    tracking.create_project(p_cancel)
+    with storage.db(p_cancel) as c:
+        for r in ("a", "b"):
+            c.execute(
+                "INSERT INTO configs(run_id,run_name,config,created_at) "
+                "VALUES(?,?,'{}','2026-01-01T00:00:00+00:00')",
+                (r, r),
+            )
+    for i, r in enumerate(("a", "b")):
+        episodes.record_episode(p_cancel, r, step=1, sample_id=str(i), reward=1.0)
+    before_step1 = [
+        x["sample_id"]
+        for x in episodes.list_episodes(p_cancel, live=True, step=1)["items"]
+    ]
+    assert before_step1 == ["1", "0"]
+    for i in range(0, 1100, 50):
+        episodes.record_episodes(
+            p_cancel,
+            "a",
+            [
+                {"step": 2, "sample_id": f"s{j}", "reward": 1.0}
+                for j in range(i, i + 50)
+            ],
+        )
+    orig_ckpt = rollout_index.checkpoint
+
+    def _cancel_after_ckpt(conn):
+        orig_ckpt(conn)
+        raise read_guard.ReadCancelled()
+
+    with patch.object(rollout_index, "checkpoint", side_effect=_cancel_after_ckpt):
+        try:
+            episodes.list_episodes(p_cancel, live=True, step=1)
+        except read_guard.ReadCancelled:
+            pass
+        else:
+            raise AssertionError("Expected ReadCancelled during checkpoint")
+    assert episodes.list_episodes(p_cancel, live=True)["total"] == 1102
+    assert [
+        x["sample_id"]
+        for x in episodes.list_episodes(p_cancel, live=True, step=1)["items"]
+    ] == before_step1
+
+    # 4. Pre-trigger legacy runs are still discovered alongside newer runs (both materializer and catalog).
     p_mixed = "rev-mixed"
     with sqlite3.connect(root / f"{p_mixed}.db") as c:
         c.executescript("""
             CREATE TABLE metrics(id INTEGER PRIMARY KEY AUTOINCREMENT,run_id TEXT NOT NULL,run_name TEXT,step INTEGER,timestamp TEXT,metrics TEXT,log_id TEXT,space_id TEXT);
             CREATE TABLE configs(id INTEGER PRIMARY KEY,run_id TEXT NOT NULL,run_name TEXT,config TEXT,created_at TEXT);
+            INSERT INTO configs(run_id,run_name,config,created_at) VALUES('old','old','{}','2026-01-01T00:00:00+00:00'),('new','new','{}','2026-01-01T00:00:00+00:00');
             INSERT INTO metrics(run_id,run_name,step,timestamp,metrics) VALUES('old','old',1,'2026-01-01T00:00:00+00:00','{"oldloss":2}');
         """)
     with storage.db(p_mixed) as c:
@@ -491,6 +542,7 @@ def test_review_2087c00_regressions_reuse_order_cursor_mixed_and_tail_append(
     materializer.materialize_project_step(p_mixed, max_runs=4)
     st = materializer.project_columnar_status(p_mixed)
     assert (st["total_runs"], st["columnar_runs"]) == (2, 2)
+    assert {m["key"] for m in tracking.catalog(p_mixed)} == {"oldloss", "newloss"}
 
     # 5. Single wide-row append materializes only the 1-row tail without rebuilding or double-counting keys.
     p_tail = "rev-tail"

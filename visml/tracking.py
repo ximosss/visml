@@ -1855,9 +1855,10 @@ def metric_query(
             }
 
         # Non-standard path (range filter, raw cursor pagination, or producer-scoped runs).
+        # v4 invalidates pre-fix v3 raw-cursor blobs whose statistics omitted prefix chunks.
         cache_key = "metrics:" + digest(
             [
-                "query-v3",
+                "query-v4",
                 run_ids,
                 metric_keys,
                 x_axis,
