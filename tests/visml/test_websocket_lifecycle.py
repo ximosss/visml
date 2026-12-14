@@ -215,3 +215,88 @@ def test_real_idle_websocket_allows_graceful_shutdown(experiment, tmp_path, peer
             if server.poll() is None:
                 server.kill()
                 server.wait(timeout=5)
+
+
+def test_multiple_websockets_share_single_project_poller(experiment, monkeypatch):
+    """Concurrent sockets for the same project share one MetricWatch + workspace poller."""
+
+    async def exercise():
+        app = create_app(lock=False)
+        endpoint = next(
+            route.endpoint for route in app.routes if route.path == API + "/events"
+        )
+        poll_count = 0
+        original_state = subscriptions.state
+
+        def counted_state(project):
+            nonlocal poll_count
+            poll_count += 1
+            return original_state(project)
+
+        monkeypatch.setattr(subscriptions, "state", counted_state)
+
+        async def connect_client():
+            incoming: asyncio.Queue = asyncio.Queue()
+            incoming.put_nowait({"type": "websocket.connect"})
+            incoming.put_nowait(
+                {
+                    "type": "websocket.receive",
+                    "text": json.dumps({"project": "test-project"}),
+                }
+            )
+            received: list[dict] = []
+            ready = asyncio.Event()
+
+            async def send(message):
+                if message["type"] == "websocket.send":
+                    payload = json.loads(message["text"])
+                    received.append(payload)
+                    if payload["type"] == "workspace.changed":
+                        ready.set()
+
+            ws = WebSocket(
+                {"type": "websocket", "path": API + "/events"}, incoming.get, send
+            )
+            task = asyncio.create_task(endpoint(ws))
+            return incoming, received, ready, task
+
+        before = asyncio.all_tasks()
+        in1, rec1, ready1, task1 = await connect_client()
+        in2, rec2, ready2, task2 = await connect_client()
+        in3, rec3, ready3, task3 = await connect_client()
+        try:
+            await asyncio.wait_for(
+                asyncio.gather(ready1.wait(), ready2.wait(), ready3.wait()), 3
+            )
+            for rec in (rec1, rec2, rec3):
+                types = [m["type"] for m in rec]
+                assert types[:2] == ["metrics.changed", "workspace.changed"]
+
+            # Over ~1.2s, 3 concurrent clients must trigger only ~1 shared poll tick (not 3x).
+            start_polls = poll_count
+            await asyncio.sleep(1.2)
+            delta = poll_count - start_polls
+            assert 1 <= delta <= 2, f"Expected single shared poller, saw {delta} polls"
+
+            # Disconnect first two clients; third remains alive and channel stays active.
+            in1.put_nowait({"type": "websocket.disconnect", "code": 1000})
+            in2.put_nowait({"type": "websocket.disconnect", "code": 1000})
+            await asyncio.wait_for(asyncio.gather(task1, task2), 2)
+
+            mid_polls = poll_count
+            await asyncio.sleep(1.1)
+            assert poll_count > mid_polls
+
+            # Disconnect last client; shared broker channel stops and leaks zero tasks.
+            in3.put_nowait({"type": "websocket.disconnect", "code": 1000})
+            await asyncio.wait_for(task3, 2)
+            end_polls = poll_count
+            await asyncio.sleep(1.1)
+            assert poll_count == end_polls
+            assert not (asyncio.all_tasks() - before)
+        finally:
+            for task in (task1, task2, task3):
+                task.cancel()
+            await asyncio.gather(task1, task2, task3, return_exceptions=True)
+
+    asyncio.run(exercise())
