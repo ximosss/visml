@@ -30,6 +30,7 @@
     "src/lib/sectionPages.ts",
     "src/lib/metricScheduler.ts",
     "src/lib/viewActivity.ts",
-    "src/lib/resourceStore.ts"
+    "src/lib/resourceStore.ts",
+    "src/lib/projects.ts"
   ]
 }

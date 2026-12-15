@@ -3,6 +3,7 @@ import { ArrowRight, Check, Copy, Download, FolderPlus, Terminal, Upload } from 
 import type { Project } from '../../lib/api';
 import { formatRelativeTime } from '../../lib/colors';
 import { useI18n } from '../../lib/i18n';
+import { selectRecentProjects, sortProjectsByLatest } from '../../lib/projects';
 import { Button } from '../../components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '../../components/ui/dialog';
 import { Input, Textarea } from '../../components/ui/input';
@@ -16,15 +17,6 @@ interface FrontPageProps {
   onShowAllProjects: () => void;
   onCreateProject: (payload: { id: string; brief?: string; repo?: string }) => Promise<void>;
   onRefresh: () => void;
-}
-
-function sortProjectsByLatest(projects: Project[]): Project[] {
-  return [...projects].sort((a, b) => {
-    const ta = a.last_opened_at ?? 0;
-    const tb = b.last_opened_at ?? 0;
-    if (tb !== ta) return tb - ta;
-    return (a.name || a.id).localeCompare(b.name || b.id);
-  });
 }
 
 export function FrontPage({
@@ -55,6 +47,7 @@ export function FrontPage({
   const [copiedCmd, setCopiedCmd] = useState<'import' | 'export' | null>(null);
 
   const sortedProjects = useMemo(() => sortProjectsByLatest(projects), [projects]);
+  const recentProjects = useMemo(() => selectRecentProjects(sortedProjects), [sortedProjects]);
 
   const effectiveExportId = exportProjectId || sortedProjects[0]?.id || '';
   const effectiveExportOutput = exportOutput.trim() || `./${effectiveExportId || 'project'}.tar.gz`;
@@ -157,7 +150,7 @@ export function FrontPage({
               )}
             </div>
 
-            <div className="-mx-2 max-h-[260px] overflow-y-auto pl-2 pr-3">
+            <div className="-mx-2 pl-2 pr-3">
               {loading && sortedProjects.length === 0 ? (
                 <div className="space-y-1.5">
                   {[1, 2, 3].map(i => (
@@ -171,7 +164,7 @@ export function FrontPage({
                 </div>
               ) : (
                 <div className="space-y-0.5">
-                  {sortedProjects.map(p => (
+                  {recentProjects.map(p => (
                     <button
                       key={p.id}
                       type="button"

@@ -247,15 +247,6 @@ export function OverviewView({
                         {t('overview.metaLastOpened')}: <span className="text-[var(--ink-primary)]">{formatRelativeTime(project.last_opened_at, locale)}</span>
                       </span>
                     )}
-                    <span>
-                      {t('overview.metaRuns')}: <span className="text-[var(--ink-primary)]">{runs.length}</span>
-                    </span>
-                    <span>
-                      {t('overview.metaMetrics')}: <span className="text-[var(--ink-primary)]">{catalog.length}</span>
-                    </span>
-                    <span>
-                      {t('overview.metaArtifacts')}: <span className="text-[var(--ink-primary)]">{artifacts.length}</span>
-                    </span>
                   </div>
                 </>
               )}

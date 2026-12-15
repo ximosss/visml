@@ -35,6 +35,11 @@ const {
   serializeGroupByFields,
 } = require('../.test-build/lib/runExplorer.js');
 const { notebookPanelsForSave } = require('../.test-build/lib/notebookLayout.js');
+const {
+  FRONT_PAGE_MAX_PROJECTS,
+  selectRecentProjects,
+  sortProjectsByLatest,
+} = require('../.test-build/lib/projects.js');
 
 test('i18n supports EN default, zh-CN switching, interpolation, and font scales', () => {
   assert.deepEqual(SUPPORTED_LOCALES.map(l => l.id), ['en', 'zh-CN']);
@@ -365,4 +370,31 @@ test('multi-field grouping, multi-level sort, missing-value sinking, and empty/h
     groupNameMap: gmap,
   });
   assert.deepEqual(wsScoped.orderedMatchedIds, ['r3', 'r2', 'r1']);
+});
+
+test('front page shows at most the 5 most recently opened projects', () => {
+  assert.equal(FRONT_PAGE_MAX_PROJECTS, 5);
+  const projects = [
+    { id: 'p-oldest', last_opened_at: 100 },
+    { id: 'p-never-b', last_opened_at: null },
+    { id: 'p-never-a', last_opened_at: null },
+    { id: 'p-3', last_opened_at: 300 },
+    { id: 'p-5', last_opened_at: 500 },
+    { id: 'p-2', last_opened_at: 200 },
+    { id: 'p-6', last_opened_at: 600 },
+    { id: 'p-4', last_opened_at: 400 },
+  ];
+
+  assert.deepEqual(
+    sortProjectsByLatest(projects).map(p => p.id),
+    ['p-6', 'p-5', 'p-4', 'p-3', 'p-2', 'p-oldest', 'p-never-a', 'p-never-b'],
+  );
+  assert.deepEqual(
+    selectRecentProjects(projects).map(p => p.id),
+    ['p-6', 'p-5', 'p-4', 'p-3', 'p-2'],
+  );
+  assert.deepEqual(
+    selectRecentProjects(projects.slice(0, 2)).map(p => p.id),
+    ['p-oldest', 'p-never-b'],
+  );
 });
