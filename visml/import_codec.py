@@ -13,7 +13,7 @@ from visml.storage import dumps
 FORMAT = "visml.wandb-export.jsonl.v1"
 
 
-def _unique_object(pairs):
+def unique_object(pairs):
     result = {}
     for key, value in pairs:
         if key in result:
@@ -22,7 +22,7 @@ def _unique_object(pairs):
     return result
 
 
-def _open_local(path):
+def open_local(path):
     # No implicit sidecars, URLs, directories, devices or FIFOs. Symlinks are
     # resolved only by the explicit CLI selection in create_import_job.
     fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
@@ -33,7 +33,7 @@ def _open_local(path):
     return handle
 
 
-def _hash(handle, max_bytes):
+def hash_handle(handle, max_bytes):
     handle.seek(0)
     result, size = hashlib.sha256(), 0
     while chunk := handle.read(1024 * 1024):
@@ -86,7 +86,7 @@ def validate_export(value):
     return run, history, source
 
 
-def _header(value):
+def validate_header(value):
     if not isinstance(value, dict) or value.get("format") != FORMAT:
         raise ValueError("Expected JSONL metadata header; convert legacy JSON first")
     if set(value) != {"format", "source", "run"}:
@@ -107,3 +107,9 @@ def _header(value):
     ):
         raise ValueError("Invalid tags/metric definitions/notes/group/created_at")
     return source["base_url"].rstrip("/") + "/" + source["path"]
+
+
+_unique_object = unique_object
+_open_local = open_local
+_hash = hash_handle
+_header = validate_header

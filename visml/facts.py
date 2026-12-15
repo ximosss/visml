@@ -23,6 +23,12 @@ _QUERY_MEM_CACHE: OrderedDict[tuple[Any, ...], Any] = OrderedDict()
 _QUERY_MEM_LOCK = threading.Lock()
 
 
+def clear_query_mem_cache() -> None:
+    """Clear the bounded in-process factual query cache."""
+    with _QUERY_MEM_LOCK:
+        _QUERY_MEM_CACHE.clear()
+
+
 def open_cache_db(db_fn, project: str, *, busy_timeout_ms: int = 250):
     """Open a derived-cache write connection cleanly whether or not `db_fn` is monkeypatched."""
     if db_fn is db:

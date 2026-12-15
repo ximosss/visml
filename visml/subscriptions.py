@@ -232,9 +232,7 @@ def _compute_db_sections(project: str, db_sig: tuple[Any, ...]) -> dict[str, str
                 "SELECT run_id,id,manifest_hash FROM vis_resource_imports ORDER BY run_id,id"
             )
         ]
-        has_artifacts = conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE name='artifact_versions'"
-        ).fetchone()
+        schema = {row[0] for row in conn.execute("SELECT name FROM sqlite_master")}
         artifacts = (
             [
                 tuple(row)
@@ -242,10 +240,40 @@ def _compute_db_sections(project: str, db_sig: tuple[Any, ...]) -> dict[str, str
                     "SELECT artifact_id,version,created_at FROM artifact_versions ORDER BY artifact_id,version"
                 )
             ]
-            if has_artifacts
+            if "artifact_versions" in schema
             else []
         )
-        schema = {row[0] for row in conn.execute("SELECT name FROM sqlite_master")}
+        artifact_aliases = (
+            [
+                tuple(row)
+                for row in conn.execute(
+                    "SELECT artifact_id,alias,artifact_version_id FROM artifact_aliases ORDER BY artifact_id,alias"
+                )
+            ]
+            if "artifact_aliases" in schema
+            else []
+        )
+        artifact_links = (
+            [
+                tuple(row)
+                for row in conn.execute(
+                    "SELECT id,run_id,artifact_version_id,direction FROM run_artifact_links ORDER BY id"
+                )
+            ]
+            if "run_artifact_links" in schema
+            else []
+        )
+        external_artifact_links = (
+            [
+                tuple(row)
+                for row in conn.execute(
+                    "SELECT id,run_id,source_project,source_version_id,direction "
+                    "FROM external_run_artifact_links ORDER BY id"
+                )
+            ]
+            if "external_run_artifact_links" in schema
+            else []
+        )
         tracked = "vis_trace_clock" in schema and all(
             f"vis_watch_{table}_{event}" in schema
             for table in ("traces", "vis_episodes")
@@ -318,7 +346,15 @@ def _compute_db_sections(project: str, db_sig: tuple[Any, ...]) -> dict[str, str
         "samples": digest(sample_state),
         "imports": digest(import_state),
         "layouts": digest(layouts),
-        "resources": digest({"resources": resources, "artifacts": artifacts}),
+        "resources": digest(
+            {
+                "resources": resources,
+                "artifacts": artifacts,
+                "artifact_aliases": artifact_aliases,
+                "artifact_links": artifact_links,
+                "external_artifact_links": external_artifact_links,
+            }
+        ),
     }
     if not has_active_shared:
         with _STATE_LOCK:

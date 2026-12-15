@@ -18,190 +18,40 @@ renamex_np(RENAME_EXCL).
 from __future__ import annotations
 
 import contextlib
-import ctypes
-import errno
 import fcntl
-import hashlib
 import json
 import os
 import re
 import shutil
 import sqlite3
-import stat
-import sys
 import tarfile
 import tempfile
 from pathlib import Path, PurePosixPath
+from typing import Any
 
-from visml.admission import BackupError, admission, alive
-from visml.admission import safe_path as _path
-from visml.sidecar import CACHE_DIRNAME
+from visml import fs_ops
+from visml.admission import BackupError, admission
+from visml.fs_ops import CHUNK, MAX_BYTES, MAX_FILES, MAX_MANIFEST_BYTES
 
 FORMAT_VERSION = 1
-MAX_FILES = 100_000
-MAX_BYTES = 20 * 1024**3
-MAX_MANIFEST_BYTES = 16 * 1024**2
-CHUNK = 1024 * 1024
 
-
-def _excluded(name: str) -> bool:
-    name = name.lower()
-    return (
-        name in {"locks", "lock", "service.token", ".env", "config", "settings"}
-        or name.startswith(("agent-profiles", "secret", "credential", ".env."))
-        or name.endswith((".lock", ".token", ".key", ".pem"))
-        or name
-        in {
-            "config.json",
-            "config.yaml",
-            "config.yml",
-            "config.toml",
-            "settings.json",
-            "settings.yaml",
-            "settings.yml",
-            "settings.toml",
-        }
-    )
-
-
-def _hash(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        while block := handle.read(CHUNK):
-            digest.update(block)
-    return digest.hexdigest()
-
-
-def _tree(root: Path):
-    """Fingerprint also excluded local files, but not transient lock/shm files."""
-    result: dict[
-        str, tuple[str, tuple[int, int, int, int, int, int], str | None, bool]
-    ] = {}
-    count = size = 0
-
-    def walk(directory, omitted=False):
-        nonlocal count, size
-        for path in sorted(directory.iterdir()):
-            if (
-                directory == root
-                and path.name == CACHE_DIRNAME
-                and path.is_dir()
-                and not path.is_symlink()
-            ):
-                continue
-            info = path.lstat()
-            name = path.relative_to(root).as_posix()
-            _member_path(name)
-            if stat.S_ISLNK(info.st_mode):
-                raise BackupError(f"Symlink in data directory: {name}")
-            if not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
-                raise BackupError(f"Non-regular data path: {name}")
-            count += 1
-            if count > MAX_FILES:
-                raise BackupError("Too many data paths")
-            excluded = omitted or _excluded(path.name)
-            metadata = (
-                info.st_dev,
-                info.st_ino,
-                info.st_mode,
-                info.st_size,
-                info.st_mtime_ns,
-                info.st_ctime_ns,
-            )
-            if path.is_dir():
-                result[name] = ("directory", metadata, None, excluded)
-                walk(path, excluded)
-            else:
-                if info.st_nlink != 1:
-                    raise BackupError(f"Hardlinked source file: {name}")
-                size += info.st_size
-                if size > MAX_BYTES:
-                    raise BackupError("Data directory exceeds size limit")
-                # SQLite shared memory and locks change as our own readers attach.
-                if path.name.endswith(("-shm", ".lock")):
-                    continue
-                result[name] = ("file", metadata, _hash(path), excluded)
-
-    walk(root)
-    return result
-
-
-def _is_db(path: Path) -> bool:
-    with path.open("rb") as handle:
-        header = handle.read(16)
-    return header == b"SQLite format 3\x00" or path.suffix.lower() in {
-        ".db",
-        ".sqlite",
-        ".sqlite3",
-    }
-
-
-def _connect(path: Path, mode="ro", *, immutable=False):
-    uri = path.as_uri() + f"?mode={mode}" + ("&immutable=1" if immutable else "")
-    conn = sqlite3.connect(uri, uri=True, timeout=0)
-    conn.row_factory = sqlite3.Row
-    return conn
-
-
-def _integrity(conn):
-    if [r[0] for r in conn.execute("PRAGMA integrity_check")] != ["ok"]:
-        raise BackupError("SQLite integrity check failed")
-
-
-def _writers(conn):
-    tables = {
-        r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
-    }
-    if "vis_run_producers" in tables:
-        for row in conn.execute(
-            "SELECT * FROM vis_run_producers WHERE status='running'"
-        ):
-            if alive(row):
-                raise BackupError("Active SDK writer; stop all producers before backup")
-    if "vis_run_state" in tables:
-        for row in conn.execute(
-            "SELECT source,provenance FROM vis_run_state WHERE status='running'"
-        ):
-            if row["source"] != "sdk":
-                continue
-            try:
-                pid = json.loads(row["provenance"])["pid"]
-                if type(pid) is not int or pid <= 0:
-                    raise ValueError("invalid PID")
-            except (ValueError, KeyError, TypeError) as exc:
-                raise BackupError("Cannot prove SDK writer is offline") from exc
-            try:
-                os.kill(pid, 0)
-            except ProcessLookupError:
-                continue
-            except PermissionError:
-                pass
-            raise BackupError("Active SDK writer; stop all producers before backup")
-
-
-def _within(path, root):
-    return path == root or root in path.parents
-
-
-def _fsync_directory(path: Path):
-    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-
-
-def _fsync_tree_directories(root: Path):
-    # Children must be durable before the directory entries pointing to them.
-    for directory, _, _ in os.walk(root, topdown=False):
-        _fsync_directory(Path(directory))
+__all__ = [
+    "CHUNK",
+    "FORMAT_VERSION",
+    "MAX_BYTES",
+    "MAX_FILES",
+    "MAX_MANIFEST_BYTES",
+    "BackupError",
+    "create_backup",
+    "restore_backup",
+]
 
 
 def create_backup(output, *, data_dir=None) -> Path:
     """Create an offline backup while excluding any concurrent/pending move."""
     from visml.storage import data_root
 
-    root = _path(data_root() if data_dir is None else data_dir)
+    root = fs_ops.safe_path(data_root() if data_dir is None else data_dir)
     if not root.is_dir():
         raise BackupError("Backup source must be an existing directory")
     with admission(data_dir=root):
@@ -221,17 +71,17 @@ def _create_backup_admitted(output, *, data_dir=None) -> Path:
         from visml.storage import data_root
 
         data_dir = data_root()
-    root, output = _path(data_dir), _path(output)
+    root, output = fs_ops.safe_path(data_dir), fs_ops.safe_path(output)
     if not root.is_dir():
         raise BackupError("Data directory does not exist")
-    if _within(output, root):
+    if fs_ops.is_within(output, root):
         raise BackupError("Backup output must be outside the data directory")
     if output.exists():
         raise FileExistsError(output)
     if not output.parent.is_dir():
         raise BackupError("Output parent must exist")
     # Validate before opening any database or lock through a source-tree path.
-    initial = _tree(root)
+    initial = fs_ops.fingerprint_tree(root)
     with contextlib.ExitStack() as stack:
         fd = os.open(
             root / "service.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600
@@ -250,8 +100,8 @@ def _create_backup_admitted(output, *, data_dir=None) -> Path:
             ):
                 continue
             path = root / name
-            if _is_db(path):
-                conn = _connect(path, "rw")
+            if fs_ops.is_sqlite_file(path):
+                conn = fs_ops.open_sqlite(path, "rw")
                 stack.callback(conn.close)
                 try:
                     conn.execute("BEGIN IMMEDIATE")
@@ -259,9 +109,9 @@ def _create_backup_admitted(output, *, data_dir=None) -> Path:
                     raise BackupError(
                         "SQLite writer is active; offline backup required"
                     ) from exc
-                _writers(conn)
+                fs_ops.assert_no_active_writers(conn)
                 databases[name] = conn
-        baseline = _tree(root)
+        baseline = fs_ops.fingerprint_tree(root)
         for name in databases:
             if name not in baseline or baseline[name][1][:2] != initial[name][1][:2]:
                 raise BackupError("SQLite path changed while acquiring locks")
@@ -270,7 +120,7 @@ def _create_backup_admitted(output, *, data_dir=None) -> Path:
                 kind == "file"
                 and not excluded
                 and not name.endswith(("-wal", "-shm", "-journal"))
-                and _is_db(root / name)
+                and fs_ops.is_sqlite_file(root / name)
                 and name not in databases
             ):
                 raise BackupError("New SQLite database appeared while acquiring locks")
@@ -280,7 +130,7 @@ def _create_backup_admitted(output, *, data_dir=None) -> Path:
             stage = Path(tmp)
             payload = stage / "data"
             payload.mkdir()
-            entries = []
+            entries: list[dict[str, Any]] = []
             for name, (kind, _, _, excluded) in baseline.items():
                 if excluded:
                     continue
@@ -296,12 +146,12 @@ def _create_backup_admitted(output, *, data_dir=None) -> Path:
                     continue
                 target.parent.mkdir(parents=True, exist_ok=True)
                 if name in databases:
-                    with contextlib.closing(_connect(root / name)) as source:
+                    with contextlib.closing(fs_ops.open_sqlite(root / name)) as source:
                         with contextlib.closing(sqlite3.connect(target)) as dest:
                             source.backup(dest)
                             # Make the standalone image independent of WAL/shm files.
                             dest.execute("PRAGMA journal_mode=DELETE")
-                            _integrity(dest)
+                            fs_ops.check_sqlite_integrity(dest)
                             version = dest.execute("PRAGMA user_version").fetchone()[0]
                     extra = {"sqlite_user_version": version}
                 else:
@@ -312,7 +162,7 @@ def _create_backup_admitted(output, *, data_dir=None) -> Path:
                         "path": name,
                         "type": "file",
                         "size": target.stat().st_size,
-                        "sha256": _hash(target),
+                        "sha256": fs_ops.hash_file(target),
                         **extra,
                     }
                 )
@@ -322,7 +172,7 @@ def _create_backup_admitted(output, *, data_dir=None) -> Path:
                 "entries": entries,
             }
             raw = json.dumps(manifest, sort_keys=True).encode()
-            if len(raw) > MAX_MANIFEST_BYTES:
+            if len(raw) > fs_ops.MAX_MANIFEST_BYTES:
                 raise BackupError("Manifest exceeds size limit")
             (stage / "manifest.json").write_bytes(raw)
             bundle = stage / "bundle.tar"
@@ -334,7 +184,7 @@ def _create_backup_admitted(output, *, data_dir=None) -> Path:
                         arcname="data/" + entry["path"],
                         recursive=False,
                     )
-            if _tree(root) != baseline:
+            if fs_ops.fingerprint_tree(root) != baseline:
                 raise BackupError(
                     "Source tree changed during backup; no bundle published"
                 )
@@ -342,47 +192,8 @@ def _create_backup_admitted(output, *, data_dir=None) -> Path:
             with bundle.open("rb") as handle:
                 os.fsync(handle.fileno())
             os.link(bundle, output)  # atomic publication, no replacement
-            _fsync_directory(output.parent)
+            fs_ops.fsync_directory(output.parent)
     return output
-
-
-def _member_path(name):
-    if not isinstance(name, str) or not name or "\\" in name or "\x00" in name:
-        raise BackupError("Invalid archive path")
-    parts = name.split("/")
-    if any(p in {"", ".", ".."} for p in parts) or PurePosixPath(name).is_absolute():
-        raise BackupError("Unsafe archive path")
-    return parts
-
-
-def _publish_directory(source, destination):
-    libc = ctypes.CDLL(None, use_errno=True)
-    rename = getattr(libc, "renameat2", None)
-    if rename is not None:
-        rename.argtypes = [
-            ctypes.c_int,
-            ctypes.c_char_p,
-            ctypes.c_int,
-            ctypes.c_char_p,
-            ctypes.c_uint,
-        ]
-        rename.restype = ctypes.c_int
-        failed = rename(-100, os.fsencode(source), -100, os.fsencode(destination), 1)
-    elif sys.platform == "darwin" and getattr(libc, "renamex_np", None) is not None:
-        renamex = libc.renamex_np
-        renamex.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
-        renamex.restype = ctypes.c_int
-        # macOS <sys/stdio.h>: RENAME_EXCL (0x00000004) fails with EEXIST if target exists.
-        failed = renamex(os.fsencode(source), os.fsencode(destination), 0x00000004)
-    else:
-        raise BackupError(
-            "Atomic no-replace restore requires Linux renameat2 or macOS renamex_np"
-        )
-    if failed:
-        code = ctypes.get_errno()
-        if code == errno.EEXIST:
-            raise FileExistsError(destination)
-        raise OSError(code, os.strerror(code), str(destination))
 
 
 def _validate_tar_headers(bundle):
@@ -409,8 +220,8 @@ def _validate_tar_headers(bundle):
             total += member.size
             if (
                 member.size < 0
-                or count > MAX_FILES + 1
-                or total > MAX_BYTES + MAX_MANIFEST_BYTES
+                or count > fs_ops.MAX_FILES + 1
+                or total > fs_ops.MAX_BYTES + fs_ops.MAX_MANIFEST_BYTES
             ):
                 raise BackupError("Archive exceeds limits")
             end = stream.tell() + ((member.size + 511) // 512) * 512
@@ -428,7 +239,7 @@ def restore_backup(bundle, destination) -> Path:
     Directory fsync failure after rename raises OSError but leaves the published
     destination in place with uncertain durability; it is never rolled back.
     """
-    bundle, destination = _path(bundle), _path(destination)
+    bundle, destination = fs_ops.safe_path(bundle), fs_ops.safe_path(destination)
     if destination.exists():
         raise FileExistsError(destination)
     if not destination.parent.is_dir():
@@ -445,14 +256,14 @@ def restore_backup(bundle, destination) -> Path:
                 first is None
                 or first.name != "manifest.json"
                 or not first.isfile()
-                or first.size > MAX_MANIFEST_BYTES
+                or first.size > fs_ops.MAX_MANIFEST_BYTES
                 or first.size < 0
             ):
                 raise BackupError("Missing or oversized manifest")
             handle = archive.extractfile(first)
             assert handle is not None
             try:
-                manifest = json.loads(handle.read(MAX_MANIFEST_BYTES + 1))
+                manifest = json.loads(handle.read(fs_ops.MAX_MANIFEST_BYTES + 1))
             except (ValueError, UnicodeError) as exc:
                 raise BackupError("Invalid manifest") from exc
             if (
@@ -463,7 +274,7 @@ def restore_backup(bundle, destination) -> Path:
             ):
                 raise BackupError("Unsupported backup format/version")
             entries = manifest.get("entries")
-            if not isinstance(entries, list) or len(entries) > MAX_FILES:
+            if not isinstance(entries, list) or len(entries) > fs_ops.MAX_FILES:
                 raise BackupError("Invalid manifest entries")
             expected = {}
             total = 0
@@ -473,8 +284,8 @@ def restore_backup(bundle, destination) -> Path:
                 name = entry.get("path")
                 if not isinstance(name, str):
                     raise BackupError("Invalid manifest path")
-                parts = _member_path(name)
-                if name in expected or any(_excluded(p) for p in parts):
+                parts = fs_ops.validate_member_path(name)
+                if name in expected or any(fs_ops.is_excluded_name(p) for p in parts):
                     raise BackupError("Duplicate or excluded manifest path")
                 if name.endswith(("-wal", "-shm", "-journal")):
                     raise BackupError("SQLite sidecars are not allowed in bundles")
@@ -490,7 +301,7 @@ def restore_backup(bundle, destination) -> Path:
                 elif entry.get("type") != "directory":
                     raise BackupError("Invalid entry type")
                 expected[name] = entry
-            if total > MAX_BYTES:
+            if total > fs_ops.MAX_BYTES:
                 raise BackupError("Bundle exceeds size limit")
             for name in expected:
                 for parent in PurePosixPath(name).parents:
@@ -504,7 +315,7 @@ def restore_backup(bundle, destination) -> Path:
                 # TarFile iteration may return the cached first header.
                 if member is first:
                     continue
-                parts = _member_path(member.name)
+                parts = fs_ops.validate_member_path(member.name)
                 if parts[0] != "data" or len(parts) < 2:
                     raise BackupError("Unexpected archive member")
                 name = "/".join(parts[1:])
@@ -526,20 +337,20 @@ def restore_backup(bundle, destination) -> Path:
                     with target.open("xb") as out:
                         remaining = member.size
                         while remaining:
-                            block = stream.read(min(CHUNK, remaining))
+                            block = stream.read(min(fs_ops.CHUNK, remaining))
                             if not block:
                                 raise BackupError("Truncated archive member")
                             out.write(block)
                             remaining -= len(block)
                         out.flush()
                         os.fsync(out.fileno())
-                    if _hash(target) != entry["sha256"]:
+                    if fs_ops.hash_file(target) != entry["sha256"]:
                         raise BackupError("File hash mismatch")
-                    if _is_db(target):
+                    if fs_ops.is_sqlite_file(target):
                         with contextlib.closing(
-                            _connect(target, immutable=True)
+                            fs_ops.open_sqlite(target, immutable=True)
                         ) as conn:
-                            _integrity(conn)
+                            fs_ops.check_sqlite_integrity(conn)
                             if conn.execute("PRAGMA user_version").fetchone()[
                                 0
                             ] != entry.get("sqlite_user_version"):
@@ -563,11 +374,11 @@ def restore_backup(bundle, destination) -> Path:
                         raise BackupError("Expected SQLite database")
             if seen != expected.keys():
                 raise BackupError("Missing archive members")
-        _fsync_tree_directories(stage)
-        _publish_directory(stage, destination)
+        fs_ops.fsync_tree_directories(stage)
+        fs_ops.publish_directory(stage, destination)
         # rename crosses two directories: persist removal from staging as well
         # as insertion into the destination parent. Do not undo a visible rename
         # if either fsync fails (another process may already be using the result).
-        _fsync_directory(stage.parent)
-        _fsync_directory(destination.parent)
+        fs_ops.fsync_directory(stage.parent)
+        fs_ops.fsync_directory(destination.parent)
     return destination

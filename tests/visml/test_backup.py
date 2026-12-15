@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from visml import backup
+from visml import backup, fs_ops
 
 
 def _fd_path(fd: int) -> Path:
@@ -349,10 +349,10 @@ def test_invalid_manifest_paths(tmp_path, path_field):
 
 def test_limits_and_truncation(tmp_path, monkeypatch):
     bundle = make_bundle(tmp_path)
-    monkeypatch.setattr(backup, "MAX_BYTES", 4)
+    monkeypatch.setattr(fs_ops, "MAX_BYTES", 4)
     with pytest.raises(backup.BackupError, match="limit"):
         backup.restore_backup(bundle, tmp_path / "restore")
-    monkeypatch.setattr(backup, "MAX_BYTES", 10000)
+    monkeypatch.setattr(fs_ops, "MAX_BYTES", 10000)
     bundle.write_bytes(bundle.read_bytes()[:1200])
     with pytest.raises(backup.BackupError, match="Truncated"):
         backup.restore_backup(bundle, tmp_path / "restore")
@@ -382,7 +382,7 @@ def test_restore_sqlite_validation(tmp_path, variant):
 
 def test_file_count_limits(source, tmp_path, monkeypatch):
     bundle = make_bundle(tmp_path)
-    monkeypatch.setattr(backup, "MAX_FILES", 0)
+    monkeypatch.setattr(fs_ops, "MAX_FILES", 0)
     with pytest.raises(backup.BackupError):
         backup.restore_backup(bundle, tmp_path / "restore")
     with pytest.raises(backup.BackupError):
@@ -410,21 +410,21 @@ def test_corrupt_sqlite_no_output(source, tmp_path):
 def test_destination_created_during_restore_is_not_replaced(tmp_path, monkeypatch):
     bundle = make_bundle(tmp_path)
     destination = tmp_path / "restore"
-    original = backup._publish_directory
+    original = fs_ops.publish_directory
     synced = []
-    original_sync = backup._fsync_directory
+    original_sync = fs_ops.fsync_directory
 
     def sync(path):
         synced.append(path)
         original_sync(path)
 
-    monkeypatch.setattr(backup, "_fsync_directory", sync)
+    monkeypatch.setattr(fs_ops, "fsync_directory", sync)
 
     def race(stage, dest):
         dest.mkdir()
         original(stage, dest)
 
-    monkeypatch.setattr(backup, "_publish_directory", race)
+    monkeypatch.setattr(fs_ops, "publish_directory", race)
     with pytest.raises(FileExistsError):
         backup.restore_backup(bundle, destination)
     assert destination.is_dir()
@@ -437,7 +437,7 @@ def test_output_created_during_backup_is_not_replaced(source, tmp_path, monkeypa
     output = tmp_path / "backup.tar"
     original = backup.os.link
     synced = []
-    monkeypatch.setattr(backup, "_fsync_directory", synced.append)
+    monkeypatch.setattr(fs_ops, "fsync_directory", synced.append)
 
     def race(src, dst):
         Path(dst).write_bytes(b"existing")
@@ -495,7 +495,7 @@ def test_restore_durability_order(tmp_path, monkeypatch):
     destination = tmp_path / "restore"
     events = []
     original_fsync = backup.os.fsync
-    original_publish = backup._publish_directory
+    original_publish = fs_ops.publish_directory
     staging = []
 
     def fsync(fd):
@@ -509,7 +509,7 @@ def test_restore_durability_order(tmp_path, monkeypatch):
         original_publish(src, dst)
 
     monkeypatch.setattr(backup.os, "fsync", fsync)
-    monkeypatch.setattr(backup, "_publish_directory", publish)
+    monkeypatch.setattr(fs_ops, "publish_directory", publish)
     backup.restore_backup(bundle, destination)
     stage = staging[0]
     publish_index = events.index(("publish", destination))
@@ -547,11 +547,11 @@ def test_fsync_failure_before_publication_has_no_target(
         raise AssertionError("publication after failed staging fsync")
 
     if operation == "restore-directory":
-        monkeypatch.setattr(backup, "_fsync_directory", fail)
+        monkeypatch.setattr(fs_ops, "fsync_directory", fail)
     else:
         monkeypatch.setattr(backup.os, "fsync", fail)
     monkeypatch.setattr(backup.os, "link", must_not_publish)
-    monkeypatch.setattr(backup, "_publish_directory", must_not_publish)
+    monkeypatch.setattr(fs_ops, "publish_directory", must_not_publish)
     with pytest.raises(OSError, match="injected fsync failure"):
         if operation == "backup":
             backup.create_backup(target, data_dir=source)
@@ -570,7 +570,7 @@ def test_fsync_failure_after_publication_keeps_target(
 ):
     bundle = make_bundle(tmp_path)
     target = tmp_path / "target"
-    original_sync = backup._fsync_directory
+    original_sync = fs_ops.fsync_directory
 
     def sync(path):
         if path == target.parent or (
@@ -581,7 +581,7 @@ def test_fsync_failure_after_publication_keeps_target(
             raise OSError("injected post-publication fsync failure")
         original_sync(path)
 
-    monkeypatch.setattr(backup, "_fsync_directory", sync)
+    monkeypatch.setattr(fs_ops, "fsync_directory", sync)
     with pytest.raises(OSError, match="injected post-publication fsync failure"):
         if operation == "backup":
             backup.create_backup(target, data_dir=source)
@@ -612,7 +612,7 @@ def test_directory_fsync_failure_closes_fd(tmp_path, monkeypatch):
     monkeypatch.setattr(backup.os, "fsync", fail)
     monkeypatch.setattr(backup.os, "close", close)
     with pytest.raises(OSError, match="injected directory fsync failure"):
-        backup._fsync_directory(tmp_path)
+        fs_ops.fsync_directory(tmp_path)
     assert len(closed) == 1
     with pytest.raises(OSError):
         os.fstat(closed[0])

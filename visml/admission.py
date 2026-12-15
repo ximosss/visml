@@ -19,7 +19,8 @@ from urllib.parse import quote
 
 JOURNAL = ".visml-run-move"
 LOCK = ".visml-run-move.lock"
-_bypass = contextvars.ContextVar("visml_run_move_internal", default=False)
+internal_bypass_var = contextvars.ContextVar("visml_run_move_internal", default=False)
+_bypass = internal_bypass_var
 
 try:
     _BOOT_ID = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
@@ -95,13 +96,13 @@ def alive(row) -> bool:
     return process_identity(row["pid"]) == row["identity"]
 
 
-def _root(data_dir=None) -> Path:
+def resolve_root(data_dir=None) -> Path:
     if data_dir is None:
         data_dir = data_root()
     return safe_path(data_dir)
 
 
-def _regular(path: Path) -> Path:
+def require_regular_file(path: Path) -> Path:
     safe_path(path)
     info = path.lstat()
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
@@ -109,7 +110,7 @@ def _regular(path: Path) -> Path:
     return path
 
 
-def _project(value) -> None:
+def validate_project_id(value) -> None:
     from trackio.project_rules import validate_project_name
 
     if not isinstance(value, str) or not re.fullmatch(
@@ -119,21 +120,21 @@ def _project(value) -> None:
     validate_project_name(value)
 
 
-def _tables(conn) -> set[str]:
+def sqlite_tables(conn) -> set[str]:
     return {
         r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
     }
 
 
 @contextlib.contextmanager
-def _lock(root: Path, exclusive: bool = False):
+def admission_lock(root: Path, exclusive: bool = False):
     if not root.exists():
         raise FileNotFoundError(f"Data root not found: {root}")
     if not root.is_dir():
         raise RunMoveError("Data root must be a directory")
     path = root / LOCK
     if path.exists() or path.is_symlink():
-        _regular(path)
+        require_regular_file(path)
     fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
     try:
         if os.fstat(fd).st_nlink != 1:
@@ -147,6 +148,13 @@ def _lock(root: Path, exclusive: bool = False):
         yield
     finally:
         os.close(fd)
+
+
+_root = resolve_root
+_regular = require_regular_file
+_project = validate_project_id
+_tables = sqlite_tables
+_lock = admission_lock
 
 
 @contextlib.contextmanager
@@ -192,13 +200,16 @@ def assert_no_pending_run_moves(*, data_dir=None) -> None:
 
 
 @contextlib.contextmanager
-def _redirect_reader(path: Path):
-    conn = sqlite3.connect(_regular(path).as_uri() + "?mode=ro", uri=True)
+def open_redirect_reader(path: Path):
+    conn = sqlite3.connect(require_regular_file(path).as_uri() + "?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
     try:
         yield conn
     finally:
         conn.close()
+
+
+_redirect_reader = open_redirect_reader
 
 
 def resolve_object_redirect(
@@ -272,7 +283,7 @@ def resolve_run_redirect(project, run_id, *, data_dir=None, _tables_fn=_tables):
     return None
 
 
-def _catalogs(root: Path):
+def iter_project_catalogs(root: Path):
     for path in sorted(root.glob("*.db")):
         if path.is_symlink():
             raise RunMoveError(
@@ -296,6 +307,9 @@ def _catalogs(root: Path):
             raise RunMoveError(
                 "Cannot inspect move dependencies; retry after resolving database locks/integrity"
             ) from exc
+
+
+_catalogs = iter_project_catalogs
 
 
 def check_reserved_identity(conn, run_id, *, root=None, project=None) -> None:

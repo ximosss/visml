@@ -15,11 +15,19 @@ from visml import tracking
 from visml.admission import check_reserved_identity, check_run_not_redirected
 from visml.import_codec import (
     FORMAT,
-    _hash,
-    _header,
-    _open_local,
-    _unique_object,
     validate_export,
+)
+from visml.import_codec import (
+    hash_handle as _hash,
+)
+from visml.import_codec import (
+    open_local as _open_local,
+)
+from visml.import_codec import (
+    unique_object as _unique_object,
+)
+from visml.import_codec import (
+    validate_header as _header,
 )
 from visml.storage import db, digest, dumps
 

@@ -25,7 +25,7 @@ from visml import (
 def test_sparse_table_pointers_skip_scalar_rows_and_support_move_run(isolated_storage):
     """vis_table_record_ids indexes only _type rows, handles UPDATE/DELETE, and allows move_run."""
     storage._MIGRATED_DBS.clear()
-    facts._QUERY_MEM_CACHE.clear()
+    facts.clear_query_mem_cache()
 
     tracking.create_project("p-wm")
     tracking.create_project("p-dst")
@@ -115,7 +115,7 @@ def test_sparse_table_pointers_handle_pre_upgrade_legacy_rows(monkeypatch, tmp_p
     """Pre-existing DBs upgraded to vis_table_record_ids read both historical & new tables."""
     monkeypatch.setattr("trackio.utils.TRACKIO_DIR", tmp_path)
     storage._MIGRATED_DBS.clear()
-    facts._QUERY_MEM_CACHE.clear()
+    facts.clear_query_mem_cache()
 
     # Build a legacy DB with a table row BEFORE vis_table_record_ids exists.
     db_path = tmp_path / "p-legacy-tbl.db"
@@ -171,7 +171,7 @@ def test_sparse_table_pointers_handle_pre_upgrade_legacy_rows(monkeypatch, tmp_p
 def test_trace_index_per_run_sync_and_fts5_trigram_search(isolated_storage):
     """Deleting/updating 1 RL run preserves untouched runs' sidecar seq & updates FTS5 cleanly."""
     storage._MIGRATED_DBS.clear()
-    facts._QUERY_MEM_CACHE.clear()
+    facts.clear_query_mem_cache()
     tracking.create_project("p-rl")
 
     for rid in ("r-keep-1", "r-keep-2", "r-edit"):
@@ -283,7 +283,7 @@ def test_trace_index_per_run_sync_and_fts5_trigram_search(isolated_storage):
 def test_comparison_columnar_parity_and_import_columnar(isolated_storage, monkeypatch):
     """comparison.compare_runs uses columnar chunks with exact parity, and imports write columnar."""
     storage._MIGRATED_DBS.clear()
-    facts._QUERY_MEM_CACHE.clear()
+    facts.clear_query_mem_cache()
     tracking.create_project("p-cmp")
 
     # 1. SDK-logged runs with step, _timestamp, defined axis, and invalid/NaN values.

@@ -134,6 +134,22 @@ export interface IndexingProgress {
   seq: number;
 }
 
+export const WORKSPACE_SECTION_KEYS = [
+  'project',
+  'runs',
+  'groups',
+  'episodes',
+  'samples',
+  'imports',
+  'layouts',
+  'resources',
+  'notes',
+  'ideas',
+] as const;
+
+export type WorkspaceSectionKey = (typeof WORKSPACE_SECTION_KEYS)[number];
+export type WorkspaceSections = Partial<Record<WorkspaceSectionKey, string>> & Record<string, string | undefined>;
+
 export type ProjectEvent =
   | {
       type: 'connected';
@@ -149,7 +165,8 @@ export type ProjectEvent =
       type: 'workspace.changed';
       project?: string;
       revision?: string;
-      sections?: Record<string, string>;
+      sections?: WorkspaceSections;
+      degraded?: string[];
     }
   | ({
       type: 'indexing.progress';

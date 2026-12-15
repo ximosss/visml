@@ -34,7 +34,7 @@ def _create_non_columnar_project(
     """Create a realistic legacy/imported non-columnar project DB."""
     monkeypatch.setattr("trackio.utils.TRACKIO_DIR", tmp_path)
     storage._MIGRATED_DBS.clear()
-    facts._QUERY_MEM_CACHE.clear()
+    facts.clear_query_mem_cache()
     series_cache.clear_memory()
 
     db_path = tmp_path / f"{project}.db"
@@ -285,7 +285,7 @@ def test_catalog_chunked_checkpoint_resumes_and_coalesces_singleflight(
     # Now wipe sidecar + memory cache and hammer with 4 concurrent threads:
     # singleflight must execute per-run scan at most ONCE per run.
     qpath.unlink()
-    facts._QUERY_MEM_CACHE.clear()
+    facts.clear_query_mem_cache()
     concurrent_scans: list[str] = []
     scan_lock = threading.Lock()
 

@@ -6,7 +6,7 @@ from threading import Event
 
 import pytest
 
-from visml import backup, run_moves
+from visml import fs_ops, run_moves
 
 
 def _database(tmp_path):
@@ -48,7 +48,7 @@ def test_online_redirect_connection_policy(tmp_path, monkeypatch, kind):
     monkeypatch.setattr(run_moves, "_tables", inspect)
     assert _resolve(kind, tmp_path)["target_project"] == "target"
     # Offline probes must retain their separate fail-fast policy.
-    with backup._connect(tmp_path / "project.db") as conn:
+    with fs_ops.open_sqlite(tmp_path / "project.db") as conn:
         assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == 0
 
 

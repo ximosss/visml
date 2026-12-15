@@ -88,6 +88,9 @@ def test_visml_module_import_graph_is_strict_dag():
     assert all_edges["storage"].issubset({"admission", "projections", "read_guard"})
     assert all_edges["projections"] == set()
     assert all_edges["sidecar"] == set()
+    assert all_edges["fs_ops"].issubset({"admission", "sidecar"})
+    assert "backup" not in all_edges["run_moves"]
+    assert all_edges["contracts"] == set()
     assert all_edges["series_cache"].issubset({"sidecar"})
     assert all_edges["query_cache"].issubset({"sidecar"})
     assert all_edges["columnar"] == set()
@@ -973,8 +976,7 @@ def test_read_paths_never_contend_on_project_sqlite_write_lock(
 
         # Clear in-memory caches and verify disk sidecar serves repeat reads with 0 metrics scans
         # and 0 summary tail folds while the training write lock is STILL held.
-        with t._QUERY_MEM_LOCK:
-            t._QUERY_MEM_CACHE.clear()
+        t.clear_query_mem_cache()
 
         traced_sql: list[str] = []
         orig_db = storage.db
@@ -1100,8 +1102,7 @@ def test_cold_start_catalog_and_queries_skip_full_history_json_and_handle_mutati
     cache_dir = project_path(p).parent / ".visml-cache"
     if cache_dir.exists():
         shutil.rmtree(cache_dir)
-    with t._QUERY_MEM_LOCK:
-        t._QUERY_MEM_CACHE.clear()
+    t.clear_query_mem_cache()
 
     # 1. Cold catalog must NOT invoke `_scan_run_catalog_rows`.
     with patch.object(
@@ -1519,3 +1520,291 @@ def test_samples_digest_tracks_reused_run_id_and_cross_project_layout_avoids_ide
         updated = subscriptions.state("ext-outer")["sections"]["ideas"]
         assert snap.call_count == 2
         assert updated != baseline
+
+
+def test_contracts_limits_and_workspace_sections_match_frontend(experiment):
+    """Backend contracts, subscriptions sections, and web planner constants stay in lockstep."""
+    import re
+
+    from visml import contracts
+
+    root = Path(__file__).resolve().parents[2]
+    panel_bank_src = (root / "web" / "src" / "lib" / "panelBank.ts").read_text(
+        encoding="utf-8"
+    )
+    limits_match = re.search(
+        r"export const METRIC_QUERY_LIMITS\s*=\s*\{(?P<body>[^}]+)\}",
+        panel_bank_src,
+    )
+    assert limits_match is not None, "METRIC_QUERY_LIMITS missing in panelBank.ts"
+    body = limits_match.group("body")
+
+    def _ts_int(field: str) -> int:
+        m = re.search(rf"\b{field}\s*:\s*([0-9_]+)", body)
+        assert m is not None, f"{field} missing in METRIC_QUERY_LIMITS"
+        return int(m.group(1).replace("_", ""))
+
+    assert _ts_int("maxRuns") == contracts.MAX_METRIC_QUERY_RUNS
+    assert _ts_int("maxKeys") == contracts.MAX_METRIC_QUERY_KEYS
+    assert _ts_int("minPoints") == contracts.MIN_METRIC_QUERY_POINTS
+    assert _ts_int("maxPoints") == contracts.MAX_METRIC_QUERY_POINTS
+    assert _ts_int("maxBudget") == contracts.MAX_METRIC_QUERY_BUDGET
+
+    # Subscriptions section keys must match contracts.WORKSPACE_SECTION_KEYS and coreTypes.ts
+    state_sections = set(subscriptions.state("test-project")["sections"].keys())
+    assert state_sections == set(contracts.WORKSPACE_SECTION_KEYS)
+
+    core_types_src = (root / "web" / "src" / "lib" / "coreTypes.ts").read_text(
+        encoding="utf-8"
+    )
+    sec_match = re.search(
+        r"export const WORKSPACE_SECTION_KEYS\s*=\s*\[(?P<body>[^\]]+)\]",
+        core_types_src,
+    )
+    assert sec_match is not None, "WORKSPACE_SECTION_KEYS missing in coreTypes.ts"
+    ts_sections = re.findall(r"['\"]([a-z_]+)['\"]", sec_match.group("body"))
+    assert tuple(ts_sections) == contracts.WORKSPACE_SECTION_KEYS
+
+
+def test_visml_has_zero_cross_module_private_accesses():
+    """Business modules must only depend on public APIs of sibling visml modules."""
+    pkg_dir = Path(__file__).resolve().parents[2] / "visml"
+    mods = {p.stem for p in pkg_dir.glob("*.py") if p.stem != "__init__"}
+    violations: list[str] = []
+    for path in sorted(pkg_dir.glob("*.py")):
+        if path.stem == "__init__":
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        aliases: dict[str, str] = {}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom) and node.module == "visml":
+                for alias in node.names:
+                    if alias.name in mods:
+                        aliases[alias.asname or alias.name] = alias.name
+            elif isinstance(node, ast.ImportFrom) and (node.module or "").startswith(
+                "visml."
+            ):
+                target_mod = node.module.split(".")[1]
+                if target_mod in mods:
+                    for alias in node.names:
+                        if alias.name.startswith("_") and not alias.name.startswith(
+                            "__"
+                        ):
+                            violations.append(
+                                f"{path.stem} -> {target_mod}.{alias.name}"
+                            )
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name.startswith("visml."):
+                        target_mod = alias.name.split(".")[1]
+                        if target_mod in mods:
+                            aliases[alias.asname or alias.name] = target_mod
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Attribute)
+                and isinstance(node.value, ast.Name)
+                and node.value.id in aliases
+                and node.attr.startswith("_")
+                and not node.attr.startswith("__")
+            ):
+                violations.append(
+                    f"{path.stem} -> {aliases[node.value.id]}.{node.attr}"
+                )
+    assert sorted(set(violations)) == [], (
+        f"Cross-module private member accesses forbidden: {sorted(set(violations))}"
+    )
+
+
+def test_all_run_id_tables_declared_in_projections_manifest(isolated_storage):
+    """Every SQLite table with a run_id column must have an explicit RunTableSpec."""
+    from visml import columnar, committed_summary, projections, run_moves
+
+    specs = projections.RUN_TABLE_SPECS
+    declared = [spec.table for spec in specs]
+    assert len(declared) == len(set(declared)), "Duplicate table in RUN_TABLE_SPECS"
+    declared_set = set(declared)
+
+    t.create_project("schema-manifest-check")
+    with db("schema-manifest-check") as conn:
+        projections.ensure_mutation_tracker(conn)
+        projections.ensure_table_change_tracker(conn)
+        columnar.ensure_schema(conn)
+        committed_summary.ensure_committed_summary_table(conn)
+        run_moves._redirect_schema(conn)
+        run_moves._object_redirect_schema(conn)
+        tables_with_run_id = {
+            row[0]
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+            if "run_id"
+            in [c[1] for c in conn.execute(f'PRAGMA table_info("{row[0]}")')]
+        }
+
+    undeclared = sorted(tables_with_run_id - declared_set)
+    assert undeclared == [], (
+        f"Tables with run_id column missing from projections.RUN_TABLE_SPECS: {undeclared}"
+    )
+
+
+@pytest.mark.parametrize("policy", ["reject", "custom"])
+def test_run_moves_enforces_declared_reject_and_unhandled_custom_policies(
+    isolated_storage, monkeypatch, policy: str
+):
+    """Adding a reject or unhandled custom RunTableSpec must fail closed and preserve both DBs."""
+    import trackio
+    from visml import projections, run_moves
+
+    src, dst = f"policy-src-{policy}", f"policy-dst-{policy}"
+    t.create_project(dst)
+    run = trackio.init(
+        project=src,
+        id="r-policy",
+        auto_log_cpu=False,
+        auto_log_gpu=False,
+        settings=trackio.Settings(disable_git=True),
+    )
+    run.log({"loss": 1.0}, step=0)
+    run.finish()
+
+    table_name = f"vis_synthetic_{policy}"
+    for proj in (src, dst):
+        with db(proj) as conn:
+            conn.execute(
+                f'CREATE TABLE "{table_name}"(run_id TEXT NOT NULL, note TEXT NOT NULL)'
+            )
+    with db(src) as conn:
+        conn.execute(
+            f'INSERT INTO "{table_name}"(run_id, note) VALUES(?, ?)',
+            ("r-policy", "must-not-vanish"),
+        )
+
+    extended_specs = (
+        *projections.RUN_TABLE_SPECS,
+        projections.RunTableSpec(
+            table_name,
+            owner="synthetic",
+            kind="fact",
+            on_delete="cascade",
+            on_move=policy,  # type: ignore[arg-type]
+        ),
+    )
+    monkeypatch.setattr(projections, "RUN_TABLE_SPECS", extended_specs)
+
+    with pytest.raises(run_moves.RunMoveError):
+        run_moves.move_run(src, "r-policy", dst, offline=True)
+
+    # Source retains run + synthetic row; target remains completely untouched.
+    with db(src, readonly=True) as conn:
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM configs WHERE run_id='r-policy'"
+            ).fetchone()[0]
+            == 1
+        )
+        assert (
+            conn.execute(
+                f"SELECT COUNT(*) FROM \"{table_name}\" WHERE run_id='r-policy'"
+            ).fetchone()[0]
+            == 1
+        )
+    with db(dst, readonly=True) as conn:
+        assert (
+            conn.execute(
+                "SELECT COUNT(*) FROM configs WHERE run_id='r-policy'"
+            ).fetchone()[0]
+            == 0
+        )
+        assert (
+            conn.execute(
+                f"SELECT COUNT(*) FROM \"{table_name}\" WHERE run_id='r-policy'"
+            ).fetchone()[0]
+            == 0
+        )
+
+
+def test_resources_section_digest_tracks_artifact_aliases_and_run_links(
+    isolated_storage,
+):
+    """Adding an artifact alias or run_artifact_link must advance sections['resources']."""
+    import trackio
+    from visml import subscriptions
+    from visml.storage import db
+
+    project = "artifact-link-watch"
+    run = trackio.init(
+        project=project,
+        id="r-art",
+        auto_log_cpu=False,
+        auto_log_gpu=False,
+        settings=trackio.Settings(disable_git=True),
+    )
+    run.log({"loss": 0.5}, step=0)
+    run.finish()
+
+    with db(project) as conn:
+        conn.execute(
+            "INSERT INTO artifacts(name, type, created_at) VALUES('ds', 'dataset', '2026-01-01T00:00:00Z')"
+        )
+        art_id = conn.execute("SELECT id FROM artifacts WHERE name='ds'").fetchone()[0]
+        conn.execute(
+            "INSERT INTO artifact_versions(artifact_id, version, manifest_digest, manifest, size_bytes, created_at) "
+            "VALUES(?, 0, 'd0', '{}', 10, '2026-01-01T00:00:00Z')",
+            (art_id,),
+        )
+        ver_id = conn.execute(
+            "SELECT id FROM artifact_versions WHERE artifact_id=? AND version=0",
+            (art_id,),
+        ).fetchone()[0]
+
+    base_res = subscriptions.state(project)["sections"]["resources"]
+
+    with db(project) as conn:
+        conn.execute(
+            "INSERT INTO artifact_aliases(artifact_id, alias, artifact_version_id) VALUES(?, 'best', ?)",
+            (art_id, ver_id),
+        )
+    after_alias = subscriptions.state(project)["sections"]["resources"]
+    assert after_alias != base_res
+
+    with db(project) as conn:
+        conn.execute(
+            "INSERT INTO run_artifact_links(run_id, run_name, run_project, artifact_version_id, direction, created_at) "
+            "VALUES('r-art', 'r-art', ?, ?, 'input', '2026-01-01T00:00:01Z')",
+            (project, ver_id),
+        )
+    after_link = subscriptions.state(project)["sections"]["resources"]
+    assert after_link != after_alias
+
+
+def test_cleanup_run_tables_honors_fact_spec_custom_run_id_column(monkeypatch):
+    """cleanup_run_tables must consult RUN_TABLE_SPECS (not only DERIVED_PROJECTIONS) for run_id_column."""
+    import sqlite3
+
+    from visml import projections
+
+    conn = sqlite3.connect(":memory:")
+    conn.execute("CREATE TABLE vis_custom_fact(owner_run TEXT NOT NULL, val TEXT)")
+    conn.execute("INSERT INTO vis_custom_fact VALUES('r1', 'drop'), ('r2', 'keep')")
+    custom_spec = projections.RunTableSpec(
+        "vis_custom_fact",
+        owner="test",
+        kind="fact",
+        on_delete="cascade",
+        on_move="copy",
+        run_id_column="owner_run",
+    )
+    monkeypatch.setattr(
+        projections, "RUN_TABLE_SPECS", (*projections.RUN_TABLE_SPECS, custom_spec)
+    )
+    monkeypatch.setattr(
+        projections,
+        "FACT_RUN_TABLES",
+        (*projections.FACT_RUN_TABLES, "vis_custom_fact"),
+    )
+    assert projections.run_id_column_for("vis_custom_fact") == "owner_run"
+
+    projections.cleanup_run_tables(conn.cursor(), "r1")
+    rows = conn.execute("SELECT owner_run, val FROM vis_custom_fact").fetchall()
+    assert rows == [("r2", "keep")]
+    conn.close()

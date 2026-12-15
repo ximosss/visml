@@ -1,9 +1,17 @@
 import type { JsonObject, MetricPoint, Run } from './api';
 import type { GroupAggMode, GroupShadingMode, PointAggregationMethod, SmoothMethod } from './extendedTypes';
 
-export const MAX_RUNS_PER_QUERY = 200;
+export const METRIC_QUERY_LIMITS = {
+  maxRuns: 200,
+  maxKeys: 200,
+  minPoints: 2,
+  maxPoints: 10_000,
+  maxBudget: 200_000,
+} as const;
 
-export function chunkRunIds(runIds: string[], maxRuns = MAX_RUNS_PER_QUERY): string[][] {
+export const MAX_RUNS_PER_QUERY: number = METRIC_QUERY_LIMITS.maxRuns;
+
+export function chunkRunIds(runIds: string[], maxRuns: number = MAX_RUNS_PER_QUERY): string[][] {
   if (runIds.length === 0) return [];
   const step = Math.max(1, maxRuns);
   const chunks: string[][] = [];
@@ -21,9 +29,9 @@ export interface MetricBatchPlan {
 /**
  * Splits a multi-run, multi-metric query into batches that strictly obey Vis-ML's
  * backend budget:
- *   run_ids.length * metric_keys.length * max_points <= 200_000
- *   1 <= metric_keys.length <= 200
- *   2 <= max_points <= 10_000
+ *   run_ids.length * metric_keys.length * max_points <= METRIC_QUERY_LIMITS.maxBudget
+ *   1 <= metric_keys.length <= METRIC_QUERY_LIMITS.maxKeys
+ *   METRIC_QUERY_LIMITS.minPoints <= max_points <= METRIC_QUERY_LIMITS.maxPoints
  */
 export function planMetricBatches(
   runCount: number,
@@ -34,11 +42,18 @@ export function planMetricBatches(
   const unique = [...new Set(metricKeys)].filter(Boolean);
   if (runCount <= 0 || unique.length === 0) return [];
 
-  const maxBudget = 200_000;
-  const maxPoints = Math.max(2, Math.min(desiredMaxPoints, Math.floor(maxBudget / runCount)));
+  const maxBudget = METRIC_QUERY_LIMITS.maxBudget;
+  const maxPoints = Math.max(
+    METRIC_QUERY_LIMITS.minPoints,
+    Math.min(desiredMaxPoints, METRIC_QUERY_LIMITS.maxPoints, Math.floor(maxBudget / runCount)),
+  );
   const maxKeysPerBatch = Math.max(
     1,
-    Math.min(200, preferredBatchSize, Math.floor(maxBudget / (runCount * maxPoints))),
+    Math.min(
+      METRIC_QUERY_LIMITS.maxKeys,
+      preferredBatchSize,
+      Math.floor(maxBudget / (runCount * maxPoints)),
+    ),
   );
 
   const batches: MetricBatchPlan[] = [];

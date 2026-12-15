@@ -365,8 +365,7 @@ def test_catalog_and_layout_cache_hits_never_scan_metrics_table(
     layouts.get_layout("test-project", "runs")
 
     # Clear in-memory query cache so we exercise the SQLite vis_query_cache path too
-    with tracking._QUERY_MEM_LOCK:
-        tracking._QUERY_MEM_CACHE.clear()
+    tracking.clear_query_mem_cache()
 
     traced_sql: list[str] = []
     orig_db = storage.db

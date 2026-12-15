@@ -16,6 +16,7 @@ import orjson
 
 from visml import (
     columnar,
+    contracts,
     facts,
     indexing,
     metric_projection,
@@ -51,10 +52,9 @@ _SERIES_INCREMENTAL_MAX_DELTA = metric_projection.SERIES_INCREMENTAL_MAX_DELTA
 
 _file_sig = facts.file_sig
 _db_identity = facts.db_identity
-_QUERY_MEM_LOCK = facts._QUERY_MEM_LOCK
-_QUERY_MEM_CACHE = facts._QUERY_MEM_CACHE
 _query_mem_get = facts.query_mem_get
 _query_mem_put = facts.query_mem_put
+clear_query_mem_cache = facts.clear_query_mem_cache
 _ensure_mutation_tracker = facts.ensure_mutation_tracker
 _read_mutation_seqs = facts.read_mutation_seqs
 _minmax_sample_tuples = metric_projection.minmax_sample_tuples
@@ -1708,20 +1708,40 @@ def metric_query(
     raw=False,
     producer_ids=None,
 ):
-    if not run_ids or len(run_ids) > 200 or not metric_keys or len(metric_keys) > 200:
-        raise ValueError("Require 1..200 runs and 1..200 metrics")
-    if not 2 <= max_points <= 10000 or not 0 <= smooth < 1 or after < 0:
-        raise ValueError("max_points: 2..10000; smooth: [0,1); cursor nonnegative")
-    if len(run_ids) * len(metric_keys) * max_points > 200000:
+    if (
+        not run_ids
+        or len(run_ids) > contracts.MAX_METRIC_QUERY_RUNS
+        or not metric_keys
+        or len(metric_keys) > contracts.MAX_METRIC_QUERY_KEYS
+    ):
         raise ValueError(
-            "Query exceeds 200000 returned point budget; split runs/metrics or reduce max_points"
+            f"Require 1..{contracts.MAX_METRIC_QUERY_RUNS} runs and 1..{contracts.MAX_METRIC_QUERY_KEYS} metrics"
+        )
+    if (
+        not contracts.MIN_METRIC_QUERY_POINTS
+        <= max_points
+        <= contracts.MAX_METRIC_QUERY_POINTS
+        or not 0 <= smooth < 1
+        or after < 0
+    ):
+        raise ValueError(
+            f"max_points: {contracts.MIN_METRIC_QUERY_POINTS}..{contracts.MAX_METRIC_QUERY_POINTS}; smooth: [0,1); cursor nonnegative"
+        )
+    if len(run_ids) * len(metric_keys) * max_points > contracts.MAX_METRIC_QUERY_BUDGET:
+        raise ValueError(
+            f"Query exceeds {contracts.MAX_METRIC_QUERY_BUDGET} returned point budget; split runs/metrics or reduce max_points"
         )
     if x_axis not in ("step", "timestamp", "record", "defined"):
         raise ValueError("x_axis must be step, timestamp, record or defined")
     if range and (len(range) != 2 or range[0] > range[1]):
         raise ValueError("Invalid range")
-    if producer_ids is not None and not 1 <= len(producer_ids) <= 200:
-        raise ValueError("Require 1..200 producer IDs when filtering")
+    if (
+        producer_ids is not None
+        and not 1 <= len(producer_ids) <= contracts.MAX_METRIC_QUERY_PRODUCERS
+    ):
+        raise ValueError(
+            f"Require 1..{contracts.MAX_METRIC_QUERY_PRODUCERS} producer IDs when filtering"
+        )
     producer_ids = sorted(set(producer_ids)) if producer_ids is not None else None
     definitions: dict[str, Any] = {}
     db_identity = _db_identity(project)

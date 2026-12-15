@@ -1,8 +1,8 @@
 """Static declaration of Vis-ML run-scoped tables and derived projections.
 
 Layer-0 manifest with zero imports from storage, tracking, tables, or trackio.
-Cold processes (CLI, SDK, direct Trackio delete_run) load this exact manifest
-without needing to import business or projection modules first.
+Cold processes (CLI, SDK, direct Trackio delete_run, offline run_moves) load this
+exact manifest without needing to import business or projection modules first.
 """
 
 from __future__ import annotations
@@ -10,6 +10,25 @@ from __future__ import annotations
 import sqlite3
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+from typing import Literal
+
+RunTableKind = Literal["upstream", "fact", "tracker", "derived"]
+RunDeletePolicy = Literal["cascade", "upstream", "bump_generation", "keep"]
+RunMovePolicy = Literal["copy", "copy_auto_id", "rebuild", "reject", "custom"]
+
+
+@dataclass(frozen=True)
+class RunTableSpec:
+    """Single source of truth for a run-scoped table's delete and move lifecycle."""
+
+    table: str
+    owner: str
+    kind: RunTableKind
+    on_delete: RunDeletePolicy = "cascade"
+    on_move: RunMovePolicy = "copy"
+    run_id_column: str = "run_id"
+    generation: int = 1
+    legacy: bool = False
 
 
 @dataclass(frozen=True)
@@ -23,63 +42,368 @@ class ProjectionSpec:
     run_id_column: str = "run_id"
 
 
-# Factual / domain tables owned by storage migrations and fact change trackers.
-FACT_RUN_TABLES: tuple[str, ...] = (
-    "vis_group_runs",
-    "vis_metric_origins",
-    "vis_run_state",
-    "vis_data_revisions",
-    "vis_run_attempts",
-    "vis_imports",
-    "vis_shared_state",
-    "vis_run_producers",
-    "vis_metric_producers",
-    "vis_episodes",
-    "vis_episode_payloads",
-    "vis_import_jobs",
-    "vis_resource_imports",
-    "vis_resources",
-    "vis_metrics_mutations",
-    "vis_table_revisions",
-    "vis_table_record_ids",
-    "vis_trace_run_clocks",
-    "vis_committed_summaries",
-)
-
-# Canonical single source of truth for all derived run-scoped projection tables
-# (current generations + legacy tables retained for safe cleanup of old DBs).
-DERIVED_PROJECTIONS: tuple[ProjectionSpec, ...] = (
-    # Legacy v1 series cache, still cleaned on delete
-    ProjectionSpec(
-        "vis_series_cache", owner="metric_projection", generation=1, legacy=True
+# Canonical single source of truth for EVERY run-scoped table in a project DB.
+# Order of `copy` / `copy_auto_id` entries is parent-before-child so `run_moves`
+# copies parents first and deletes children first (reversed) under FK enforcement.
+RUN_TABLE_SPECS: tuple[RunTableSpec, ...] = (
+    # Upstream Trackio factual tables (deleted by Trackio delete_run itself)
+    RunTableSpec(
+        "configs",
+        owner="trackio",
+        kind="upstream",
+        on_delete="upstream",
+        on_move="copy_auto_id",
     ),
-    ProjectionSpec(
-        "vis_series_cache_runs", owner="metric_projection", generation=1, legacy=True
+    RunTableSpec(
+        "metrics",
+        owner="trackio",
+        kind="upstream",
+        on_delete="upstream",
+        on_move="copy_auto_id",
     ),
-    # v2 was stored in the source database. v3 is disposable and external.
-    ProjectionSpec(
+    RunTableSpec(
+        "system_metrics",
+        owner="trackio",
+        kind="upstream",
+        on_delete="upstream",
+        on_move="copy_auto_id",
+    ),
+    RunTableSpec(
+        "alerts",
+        owner="trackio",
+        kind="upstream",
+        on_delete="upstream",
+        on_move="copy_auto_id",
+    ),
+    RunTableSpec(
+        "traces", owner="trackio", kind="upstream", on_delete="upstream", on_move="copy"
+    ),
+    RunTableSpec(
+        "run_artifact_links",
+        owner="trackio",
+        kind="upstream",
+        on_delete="upstream",
+        on_move="custom",
+    ),
+    RunTableSpec(
+        "external_run_artifact_links",
+        owner="trackio",
+        kind="upstream",
+        on_delete="upstream",
+        on_move="custom",
+    ),
+    RunTableSpec(
+        "pending_uploads",
+        owner="trackio",
+        kind="upstream",
+        on_delete="upstream",
+        on_move="reject",
+    ),
+    # Vis-ML factual domain tables (copied on move, cascaded on delete)
+    RunTableSpec(
+        "vis_run_state",
+        owner="storage",
+        kind="fact",
+        on_delete="cascade",
+        on_move="copy",
+    ),
+    RunTableSpec(
+        "vis_metric_origins",
+        owner="sdk",
+        kind="fact",
+        on_delete="cascade",
+        on_move="copy",
+    ),
+    RunTableSpec(
+        "vis_run_attempts",
+        owner="sdk",
+        kind="fact",
+        on_delete="cascade",
+        on_move="copy_auto_id",
+    ),
+    RunTableSpec(
+        "vis_imports", owner="imports", kind="fact", on_delete="cascade", on_move="copy"
+    ),
+    RunTableSpec(
+        "vis_shared_state",
+        owner="shared",
+        kind="fact",
+        on_delete="cascade",
+        on_move="copy",
+    ),
+    RunTableSpec(
+        "vis_run_producers",
+        owner="shared",
+        kind="fact",
+        on_delete="cascade",
+        on_move="copy",
+    ),
+    RunTableSpec(
+        "vis_metric_producers",
+        owner="shared",
+        kind="fact",
+        on_delete="cascade",
+        on_move="copy",
+    ),
+    RunTableSpec(
+        "vis_episodes",
+        owner="episodes",
+        kind="fact",
+        on_delete="cascade",
+        on_move="copy",
+    ),
+    RunTableSpec(
+        "vis_episode_payloads",
+        owner="episodes",
+        kind="fact",
+        on_delete="cascade",
+        on_move="copy",
+    ),
+    RunTableSpec(
+        "vis_import_jobs",
+        owner="import_jobs",
+        kind="fact",
+        on_delete="cascade",
+        on_move="copy",
+    ),
+    RunTableSpec(
+        "vis_resource_imports",
+        owner="resources",
+        kind="fact",
+        on_delete="cascade",
+        on_move="copy",
+    ),
+    RunTableSpec(
+        "vis_resources",
+        owner="resources",
+        kind="fact",
+        on_delete="cascade",
+        on_move="copy",
+    ),
+    RunTableSpec(
+        "vis_group_runs",
+        owner="tracking",
+        kind="fact",
+        on_delete="cascade",
+        on_move="custom",
+    ),
+    # Committed summaries preserve manual overrides via dedicated move handler, then clear source
+    RunTableSpec(
+        "vis_committed_summaries",
+        owner="committed_summary",
+        kind="fact",
+        on_delete="cascade",
+        on_move="rebuild",
+    ),
+    # Fact change trackers & move identity tables
+    RunTableSpec(
+        "vis_data_revisions",
+        owner="storage",
+        kind="tracker",
+        on_delete="cascade",
+        on_move="custom",
+    ),
+    RunTableSpec(
+        "vis_metrics_mutations",
+        owner="facts",
+        kind="tracker",
+        on_delete="cascade",
+        on_move="rebuild",
+    ),
+    RunTableSpec(
+        "vis_table_revisions",
+        owner="tables",
+        kind="tracker",
+        on_delete="cascade",
+        on_move="rebuild",
+    ),
+    RunTableSpec(
+        "vis_table_record_ids",
+        owner="tables",
+        kind="tracker",
+        on_delete="cascade",
+        on_move="rebuild",
+    ),
+    RunTableSpec(
+        "vis_trace_run_clocks",
+        owner="trace_index",
+        kind="tracker",
+        on_delete="cascade",
+        on_move="rebuild",
+    ),
+    RunTableSpec(
+        "vis_run_instances",
+        owner="storage",
+        kind="tracker",
+        on_delete="bump_generation",
+        on_move="rebuild",
+    ),
+    RunTableSpec(
+        "vis_run_redirects",
+        owner="run_moves",
+        kind="tracker",
+        on_delete="keep",
+        on_move="custom",
+    ),
+    RunTableSpec(
+        "vis_move_identities",
+        owner="run_moves",
+        kind="tracker",
+        on_delete="keep",
+        on_move="custom",
+    ),
+    # Derived run-scoped projection tables (current + legacy retained for safe cleanup)
+    RunTableSpec(
+        "vis_series_cache",
+        owner="metric_projection",
+        kind="derived",
+        on_delete="cascade",
+        on_move="rebuild",
+        generation=1,
+        legacy=True,
+    ),
+    RunTableSpec(
+        "vis_series_cache_runs",
+        owner="metric_projection",
+        kind="derived",
+        on_delete="cascade",
+        on_move="rebuild",
+        generation=1,
+        legacy=True,
+    ),
+    RunTableSpec(
         "vis_series_proj_v2_points",
         owner="metric_projection",
+        kind="derived",
+        on_delete="cascade",
+        on_move="rebuild",
         generation=2,
         legacy=True,
     ),
-    ProjectionSpec(
-        "vis_series_proj_v2_runs", owner="metric_projection", generation=2, legacy=True
+    RunTableSpec(
+        "vis_series_proj_v2_runs",
+        owner="metric_projection",
+        kind="derived",
+        on_delete="cascade",
+        on_move="rebuild",
+        generation=2,
+        legacy=True,
     ),
-    # Write-time columnar key catalog & binary scalar chunks
-    ProjectionSpec("vis_run_columnar_meta", owner="columnar", generation=1),
-    ProjectionSpec("vis_run_metric_keys", owner="columnar", generation=1),
-    ProjectionSpec("vis_metric_chunks", owner="columnar", generation=1),
-    # Legacy project-DB run catalog & aggregation projections (moved to .visml-cache/query-v1-*.sqlite)
-    ProjectionSpec("vis_run_catalog_meta", owner="tracking", generation=1, legacy=True),
-    ProjectionSpec("vis_run_catalog_keys", owner="tracking", generation=1, legacy=True),
-    ProjectionSpec("vis_run_agg_meta", owner="tracking", generation=1, legacy=True),
-    # Legacy project-DB table projections (moved to .visml-cache/samples-v1-*.sqlite)
-    ProjectionSpec("vis_run_table_catalog", owner="tables", generation=1, legacy=True),
-    ProjectionSpec("vis_run_table_meta", owner="tables", generation=1, legacy=True),
-    ProjectionSpec("vis_table_rows", owner="tables", generation=1, legacy=True),
-    ProjectionSpec("vis_table_key_columns", owner="tables", generation=1, legacy=True),
-    ProjectionSpec("vis_table_summary_runs", owner="tables", generation=1, legacy=True),
+    RunTableSpec(
+        "vis_run_columnar_meta",
+        owner="columnar",
+        kind="derived",
+        on_delete="cascade",
+        on_move="rebuild",
+        generation=1,
+    ),
+    RunTableSpec(
+        "vis_run_metric_keys",
+        owner="columnar",
+        kind="derived",
+        on_delete="cascade",
+        on_move="rebuild",
+        generation=1,
+    ),
+    RunTableSpec(
+        "vis_metric_chunks",
+        owner="columnar",
+        kind="derived",
+        on_delete="cascade",
+        on_move="rebuild",
+        generation=1,
+    ),
+    RunTableSpec(
+        "vis_run_catalog_meta",
+        owner="tracking",
+        kind="derived",
+        on_delete="cascade",
+        on_move="rebuild",
+        generation=1,
+        legacy=True,
+    ),
+    RunTableSpec(
+        "vis_run_catalog_keys",
+        owner="tracking",
+        kind="derived",
+        on_delete="cascade",
+        on_move="rebuild",
+        generation=1,
+        legacy=True,
+    ),
+    RunTableSpec(
+        "vis_run_agg_meta",
+        owner="tracking",
+        kind="derived",
+        on_delete="cascade",
+        on_move="rebuild",
+        generation=1,
+        legacy=True,
+    ),
+    RunTableSpec(
+        "vis_run_table_catalog",
+        owner="tables",
+        kind="derived",
+        on_delete="cascade",
+        on_move="rebuild",
+        generation=1,
+        legacy=True,
+    ),
+    RunTableSpec(
+        "vis_run_table_meta",
+        owner="tables",
+        kind="derived",
+        on_delete="cascade",
+        on_move="rebuild",
+        generation=1,
+        legacy=True,
+    ),
+    RunTableSpec(
+        "vis_table_rows",
+        owner="tables",
+        kind="derived",
+        on_delete="cascade",
+        on_move="rebuild",
+        generation=1,
+        legacy=True,
+    ),
+    RunTableSpec(
+        "vis_table_key_columns",
+        owner="tables",
+        kind="derived",
+        on_delete="cascade",
+        on_move="rebuild",
+        generation=1,
+        legacy=True,
+    ),
+    RunTableSpec(
+        "vis_table_summary_runs",
+        owner="tables",
+        kind="derived",
+        on_delete="cascade",
+        on_move="rebuild",
+        generation=1,
+        legacy=True,
+    ),
+)
+
+# Backwards-compatible views derived from RUN_TABLE_SPECS.
+FACT_RUN_TABLES: tuple[str, ...] = tuple(
+    spec.table
+    for spec in RUN_TABLE_SPECS
+    if spec.kind in ("fact", "tracker") and spec.on_delete == "cascade"
+)
+
+DERIVED_PROJECTIONS: tuple[ProjectionSpec, ...] = tuple(
+    ProjectionSpec(
+        table=spec.table,
+        owner=spec.owner,
+        generation=spec.generation,
+        legacy=spec.legacy,
+        run_id_column=spec.run_id_column,
+    )
+    for spec in RUN_TABLE_SPECS
+    if spec.kind == "derived"
 )
 
 # Project-level derived caches cleared whenever a run is deleted.
@@ -91,7 +415,7 @@ SERIES_PROJECTION_GENERATION = 4
 
 
 def declared_run_tables() -> tuple[str, ...]:
-    """Return every declared run-scoped table (factual + derived) in cleanup order."""
+    """Return every Vis-ML run-scoped table deleted on cascade in cleanup order."""
     seen: set[str] = set()
     ordered: list[str] = []
     for table in (*FACT_RUN_TABLES, *(spec.table for spec in DERIVED_PROJECTIONS)):
@@ -99,6 +423,52 @@ def declared_run_tables() -> tuple[str, ...]:
             seen.add(table)
             ordered.append(table)
     return tuple(ordered)
+
+
+def move_copy_tables() -> tuple[str, ...]:
+    """Return run-scoped tables copied row-by-row on move in parent-before-child order."""
+    return tuple(
+        spec.table
+        for spec in RUN_TABLE_SPECS
+        if spec.on_move in ("copy", "copy_auto_id")
+    )
+
+
+def move_auto_id_tables() -> frozenset[str]:
+    """Return copied tables whose autoincrement `id` column is omitted on target insert."""
+    return frozenset(
+        spec.table for spec in RUN_TABLE_SPECS if spec.on_move == "copy_auto_id"
+    )
+
+
+def move_rebuild_tables() -> frozenset[str]:
+    """Return derived/tracker tables cleared at source and rebuilt lazily at target."""
+    return frozenset(
+        spec.table for spec in RUN_TABLE_SPECS if spec.on_move == "rebuild"
+    )
+
+
+def move_reject_tables() -> frozenset[str]:
+    """Return run-scoped tables whose rows refuse offline run moves."""
+    return frozenset(spec.table for spec in RUN_TABLE_SPECS if spec.on_move == "reject")
+
+
+def move_custom_tables() -> frozenset[str]:
+    """Return run-scoped tables requiring an explicit custom move handler."""
+    return frozenset(spec.table for spec in RUN_TABLE_SPECS if spec.on_move == "custom")
+
+
+def move_handled_tables() -> frozenset[str]:
+    """Return every declared run-scoped table recognized by run_moves."""
+    return frozenset(spec.table for spec in RUN_TABLE_SPECS)
+
+
+def run_id_column_for(table: str) -> str:
+    """Return the declared run_id column name for ``table`` (defaults to ``'run_id'``)."""
+    for spec in RUN_TABLE_SPECS:
+        if spec.table == table:
+            return spec.run_id_column
+    return "run_id"
 
 
 def cleanup_run_tables(
@@ -118,7 +488,7 @@ def cleanup_run_tables(
         row[0]
         for row in cursor.execute("SELECT name FROM sqlite_master WHERE type='table'")
     }
-    specs_by_table = {spec.table: spec for spec in DERIVED_PROJECTIONS}
+    specs_by_table = {spec.table: spec for spec in RUN_TABLE_SPECS}
     ordered: list[str] = list(declared_run_tables())
     for table in extra_tables:
         if table not in ordered:
@@ -128,7 +498,7 @@ def cleanup_run_tables(
         if table in existing:
             spec = specs_by_table.get(table)
             col = spec.run_id_column if spec is not None else "run_id"
-            cursor.execute(f"DELETE FROM {table} WHERE {col}=?", (run_id,))
+            cursor.execute(f'DELETE FROM "{table}" WHERE "{col}"=?', (run_id,))
 
     # Bump per-run instance generation if tracked, so recreating the same run_id
     # never matches stale projections or in-memory caches.

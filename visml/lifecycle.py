@@ -7,10 +7,12 @@ import contextlib
 from visml.admission import (
     RunIdentityReserved,
     RunMoveError,
-    _catalogs,
     admission,
     check_reserved_identity,
+    iter_project_catalogs,
 )
+
+_catalogs = iter_project_catalogs
 
 __all__ = [
     "RunIdentityReserved",

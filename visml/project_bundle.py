@@ -26,9 +26,10 @@ import sqlite3
 import tempfile
 from pathlib import Path
 
-from visml import backup
+from visml import backup, fs_ops
+from visml.admission import BackupError
 
-ProjectBundleError = backup.BackupError
+ProjectBundleError = BackupError
 FORMAT_VERSION = 1
 REPORT = "project-bundle.json"
 LEGACY_WORKSPACE = "vis-workspace.db"
@@ -163,7 +164,7 @@ def _artifact_files(conn, root, project, dependencies):
                             ("missing-artifact-blob", str(row["id"]), name)
                         )
                     elif (
-                        backup._hash(path) != digest
+                        fs_ops.hash_file(path) != digest
                         or path.stat().st_size != entry["size"]
                     ):
                         raise ProjectBundleError("Artifact blob integrity mismatch")
@@ -201,9 +202,9 @@ def _native_media_files(conn, root, project, dependencies):
                 if not isinstance(file, str):
                     raise ProjectBundleError("Invalid native media path")
                 name = "media/" + file
-                backup._member_path(name)
-                path = backup._path(root / name)
-                if backup._excluded(name) or not path.is_file():
+                fs_ops.validate_member_path(name)
+                path = fs_ops.safe_path(root / name)
+                if fs_ops.is_excluded_name(name) or not path.is_file():
                     raise ProjectBundleError("Missing or excluded native media")
                 selected.add(name)
                 if not name.startswith(f"media/{project}/"):
@@ -290,7 +291,7 @@ def _resource_files(conn, root, dependencies):
             if (
                 not path.is_file()
                 or path.stat().st_size != size
-                or backup._hash(path) != digest
+                or fs_ops.hash_file(path) != digest
             ):
                 raise ValueError("Managed resource missing or hash/size mismatch")
             selected.add(name)
@@ -321,7 +322,7 @@ def _filter_database(conn, owned_notes, project, dependencies):
     # Deleted cross-project proposals must not survive in freelist pages.
     conn.execute("PRAGMA journal_mode=DELETE")
     conn.execute("VACUUM")
-    backup._integrity(conn)
+    fs_ops.check_sqlite_integrity(conn)
 
 
 def export_project(project, output, *, data_dir=None) -> dict:
@@ -329,7 +330,7 @@ def export_project(project, output, *, data_dir=None) -> dict:
     from visml.admission import admission
     from visml.storage import data_root
 
-    root = backup._path(data_root() if data_dir is None else data_dir)
+    root = fs_ops.safe_path(data_root() if data_dir is None else data_dir)
     with admission(data_dir=root):
         return _export_project_admitted(project, output, data_dir=root)
 
@@ -343,17 +344,17 @@ def _export_project_admitted(project, output, *, data_dir=None) -> dict:
     from visml.storage import data_root
 
     project = _project(project)
-    root = backup._path(data_root() if data_dir is None else data_dir)
-    output = backup._path(output)
+    root = fs_ops.safe_path(data_root() if data_dir is None else data_dir)
+    output = fs_ops.safe_path(output)
     if not root.is_dir() or not output.parent.is_dir():
         raise ProjectBundleError("Source and output parent must exist")
-    if backup._within(output, root):
+    if fs_ops.is_within(output, root):
         raise ProjectBundleError(
             "Project bundle must be outside the source data directory"
         )
     if output.exists():
         raise FileExistsError(output)
-    initial = backup._tree(root)
+    initial = fs_ops.fingerprint_tree(root)
     database = root / f"{project}.db"
     if not database.is_file():
         raise FileNotFoundError(database)
@@ -369,7 +370,7 @@ def _export_project_admitted(project, output, *, data_dir=None) -> dict:
             raise ProjectBundleError(
                 "Service is active; stop it before export"
             ) from exc
-        writer = backup._connect(database, "rw")
+        writer = fs_ops.open_sqlite(database, "rw")
         stack.callback(writer.close)
         try:
             writer.execute("BEGIN IMMEDIATE")
@@ -377,9 +378,9 @@ def _export_project_admitted(project, output, *, data_dir=None) -> dict:
             raise ProjectBundleError(
                 "SQLite writer is active; offline export required"
             ) from exc
-        backup._writers(writer)
-        backup._integrity(writer)
-        baseline = backup._tree(root)
+        fs_ops.assert_no_active_writers(writer)
+        fs_ops.check_sqlite_integrity(writer)
+        baseline = fs_ops.fingerprint_tree(root)
         if baseline[f"{project}.db"][1][:2] != initial[f"{project}.db"][1][:2]:
             raise ProjectBundleError("Project database changed while acquiring locks")
         owned_notes = _notes(root, project, dependencies)
@@ -389,10 +390,10 @@ def _export_project_admitted(project, output, *, data_dir=None) -> dict:
             stage = Path(tmp) / "data"
             stage.mkdir(mode=0o700)
             target = stage / database.name
-            with contextlib.closing(backup._connect(database)) as source:
+            with contextlib.closing(fs_ops.open_sqlite(database)) as source:
                 with contextlib.closing(sqlite3.connect(target)) as dest:
                     source.backup(dest)
-            with contextlib.closing(backup._connect(target, "rw")) as dest:
+            with contextlib.closing(fs_ops.open_sqlite(target, "rw")) as dest:
                 _filter_database(dest, owned_notes, project, dependencies)
                 selected = _artifact_files(dest, root, project, dependencies)
                 selected.update(_resource_files(dest, root, dependencies))
@@ -436,15 +437,15 @@ def _export_project_admitted(project, output, *, data_dir=None) -> dict:
             (stage / REPORT).write_text(
                 json.dumps(report, ensure_ascii=False, sort_keys=True)
             )
-            if backup._tree(root) != baseline:
+            if fs_ops.fingerprint_tree(root) != baseline:
                 raise ProjectBundleError("Source changed during project export")
             # Keep publication after the final source check, not inside create_backup.
             pending = Path(tmp) / "bundle.tar"
             backup.create_backup(pending, data_dir=stage)
-            if backup._tree(root) != baseline:
+            if fs_ops.fingerprint_tree(root) != baseline:
                 raise ProjectBundleError("Source changed during project export")
             os.link(pending, output)
-            backup._fsync_directory(output.parent)
+            fs_ops.fsync_directory(output.parent)
     return {**report, "output": str(output)}
 
 
@@ -459,8 +460,8 @@ def _check_legacy_workspace(stage: Path, owned_notes: set[str]) -> int:
     path = stage / LEGACY_WORKSPACE
     if not path.exists():
         return 0
-    with contextlib.closing(backup._connect(path, immutable=True)) as conn:
-        backup._integrity(conn)
+    with contextlib.closing(fs_ops.open_sqlite(path, immutable=True)) as conn:
+        fs_ops.check_sqlite_integrity(conn)
         if (
             _tables(conn) != {"vis_note_changes"}
             or conn.execute(
@@ -484,7 +485,7 @@ def import_project(bundle, destination) -> dict:
     Preserves project ID/addresses. No same-ID replacement/merge, repo checkout,
     agent launch or path following. Repoint the SDK/service at destination yourself.
     """
-    destination = backup._path(destination)
+    destination = fs_ops.safe_path(destination)
     if destination.exists():
         raise FileExistsError(destination)
     if not destination.parent.is_dir():
@@ -513,12 +514,12 @@ def import_project(bundle, destination) -> dict:
                 raise ValueError("Invalid dependencies")
         except (ValueError, KeyError, TypeError) as exc:
             raise ProjectBundleError("Invalid project bundle metadata") from exc
-        inventory = backup._tree(stage)
+        inventory = fs_ops.fingerprint_tree(stage)
         if f"{project}.db" not in inventory:
             raise ProjectBundleError("Missing project database")
         media_dependencies: set[tuple[str, str, str]] = set()
         with contextlib.closing(
-            backup._connect(stage / f"{project}.db", immutable=True)
+            fs_ops.open_sqlite(stage / f"{project}.db", immutable=True)
         ) as conn:
             native_media = _native_media_files(conn, stage, project, media_dependencies)
         native_allowed = set(native_media)
@@ -563,9 +564,9 @@ def import_project(bundle, destination) -> dict:
         if legacy_workspace_path.exists():
             legacy_workspace_path.unlink()
         with contextlib.closing(
-            backup._connect(stage / f"{project}.db", immutable=True)
+            fs_ops.open_sqlite(stage / f"{project}.db", immutable=True)
         ) as conn:
-            backup._integrity(conn)
+            fs_ops.check_sqlite_integrity(conn)
             blobs = _artifact_files(conn, stage, project, dependencies)
             if blobs != {
                 n
@@ -580,10 +581,10 @@ def import_project(bundle, destination) -> dict:
                 if n.startswith(".visml-resources/") and e[0] == "file"
             }:
                 raise ProjectBundleError("Bundle contains unreferenced resource files")
-        backup._fsync_tree_directories(stage)
-        backup._publish_directory(stage, destination)
-        backup._fsync_directory(stage.parent)
-        backup._fsync_directory(destination.parent)
+        fs_ops.fsync_tree_directories(stage)
+        fs_ops.publish_directory(stage, destination)
+        fs_ops.fsync_directory(stage.parent)
+        fs_ops.fsync_directory(destination.parent)
     warnings = list(WARNINGS)
     if legacy_proposals > 0 or LEGACY_WORKSPACE in inventory:
         warnings.append(

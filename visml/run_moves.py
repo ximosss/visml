@@ -33,7 +33,7 @@ import sqlite3
 import uuid
 from pathlib import Path
 
-from visml import backup
+from visml import fs_ops, projections
 from visml.admission import (
     JOURNAL as JOURNAL,
 )
@@ -53,28 +53,10 @@ from visml.admission import (
     RunMoveError as RunMoveError,
 )
 from visml.admission import (
-    _bypass as _bypass,
-)
-from visml.admission import (
-    _lock as _lock,
-)
-from visml.admission import (
-    _project as _project,
-)
-from visml.admission import (
-    _redirect_reader as _redirect_reader,
-)
-from visml.admission import (
-    _regular as _regular,
-)
-from visml.admission import (
-    _root as _root,
-)
-from visml.admission import (
-    _tables as _tables,
-)
-from visml.admission import (
     admission as admission,
+)
+from visml.admission import (
+    admission_lock as _lock,
 )
 from visml.admission import (
     admitted_connection as admitted_connection,
@@ -89,12 +71,26 @@ from visml.admission import (
     check_run_not_redirected as check_run_not_redirected,
 )
 from visml.admission import (
+    internal_bypass_var as _bypass,
+)
+from visml.admission import (
+    require_regular_file as _regular,
+)
+from visml.admission import (
     resolve_object_redirect as _resolve_object_redirect,
+)
+from visml.admission import (
+    resolve_root as _root,
 )
 from visml.admission import (
     resolve_run_redirect as _resolve_run_redirect,
 )
-from visml.projections import DERIVED_PROJECTIONS
+from visml.admission import (
+    sqlite_tables as _tables,
+)
+from visml.admission import (
+    validate_project_id as _project,
+)
 from visml.rollout_media import decode_episode_blob
 from visml.storage import dumps
 
@@ -127,13 +123,14 @@ def _install_identity_guards(conn, run_id, move_id, *, deleted):
         (run_id, int(deleted), move_id),
     )
     tables = _tables(conn)
-    for table in (*_RUN_TABLES, "vis_group_runs"):
-        if table not in tables or "run_id" not in _columns(conn, table):
+    for table in (*projections.move_copy_tables(), "vis_group_runs"):
+        col = projections.run_id_column_for(table)
+        if table not in tables or col not in _columns(conn, table):
             continue
         conn.execute(f'''CREATE TRIGGER IF NOT EXISTS vis_move_guard_{table}
             BEFORE INSERT ON "{table}" WHEN
-            EXISTS(SELECT 1 FROM vis_run_redirects WHERE run_id=NEW.run_id)
-            OR EXISTS(SELECT 1 FROM vis_move_identities WHERE run_id=NEW.run_id AND deleted=1)
+            EXISTS(SELECT 1 FROM vis_run_redirects WHERE run_id=NEW."{col}")
+            OR EXISTS(SELECT 1 FROM vis_move_identities WHERE run_id=NEW."{col}" AND deleted=1)
             BEGIN SELECT RAISE(ABORT,'Historical moved run identity is reserved'); END''')
     conn.execute("""CREATE TRIGGER IF NOT EXISTS vis_move_identity_deleted
         AFTER DELETE ON configs BEGIN
@@ -161,7 +158,7 @@ def _local():
 @contextlib.contextmanager
 def _offline(root):
     # Reuse backup safety validation without changing backup's contract.
-    backup._tree(root)
+    fs_ops.fingerprint_tree(root)
     path = root / "service.lock"
     if path.exists() or path.is_symlink():
         _regular(path)
@@ -179,7 +176,7 @@ def _offline(root):
 
 
 def _writers(conn):
-    backup._writers(conn)
+    fs_ops.assert_no_active_writers(conn)
     tables = _tables(conn)
     # Unknown/stale active state is deliberately not reaped by an offline move.
     checks = {
@@ -223,7 +220,7 @@ def _json(path, value):
         handle.flush()
         os.fsync(handle.fileno())
     os.replace(temp, path)
-    backup._fsync_directory(path.parent)
+    fs_ops.fsync_directory(path.parent)
 
 
 def _checkpoint(label):
@@ -233,11 +230,11 @@ def _checkpoint(label):
 def _snapshot(conn, path):
     # Backup uses a separate reader because BEGIN IMMEDIATE is held on conn.
     source = Path(conn.execute("PRAGMA database_list").fetchone()[2])
-    with contextlib.closing(backup._connect(source)) as reader:
+    with contextlib.closing(fs_ops.open_sqlite(source)) as reader:
         with contextlib.closing(sqlite3.connect(path)) as dest:
             reader.backup(dest)
             dest.execute("PRAGMA journal_mode=DELETE")
-            backup._integrity(dest)
+            fs_ops.check_sqlite_integrity(dest)
     _sync(path)
 
 
@@ -254,26 +251,17 @@ def _insert(conn, table, row, omit=()):
     ).lastrowid
 
 
-_RUN_TABLES = (
-    "configs",
-    "metrics",
-    "system_metrics",
-    "alerts",
-    "traces",
-    "vis_run_state",
-    "vis_metric_origins",
-    "vis_run_attempts",
-    "vis_imports",
-    "vis_shared_state",
-    "vis_run_producers",
-    "vis_metric_producers",
-    "vis_episodes",
-    "vis_episode_payloads",
-    "vis_import_jobs",
-    "vis_resource_imports",
-    "vis_resources",
+# Custom move handlers implemented explicitly in `_transform`.
+_CUSTOM_MOVE_HANDLERS: frozenset[str] = frozenset(
+    {
+        "vis_data_revisions",
+        "vis_group_runs",
+        "run_artifact_links",
+        "external_run_artifact_links",
+        "vis_run_redirects",
+        "vis_move_identities",
+    }
 )
-_AUTO_IDS = {"configs", "metrics", "system_metrics", "alerts", "vis_run_attempts"}
 
 
 def _dependencies(value, root, dependencies):
@@ -294,7 +282,7 @@ def _dependencies(value, root, dependencies):
             if not name.startswith(("media/", ".visml-resources/sha256/")):
                 raise RunMoveError("Resource outside managed media/blob storage")
             path = _regular(root / name)
-            dependencies[name] = backup._hash(path)
+            dependencies[name] = fs_ops.hash_file(path)
         for item in value.values():
             _dependencies(item, root, dependencies)
 
@@ -327,26 +315,12 @@ def _transform(source, target, source_project, run_id, target_project, move_id, 
         "SELECT 1 FROM configs WHERE run_id=? OR run_name=?", (run_id, name)
     ).fetchone():
         raise RunMoveError("Target run ID/display-name collision")
-    derived_move_tables = {
-        *(spec.table for spec in DERIVED_PROJECTIONS),
-        "vis_metrics_mutations",
-        "vis_table_revisions",
-        "vis_table_record_ids",
-        "vis_trace_run_clocks",
-        "vis_run_instances",
-        "vis_committed_summaries",
-    }
-    handled = {
-        *_RUN_TABLES,
-        *derived_move_tables,
-        "vis_data_revisions",
-        "vis_group_runs",
-        "run_artifact_links",
-        "external_run_artifact_links",
-        "pending_uploads",
-        "vis_run_redirects",
-        "vis_move_identities",
-    }
+    copy_tables = projections.move_copy_tables()
+    auto_ids = projections.move_auto_id_tables()
+    derived_move_tables = projections.move_rebuild_tables()
+    reject_tables = projections.move_reject_tables()
+    custom_tables = projections.move_custom_tables()
+    handled = projections.move_handled_tables()
     for conn in (source, target):
         for table in _tables(conn):
             if "run_id" in _columns(conn, table) and table not in handled:
@@ -354,17 +328,38 @@ def _transform(source, target, source_project, run_id, target_project, move_id, 
                     f'SELECT 1 FROM "{table}" WHERE run_id=?', (run_id,)
                 ).fetchone():
                     raise RunMoveError(f"Unsupported run-bound table: {table}")
-    if source.execute(
-        "SELECT 1 FROM pending_uploads WHERE run_id=?", (run_id,)
-    ).fetchone():
-        raise RunMoveError("Pending uploads are not movable")
+    for table in sorted(reject_tables):
+        col = projections.run_id_column_for(table)
+        for conn in (source, target):
+            if (
+                table in _tables(conn)
+                and col in _columns(conn, table)
+                and conn.execute(
+                    f'SELECT 1 FROM "{table}" WHERE "{col}"=?', (run_id,)
+                ).fetchone()
+            ):
+                if table == "pending_uploads":
+                    raise RunMoveError("Pending uploads are not movable")
+                raise RunMoveError(f"Non-movable run-bound table: {table}")
+    for table in sorted(custom_tables - _CUSTOM_MOVE_HANDLERS):
+        col = projections.run_id_column_for(table)
+        for conn in (source, target):
+            if (
+                table in _tables(conn)
+                and col in _columns(conn, table)
+                and conn.execute(
+                    f'SELECT 1 FROM "{table}" WHERE "{col}"=?', (run_id,)
+                ).fetchone()
+            ):
+                raise RunMoveError(f"Missing custom move handler for table: {table}")
     dependencies: dict[str, str] = {}
     record_ids: dict[int, int] = {}
-    for table in _RUN_TABLES:
+    for table in copy_tables:
         if table not in tables:
             continue
+        col = projections.run_id_column_for(table)
         rows = source.execute(
-            f'SELECT * FROM "{table}" WHERE run_id=?', (run_id,)
+            f'SELECT * FROM "{table}" WHERE "{col}"=?', (run_id,)
         ).fetchall()
         if not rows:
             continue
@@ -373,7 +368,7 @@ def _transform(source, target, source_project, run_id, target_project, move_id, 
         ):
             raise RunMoveError(f"Incompatible target schema: {table}")
         if target.execute(
-            f'SELECT 1 FROM "{table}" WHERE run_id=?', (run_id,)
+            f'SELECT 1 FROM "{table}" WHERE "{col}"=?', (run_id,)
         ).fetchone():
             raise RunMoveError(f"Target has orphan run data: {table}")
         for original in rows:
@@ -426,7 +421,7 @@ def _transform(source, target, source_project, run_id, target_project, move_id, 
                     "INSERT INTO vis_object_redirects VALUES(?,?,?,?,?)",
                     ("episode", row["id"], target_project, row["id"], move_id),
                 )
-            new_id = _insert(target, table, row, ("id",) if table in _AUTO_IDS else ())
+            new_id = _insert(target, table, row, ("id",) if table in auto_ids else ())
             if table == "metrics":
                 record_ids[row["id"]] = new_id
     # Destination metric IDs belong to another database. Never transplant
@@ -453,12 +448,14 @@ def _transform(source, target, source_project, run_id, target_project, move_id, 
             )
     for table in sorted(derived_move_tables):
         if table in tables:
-            source.execute(f'DELETE FROM "{table}" WHERE run_id=?', (run_id,))
+            col = projections.run_id_column_for(table)
+            source.execute(f'DELETE FROM "{table}" WHERE "{col}"=?', (run_id,))
     # Copy all children before deleting any parents. In particular deleting a
     # resource import cascades to its resources when foreign keys are enabled.
-    for table in reversed(_RUN_TABLES):
+    for table in reversed(copy_tables):
         if table in tables:
-            source.execute(f'DELETE FROM "{table}" WHERE run_id=?', (run_id,))
+            col = projections.run_id_column_for(table)
+            source.execute(f'DELETE FROM "{table}" WHERE "{col}"=?', (run_id,))
     # Groups are immutable semantic copies; any ID OR name collision is refused.
     group_rows = source.execute(
         "SELECT g.* FROM vis_groups g JOIN vis_group_runs r ON r.group_id=g.id WHERE r.run_id=?",
@@ -621,7 +618,7 @@ def _relative(name):
 def _hash_or_none(path):
     if not path.exists() and not path.is_symlink():
         return None
-    return backup._hash(_regular(path))
+    return fs_ops.hash_file(_regular(path))
 
 
 def _entry(root, stage, name, image, before_image=None):
@@ -629,10 +626,10 @@ def _entry(root, stage, name, image, before_image=None):
     return {
         "path": name,
         "before": _hash_or_none(path),
-        "after": backup._hash(stage / image),
+        "after": fs_ops.hash_file(stage / image),
         "image": image,
         "pre_image": before_image,
-        "pre_hash": backup._hash(stage / before_image) if before_image else None,
+        "pre_hash": fs_ops.hash_file(stage / before_image) if before_image else None,
         "sidecars": {
             suffix: _hash_or_none(Path(str(path) + suffix))
             for suffix in ("-wal", "-shm", "-journal")
@@ -643,7 +640,7 @@ def _entry(root, stage, name, image, before_image=None):
 
 
 def _validate(root):
-    stage = backup._path(root / JOURNAL)
+    stage = fs_ops.safe_path(root / JOURNAL)
     if not stage.is_dir():
         raise RunMoveError("Journal is not a directory")
     raw = _regular(stage / "manifest.json").read_bytes()
@@ -719,10 +716,10 @@ def _validate(root):
         for key, value in (("image", entry["after"]), ("pre_image", entry["pre_hash"])):
             if entry[key]:
                 known.add(entry[key])
-                if backup._hash(_regular(stage / entry[key])) != value:
+                if fs_ops.hash_file(_regular(stage / entry[key])) != value:
                     raise RunMoveError("Damaged journal image")
         _relative(entry["path"])
-        backup._path(root / entry["path"])
+        fs_ops.safe_path(root / entry["path"])
     if any(p.name not in known for p in stage.iterdir()):
         raise RunMoveError("Unexpected file in move journal")
     return doc
@@ -744,7 +741,7 @@ def _publish(root, doc):
         if _hash_or_none(dest) != entry["after"]:
             # Newly created log directories are fsynced all the way to root.
             dest.parent.mkdir(parents=True, exist_ok=True)
-            backup._path(dest.parent)
+            fs_ops.safe_path(dest.parent)
             temp = stage / "publish.tmp"
             if temp.exists():
                 _regular(temp)
@@ -753,25 +750,25 @@ def _publish(root, doc):
             _checkpoint(f"publish:{index}:before_replace")
             os.replace(temp, dest)
             _checkpoint(f"publish:{index}:after_replace")
-            backup._fsync_directory(dest.parent)
+            fs_ops.fsync_directory(dest.parent)
             _checkpoint(f"publish:{index}:after_fsync")
         for suffix in entry["sidecars"]:
             sidecar = Path(str(dest) + suffix)
             if sidecar.exists():
                 _regular(sidecar).unlink()
-                backup._fsync_directory(dest.parent)
+                fs_ops.fsync_directory(dest.parent)
                 _checkpoint(f"publish:{index}:remove{suffix}")
         # Persist newly created run/project directory entries too.
         parent = dest.parent
         while parent != root:
             parent = parent.parent
-            backup._fsync_directory(parent)
+            fs_ops.fsync_directory(parent)
     _checkpoint("complete:before_archive")
     archive = root / (JOURNAL + "-done-" + doc["id"])
     if archive.exists():
         raise RunMoveError("Completed journal archive collision")
     os.rename(stage, archive)
-    backup._fsync_directory(root)
+    fs_ops.fsync_directory(root)
     _checkpoint("complete:after_archive")
     return doc["report"]
 
@@ -824,7 +821,7 @@ def move_run(source_project, run_id, target_project, *, data_dir=None, offline=F
                 for path in sorted(root.rglob("*.db")):
                     if any(p.startswith(JOURNAL) for p in path.relative_to(root).parts):
                         continue
-                    conn = backup._connect(_regular(path), "rw")
+                    conn = fs_ops.open_sqlite(_regular(path), "rw")
                     stack.callback(conn.close)
                     try:
                         conn.execute("BEGIN IMMEDIATE")
@@ -854,10 +851,10 @@ def move_run(source_project, run_id, target_project, *, data_dir=None, offline=F
                     shutil.copyfile(stage / f"{index}.pre", stage / f"{index}.post")
                 with (
                     contextlib.closing(
-                        backup._connect(stage / "0.post", "rw")
+                        fs_ops.open_sqlite(stage / "0.post", "rw")
                     ) as source,
                     contextlib.closing(
-                        backup._connect(stage / "1.post", "rw")
+                        fs_ops.open_sqlite(stage / "1.post", "rw")
                     ) as target,
                 ):
                     report = _transform(
@@ -874,8 +871,8 @@ def move_run(source_project, run_id, target_project, *, data_dir=None, offline=F
                     for conn in (source, target):
                         if conn.execute("PRAGMA foreign_key_check").fetchall():
                             raise RunMoveError("Broken foreign key relationship")
-                    backup._integrity(source)
-                    backup._integrity(target)
+                    fs_ops.check_sqlite_integrity(source)
+                    fs_ops.check_sqlite_integrity(target)
                 for index in range(2):
                     _sync(stage / f"{index}.post")
                 entries = [
@@ -912,7 +909,7 @@ def move_run(source_project, run_id, target_project, *, data_dir=None, offline=F
                 _checkpoint("prepared:before_publish")
                 os.rename(stage, root / JOURNAL)
                 published = True
-                backup._fsync_directory(root)
+                fs_ops.fsync_directory(root)
                 _checkpoint("prepared:durable")
                 doc["phase"] = "committing"
                 _json(root / JOURNAL / "manifest.json", doc)

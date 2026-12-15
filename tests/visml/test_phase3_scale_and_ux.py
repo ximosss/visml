@@ -35,7 +35,7 @@ def _seed_legacy_non_columnar_project(
 ) -> None:
     """Create a realistic legacy non-columnar DB (raw SQLite rows, no columnar chunks)."""
     storage._MIGRATED_DBS.clear()
-    facts._QUERY_MEM_CACHE.clear()
+    facts.clear_query_mem_cache()
     series_cache.clear_memory()
     db_path = root / f"{project}.db"
     conn = sqlite3.connect(db_path)
@@ -251,7 +251,7 @@ def test_background_columnar_materializer_resumable_yield_and_parity(isolated_st
     assert step1["rows_materialized"] == 1000
     assert step1["runs_completed"] == 0
 
-    facts._QUERY_MEM_CACHE.clear()
+    facts.clear_query_mem_cache()
     series_cache.clear_memory()
     mid_cat = tracking.catalog(proj)
     mid_q = tracking.metric_query(
@@ -275,7 +275,7 @@ def test_background_columnar_materializer_resumable_yield_and_parity(isolated_st
     assert st_done["pending_runs"] == 0
 
     # Verify post-materialization catalog & metric_query match bit-for-bit via columnar fast path.
-    facts._QUERY_MEM_CACHE.clear()
+    facts.clear_query_mem_cache()
     series_cache.clear_memory()
     after_cat = tracking.catalog(proj)
     after_q = tracking.metric_query(
@@ -570,7 +570,7 @@ def test_review_2087c00_regressions_reuse_order_cursor_mixed_and_tail_append(
             ]
         )
     assert work == [1, 1, 1]
-    facts._QUERY_MEM_CACHE.clear()
+    facts.clear_query_mem_cache()
     cat_by_key = {m["key"]: m for m in tracking.catalog(p_tail)}
     assert cat_by_key["loss"]["count"] == 16384
     assert cat_by_key["key0"]["count"] == 3

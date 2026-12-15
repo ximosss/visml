@@ -37,13 +37,19 @@ from visml.import_codec import (
     FORMAT as FORMAT,
 )
 from visml.import_codec import (
-    _hash,
-    _header,
-    _open_local,
-    _unique_object,
+    hash_handle as _hash,
+)
+from visml.import_codec import (
+    open_local as _open_local,
+)
+from visml.import_codec import (
+    unique_object as _unique_object,
 )
 from visml.import_codec import (
     validate_export as validate_export,
+)
+from visml.import_codec import (
+    validate_header as _header,
 )
 from visml.storage import db, digest, dumps, project_path
 

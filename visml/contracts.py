@@ -4,6 +4,28 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StrictFloat
 
+# Canonical query & workspace synchronization limits shared across HTTP, CLI,
+# domain validation, and the frontend planner (guarded by architecture tests).
+MAX_METRIC_QUERY_RUNS = 200
+MAX_METRIC_QUERY_KEYS = 200
+MIN_METRIC_QUERY_POINTS = 2
+MAX_METRIC_QUERY_POINTS = 10_000
+MAX_METRIC_QUERY_BUDGET = 200_000
+MAX_METRIC_QUERY_PRODUCERS = 200
+
+WORKSPACE_SECTION_KEYS: tuple[str, ...] = (
+    "project",
+    "runs",
+    "groups",
+    "episodes",
+    "samples",
+    "imports",
+    "layouts",
+    "resources",
+    "notes",
+    "ideas",
+)
+
 
 class RequestModel(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -39,15 +61,19 @@ class RunQuery(RequestModel):
 
 
 class MetricQuery(RequestModel):
-    run_ids: list[str] = Field(min_length=1, max_length=200)
-    metric_keys: list[str] = Field(min_length=1, max_length=200)
+    run_ids: list[str] = Field(min_length=1, max_length=MAX_METRIC_QUERY_RUNS)
+    metric_keys: list[str] = Field(min_length=1, max_length=MAX_METRIC_QUERY_KEYS)
     x_axis: Literal["step", "timestamp", "record", "defined"] = "step"
     range: tuple[float, float] | None = None
-    max_points: int = Field(default=1000, ge=2, le=10000)
+    max_points: int = Field(
+        default=1000, ge=MIN_METRIC_QUERY_POINTS, le=MAX_METRIC_QUERY_POINTS
+    )
     smooth: float = Field(default=0, ge=0, lt=1)
     after: int = Field(default=0, ge=0)
     raw: bool = False
-    producer_ids: list[str] | None = Field(default=None, min_length=1, max_length=200)
+    producer_ids: list[str] | None = Field(
+        default=None, min_length=1, max_length=MAX_METRIC_QUERY_PRODUCERS
+    )
 
 
 class GroupSave(RequestModel):

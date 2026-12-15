@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 
 import trackio
-from visml import backup, capture, episodes, resources, storage
+from visml import backup, capture, episodes, fs_ops, resources, storage
 from visml import project_bundle as bundles
 
 
@@ -305,7 +305,7 @@ def test_limits_and_path_validation(source, tmp_path, monkeypatch):
         bundles.export_project("../A", tmp_path / "out.tar", data_dir=source)
     with pytest.raises(backup.BackupError, match="outside"):
         bundles.export_project("A", source / "out.tar", data_dir=source)
-    monkeypatch.setattr(backup, "MAX_FILES", 1)
+    monkeypatch.setattr(fs_ops, "MAX_FILES", 1)
     with pytest.raises(backup.BackupError, match="Too many"):
         bundles.export_project("A", tmp_path / "out.tar", data_dir=source)
 
