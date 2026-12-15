@@ -4,7 +4,7 @@ import {
 } from 'lucide-react';
 import type { Api, Run, RunFilter, RunGroup } from '../../lib/api';
 import { formatCompactNumber, runColor, shortRunLabel } from '../../lib/colors';
-import { extractRunColumns, resolveRunField, runsToCsv } from '../../lib/panelBank';
+import { extractRunColumns, findDuplicateFieldKeys, resolveRunField, runsToCsv } from '../../lib/panelBank';
 import { useI18n } from '../../lib/i18n';
 import { Badge } from '../../components/ui/badge';
 import { Button } from '../../components/ui/button';
@@ -80,6 +80,29 @@ export function RunTable({
   const [bulkBusy, setBulkBusy] = useState(false);
 
   const { configCols, summaryCols } = useMemo(() => extractRunColumns(runs), [runs]);
+  const duplicateFieldKeys = useMemo(
+    () => findDuplicateFieldKeys([...configCols, ...summaryCols]),
+    [configCols, summaryCols],
+  );
+  const filterFieldOptions = useMemo(
+    () => [
+      { value: '', label: zh ? '选择字段…' : 'Select field…' },
+      { value: 'name', label: zh ? '名称' : 'Name' },
+      { value: 'status', label: zh ? '状态' : 'Status' },
+      { value: 'source', label: zh ? '来源' : 'Source' },
+      { value: 'row_count', label: zh ? '记录数' : 'Records' },
+      { value: 'last_step', label: zh ? '步数' : 'Step' },
+      ...configCols.slice(0, 80).map(c => ({ value: c.path, label: duplicateFieldKeys.has(c.key) ? c.path : c.key })),
+      ...summaryCols.slice(0, 80).map(c => ({ value: c.path, label: duplicateFieldKeys.has(c.key) ? c.path : c.key })),
+    ],
+    [zh, configCols, summaryCols, duplicateFieldKeys],
+  );
+  const filterFieldLabelMap = useMemo(
+    () => new Map(filterFieldOptions.filter(o => o.value).map(o => [o.value, o.label])),
+    [filterFieldOptions],
+  );
+  const formatFilterField = (field: string) =>
+    filterFieldLabelMap.get(field) ?? field.replace(/^(config|summary)\./, '');
 
   const activeConfigCols = useMemo(() => {
     if (selectedConfigs !== null) return selectedConfigs;
@@ -331,16 +354,7 @@ export function RunTable({
               value={filterField}
               onValueChange={setFilterField}
               placeholder={zh ? '选择字段…' : 'Select field…'}
-              options={[
-                { value: '', label: zh ? '选择字段…' : 'Select field…' },
-                { value: 'name', label: zh ? '名称' : 'Name' },
-                { value: 'status', label: zh ? '状态' : 'Status' },
-                { value: 'source', label: zh ? '来源' : 'Source' },
-                { value: 'row_count', label: zh ? '记录数' : 'Records' },
-                { value: 'last_step', label: zh ? '步数' : 'Step' },
-                ...configCols.slice(0, 80).map(c => ({ value: c.path, label: c.key })),
-                ...summaryCols.slice(0, 80).map(c => ({ value: c.path, label: c.key })),
-              ]}
+              options={filterFieldOptions}
               className="w-full"
             />
             <div className="flex gap-1.5">
@@ -376,7 +390,7 @@ export function RunTable({
                 {filters.map((f, idx) => (
                   <div key={`${f.field}-${idx}`} className="flex items-center justify-between gap-2 rounded bg-[var(--bg-subtle)] px-2 py-1 font-mono-num">
                     <span className="truncate">
-                      {f.field.replace(/^(config|summary)\./, '')} {({ eq: '=', ne: '!=', gt: '>', gte: '>=', lt: '<', lte: '<=', contains: zh ? '包含' : '~', exists: zh ? '存在' : 'exists' } as Record<string, string>)[f.op] ?? f.op} {String(f.value ?? '')}
+                      {formatFilterField(f.field)} {({ eq: '=', ne: '!=', gt: '>', gte: '>=', lt: '<', lte: '<=', contains: zh ? '包含' : '~', exists: zh ? '存在' : 'exists' } as Record<string, string>)[f.op] ?? f.op} {String(f.value ?? '')}
                     </span>
                     <button type="button" onClick={() => setFilters(prev => prev.filter((_, i) => i !== idx))} className="cursor-pointer hover:text-[var(--status-err)]">
                       <X className="h-3 w-3" />
@@ -449,7 +463,7 @@ export function RunTable({
               className="inline-flex items-center gap-1 rounded-md border border-[var(--accent-border)] bg-[var(--accent-soft)] px-2 py-0.5 font-mono-num text-[11px] text-[var(--accent)]"
             >
               <span>
-                {f.field.replace(/^(config|summary)\./, '')} {({ eq: '=', ne: '!=', gt: '>', gte: '>=', lt: '<', lte: '<=', contains: zh ? '包含' : '~', exists: zh ? '存在' : 'exists' } as Record<string, string>)[f.op] ?? f.op} {String(f.value ?? '')}
+                {formatFilterField(f.field)} {({ eq: '=', ne: '!=', gt: '>', gte: '>=', lt: '<', lte: '<=', contains: zh ? '包含' : '~', exists: zh ? '存在' : 'exists' } as Record<string, string>)[f.op] ?? f.op} {String(f.value ?? '')}
               </span>
               <button type="button" onClick={() => setFilters(prev => prev.filter((_, i) => i !== idx))} className="cursor-pointer">
                 <X className="h-3 w-3" />

@@ -10,6 +10,7 @@ import {
   computeLinearCorrelation,
   computeParameterImportance,
   computePieSlices,
+  formatDisambiguatedPath,
   resolveRunCategory,
   resolveRunField,
 } from '../../lib/panelBank';
@@ -561,19 +562,20 @@ export const ScatterPanelChart = memo(function ScatterPanelChart({
             data?: { runName?: string; value?: number[]; colorVal?: number; colorCat?: string; sizeVal?: number };
           })?.data;
           if (!d?.value || d.value.length < 2) return '';
-          const stripPrefix = (p: string) => p.replace(/^(config|summary)\./, '');
+          const peers = [xPath, yPath, colorPath, sizePath];
+          const labelOf = (p: string) => formatDisambiguatedPath(p, peers);
           const lines = [
             `<b>${echarts.format.encodeHTML(d.runName ?? '')}</b>`,
-            `${echarts.format.encodeHTML(stripPrefix(xPath))}: <b>${formatCompactNumber(d.value[0], 4)}</b>`,
-            `${echarts.format.encodeHTML(stripPrefix(yPath))}: <b>${formatCompactNumber(d.value[1], 4)}</b>`,
+            `${echarts.format.encodeHTML(labelOf(xPath))}: <b>${formatCompactNumber(d.value[0], 4)}</b>`,
+            `${echarts.format.encodeHTML(labelOf(yPath))}: <b>${formatCompactNumber(d.value[1], 4)}</b>`,
           ];
           if (colorPath && d.colorVal !== undefined) {
-            lines.push(`${echarts.format.encodeHTML(stripPrefix(colorPath))}: <b>${formatCompactNumber(d.colorVal, 4)}</b>`);
+            lines.push(`${echarts.format.encodeHTML(labelOf(colorPath))}: <b>${formatCompactNumber(d.colorVal, 4)}</b>`);
           } else if (colorPath && d.colorCat !== undefined) {
-            lines.push(`${echarts.format.encodeHTML(stripPrefix(colorPath))}: <b>${echarts.format.encodeHTML(d.colorCat)}</b>`);
+            lines.push(`${echarts.format.encodeHTML(labelOf(colorPath))}: <b>${echarts.format.encodeHTML(d.colorCat)}</b>`);
           }
           if (sizePath && d.sizeVal !== undefined) {
-            lines.push(`${echarts.format.encodeHTML(stripPrefix(sizePath))}: <b>${formatCompactNumber(d.sizeVal, 4)}</b>`);
+            lines.push(`${echarts.format.encodeHTML(labelOf(sizePath))}: <b>${formatCompactNumber(d.sizeVal, 4)}</b>`);
           }
           return lines.join('<br/>');
         },
@@ -1325,11 +1327,12 @@ export const HeatmapPanelChart = memo(function HeatmapPanelChart({
           const d = (params as { data?: { value?: [number, number, number]; count?: number } })?.data;
           if (!d?.value) return '';
           const [xi, yi, v] = d.value;
-          const stripPrefix = (p: string) => p.replace(/^(config|summary)\./, '');
+          const peers = [xPath, yPath, valuePath];
+          const labelOf = (p: string) => formatDisambiguatedPath(p, peers);
           return [
-            `${echarts.format.encodeHTML(stripPrefix(xPath))}: <b>${echarts.format.encodeHTML(grid.xLabels[xi] ?? '')}</b>`,
-            `${echarts.format.encodeHTML(stripPrefix(yPath))}: <b>${echarts.format.encodeHTML(grid.yLabels[yi] ?? '')}</b>`,
-            `${echarts.format.encodeHTML(stripPrefix(valuePath))}: <b>${formatCompactNumber(v, 4)}</b> (n=${d.count ?? 1})`,
+            `${echarts.format.encodeHTML(labelOf(xPath))}: <b>${echarts.format.encodeHTML(grid.xLabels[xi] ?? '')}</b>`,
+            `${echarts.format.encodeHTML(labelOf(yPath))}: <b>${echarts.format.encodeHTML(grid.yLabels[yi] ?? '')}</b>`,
+            `${echarts.format.encodeHTML(labelOf(valuePath))}: <b>${formatCompactNumber(v, 4)}</b> (n=${d.count ?? 1})`,
           ].join('<br/>');
         },
       },

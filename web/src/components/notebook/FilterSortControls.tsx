@@ -255,6 +255,7 @@ export function UniversalSortPopover({
 }
 
 export interface ActiveFilterChipsProps {
+  fields?: FieldOption[];
   filters: StructuredFilterRule[];
   onRemove: (id: string) => void;
   onClearAll: () => void;
@@ -262,6 +263,7 @@ export interface ActiveFilterChipsProps {
 }
 
 export function ActiveFilterChips({
+  fields,
   filters,
   onRemove,
   onClearAll,
@@ -270,6 +272,7 @@ export function ActiveFilterChips({
   const { locale } = useI18n();
   const zh = locale === 'zh-CN';
   if (filters.length === 0) return null;
+  const fieldLabelMap = fields ? new Map(fields.map(f => [f.value, f.label])) : null;
 
   return (
     <div
@@ -283,7 +286,7 @@ export function ActiveFilterChips({
           key={rule.id}
           className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 font-mono-num"
         >
-          <span className="text-[var(--ink-secondary)]">{rule.field}</span>
+          <span className="text-[var(--ink-secondary)]">{fieldLabelMap?.get(rule.field) ?? rule.field}</span>
           <span className="text-[var(--accent)]">{formatFilterOp(rule.op)}</span>
           <span className="text-[var(--ink-primary)]">{rule.value}</span>
           <button

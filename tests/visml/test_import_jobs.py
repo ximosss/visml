@@ -645,3 +645,24 @@ def test_timestamp_type_narrowing_preserves_scalar_values(tmp_path, stamp):
                 conn.execute("SELECT timestamp FROM metrics").fetchone()[0]
                 == datetime.fromtimestamp(stamp, timezone.utc).isoformat()
             )
+
+
+def test_export_wandb_cli_base_url_fallback_on_empty_env(monkeypatch, tmp_path):
+    from visml import cli
+
+    out = str(tmp_path / "out.json")
+    monkeypatch.delenv("WANDB_BASE_URL", raising=False)
+    assert (
+        cli.parser().parse_args(["export-wandb", "e/p/r", "--output", out]).base_url
+        == "https://api.wandb.ai"
+    )
+    monkeypatch.setenv("WANDB_BASE_URL", "")
+    assert (
+        cli.parser().parse_args(["export-wandb", "e/p/r", "--output", out]).base_url
+        == "https://api.wandb.ai"
+    )
+    monkeypatch.setenv("WANDB_BASE_URL", "http://127.0.0.1:8080")
+    assert (
+        cli.parser().parse_args(["export-wandb", "e/p/r", "--output", out]).base_url
+        == "http://127.0.0.1:8080"
+    )

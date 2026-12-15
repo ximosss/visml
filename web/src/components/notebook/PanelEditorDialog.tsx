@@ -26,9 +26,11 @@ import {
   applySeriesSmoothing,
   computeAggregatedBandPoints,
   extractRunColumns,
+  findDuplicateFieldKeys,
   shouldAutoBarChart,
   toRelativeTimePoints,
   type CustomVizPanel,
+  type RunColumnDescriptor,
 } from '../../lib/panelBank';
 import { groupExplorerRuns } from '../../lib/runExplorer';
 import { Button } from '../ui/button';
@@ -193,6 +195,8 @@ export function PanelEditorDialog({
     const { configCols, summaryCols } = extractRunColumns(runs);
     return [...configCols, ...summaryCols];
   }, [runs]);
+  const duplicateFieldKeys = useMemo(() => findDuplicateFieldKeys(runFields), [runFields]);
+  const fieldLabel = (f: RunColumnDescriptor) => (duplicateFieldKeys.has(f.key) ? f.path : f.key);
   const numericFields = useMemo(() => runFields.filter(f => f.numeric), [runFields]);
   const categoricalFields = useMemo(() => runFields.filter(f => !f.numeric), [runFields]);
 
@@ -1903,7 +1907,7 @@ export function PanelEditorDialog({
                           mono
                           value={yPath}
                           onValueChange={setYPath}
-                          options={[{ value: '', label: zh ? '选择指标…' : 'Select metric…' }, ...numericFields.map(f => ({ value: f.path, label: f.key }))]}
+                          options={[{ value: '', label: zh ? '选择指标…' : 'Select metric…' }, ...numericFields.map(f => ({ value: f.path, label: fieldLabel(f) }))]}
                           className="w-full"
                         />
                       </div>
@@ -1917,7 +1921,7 @@ export function PanelEditorDialog({
                             { value: '', label: zh ? '不分组（按实验）' : 'None (per run)' },
                             { value: 'status', label: t('runs.fieldStatus') },
                             { value: 'groups', label: t('runs.fieldGroup') },
-                            ...runFields.map(f => ({ value: f.path, label: f.key })),
+                            ...runFields.map(f => ({ value: f.path, label: fieldLabel(f) })),
                           ]}
                           className="w-full"
                         />
@@ -1959,7 +1963,7 @@ export function PanelEditorDialog({
                             mono
                             value={xPath}
                             onValueChange={setXPath}
-                            options={[{ value: '', label: zh ? '选择数值字段…' : 'Select numeric field…' }, ...numericFields.map(f => ({ value: f.path, label: f.key }))]}
+                            options={[{ value: '', label: zh ? '选择数值字段…' : 'Select numeric field…' }, ...numericFields.map(f => ({ value: f.path, label: fieldLabel(f) }))]}
                             className="w-full"
                           />
                         </div>
@@ -1969,7 +1973,7 @@ export function PanelEditorDialog({
                             mono
                             value={yPath}
                             onValueChange={setYPath}
-                            options={[{ value: '', label: zh ? '选择数值字段…' : 'Select numeric field…' }, ...numericFields.map(f => ({ value: f.path, label: f.key }))]}
+                            options={[{ value: '', label: zh ? '选择数值字段…' : 'Select numeric field…' }, ...numericFields.map(f => ({ value: f.path, label: fieldLabel(f) }))]}
                             className="w-full"
                           />
                         </div>
@@ -1982,7 +1986,7 @@ export function PanelEditorDialog({
                             options={[
                               { value: '', label: zh ? '实验颜色' : 'Run color' },
                               { value: 'status', label: t('runs.fieldStatus') },
-                              ...runFields.map(f => ({ value: f.path, label: f.key })),
+                              ...runFields.map(f => ({ value: f.path, label: fieldLabel(f) })),
                             ]}
                             className="w-full"
                           />
@@ -1993,7 +1997,7 @@ export function PanelEditorDialog({
                             mono
                             value={sizePath}
                             onValueChange={setSizePath}
-                            options={[{ value: '', label: zh ? '固定大小' : 'Uniform' }, ...numericFields.map(f => ({ value: f.path, label: f.key }))]}
+                            options={[{ value: '', label: zh ? '固定大小' : 'Uniform' }, ...numericFields.map(f => ({ value: f.path, label: fieldLabel(f) }))]}
                             className="w-full"
                           />
                         </div>
@@ -2036,7 +2040,7 @@ export function PanelEditorDialog({
                                   });
                                 }}
                               />
-                              <span className="truncate font-mono-num">{f.key}</span>
+                              <span className="truncate font-mono-num">{fieldLabel(f)}</span>
                             </label>
                           ))}
                         </div>
@@ -2047,7 +2051,7 @@ export function PanelEditorDialog({
                           mono
                           value={parallelColor}
                           onValueChange={setParallelColor}
-                          options={[{ value: '', label: zh ? '最后一个维度' : 'Last dimension' }, ...numericFields.map(f => ({ value: f.path, label: f.key }))]}
+                          options={[{ value: '', label: zh ? '最后一个维度' : 'Last dimension' }, ...numericFields.map(f => ({ value: f.path, label: fieldLabel(f) }))]}
                           className="w-full"
                         />
                       </div>
@@ -2079,8 +2083,8 @@ export function PanelEditorDialog({
                               options={[
                                 { value: 'status', label: t('runs.fieldStatus') },
                                 { value: 'groups', label: t('runs.fieldGroup') },
-                                ...categoricalFields.map(f => ({ value: f.path, label: f.key })),
-                                ...numericFields.map(f => ({ value: f.path, label: f.key })),
+                                ...categoricalFields.map(f => ({ value: f.path, label: fieldLabel(f) })),
+                                ...numericFields.map(f => ({ value: f.path, label: fieldLabel(f) })),
                               ]}
                               className="w-full"
                             />
@@ -2092,7 +2096,7 @@ export function PanelEditorDialog({
                               mono
                               value={yPath}
                               onValueChange={setYPath}
-                              options={[{ value: '', label: zh ? '选择指标…' : 'Select metric…' }, ...numericFields.map(f => ({ value: f.path, label: f.key }))]}
+                              options={[{ value: '', label: zh ? '选择指标…' : 'Select metric…' }, ...numericFields.map(f => ({ value: f.path, label: fieldLabel(f) }))]}
                               className="w-full"
                             />
                           </div>
@@ -2146,7 +2150,7 @@ export function PanelEditorDialog({
                             { value: '', label: zh ? '全部已选实验' : 'All selected runs' },
                             { value: 'status', label: t('runs.fieldStatus') },
                             { value: 'groups', label: t('runs.fieldGroup') },
-                            ...runFields.map(f => ({ value: f.path, label: f.key })),
+                            ...runFields.map(f => ({ value: f.path, label: fieldLabel(f) })),
                           ]}
                           className="w-full"
                         />
@@ -2162,7 +2166,7 @@ export function PanelEditorDialog({
                           mono
                           value={xPath}
                           onValueChange={setXPath}
-                          options={[{ value: '', label: zh ? '选择字段…' : 'Select field…' }, ...runFields.map(f => ({ value: f.path, label: f.key }))]}
+                          options={[{ value: '', label: zh ? '选择字段…' : 'Select field…' }, ...runFields.map(f => ({ value: f.path, label: fieldLabel(f) }))]}
                           className="w-full"
                         />
                       </div>
@@ -2172,7 +2176,7 @@ export function PanelEditorDialog({
                           mono
                           value={yPath}
                           onValueChange={setYPath}
-                          options={[{ value: '', label: zh ? '选择字段…' : 'Select field…' }, ...runFields.map(f => ({ value: f.path, label: f.key }))]}
+                          options={[{ value: '', label: zh ? '选择字段…' : 'Select field…' }, ...runFields.map(f => ({ value: f.path, label: fieldLabel(f) }))]}
                           className="w-full"
                         />
                       </div>
@@ -2182,7 +2186,7 @@ export function PanelEditorDialog({
                           mono
                           value={colorPath}
                           onValueChange={setColorPath}
-                          options={[{ value: '', label: zh ? '选择指标…' : 'Select metric…' }, ...numericFields.map(f => ({ value: f.path, label: f.key }))]}
+                          options={[{ value: '', label: zh ? '选择指标…' : 'Select metric…' }, ...numericFields.map(f => ({ value: f.path, label: fieldLabel(f) }))]}
                           className="w-full"
                         />
                       </div>
@@ -2215,7 +2219,7 @@ export function PanelEditorDialog({
                                 });
                               }}
                             />
-                            <span className="truncate font-mono-num">{f.key}</span>
+                            <span className="truncate font-mono-num">{fieldLabel(f)}</span>
                           </label>
                         ))}
                       </div>
@@ -2230,7 +2234,7 @@ export function PanelEditorDialog({
                           mono
                           value={yPath}
                           onValueChange={setYPath}
-                          options={[{ value: '', label: zh ? '选择指标…' : 'Select metric…' }, ...numericFields.map(f => ({ value: f.path, label: f.key }))]}
+                          options={[{ value: '', label: zh ? '选择指标…' : 'Select metric…' }, ...numericFields.map(f => ({ value: f.path, label: fieldLabel(f) }))]}
                           className="w-full"
                         />
                       </div>

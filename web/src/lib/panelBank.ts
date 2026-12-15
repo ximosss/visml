@@ -272,6 +272,36 @@ export function extractRunColumns(runs: Run[]): {
   };
 }
 
+/** Return field keys that appear more than once (e.g. in both config and summary). */
+export function findDuplicateFieldKeys(fields: readonly { key: string }[]): Set<string> {
+  const seen = new Set<string>();
+  const duplicates = new Set<string>();
+  for (const field of fields) {
+    if (seen.has(field.key)) duplicates.add(field.key);
+    else seen.add(field.key);
+  }
+  return duplicates;
+}
+
+/**
+ * Strip a leading namespace prefix (e.g. `config.` / `summary.`) unless another
+ * distinct path in `peerPaths` strips to the same bare key.
+ */
+export function formatDisambiguatedPath(
+  path: string,
+  peerPaths: readonly (string | undefined)[],
+  prefixPattern: RegExp = /^(config|summary)\./,
+): string {
+  const stripped = path.replace(prefixPattern, '');
+  if (stripped === path) return path;
+  for (const peer of peerPaths) {
+    if (peer && peer !== path && peer.replace(prefixPattern, '') === stripped) {
+      return path;
+    }
+  }
+  return stripped;
+}
+
 function escapeCsvCell(value: unknown): string {
   const raw = value === undefined || value === null ? '' : typeof value === 'object' ? JSON.stringify(value) : String(value);
   const str = typeof value === 'string' && /^\s*[=+@-]/.test(raw) ? "'" + raw : raw;

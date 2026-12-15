@@ -396,7 +396,7 @@ export function RolloutsView({
   }, [api, projectId, openTraceId, detailCache, cacheDetail]);
 
   // Dynamic fields for Traces Filter / Sort / Columns
-  const { dynamicTraceKeys, traceFilterFields, traceSortFields } = useMemo(() => {
+  const { dynamicTraceKeys, duplicateDynamicKeys, traceFilterFields, traceSortFields } = useMemo(() => {
     const rcKeys = new Set<string>();
     const scKeys = new Set<string>();
     for (const item of items) {
@@ -407,6 +407,11 @@ export function RolloutsView({
       ...[...rcKeys].sort().map(k => `reward_components.${k}`),
       ...[...scKeys].sort().map(k => `scores.${k}`),
     ];
+    const duplicateDynamicKeys = new Set<string>([...rcKeys].filter(k => scKeys.has(k)));
+    const dynamicLabel = (fullKey: string) => {
+      const bare = fullKey.replace(/^(reward_components|scores)\./, '');
+      return duplicateDynamicKeys.has(bare) ? fullKey : bare;
+    };
     const base: FieldOption[] = [
       { value: 'step', label: zh ? '步数' : 'Step' },
       { value: 'status', label: zh ? '状态' : 'Status' },
@@ -417,10 +422,15 @@ export function RolloutsView({
       { value: 'split', label: zh ? '划分' : 'Split' },
       { value: 'run_id', label: zh ? '实验' : 'Run' },
       { value: 'sampling_group', label: zh ? '采样分组' : 'Sampling group' },
-      ...extra.map(k => ({ value: k, label: k.replace(/^(reward_components|scores)\./, '') })),
+      ...extra.map(k => ({ value: k, label: dynamicLabel(k) })),
     ];
     const sortable: FieldOption[] = base.filter(f => f.value !== 'sampling_group');
-    return { dynamicTraceKeys: extra, traceFilterFields: base, traceSortFields: sortable };
+    return {
+      dynamicTraceKeys: extra,
+      duplicateDynamicKeys,
+      traceFilterFields: base,
+      traceSortFields: sortable,
+    };
   }, [items, zh]);
 
   // Dynamic fields for Samples Filter / Sort
@@ -450,9 +460,12 @@ export function RolloutsView({
       { id: 'status', label: zh ? '状态' : 'Status' },
       { id: 'turns', label: zh ? '轮数 / Token' : 'Turns / Tokens' },
       { id: 'split', label: zh ? '划分' : 'Split' },
-      ...dynamicTraceKeys.map(k => ({ id: k, label: k.replace(/^(reward_components|scores)\./, '') })),
+      ...dynamicTraceKeys.map(k => {
+        const bare = k.replace(/^(reward_components|scores)\./, '');
+        return { id: k, label: duplicateDynamicKeys.has(bare) ? k : bare };
+      }),
     ],
-    [zh, dynamicTraceKeys],
+    [zh, dynamicTraceKeys, duplicateDynamicKeys],
   );
   const visibleTraceCols = useMemo(
     () => traceAllColumns.filter(c => !hiddenTraceCols.has(c.id)),
@@ -934,6 +947,7 @@ export function RolloutsView({
           )}
           {/* Active Universal Filter Chips Strip */}
           <ActiveFilterChips
+            fields={rolloutTab === 'traces' ? traceFilterFields : sampleFieldOptions}
             filters={activeFilters}
             onRemove={id => setActiveFilters(activeFilters.filter(r => r.id !== id))}
             onClearAll={() => setActiveFilters([])}

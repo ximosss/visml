@@ -289,7 +289,7 @@ def parser():
     s.add_argument("run_path")
     s.add_argument(
         "--base-url",
-        default=os.environ.get("WANDB_BASE_URL", "https://api.wandb.ai"),
+        default=os.environ.get("WANDB_BASE_URL") or "https://api.wandb.ai",
     )
     s.add_argument("--output", type=Path, required=True)
     s.add_argument(

@@ -254,41 +254,45 @@ export function TopBar({
       {/* Right Utility Strip: Exceptional Status Pill + Reload + Menu */}
       <div className="flex shrink-0 items-center gap-1 pl-2">
         {showStatusPill && (
-          <button
-            type="button"
-            role="status"
-            onClick={isPaused ? onToggleAutoRefresh : onRefresh}
-            title={isPaused ? t('conn.resumeAndUpdate') : statusTitle}
-            aria-label={statusTitle}
-            className="inline-flex h-7 items-center gap-1.5 rounded-lg px-2 text-xs font-medium transition-opacity hover:opacity-85 cursor-pointer"
-            style={{
-              background:
-                statusTone === 'err'
-                  ? 'var(--status-err-soft)'
-                  : statusTone === 'accent'
-                  ? 'var(--accent-soft)'
-                  : 'var(--status-warn-soft)',
-              color:
-                statusTone === 'err'
-                  ? 'var(--status-err)'
-                  : statusTone === 'accent'
-                  ? 'var(--accent)'
-                  : 'var(--status-warn)',
-            }}
-          >
-            <span
-              className="h-1.5 w-1.5 shrink-0 rounded-full"
+          <>
+            <span className="sr-only" role="status" aria-live="polite">
+              {statusTitle}
+            </span>
+            <button
+              type="button"
+              onClick={isPaused ? onToggleAutoRefresh : onRefresh}
+              title={isPaused ? t('conn.resumeAndUpdate') : statusTitle}
+              aria-label={statusTitle}
+              className="inline-flex h-7 items-center gap-1.5 rounded-lg px-2 text-xs font-medium transition-opacity hover:opacity-85 cursor-pointer"
               style={{
                 background:
+                  statusTone === 'err'
+                    ? 'var(--status-err-soft)'
+                    : statusTone === 'accent'
+                    ? 'var(--accent-soft)'
+                    : 'var(--status-warn-soft)',
+                color:
                   statusTone === 'err'
                     ? 'var(--status-err)'
                     : statusTone === 'accent'
                     ? 'var(--accent)'
                     : 'var(--status-warn)',
               }}
-            />
-            <span>{statusLabel}</span>
-          </button>
+            >
+              <span
+                className="h-1.5 w-1.5 shrink-0 rounded-full"
+                style={{
+                  background:
+                    statusTone === 'err'
+                      ? 'var(--status-err)'
+                      : statusTone === 'accent'
+                      ? 'var(--accent)'
+                      : 'var(--status-warn)',
+                }}
+              />
+              <span>{statusLabel}</span>
+            </button>
+          </>
         )}
 
         <Button

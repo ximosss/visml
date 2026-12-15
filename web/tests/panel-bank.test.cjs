@@ -7,6 +7,8 @@ const {
   hasNonFinitePoints,
   resolveRunField,
   extractRunColumns,
+  findDuplicateFieldKeys,
+  formatDisambiguatedPath,
   runsToCsv,
   formatBytes,
   shouldAutoBarChart,
@@ -369,4 +371,22 @@ test('XY alignment, multi-method smoothing, point sampling, and cross-run aggreg
     ],
   );
   assert.equal(vizCsv, 'run_id,run_name,config.bs,summary.loss\nr1,run-1,128,0.25\nr2,run-2,64,0.31');
+});
+
+test('field label disambiguation preserves prefixes only on cross-namespace collisions', () => {
+  const dupes = findDuplicateFieldKeys([
+    { key: 'lr' },
+    { key: 'epochs' },
+    { key: 'lr' },
+    { key: 'loss' },
+  ]);
+  assert.deepEqual([...dupes], ['lr']);
+
+  // Colliding config.lr and summary.lr keep their prefixes while unique paths strip cleanly
+  const peers = ['config.lr', 'summary.lr', 'summary.loss'];
+  assert.equal(formatDisambiguatedPath('config.lr', peers), 'config.lr');
+  assert.equal(formatDisambiguatedPath('summary.lr', peers), 'summary.lr');
+  assert.equal(formatDisambiguatedPath('summary.loss', peers), 'loss');
+  assert.equal(formatDisambiguatedPath('config.lr', ['config.lr', 'summary.loss']), 'lr');
+  assert.equal(formatDisambiguatedPath('status', peers), 'status');
 });

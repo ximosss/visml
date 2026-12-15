@@ -1269,13 +1269,13 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
         )}
         {run.status === 'running' && (
           <span
-            title={t('overview.statRunning', { n: 1 }).replace(/^1\s*/, '')}
+            title={t('runs.statusRunning')}
             className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500 transition-opacity group-hover:opacity-0"
           />
         )}
         {run.status === 'failed' && (
           <span
-            title={t('overview.statFailed', { n: 1 }).replace(/^1\s*/, '')}
+            title={t('runs.statusFailed')}
             className="h-1.5 w-1.5 shrink-0 rounded-full bg-red-500 transition-opacity group-hover:opacity-0"
           />
         )}
