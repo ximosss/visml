@@ -227,3 +227,230 @@ def test_external_agent_cli_discovery_query_and_write_offline(experiment, capsys
     assert "cards" in json.loads(capsys.readouterr().out)
     assert cli.main(["idea", "lineage", "test-project", "--offline"]) == 0
     assert "orphan_runs" in json.loads(capsys.readouterr().out)
+
+
+def test_cli_project_group_note_layout_state_and_resources_offline(
+    experiment, tmp_path, capsys
+):
+    capsys.readouterr()
+
+    # Project create / info / update offline
+    assert (
+        cli.main(
+            [
+                "project",
+                "create",
+                "cli-proj",
+                "--name",
+                "CLI Project",
+                "--brief",
+                "Initial brief",
+                "--offline",
+            ]
+        )
+        == 0
+    )
+    created = json.loads(capsys.readouterr().out)
+    assert created["id"] == "cli-proj" and created["name"] == "CLI Project"
+
+    assert (
+        cli.main(
+            [
+                "project",
+                "update",
+                "cli-proj",
+                "--primary-metric",
+                "eval/acc",
+                "--target",
+                "0.9",
+                "--offline",
+            ]
+        )
+        == 0
+    )
+    updated = json.loads(capsys.readouterr().out)
+    assert updated["primary_metric"] == "eval/acc" and updated["target"] == 0.9
+
+    assert cli.main(["project", "info", "cli-proj", "--offline"]) == 0
+    assert json.loads(capsys.readouterr().out)["brief"] == "Initial brief"
+
+    # Group create / add / remove / delete offline (regression: --offline must not hit HTTP)
+    assert (
+        cli.main(
+            [
+                "group",
+                "create",
+                "test-project",
+                "--name",
+                "offline-grp",
+                "--objective",
+                "train/loss",
+                "--goal",
+                "min",
+                "--offline",
+            ]
+        )
+        == 0
+    )
+    grp = json.loads(capsys.readouterr().out)
+    gid = grp["id"]
+    assert grp["name"] == "offline-grp"
+
+    assert (
+        cli.main(
+            ["group", "add", "test-project", "--id", gid, "--run", "r1", "--offline"]
+        )
+        == 0
+    )
+    assert json.loads(capsys.readouterr().out) == {
+        "group_id": gid,
+        "run_id": "r1",
+        "member": True,
+    }
+
+    assert (
+        cli.main(
+            ["group", "remove", "test-project", "--id", gid, "--run", "r1", "--offline"]
+        )
+        == 0
+    )
+    assert json.loads(capsys.readouterr().out) == {
+        "group_id": gid,
+        "run_id": "r1",
+        "member": False,
+    }
+
+    assert cli.main(["group", "delete", "test-project", "--id", gid, "--offline"]) == 0
+    assert json.loads(capsys.readouterr().out)["deleted"] is True
+
+    # Note write / search / rename / delete offline
+    old_note = "projects/test-project/notes/draft.md"
+    new_note = "projects/test-project/notes/final.md"
+    assert (
+        cli.main(
+            [
+                "note",
+                "write",
+                "--path",
+                old_note,
+                "--text",
+                "# Draft\n\nReward collapse needle.\n",
+                "--offline",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+
+    assert (
+        cli.main(
+            [
+                "note",
+                "search",
+                "--query",
+                "collapse needle",
+                "--project",
+                "test-project",
+                "--offline",
+            ]
+        )
+        == 0
+    )
+    hits = json.loads(capsys.readouterr().out)
+    assert any(hit["path"] == old_note for hit in hits)
+
+    assert (
+        cli.main(["note", "rename", "--old", old_note, "--new", new_note, "--offline"])
+        == 0
+    )
+    renamed = json.loads(capsys.readouterr().out)
+    assert renamed["path"] == new_note
+    assert cli.main(["note", "delete", "--path", new_note, "--offline"]) == 0
+    capsys.readouterr()
+
+    # Layout show / save (runs & explorer), state, and resources offline
+    assert (
+        cli.main(
+            [
+                "layout",
+                "show",
+                "test-project",
+                "--name",
+                "explorer",
+                "--no-catalog",
+                "--offline",
+            ]
+        )
+        == 0
+    )
+    exp_layout = json.loads(capsys.readouterr().out)
+    assert exp_layout["id"] == "explorer"
+    layout_file = tmp_path / "explorer.json"
+    layout_file.write_text(json.dumps({"pinned_runs": ["r1"]}), encoding="utf-8")
+    assert (
+        cli.main(
+            [
+                "layout",
+                "save",
+                "test-project",
+                "--name",
+                "explorer",
+                "--file",
+                str(layout_file),
+                "--expected-revision",
+                str(exp_layout["revision"]),
+                "--no-catalog",
+                "--offline",
+            ]
+        )
+        == 0
+    )
+    saved = json.loads(capsys.readouterr().out)
+    assert saved["revision"] == exp_layout["revision"] + 1
+    assert saved["payload"]["pinned_runs"] == ["r1"]
+
+    assert cli.main(["state", "test-project", "--offline"]) == 0
+    st = json.loads(capsys.readouterr().out)
+    assert "sections" in st and "revision" in st
+
+    assert cli.main(["resources", "test-project", "r1", "--offline"]) == 0
+    assert json.loads(capsys.readouterr().out) == []
+
+
+def test_cli_http_routes_for_new_project_group_note_and_layout_actions(
+    experiment, api, monkeypatch, tmp_path, capsys
+):
+    capsys.readouterr()
+
+    def fake_request(method, path, payload=None):
+        resp = api.request(method, "/api/vis/v1" + path, json=payload)
+        if resp.status_code >= 400:
+            raise ValueError(resp.text)
+        return resp.json()
+
+    monkeypatch.setattr(cli, "request", fake_request)
+
+    assert cli.main(["project", "update", "test-project", "--brief", "HTTP brief"]) == 0
+    assert json.loads(capsys.readouterr().out)["brief"] == "HTTP brief"
+
+    assert cli.main(["group", "create", "test-project", "--name", "http-grp"]) == 0
+    gid = json.loads(capsys.readouterr().out)["id"]
+    assert cli.main(["group", "delete", "test-project", "--id", gid]) == 0
+    assert json.loads(capsys.readouterr().out)["deleted"] is True
+
+    src = "projects/test-project/notes/http-old.md"
+    dst = "projects/test-project/notes/http-new.md"
+    assert cli.main(["note", "write", "--path", src, "--text", "unique-http-hit"]) == 0
+    capsys.readouterr()
+    assert cli.main(["note", "search", "--query", "unique-http-hit"]) == 0
+    assert any(h["path"] == src for h in json.loads(capsys.readouterr().out))
+    assert cli.main(["note", "rename", "--old", src, "--new", dst]) == 0
+    assert json.loads(capsys.readouterr().out)["path"] == dst
+
+    assert (
+        cli.main(
+            ["layout", "show", "test-project", "--name", "explorer", "--no-catalog"]
+        )
+        == 0
+    )
+    assert json.loads(capsys.readouterr().out)["id"] == "explorer"

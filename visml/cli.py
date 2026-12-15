@@ -8,7 +8,12 @@ import os
 import sys
 from pathlib import Path
 from urllib.error import HTTPError
+from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
+
+
+def _seg(value: str) -> str:
+    return quote(value, safe="")
 
 
 def request(method, path, payload=None):
@@ -59,6 +64,17 @@ def parser():
     s.add_argument("--check-storage", action="store_true")
 
     s = sub.add_parser("projects", help="List all local projects")
+    s.add_argument("--offline", action="store_true")
+
+    s = sub.add_parser("project", help="Inspect, create, or update project metadata")
+    s.add_argument("action", choices=["info", "create", "update"])
+    s.add_argument("project")
+    s.add_argument("--name")
+    s.add_argument("--brief")
+    s.add_argument("--repo")
+    s.add_argument("--primary-metric")
+    s.add_argument("--target", type=float)
+    s.add_argument("--baseline-run")
     s.add_argument("--offline", action="store_true")
 
     s = sub.add_parser(
@@ -137,7 +153,7 @@ def parser():
     s.add_argument("--offline", action="store_true")
 
     s = sub.add_parser("group", help="List or manage run groups")
-    s.add_argument("action", choices=["list", "create", "add", "remove"])
+    s.add_argument("action", choices=["list", "create", "delete", "add", "remove"])
     s.add_argument("project")
     s.add_argument("--name")
     s.add_argument("--id")
@@ -208,10 +224,18 @@ def parser():
     s.add_argument("--run")
     s.add_argument("--offline", action="store_true")
 
-    s = sub.add_parser("note", help="List, read, write, or delete Markdown notes")
-    s.add_argument("action", choices=["list", "show", "write", "delete"])
+    s = sub.add_parser(
+        "note", help="List, read, write, rename, delete, or search Markdown notes"
+    )
+    s.add_argument(
+        "action", choices=["list", "show", "write", "rename", "delete", "search"]
+    )
     s.add_argument("--path")
+    s.add_argument("--old", help="Source note path for rename (defaults to --path)")
+    s.add_argument("--new", help="Destination note path for rename")
     s.add_argument("--project")
+    s.add_argument("--query", default="", help="Search query for note search")
+    s.add_argument("--limit", type=int, default=100)
     s.add_argument("--file", type=Path, help="Read Markdown from file (or - for stdin)")
     s.add_argument("--text", help="Inline Markdown content for write")
     s.add_argument("--expected-hash", help="Optional CAS hash check")
@@ -229,19 +253,27 @@ def parser():
     s.add_argument("--query", default="")
     s.add_argument("--offline", action="store_true")
 
-    s = sub.add_parser("layout", help="Show or save dashboard panel layout")
+    s = sub.add_parser("layout", help="Show or save workspace layout (runs / explorer)")
     s.add_argument("action", choices=["show", "save"])
     s.add_argument("project")
     s.add_argument("--name", default="runs")
     s.add_argument("--file", type=Path)
     s.add_argument("--expected-revision", type=int)
+    s.add_argument(
+        "--no-catalog",
+        action="store_true",
+        help="Skip metric catalog resolution (saved layout / pure CAS commit)",
+    )
+    s.add_argument("--offline", action="store_true")
 
     s = sub.add_parser("state", help="Get project invalidation state digest")
     s.add_argument("project")
+    s.add_argument("--offline", action="store_true")
 
     s = sub.add_parser("resources", help="List imported resources for a run")
     s.add_argument("project")
     s.add_argument("run")
+    s.add_argument("--offline", action="store_true")
 
     s = sub.add_parser("import-resources", help="Import resource manifest for a run")
     s.add_argument("project")
@@ -380,7 +412,7 @@ def execute(a):
             from visml import overview
 
             return overview.project_overview(a.project)
-        return request("GET", f"/projects/{a.project}/overview")
+        return request("GET", f"/projects/{_seg(a.project)}/overview")
     if cmd == "show":
         kw = {"address": a.address, "run_ids": a.runs.split(",") if a.runs else None}
         if a.offline:
@@ -390,6 +422,36 @@ def execute(a):
         return request("POST", "/resolve", kw)
     if cmd == "projects":
         return tracking.projects() if a.offline else request("GET", "/projects")
+    if cmd == "project":
+        if a.action == "info":
+            return (
+                tracking.project_info(a.project)
+                if a.offline
+                else request("GET", f"/projects/{_seg(a.project)}")
+            )
+        patch = {
+            key: value
+            for key, value in (
+                ("name", a.name),
+                ("brief", a.brief),
+                ("repo", a.repo),
+                ("primary_metric", a.primary_metric),
+                ("target", a.target),
+                ("baseline_run", a.baseline_run),
+            )
+            if value is not None
+        }
+        if a.action == "create":
+            return (
+                tracking.create_project(a.project, **patch)
+                if a.offline
+                else request("POST", "/projects", {"id": a.project, **patch})
+            )
+        return (
+            tracking.update_project(a.project, patch)
+            if a.offline
+            else request("PATCH", f"/projects/{_seg(a.project)}", patch)
+        )
     if cmd == "runs":
         kw = {
             "sort_by": a.sort_by,
@@ -400,21 +462,19 @@ def execute(a):
         return (
             tracking.query_runs(a.project, **kw)
             if a.offline
-            else request("POST", f"/projects/{a.project}/runs/query", kw)
+            else request("POST", f"/projects/{_seg(a.project)}/runs/query", kw)
         )
     if cmd == "run-info":
-        from urllib.parse import quote
-
         return (
             tracking.run_detail(a.project, a.run)
             if a.offline
-            else request("GET", f"/projects/{a.project}/runs/{quote(a.run, safe='')}")
+            else request("GET", f"/projects/{_seg(a.project)}/runs/{_seg(a.run)}")
         )
     if cmd == "catalog":
         return (
             tracking.catalog(a.project)
             if a.offline
-            else request("GET", f"/projects/{a.project}/metrics/catalog")
+            else request("GET", f"/projects/{_seg(a.project)}/metrics/catalog")
         )
     if cmd == "metrics":
         kw = {
@@ -430,30 +490,44 @@ def execute(a):
         return (
             tracking.metric_query(a.project, **kw)
             if a.offline
-            else request("POST", f"/projects/{a.project}/metrics/query", kw)
+            else request("POST", f"/projects/{_seg(a.project)}/metrics/query", kw)
         )
     if cmd == "group":
-        prefix = f"/projects/{a.project}/groups"
+        prefix = f"/projects/{_seg(a.project)}/groups"
         if a.action == "list":
             return tracking.groups(a.project) if a.offline else request("GET", prefix)
         if a.action == "create":
-            return request(
-                "POST",
-                prefix,
-                {
-                    "name": a.name,
-                    "id": a.id,
-                    "objective_metric": a.objective,
-                    "goal": a.goal,
-                    "replicate_key": a.replicate_key,
-                },
+            if not a.name:
+                raise ValueError("--name is required")
+            payload = {
+                "name": a.name,
+                "id": a.id,
+                "objective_metric": a.objective,
+                "goal": a.goal,
+                "replicate_key": a.replicate_key,
+            }
+            return (
+                tracking.save_group(a.project, **payload)
+                if a.offline
+                else request("POST", prefix, payload)
             )
+        if not a.id:
+            raise ValueError("--id is required")
+        if a.action == "delete":
+            return (
+                tracking.delete_group(a.project, a.id)
+                if a.offline
+                else request("DELETE", f"{prefix}/{_seg(a.id)}")
+            )
+        if not a.run:
+            raise ValueError("--run is required")
+        if a.offline:
+            return tracking.group_member(a.project, a.id, a.run, add=a.action == "add")
         return request(
-            "PUT" if a.action == "add" else "DELETE", prefix + f"/{a.id}/runs/{a.run}"
+            "PUT" if a.action == "add" else "DELETE",
+            f"{prefix}/{_seg(a.id)}/runs/{_seg(a.run)}",
         )
     if cmd == "note":
-        from urllib.parse import quote, urlencode
-
         from visml import notes
 
         if a.action == "list":
@@ -461,6 +535,26 @@ def execute(a):
                 return notes.list_notes(a.project)
             qs = "?" + urlencode({"project": a.project}) if a.project else ""
             return request("GET", "/notes" + qs)
+        if a.action == "search":
+            if a.offline:
+                return notes.search_notes(a.query, project=a.project, limit=a.limit)
+            params: dict[str, object] = {"q": a.query, "limit": a.limit}
+            if a.project:
+                params["project"] = a.project
+            return request("GET", "/notes/search?" + urlencode(params))
+        if a.action == "rename":
+            old_path = a.old or a.path
+            if not old_path or not a.new:
+                raise ValueError("--old (or --path) and --new are required")
+            return (
+                notes.rename_note(old_path, a.new)
+                if a.offline
+                else request(
+                    "POST",
+                    "/notes/rename",
+                    {"old_path": old_path, "new_path": a.new},
+                )
+            )
         if not a.path:
             raise ValueError("--path is required")
         if a.action == "show":
@@ -507,7 +601,13 @@ def execute(a):
 
         return import_resources(a.project, a.run, a.file)
     if cmd == "resources":
-        return request("GET", f"/projects/{a.project}/runs/{a.run}/resources")
+        if a.offline:
+            from visml.resources import list_resources
+
+            return list_resources(a.project, a.run)
+        return request(
+            "GET", f"/projects/{_seg(a.project)}/runs/{_seg(a.run)}/resources"
+        )
     if cmd in ("compare", "aggregate"):
         payload = {"metric_keys": a.keys.split(","), "x_axis": a.axis}
         if cmd == "compare":
@@ -525,7 +625,7 @@ def execute(a):
             payload.update(
                 left_run_id=a.left, right_run_id=a.right, include_code=a.include_code
             )
-            return request("POST", f"/projects/{a.project}/runs/compare", payload)
+            return request("POST", f"/projects/{_seg(a.project)}/runs/compare", payload)
         if a.offline:
             from visml import comparison
 
@@ -536,19 +636,43 @@ def execute(a):
                 x_axis=a.axis,
             )
         return request(
-            "POST", f"/projects/{a.project}/groups/{a.group}/aggregate", payload
+            "POST",
+            f"/projects/{_seg(a.project)}/groups/{_seg(a.group)}/aggregate",
+            payload,
         )
     if cmd == "layout":
-        prefix = f"/projects/{a.project}/layouts/{a.name}"
+        prefix = f"/projects/{_seg(a.project)}/layouts/{_seg(a.name)}"
+        qs = "?include_catalog=0" if a.no_catalog else ""
         if a.action == "show":
-            return request("GET", prefix)
+            if a.offline:
+                from visml import layouts
+
+                return (
+                    layouts.get_saved_layout(a.project, a.name)
+                    if a.no_catalog
+                    else layouts.get_layout(a.project, a.name)
+                )
+            return request("GET", prefix + qs)
         if a.file is None or a.expected_revision is None:
             raise ValueError("--file and --expected-revision are required")
+        layout_payload = _read_json_input(a.file)
+        if a.offline:
+            from visml import layouts
+
+            return (
+                layouts.commit_layout(
+                    a.project, layout_payload, a.expected_revision, name=a.name
+                )
+                if a.no_catalog
+                else layouts.save_layout(
+                    a.project, layout_payload, a.expected_revision, name=a.name
+                )
+            )
         return request(
             "PUT",
-            prefix,
+            prefix + qs,
             {
-                "payload": _read_json_input(a.file),
+                "payload": layout_payload,
                 "expected_revision": a.expected_revision,
             },
         )
@@ -583,11 +707,9 @@ def execute(a):
             a.project, a.id, batch_size=a.batch_size, max_batches=a.max_batches
         )
     if cmd == "idea":
-        from urllib.parse import urlencode
-
         from visml import ideas
 
-        prefix = f"/projects/{a.project}"
+        prefix = f"/projects/{_seg(a.project)}"
         if a.action == "list":
             return (
                 ideas.snapshot(a.project)
@@ -631,11 +753,9 @@ def execute(a):
             )
         return request("PATCH", "/ideas/properties", payload)
     if cmd == "episode":
-        from urllib.parse import quote
-
         from visml import episodes
 
-        prefix = f"/projects/{a.project}"
+        prefix = f"/projects/{_seg(a.project)}"
         if a.action == "show":
             if not a.id:
                 raise ValueError("--id is required")
@@ -694,7 +814,7 @@ def execute(a):
     if cmd == "table":
         from visml import tables
 
-        prefix = f"/projects/{a.project}"
+        prefix = f"/projects/{_seg(a.project)}"
         if a.action == "catalog":
             return (
                 tables.table_catalog(a.project)
@@ -725,8 +845,6 @@ def execute(a):
             else request("POST", prefix + "/tables/query", query)
         )
     if cmd == "console":
-        from urllib.parse import quote, urlencode
-
         if a.offline:
             from visml.capture import captured_logs
 
@@ -735,17 +853,15 @@ def execute(a):
             )
         qs = urlencode({"stream": a.stream, "offset": a.offset, "limit": a.limit})
         return request(
-            "GET", f"/projects/{a.project}/runs/{quote(a.run, safe='')}/console?{qs}"
+            "GET", f"/projects/{_seg(a.project)}/runs/{_seg(a.run)}/console?{qs}"
         )
     if cmd == "artifact":
-        from urllib.parse import quote
-
         if a.action == "list":
             if a.offline:
                 from visml import lifecycle
 
                 return lifecycle.artifact_catalog(a.project)
-            return request("GET", f"/projects/{a.project}/artifacts")
+            return request("GET", f"/projects/{_seg(a.project)}/artifacts")
         if not a.run:
             raise ValueError("--run is required")
         if a.offline:
@@ -755,7 +871,7 @@ def execute(a):
                 a.project, run_name=None, run_id=a.run
             )
         return request(
-            "GET", f"/projects/{a.project}/runs/{quote(a.run, safe='')}/artifacts"
+            "GET", f"/projects/{_seg(a.project)}/runs/{_seg(a.run)}/artifacts"
         )
     if cmd == "search":
         if a.offline:
@@ -764,7 +880,7 @@ def execute(a):
             return context_index.search(a.project, a.query, kinds=a.kind, limit=a.limit)
         return request(
             "POST",
-            f"/projects/{a.project}/contexts/search",
+            f"/projects/{_seg(a.project)}/contexts/search",
             {
                 "query": a.query,
                 "kinds": a.kind,
@@ -772,7 +888,11 @@ def execute(a):
             },
         )
     if cmd == "state":
-        return request("GET", f"/projects/{a.project}/state")
+        if a.offline:
+            from visml import subscriptions
+
+            return subscriptions.state(a.project)
+        return request("GET", f"/projects/{_seg(a.project)}/state")
     if cmd == "convert-export":
         from visml.imports import convert_export
 
