@@ -159,19 +159,13 @@ def test_missing_and_unreadable_source(tmp_path: Path) -> None:
     assert "cannot read source" in check_documents(tmp_path, [path])[0].reason
 
 
-def test_default_allowlist_is_recursive_but_excludes_upstream(tmp_path: Path) -> None:
+def test_default_allowlist_is_recursive_and_ignores_unowned(tmp_path: Path) -> None:
     owned_tree(tmp_path)
-    for name in (
-        "docs/source/index.md",
-        "docs/upstream/CHANGELOG.md",
-        "archive/upstream/plans/old.md",
-        "unowned.md",
-    ):
-        put(tmp_path, name, "[historical syntax](not-present)")
-    put(tmp_path, "docs/guides/nested/page.md", "[broken](absent)")
+    put(tmp_path, "unowned.md", "[historical syntax](not-present)")
+    put(tmp_path, "docs/nested/page.md", "[broken](absent)")
     errors = check_documents(tmp_path)
     assert len(errors) == 1
-    assert errors[0].file == Path("docs/guides/nested/page.md")
+    assert errors[0].file == Path("docs/nested/page.md")
     (tmp_path / "README.md").unlink()
     assert any(
         error.file == Path("README.md") and "cannot read source" in error.reason

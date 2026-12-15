@@ -13,7 +13,6 @@ Converts historical `metrics` JSON rows into `vis_metric_chunks` /
 
 from __future__ import annotations
 
-import os
 import sqlite3
 import threading
 from collections.abc import Callable
@@ -23,17 +22,10 @@ from typing import Any
 import orjson
 
 from visml import columnar, indexing, read_guard
+from visml.sidecar import file_sig as _stat_sig
 from visml.storage import db, project_path
 
 DEFAULT_BATCH_ROWS = 8192
-
-
-def _stat_sig(path: Path) -> tuple[int, int, int]:
-    try:
-        st = os.stat(path)
-        return (st.st_ino, st.st_mtime_ns, st.st_size)
-    except OSError:
-        return (0, 0, 0)
 
 
 def _list_metric_runs(conn: sqlite3.Connection) -> list[str]:

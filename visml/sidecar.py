@@ -9,6 +9,7 @@ Zero imports from other `visml.*` or `trackio.*` modules. Centralizes:
 from __future__ import annotations
 
 import hashlib
+import os
 import sqlite3
 import threading
 from collections.abc import Callable
@@ -16,6 +17,15 @@ from pathlib import Path
 
 CACHE_DIRNAME = ".visml-cache"
 DEFAULT_MAX_PAGES = 65536  # ~256 MiB at 4 KiB pages
+
+
+def file_sig(path: Path) -> tuple[int, int, int]:
+    """Return `(inode, mtime_ns, size)` for a file path, or `(0, 0, 0)` if missing."""
+    try:
+        st = os.stat(path)
+        return (st.st_ino, st.st_mtime_ns, st.st_size)
+    except OSError:
+        return (0, 0, 0)
 
 
 class StripedLocks:

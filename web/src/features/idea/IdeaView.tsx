@@ -1535,7 +1535,6 @@ export function IdeaView({
       {/* Minimalist Thought Card Modal (Agent-populated supplementary info) */}
       <ThoughtBlockPeek
         api={api}
-        projectId={projectId}
         block={activeBlock}
         allBlocks={blocks}
         groups={groups}

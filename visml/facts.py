@@ -1,4 +1,4 @@
-"""Shared factual identity, revision clocks, mutation trackers, and query memory caches (T02 Facts).
+"""Shared factual identity, revision clocks, mutation trackers, and query memory caches.
 
 Decouples derived projections (tables, series cache, subscriptions, layouts, overview)
 from reaching into ``tracking`` internals while keeping factual clocks authoritative.
@@ -9,13 +9,13 @@ from __future__ import annotations
 import os
 import threading
 from collections import OrderedDict
-from pathlib import Path
 from typing import Any, NamedTuple
 
 import orjson
 
 from visml import read_guard
 from visml.projections import ensure_mutation_tracker as ensure_mutation_tracker
+from visml.sidecar import file_sig as file_sig
 from visml.storage import db, digest, project_path
 
 _QUERY_MEM_CACHE_MAX = 64
@@ -27,21 +27,6 @@ def clear_query_mem_cache() -> None:
     """Clear the bounded in-process factual query cache."""
     with _QUERY_MEM_LOCK:
         _QUERY_MEM_CACHE.clear()
-
-
-def open_cache_db(db_fn, project: str, *, busy_timeout_ms: int = 250):
-    """Open a derived-cache write connection cleanly whether or not `db_fn` is monkeypatched."""
-    if db_fn is db:
-        return db_fn(project, section="cache", busy_timeout_ms=busy_timeout_ms)
-    return db_fn(project)
-
-
-def file_sig(path: Path) -> tuple[int, int, int]:
-    try:
-        st = os.stat(path)
-        return (st.st_ino, st.st_mtime_ns, st.st_size)
-    except OSError:
-        return (0, 0, 0)
 
 
 def db_identity(project: str) -> tuple[str, int]:
@@ -161,30 +146,6 @@ def read_mutation_seqs(conn) -> tuple[bool, dict[str, int]]:
     return True, seqs
 
 
-def resolve_write_mutation_seq(
-    write_conn,
-    rid: str,
-    rev: int,
-    read_tracker_ready: bool,
-    read_mut_seq: int,
-) -> int:
-    """Resolve the safe mutation_seq to persist alongside a derived cache entry."""
-    if read_tracker_ready:
-        return read_mut_seq
-    cur_rev_row = write_conn.execute(
-        "SELECT revision FROM vis_data_revisions WHERE run_id=?",
-        (rid,),
-    ).fetchone()
-    cur_rev = int(cur_rev_row[0]) if cur_rev_row else 0
-    if cur_rev != rev:
-        return -1
-    cur_mut_row = write_conn.execute(
-        "SELECT mutation_seq FROM vis_metrics_mutations WHERE run_id=?",
-        (rid,),
-    ).fetchone()
-    return int(cur_mut_row[0]) if cur_mut_row else 0
-
-
 def read_table_revisions(conn) -> tuple[bool, dict[str, int]]:
     """Return `(tracker_ready, {run_id: table_revision})` from a readonly connection."""
     has_table = bool(
@@ -231,27 +192,3 @@ def read_table_pointer_watermark(conn) -> int | None:
     if row is None:
         return None
     return int(row[0])
-
-
-def resolve_write_table_rev(
-    write_conn,
-    rid: str,
-    data_rev: int,
-    read_tracker_ready: bool,
-    read_table_rev: int,
-) -> int:
-    """Resolve the safe table_rev to persist alongside a table catalog/index entry."""
-    if read_tracker_ready:
-        return read_table_rev
-    cur_rev_row = write_conn.execute(
-        "SELECT revision FROM vis_data_revisions WHERE run_id=?",
-        (rid,),
-    ).fetchone()
-    cur_rev = int(cur_rev_row[0]) if cur_rev_row else 0
-    if cur_rev != data_rev:
-        return -1
-    cur_tbl_row = write_conn.execute(
-        "SELECT revision FROM vis_table_revisions WHERE run_id=?",
-        (rid,),
-    ).fetchone()
-    return int(cur_tbl_row[0]) if cur_tbl_row else 0

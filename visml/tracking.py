@@ -36,9 +36,8 @@ from visml.storage import (
 )
 
 _SERIES_CACHE_MAX_POINTS = metric_projection.SERIES_CACHE_MAX_POINTS
-_STREAMING_RAW_THRESHOLD = metric_projection.STREAMING_RAW_THRESHOLD
 _STREAMING_RUN_THRESHOLD = metric_projection.STREAMING_RUN_THRESHOLD
-_NONFINITE_STRS = frozenset(("NaN", "Infinity", "-Infinity"))
+_NONFINITE_STRS = metric_projection.NONFINITE_STRS
 
 _PROJECT_META_LOCK = threading.Lock()
 _PROJECT_META_CACHE: dict[str, tuple[tuple[Any, ...], dict[str, Any]]] = {}
@@ -55,12 +54,8 @@ _db_identity = facts.db_identity
 _query_mem_get = facts.query_mem_get
 _query_mem_put = facts.query_mem_put
 clear_query_mem_cache = facts.clear_query_mem_cache
-_ensure_mutation_tracker = facts.ensure_mutation_tracker
 _read_mutation_seqs = facts.read_mutation_seqs
 _minmax_sample_tuples = metric_projection.minmax_sample_tuples
-_scan_run_rows_sql = metric_projection.scan_run_rows_sql
-_StreamingSeriesAccumulator = metric_projection.StreamingSeriesAccumulator
-_materialize_cached_series = metric_projection.materialize_cached_series
 
 
 def _source_provenance(
@@ -113,10 +108,7 @@ def create_project(project: str, **info):
     return update_project(project, info)
 
 
-def project_info(project):
-    with db(project, readonly=True) as conn:
-        row = conn.execute("SELECT payload FROM vis_project_info WHERE id=1").fetchone()
-    return {"id": project, **(orjson.loads(row[0]) if row else {})}
+project_info = facts.project_info
 
 
 def update_project(project, patch):
@@ -2339,33 +2331,6 @@ def metric_query(
             prune_metrics=True,
         )
     return result
-
-
-def minmax_sample(points, budget):
-    if len(points) <= budget:
-        return points
-    if budget < 4:
-        return [points[0], points[-1]]
-    buckets = (budget - 2) // 2
-    result = [points[0]]
-    interior = points[1:-1]
-    for i in range(buckets):
-        chunk = interior[
-            i * len(interior) // buckets : (i + 1) * len(interior) // buckets
-        ]
-        finite = [
-            (j, p)
-            for j, p in enumerate(chunk)
-            if isinstance(p["y"], (int, float)) and math.isfinite(p["y"])
-        ]
-        if not finite:
-            result.append(chunk[0])
-            continue
-        lo = min(finite, key=lambda t: t[1]["y"])
-        hi = max(finite, key=lambda t: t[1]["y"])
-        for _, point in sorted({lo[0]: lo, hi[0]: hi}.values()):
-            result.append(point)
-    return result + [points[-1]]
 
 
 def logs(project, rid, after=0, limit=200):

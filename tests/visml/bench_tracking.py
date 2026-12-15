@@ -1,6 +1,6 @@
 """Opt-in offline workloads for make benchmark (tracking-v3).
 
-See docs/development/BENCHMARKS.md for methodology, scope, and provenance.
+See docs/DEVELOPMENT.md for benchmark usage and scope.
 """
 
 from __future__ import annotations

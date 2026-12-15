@@ -1,4 +1,4 @@
-"""Committed-fact metric summary reducer and manual-override ledger (A0).
+"""Committed-fact metric summary reducer and manual-override ledger.
 
 The SDK checkpoints projections independently of the native fact transaction.
 Separates three distinct progress states:
@@ -24,7 +24,6 @@ from visml.storage import digest, dumps
 __all__ = [
     "summary_at_snapshot",
     "summary_at_snapshot_with_checkpoint",
-    "publish_summary_checkpoints",
     "resume_summary",
     "ensure_committed_summary_table",
     "filter_summary_values",
@@ -369,43 +368,6 @@ def summary_at_snapshot(conn, state):
     """Strict catalog and comparison reads share the caller's pinned snapshot."""
     merged, _ = summary_at_snapshot_with_checkpoint(conn, state)
     return merged
-
-
-def publish_summary_checkpoints(
-    conn: sqlite3.Connection, checkpoints: list[dict[str, Any]]
-) -> int:
-    """Advance stale auto-summary cursors with strict CAS without touching manual overrides."""
-    if not checkpoints or not tracked_schema(conn) or not _has_sequence(conn):
-        return 0
-    updated = 0
-    for cp in checkpoints:
-        cur = conn.execute(
-            """UPDATE vis_committed_summaries
-            SET last_rowid=?, defs_hash=?, auto_summary=?, stats=?, mutation_seq=?
-            WHERE run_id=?
-              AND last_rowid=?
-              AND mutation_seq=?
-              AND ? = COALESCE((SELECT mutation_seq FROM vis_metrics_mutations WHERE run_id=?), 0)
-              AND EXISTS (
-                  SELECT 1 FROM vis_run_state WHERE run_id=? AND metric_defs=?
-              )""",
-            (
-                cp["last_rowid"],
-                cp["defs_hash"],
-                dumps(cp["auto_summary"]),
-                dumps(cp["stats"]),
-                cp["mutation_seq"],
-                cp["run_id"],
-                cp["prev_last_rowid"],
-                cp["prev_mutation_seq"],
-                cp["mutation_seq"],
-                cp["run_id"],
-                cp["run_id"],
-                cp["raw_metric_defs"],
-            ),
-        )
-        updated += cur.rowcount
-    return updated
 
 
 def sync_committed_summary(

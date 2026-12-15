@@ -320,7 +320,7 @@ def test_ci_uses_shared_make_targets_and_no_upstream_jobs():
         "make test-web",
         "make build-web",
     } <= commands
-    assert len(list((REPO / ".github/workflows/upstream").glob("*.yml.disabled"))) == 15
+    assert not (REPO / ".github/workflows/upstream").exists()
 
 
 @pytest.mark.parametrize(

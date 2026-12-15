@@ -1,4 +1,4 @@
-"""Content-addressed invalidation state, including external Markdown & DB edits (T15 SectionVersions).
+"""Content-addressed invalidation state, including external Markdown & DB edits.
 
 A digest is a state token, not a monotonic counter. Clients re-fetch projections when
 it changes. Each section cache is keyed strictly by its true causal inputs:
@@ -22,6 +22,7 @@ from time import monotonic
 from typing import Any
 
 from visml import facts, ideas, notes
+from visml.sidecar import file_sig as _stat_sig
 from visml.storage import (
     data_root,
     db,
@@ -42,14 +43,6 @@ _IDEAS_STATE_CACHE: dict[
         str,
     ],
 ] = {}
-
-
-def _stat_sig(path: Path) -> tuple[int, int, int]:
-    try:
-        st = os.stat(path)
-        return (st.st_ino, st.st_mtime_ns, st.st_size)
-    except OSError:
-        return (0, 0, 0)
 
 
 class MetricWatch:

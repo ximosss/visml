@@ -285,9 +285,12 @@ def parser():
     s.add_argument("--file", type=Path, required=True)
     s.add_argument("--output", type=Path, required=True)
 
-    s = sub.add_parser("export-wandb", help="Export a run from a local W&B server")
+    s = sub.add_parser("export-wandb", help="Export a run from a W&B server")
     s.add_argument("run_path")
-    s.add_argument("--base-url", default="http://127.0.0.1:45873")
+    s.add_argument(
+        "--base-url",
+        default=os.environ.get("WANDB_BASE_URL", "https://api.wandb.ai"),
+    )
     s.add_argument("--output", type=Path, required=True)
     s.add_argument(
         "--jsonl", action="store_true", help="Stream a resumable JSONL export"

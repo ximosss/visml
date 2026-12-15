@@ -109,7 +109,7 @@ export function SettingsDialog({
               <TabsTrigger value="storage">{t('settings.tab.storage')}</TabsTrigger>
             </TabsList>
 
-            {/* General: Theme, Language, Font Size, Live Sync */}
+            {/* General: Language, Theme, Font Size */}
             <TabsContent value="general" className="space-y-5">
               {/* Language */}
               <div className="space-y-2">

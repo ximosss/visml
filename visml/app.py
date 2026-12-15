@@ -82,12 +82,12 @@ class Security:
 
 
 def create_app(
-    *, token=None, lock=True, allowed_hosts=None, materialize_legacy: bool | None = None
+    *, lock=True, allowed_hosts=None, materialize_legacy: bool | None = None
 ):
-    del token
     from trackio.asgi_app import create_trackio_starlette_app
     from trackio.server import WRITE_APIS, _api_registry
     from trackio.sqlite_storage import SQLiteStorage
+    from visml.sidecar import file_sig
 
     async def poll_inbox():
         from trackio.fragments import import_inbox_dir, local_inbox_dir
@@ -95,13 +95,6 @@ def create_app(
         # Cache per-project DB file signature when a project has no active sdk-shared runs
         # so idle background polling avoids opening every project SQLite DB every second.
         idle_reconcile_sigs: dict[str, tuple[tuple[int, int, int], ...]] = {}
-
-        def _file_sig(p: Path) -> tuple[int, int, int]:
-            try:
-                st = os.stat(p)
-                return (st.st_ino, st.st_mtime_ns, st.st_size)
-            except OSError:
-                return (0, 0, 0)
 
         def _poll_once() -> None:
             inbox = local_inbox_dir()
@@ -127,8 +120,8 @@ def create_app(
                 except (FileNotFoundError, ValueError):
                     continue
                 sig = (
-                    _file_sig(db_p),
-                    _file_sig(Path(f"{db_p}-wal")),
+                    file_sig(db_p),
+                    file_sig(Path(f"{db_p}-wal")),
                 )
                 if idle_reconcile_sigs.get(pid) == sig:
                     continue
@@ -143,8 +136,8 @@ def create_app(
                     idle_reconcile_sigs.pop(pid, None)
                 else:
                     idle_reconcile_sigs[pid] = (
-                        _file_sig(db_p),
-                        _file_sig(Path(f"{db_p}-wal")),
+                        file_sig(db_p),
+                        file_sig(Path(f"{db_p}-wal")),
                     )
 
         while True:
@@ -943,7 +936,7 @@ def create_app(
                 await asyncio.gather(*tasks, return_exceptions=True)
 
         async def _metrics_producer(self) -> None:
-            """Independent metric revision producer (T16 MetricLive)."""
+            """Independent metric revision producer."""
             watch = subscriptions.MetricWatch(self.project)
             try:
                 while True:
@@ -966,7 +959,7 @@ def create_app(
                 self._fail_channel(exc)
 
         async def _workspace_producer(self) -> None:
-            """Independent workspace section producer (T15 SectionVersions)."""
+            """Independent workspace section producer."""
             try:
                 await self.initial_metrics_sent.wait()
                 if self.failed is not None:
@@ -1056,9 +1049,7 @@ def create_app(
             channel.add(sub)
             return channel, sub
 
-        async def unsubscribe(
-            self, project: str, channel: _ProjectChannel, sub: _Subscriber
-        ) -> None:
+        async def unsubscribe(self, channel: _ProjectChannel, sub: _Subscriber) -> None:
             if channel.remove(sub):
                 self._evict(channel)
                 await channel.stop()
@@ -1150,7 +1141,7 @@ def create_app(
                     if tasks:
                         await asyncio.gather(*tasks, return_exceptions=True)
                     if channel is not None and sub is not None:
-                        await event_hub.unsubscribe(project, channel, sub)
+                        await event_hub.unsubscribe(channel, sub)
         except (WebSocketDisconnect, asyncio.TimeoutError):
             pass
         except (ValueError, KeyError, FileNotFoundError):

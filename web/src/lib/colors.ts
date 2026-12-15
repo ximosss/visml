@@ -47,9 +47,6 @@ export const SERIES_PALETTE_DARK = [
 
 export const PRIMARY_PALETTE_COUNT = 10;
 
-/** Default light-mode palette exported for backward compatibility. */
-export const SERIES_PALETTE = SERIES_PALETTE_LIGHT;
-
 export type SeriesTheme = 'light' | 'dark';
 
 export function getSeriesPalette(theme: SeriesTheme = 'light'): readonly string[] {
@@ -110,13 +107,11 @@ export function buildRunColorMap(
   });
 
   const useCounts = new Int32Array(palette.length);
-  const usedHexes = new Set<string>();
 
   const claimSlot = (runId: string, slot: number) => {
     const hex = palette[slot];
     map.set(runId, hex);
     useCounts[slot] += 1;
-    usedHexes.add(hex.toLowerCase());
   };
 
   // 1. Apply explicit user overrides first so auto-assigned colors avoid them.
@@ -125,9 +120,7 @@ export function buildRunColorMap(
       const custom = overrides[r.id];
       if (custom && /^#[0-9a-fA-F]{6}$/.test(custom)) {
         map.set(r.id, custom);
-        const low = custom.toLowerCase();
-        usedHexes.add(low);
-        const slot = slotByHex.get(low);
+        const slot = slotByHex.get(custom.toLowerCase());
         if (slot !== undefined) useCounts[slot] += 1;
       }
     }
@@ -183,7 +176,7 @@ export function buildRunColorMap(
           }
         }
       }
-      // If all 24 slots are used, balance evenly across all slots starting from hash
+      // If all 16 slots are used, balance evenly across all slots starting from hash
       if (chosen < 0) {
         let minCount = Infinity;
         for (let i = 0; i < palette.length; i++) {

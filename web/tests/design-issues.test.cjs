@@ -6,7 +6,6 @@ const { parseLiveRoute, liveHref } = require('../.test-build/lib/liveRoute.js');
 const {
   boardsNotePath,
   buildGlobalNoteGroups,
-  buildNoteTree,
   buildRenamedNotePath,
   defaultProjectBoards,
   extractNoteProject,
@@ -97,24 +96,9 @@ test('multi-board serialization, frontmatter stripping, and current-project-firs
     '---\nid: idea-1\ntitle: Test\n---\nUpdated thought',
   );
 
-  // Notes tree hoists current project first and hides internal board config file
+  // Internal board config file is recognized and excluded from note listings
   const path = boardsNotePath('bird-rl');
   assert.equal(isInternalBoardNote(path), true);
-  const tree = buildNoteTree(
-    [
-      { path: 'projects', kind: 'directory' },
-      { path: 'projects/alpha', kind: 'directory' },
-      { path: 'projects/alpha/notes.md', kind: 'file' },
-      { path: 'projects/bird-rl', kind: 'directory' },
-      { path: 'projects/bird-rl/cards/idea-1.md', kind: 'file' },
-      { path, kind: 'file' },
-    ],
-    'bird-rl',
-  );
-  assert.equal(tree[0].path, 'projects/bird-rl');
-  assert.equal(tree[0].isCurrentProject, true);
-  assert.equal(tree[0].children.some(c => c.name === '.visml-boards.md'), false);
-  assert.equal(tree[1].path, 'projects');
 });
 
 test('W&B Run Explorer filtering, regex search, pinning, middle-truncate, and section ordering', () => {

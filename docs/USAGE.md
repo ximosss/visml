@@ -1,0 +1,196 @@
+# Vis-ML Usage & Operations Guide
+
+## 1. Starting the Server & Notebook UI
+
+Default real data lives in `~/.vis-ml/` (override with `TRACKIO_DIR` or `vis --data-dir PATH` **before** importing the SDK).
+
+```sh
+# Backend service (default: ~/.vis-ml, bound to 127.0.0.1:7861)
+.venv/bin/vis doctor
+.venv/bin/vis serve
+
+# Development mode (isolated to current worktree's .local/data)
+make dev        # backend
+make dev-web    # Notebook UI (separate terminal, proxies /api/vis/v1)
+```
+
+- `vis serve` runs a single-worker Starlette ASGI server (`service.lock`), accepts only loopback `Host`/`Origin` requests (no local token), and exposes `/api/vis/v1/health`, `/api/vis/v1/schema`, and `/api/vis/v1/diagnostics`.
+- For remote viewing on a training server, forward the loopback port over SSH (`ssh -L 7861:127.0.0.1:7861 ...`) or put an authenticated reverse proxy in front of `/api/vis/v1` (including WebSockets). Do not expose `vis serve` directly to untrusted networks.
+
+---
+
+## 2. Recording Experiments from Python
+
+Training scripts write directly to local SQLite—**`vis serve` does not need to be running**.
+
+### Single-Process Logging
+
+```python
+import trackio as wandb
+
+with wandb.init(
+    project="llm-rl-math",
+    id="exp-001",
+    name="baseline",
+    group="seeds",
+    config={"lr": 1e-5, "seed": 42},
+    settings=wandb.Settings(disable_git=False),
+) as run:
+    wandb.define_metric("*", step_metric="step")
+    wandb.define_metric("loss", step_metric="step", summary="min")
+    for step in range(100):
+        wandb.log({"loss": 1 / (step + 1), "step": step})
+    run.summary["checked"] = True
+```
+
+- Supports stable IDs, `resume="allow"|"must"|"never"`, config updates, summary reducers (`min`/`max`/`mean`/`last`/`none`), `commit=False` accumulation, `finish(exit_code=...)`, `disabled` mode, `trackio.Table`, `Image`/`Audio`/`Video`, and `Trace`.
+- Automatic provenance captures command, Git commit, dirty flag, and bounded diff (`Settings(disable_git=True)` disables it). Do not log secrets in configs, commands, or diffs.
+- `run.flush()` waits for the background writer; inspect `run.write_failures` / `run.last_persisted_step`. Failed SQLite writes fall back to the local JSONL recovery inbox and are replayed by `vis serve`.
+
+### Process Console Capture
+
+```sh
+.venv/bin/vis run --project llm-rl-math --id exp-002 -- python train.py
+.venv/bin/vis console llm-rl-math exp-002 --stream stderr --limit 65536
+```
+
+### Local Multiprocess Recording (`shared` Mode)
+
+Multiple local POSIX processes can log into the same run ID without a running server:
+
+```python
+run = wandb.init(
+    project="llm-rl-math",
+    id="job-001",
+    resume="allow",
+    settings=wandb.Settings(
+        mode="shared",
+        x_label="orchestrator",
+        x_primary=True,
+        x_update_finish_state=False,
+    ),
+)
+```
+
+- Secondary processes pass the same `project`/`id` with distinct `x_label` and `x_primary=False`; designate one finisher with `x_update_finish_state=True`.
+- `x_primary` owns canonical config/name; global terminal status settles only after all registered producers exit. Explicit `log(step=...)` and cross-machine SQLite WAL are not supported.
+
+### Multimodal Rollout Episodes
+
+Use `visml.log_episode` for synchronous writes, or `visml.EpisodeWriter` for buffered, crash-durable training loops:
+
+```python
+from visml import EpisodeWriter
+
+# Drain EpisodeWriter before calling run.finish().
+with EpisodeWriter(run=run, max_pending=4) as writer:
+    for step, responses in enumerate(rollouts):
+        batch = [
+            dict(
+                step=step,
+                sample_id=r.prompt_id,
+                sampling_group="batch-0",
+                sample_index=i,
+                reward=r.reward,
+                scores={"exact": r.exact},
+                messages=r.messages,       # str or [{"type": "text"|"media", ...}]
+                tool_events=r.tool_events,
+                tokens=r.text_tokens,
+                streams={"advantage": r.advantages},
+            )
+            for i, r in enumerate(responses)
+        ]
+        writer.submit(batch)
+    writer.flush()
+```
+
+- Batches are validated on the calling thread, spooled atomically under `<data_root>/inbox/episodes/` (`durable=True` by default), and replayed idempotently on restart (`visml.replay_episode_spool()`).
+- Limits per batch: 256 episodes / 64 MiB encoded; per episode: 16 MB / 131,072 tokens / 64 numeric streams (streams ≥ 256 tokens are transparently compressed).
+- Existing `trackio.Trace` records appear automatically alongside episodes in Rollouts → `Traces`; `trackio.Table` and standalone media appear in Rollouts → `Samples` (compact summary tables also render inline in `Metrics`).
+
+---
+
+## 3. CLI & External Coding Agent Integration
+
+`vis` talks to `VISML_URL` (default `http://127.0.0.1:7861`), and core read/write commands accept `--offline` (with optional `--data-dir`) when no server is running.
+
+```sh
+# Discovery & queries
+vis projects
+vis overview llm-rl-math
+vis search llm-rl-math "loss" --kind metric --kind table --kind note
+vis runs llm-rl-math --sort-by summary.loss --limit 20
+vis metrics llm-rl-math --runs exp-001 --keys loss --axis defined --max-points 200
+vis compare llm-rl-math exp-001 exp-002 --keys loss,eval/acc --axis defined --include-code
+vis aggregate llm-rl-math GROUP_ID --keys eval/acc --axis defined
+vis show 'vis://llm-rl-math/run/exp-001/metric/loss@100..200' --offline
+
+# Tables, rollouts & artifacts
+vis table catalog llm-rl-math
+vis table query llm-rl-math --key eval/samples --sort-by step --descending --limit 50
+vis episode list llm-rl-math --include-native --search-content --search timeout --live
+vis artifact list llm-rl-math
+
+# Direct Markdown Notes & Ideas (auto-committed to local Git)
+vis note list --project llm-rl-math
+vis note write --path projects/llm-rl-math/notes/findings.md --file findings.md
+vis idea list llm-rl-math
+vis idea lineage llm-rl-math
+vis idea create llm-rl-math --file idea.json
+vis idea update llm-rl-math --file update.json
+```
+
+External coding agents (Codex, Claude Code, Antigravity, etc.) use [`.agents/skills/visml/SKILL.md`](../.agents/skills/visml/SKILL.md) (also packaged at `visml/skill/SKILL.md`) to discover these commands and write conclusions directly back into `<data_dir>/notes/`.
+
+---
+
+## 4. Notebook UI Overview
+
+- **FrontPage & Overview**: Switch recent projects, edit project brief/repo/primary metric/target/baseline run, and jump straight into Run Groups.
+- **Ideas & Notes (`#/p/{p}/idea`)**: Multi-board Thought Blocks (**Board / List / Lineage**) persisted in `projects/{p}/.visml-boards.md`, paired with a global/project Markdown tree, split reader, and live editor.
+- **Workspace (`#/p/{p}/workspace/{metrics|rollouts|artifacts}`)**:
+  - **Shared 4-layer Run Explorer**: Group/Working Set scope → multi-rule filter/group/sort → hover Eye visibility & Solo Focus → Checkbox batch actions.
+  - **Metrics**: Auto-sectioned charts with SwanLab 16-color matte palette, drag-and-drop panel/section ordering, live-preview Panel Editor, inline summary tables, and click-step jump to Rollouts.
+  - **Rollouts**: Unified `Traces` (raw verbatim collapsible Trace Viewer + token heatmaps) and `Samples` (lazy-loaded collapsible multimodal tables) with row-centric side-by-side comparison and live snapshot paging.
+  - **Artifacts**: Local model/dataset versions, aliases, sizes, and run input/output lineage.
+- **Open in Tab**: Panels, tables, runs, traces, samples, and side-by-side comparisons open as self-contained URL tabs (`#/p/{p}/run/{r}`, `#/p/{p}/view/{kind}?...`) that survive browser refreshes.
+
+---
+
+## 5. Import, Backup, Bundles & Offline Run Moves
+
+### Read-Only W&B Export & Import (requires `--extra vis-import`)
+
+```sh
+# Small/medium runs (JSON)
+vis export-wandb ENTITY/PROJECT/RUN_ID --base-url https://api.wandb.ai --output /private/run.json
+vis import llm-rl-math --file /private/run.json --dry-run
+vis import llm-rl-math --file /private/run.json --verify
+
+# Large runs (resumable streaming JSONL)
+vis export-wandb ENTITY/PROJECT/RUN_ID --output /private/run.jsonl --jsonl
+vis import-job create llm-rl-math --file /private/run.jsonl
+vis import-job run llm-rl-math --id IMPORT_ID --batch-size 1000
+```
+
+### Offline Backup, Project Bundles & Cross-Project Moves
+
+Stop `vis serve` and all training writers before running offline storage operations:
+
+```sh
+# Full data-root backup & atomic restore to a new directory
+vis --data-dir ~/.vis-ml backup --output /private/visml-backup.tar
+vis restore --file /private/visml-backup.tar --destination /private/restored-data
+
+# Single-project portable bundle
+vis --data-dir ~/.vis-ml export-project llm-rl-math --output /private/project.tar
+vis import-project --file /private/project.tar --destination /private/new-root
+
+# Offline cross-project run move & crash recovery
+vis --data-dir ~/.vis-ml move-run SOURCE_PROJECT RUN_ID TARGET_PROJECT --offline
+vis --data-dir ~/.vis-ml recover-moves
+vis doctor --check-storage
+```
+
+- Backups exclude `.visml-cache/` (rebuilt automatically on demand).
+- Run moves leave multi-hop `vis://` redirects and reserve deleted destination IDs to prevent silent reuse.

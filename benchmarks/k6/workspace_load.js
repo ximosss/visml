@@ -1,5 +1,5 @@
 // Grafana k6 concurrent HTTP + WebSocket load benchmark for Vis-ML (`vis serve`).
-// Run via `make benchmark-load` (see docs/development/BENCHMARKS.md).
+// Run via `make benchmark-load` (see docs/DEVELOPMENT.md).
 
 import http from 'k6/http';
 import ws from 'k6/ws';

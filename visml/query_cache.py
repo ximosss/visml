@@ -8,7 +8,6 @@ never contend on SQLite write locks with UI/CLI read paths (`runs`, `catalog`,
 from __future__ import annotations
 
 import hashlib
-import os
 import sqlite3
 import threading
 import time
@@ -27,6 +26,9 @@ from visml.sidecar import (
     open_sidecar_sqlite,
     sidecar_path,
 )
+from visml.sidecar import (
+    file_sig as _stat_sig,
+)
 
 _MAX_PAGES = DEFAULT_MAX_PAGES
 _MAX_METRICS_BLOBS = 64
@@ -34,14 +36,6 @@ _MAX_VERIFIED_CATALOG_RUNS = 1024
 _LOCKS = StripedLocks(64)
 _VERIFIED_LOCK = threading.Lock()
 _VERIFIED_CATALOG_RUNS: OrderedDict[tuple[Any, ...], None] = OrderedDict()
-
-
-def _stat_sig(path: Path) -> tuple[int, int, int]:
-    try:
-        st = os.stat(path)
-        return (st.st_ino, st.st_mtime_ns, st.st_size)
-    except OSError:
-        return (0, 0, 0)
 
 
 def _sidecar_change_token(path: Path) -> tuple[Any, ...]:

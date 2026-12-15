@@ -13,13 +13,8 @@ trackio.db
 node_modules/
 dist/
 build/
-tf_test_run/
-test.py
-screenshots/
-examples/mock_logbook_session/
-examples/files/object3d/
 .worktrees/
-# Vis-ML local data and administrator-only configuration
+# Vis-ML local data and sensitive files
 *.db
 *.db-wal
 *.db-shm

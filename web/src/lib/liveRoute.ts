@@ -28,8 +28,6 @@ export type ViewTarget =
   | { kind: 'compare-samples'; rows: SampleRowRef[] }
   | { kind: 'compare-traces'; episodeIds: string[] };
 
-export type ViewKind = ViewTarget['kind'];
-
 export interface LiveRoute {
   project: string;
   page: LiveSection;

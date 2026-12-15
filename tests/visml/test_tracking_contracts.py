@@ -1,6 +1,6 @@
 """Offline tracking contracts and differential property tests.
 
-See docs/development/BENCHMARKS.md for public suite provenance.
+See docs/DEVELOPMENT.md for benchmark and test suite commands.
 """
 
 from __future__ import annotations

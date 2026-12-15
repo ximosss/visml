@@ -22,7 +22,6 @@ import {
   useProjectSyncState,
   useResourceStore,
 } from '../../lib/useResourceStore';
-import { TooltipProvider } from '../../components/ui/tooltip';
 import { Button } from '../../components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '../../components/ui/dialog';
 import { NotebookErrorBoundary } from '../../components/notebook/ErrorBoundary';
@@ -574,7 +573,6 @@ function NotebookAppShell({ api }: { api: Api }) {
   return (
     <I18nProvider locale={locale} onChangeLocale={setLocale}>
       <OpenTabContext.Provider value={openTabApi}>
-      <TooltipProvider delayDuration={250}>
         <div className="flex h-screen flex-col overflow-hidden bg-[var(--bg-canvas)] text-[var(--ink-primary)]">
           <TopBar
             project={activeProject}
@@ -824,7 +822,6 @@ function NotebookAppShell({ api }: { api: Api }) {
           </Dialog>
 
         </div>
-      </TooltipProvider>
       </OpenTabContext.Provider>
     </I18nProvider>
   );

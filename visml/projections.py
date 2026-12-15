@@ -409,7 +409,7 @@ DERIVED_PROJECTIONS: tuple[ProjectionSpec, ...] = tuple(
 # Project-level derived caches cleared whenever a run is deleted.
 PROJECT_CACHE_TABLES: tuple[str, ...] = ("vis_query_cache",)
 
-# Current algorithm/format generation for series projections (A1).
+# Current algorithm/format generation for series projections.
 # v4 supersedes pre-fix v3 series checkpoints that could have been built from v1 columnar data.
 SERIES_PROJECTION_GENERATION = 4
 

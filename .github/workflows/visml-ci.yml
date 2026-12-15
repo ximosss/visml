@@ -35,7 +35,7 @@ jobs:
           version: "0.13.9"
       - name: Verify uv is on PATH
         run: uv --version
-      # This target owns frozen sync with vis-agent, vis-test and spaces extras.
+      # This target owns frozen sync with vis-test and spaces extras.
       - name: Install backend
         run: make install-backend
       # Scoped formatting/lint/typecheck and offline tests are owned by Makefile.

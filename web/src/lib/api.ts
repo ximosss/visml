@@ -1,5 +1,5 @@
 import type {
-  ConnectionStatus, IndexingProgress, Metric, MetricQuery, MetricQueryResult,
+  ConnectionStatus, Metric, MetricQuery, MetricQueryResult,
   Project, ProjectEvent, Run, RunDetail, RunQueryResult,
 } from './coreTypes';
 import type {
@@ -100,10 +100,6 @@ export class Api {
 
   catalog(project: string, signal?: AbortSignal): Promise<Metric[]> {
     return this.request(`${projectPath(project)}/metrics/catalog`, signal);
-  }
-
-  indexingStatus(project: string, signal?: AbortSignal): Promise<IndexingProgress> {
-    return this.request(`${projectPath(project)}/indexing`, signal);
   }
 
   query(project: string, query: MetricQuery, signal?: AbortSignal): Promise<MetricQueryResult> {

@@ -15,7 +15,6 @@ import { LiveMarkdownEditor } from '../../components/notebook/LiveMarkdownEditor
 
 interface ThoughtBlockPeekProps {
   api: Api;
-  projectId: string;
   block: ThoughtBlock | null;
   allBlocks: ThoughtBlock[];
   groups: RunGroup[];
@@ -41,10 +40,9 @@ interface UnifiedCardLink {
 }
 
 /**
- * Ultra-minimalist Thought Card modal:
- * Human writes only title + freeform Markdown; preset property forms are removed.
- * Supplementary links (related runs, related thought cards, related notes) are
- * written by agents and surfaced here as quiet, clickable context pills.
+ * Minimalist Thought Card modal:
+ * Humans edit title + freeform Markdown while agent-linked runs, cards, and notes
+ * surface as clickable context pills.
  */
 export function ThoughtBlockPeek({
   api,

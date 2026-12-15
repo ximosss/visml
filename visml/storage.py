@@ -621,7 +621,6 @@ def delete_run_extensions(cursor, run_id: str):
 
 def delete_run_files(project, run_id):
     """Best-effort cleanup, pinned to no-follow directory FDs (never a sibling target)."""
-    import os
     import re
     import shutil
     import stat

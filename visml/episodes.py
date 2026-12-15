@@ -1,4 +1,4 @@
-"""Native, framework-independent episode records (PRD L1–L4 backend).
+"""Native, framework-independent episode records.
 
 Public API: ensure_schema(conn), record_episode(project, run_id, **fields),
 list_episodes(project, **filters), get_episode(project, episode_id, *, run_id=None),
@@ -522,12 +522,6 @@ def _decode_payload(raw: str) -> dict:
     packed = data.pop("_packed_streams", None)
     if isinstance(packed, dict):
         data["streams"] = _unpack_streams(packed)
-    return data
-
-
-def _detail(row):
-    data = _decode_payload(row["payload"])
-    data["created_at"] = row["created_at"]
     return data
 
 
@@ -1131,7 +1125,7 @@ def compare_episodes(
 
 
 def episode_count(project: str) -> int:
-    """Lightweight readonly episode count port for Overview (T09 Episodes)."""
+    """Lightweight readonly episode count port for Overview."""
     with db(project, readonly=True) as conn:
         ep_row = conn.execute(
             "SELECT COUNT(*) AS n FROM sqlite_master WHERE name='vis_episodes'"

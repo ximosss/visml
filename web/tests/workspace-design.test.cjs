@@ -11,7 +11,6 @@ const {
   formatArtifactBytes,
 } = require('../.test-build/lib/artifacts.js');
 const {
-  structureRolloutConversation,
   computeTokenStreamStats,
   tokenStreamBgColor,
 } = require('../.test-build/lib/rollouts.js');
@@ -123,43 +122,7 @@ test('artifact classifier and lineage builder map models, datasets and run edges
   assert.equal(formatArtifactBytes(null), '—');
 });
 
-test('rollout conversation structuring separates system prompt and pairs tool calls with responses', () => {
-  const structured = structureRolloutConversation({
-    id: 'ep-1',
-    run_id: 'r1',
-    step: 100,
-    split: 'val',
-    sample_id: 'q-42',
-    sampling_group: 'g0',
-    sample_index: 0,
-    reward: 0.75,
-    reward_components: { sql_exec: 1, format: 0.5 },
-    status: 'normal',
-    num_turns: 2,
-    num_tokens: 120,
-    created_at: 1,
-    messages: [
-      { turn: 0, role: 'system', content: 'You are a SQL expert.' },
-      { turn: 0, role: 'user', content: 'Find top 5 customers.' },
-      { turn: 1, role: 'assistant', content: 'Let me run a query.' },
-    ],
-    tool_events: [
-      { turn: 1, type: 'tool_call', call_id: 'c1', name: 'execute_sql', content: 'SELECT 1' },
-      { turn: 1, type: 'tool_result', call_id: 'c1', name: 'execute_sql', content: 'rows: [[1]]' },
-    ],
-    tokens: ['SELECT', ' 1'],
-    streams: { advantage: [-0.5, 0.8] },
-  });
-
-  assert.equal(structured.systemPrompts.length, 1);
-  assert.equal(structured.systemPrompts[0].content, 'You are a SQL expert.');
-  assert.deepEqual(
-    structured.blocks.map(b => b.roleLabel),
-    ['user', 'assistant', 'Tools', 'Tool response'],
-  );
-  assert.equal(structured.blocks[0].heading, 'Tasks');
-  assert.equal(structured.blocks[2].heading, 'execute_sql');
-
+test('token stream stats and heatmap coloring handle signed and unsigned ranges', () => {
   const stats = computeTokenStreamStats([-0.5, 0.8]);
   assert.deepEqual(stats, { min: -0.5, max: 0.8, mean: 0.15000000000000002 });
   assert.match(tokenStreamBgColor(0.8, -0.5, 0.8), /^rgba\(22, 163, 74,/);

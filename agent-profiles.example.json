@@ -1,6 +1,0 @@
-{
-  "codex": {
-    "argv": ["/ABSOLUTE/PATH/TO/visml/tools/codex-acp/node_modules/.bin/codex-acp"],
-    "allowed_roots": ["/ABSOLUTE/PATH/TO/EXPERIMENT/REPOSITORIES"]
-  }
-}

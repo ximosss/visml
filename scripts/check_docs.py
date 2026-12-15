@@ -21,16 +21,10 @@ DOCUMENTS = (
     "CLAUDE.md",
     "CONTRIBUTING.md",
     "SECURITY.md",
-    "docs/README.md",
-    "docs/assets/chat-images/README.md",
-    "docs/upstream/README.md",
-    "archive/upstream/README.md",
     "tests/README.md",
-    ".github/workflows/upstream/README.md",
+    ".agents/skills/visml/SKILL.md",
 )
-DOCUMENT_DIRECTORIES = tuple(
-    f"docs/{name}" for name in ("product", "design", "status", "development", "guides")
-)
+DOCUMENT_DIRECTORIES = ("docs",)
 _ESCAPE = re.compile(r"\\([!\"#$%&'()*+,\-./:;<=>?@\[\]\\^_`{|}~])")
 
 

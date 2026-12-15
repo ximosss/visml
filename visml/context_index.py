@@ -178,29 +178,6 @@ def search(project, query="", kinds=None, limit=50):
     }
 
 
-def related_ideas(project, run_ids):
-    from visml.ideas import cards
-
-    addresses = {f"vis://{project}/run/{quote(rid, safe='')}" for rid in run_ids}
-    return [
-        {
-            key: card[key]
-            for key in (
-                "id",
-                "path",
-                "hash",
-                "frontmatter",
-                "source_project",
-                "cross_project",
-                "progress",
-                "issues",
-            )
-        }
-        for card in cards(project)
-        if any(run["address"] in addresses for run in card["runs"])
-    ]
-
-
 def metric_notes(project, metric_key):
     """Only notes that actually cite this project's metric, not every project note."""
     result = []

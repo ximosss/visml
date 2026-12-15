@@ -151,7 +151,6 @@ def admission_lock(root: Path, exclusive: bool = False):
 
 
 _root = resolve_root
-_regular = require_regular_file
 _project = validate_project_id
 _tables = sqlite_tables
 _lock = admission_lock

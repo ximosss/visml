@@ -18,7 +18,7 @@ SERIES_CACHE_MAX_POINTS = 512
 STREAMING_RAW_THRESHOLD = 2048
 STREAMING_RUN_THRESHOLD = 40_000
 SERIES_INCREMENTAL_MAX_DELTA = 2000
-_NONFINITE_STRS = frozenset(("NaN", "Infinity", "-Infinity"))
+NONFINITE_STRS = frozenset(("NaN", "Infinity", "-Infinity"))
 
 _EXTRACT_LOCK = threading.Lock()
 _EXTRACT_INFLIGHT: dict[tuple[Any, ...], threading.Event] = {}
@@ -735,7 +735,7 @@ def extract_run_series_cache(
 
     isfinite = math.isfinite
     loads = orjson.loads
-    nonfinite_strs = _NONFINITE_STRS
+    nonfinite_strs = NONFINITE_STRS
 
     if include_producers:
         ordered_by_id = True

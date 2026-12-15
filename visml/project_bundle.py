@@ -1,4 +1,4 @@
-"""Offline, local-CLI-only single-project portability (PRD B9).
+"""Offline, local-CLI-only single-project portability.
 
 Stop the service AND SDK/file writers; keep source/parent paths quiescent until
 return. This is not an HTTP arbitrary-path API or an online snapshot protocol.

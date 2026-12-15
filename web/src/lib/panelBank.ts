@@ -298,17 +298,6 @@ export function formatBytes(bytes: number | null | undefined): string {
   return `${val.toFixed(val >= 100 ? 0 : val >= 10 ? 1 : 2)} ${units[i]}`;
 }
 
-export type CustomVizPanelKind =
-  | 'scatter'
-  | 'bar'
-  | 'parallel'
-  | 'pie'
-  | 'histogram'
-  | 'boxplot'
-  | 'heatmap'
-  | 'radar'
-  | 'importance';
-
 export type CustomVizPanel =
   | {
       id: string;

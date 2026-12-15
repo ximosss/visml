@@ -582,7 +582,7 @@ def get_layout(project, name="runs"):
 
 
 def commit_layout(project, payload, expected_revision, name="runs"):
-    """Pure CAS layout commit command (T13 Layout), independent of metric catalog health."""
+    """Pure CAS layout commit command, independent of metric catalog health."""
     _name(name)
     if name == EXPLORER_LAYOUT_ID:
         _validate_explorer(payload)

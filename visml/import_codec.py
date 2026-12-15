@@ -107,9 +107,3 @@ def validate_header(value):
     ):
         raise ValueError("Invalid tags/metric definitions/notes/group/created_at")
     return source["base_url"].rstrip("/") + "/" + source["path"]
-
-
-_unique_object = unique_object
-_open_local = open_local
-_hash = hash_handle
-_header = validate_header
