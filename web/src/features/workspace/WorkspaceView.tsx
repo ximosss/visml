@@ -1,7 +1,7 @@
 import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ChevronsLeft, ChevronsRight, GitBranch, GitCompare, LineChart,
-  MessageSquareText, Package, Plus, Sparkles,
+  MessageSquareText, Package, Plus,
 } from 'lucide-react';
 import { type Api, type ExplorerPrefsRecord, type IndexingProgress, type LayoutRecord, type Metric, type Project, type Run, type RunGroup } from '../../lib/api';
 import { explorerPrefsStore } from '../../lib/layoutCommit';
@@ -485,7 +485,7 @@ export const WorkspaceView = memo(function WorkspaceView({
                   }}
                   className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left hover:bg-[var(--bg-hover)] cursor-pointer"
                 >
-                  <Sparkles className="h-3.5 w-3.5 text-[var(--accent)]" />
+                  <LineChart className="h-3.5 w-3.5 text-[var(--accent)]" />
                   <div>
                     <div className="font-medium text-[var(--ink-primary)]">{t('ws.customPanel')}</div>
                     <div className="text-xs text-[var(--ink-muted)]">{t('ws.customPanelSub')}</div>

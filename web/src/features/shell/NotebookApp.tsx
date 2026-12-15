@@ -581,13 +581,10 @@ function NotebookAppShell({ api }: { api: Api }) {
             projects={projects}
             activeSection={route.page}
             openTabs={topBarTabs}
-            runs={runs}
             connectionStatus={connectionStatus}
             autoRefresh={syncState.autoRefresh}
             pendingUpdates={syncState.pendingUpdates}
             connectionError={effectiveConnectionError}
-            theme={theme}
-            onToggleTheme={() => setTheme(curr => (curr === 'light' ? 'dark' : 'light'))}
             onToggleAutoRefresh={() => resourceStore.setAutoRefresh(!syncState.autoRefresh)}
             onSelectProject={id => void handleSelectProject(id)}
             onGoHome={() => navigateHash('', 'overview')}

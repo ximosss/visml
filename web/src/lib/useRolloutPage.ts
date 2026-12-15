@@ -20,10 +20,9 @@ export function useRolloutPage<T>(options: PageOptions<T>) {
   useLayoutEffect(() => { latest.current = options; });
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [paused, setPaused] = useState(false);
   const [restart, setRestart] = useState(0);
   const visible = useActivityState() === 'active';
-  const pinned = offset > 0 || paused;
+  const pinned = offset > 0;
   const cursor = useRef<{ identity: string; token?: string }>({ identity });
   const request = useRef<() => void>(() => {});
   const lastRevision = useRef(revision);
@@ -67,7 +66,6 @@ export function useRolloutPage<T>(options: PageOptions<T>) {
         if (ctrl.signal.aborted) return;
         if (cause instanceof ApiError && cause.message.includes('Rollout snapshot expired') && cursor.current.token) {
           cursor.current = { identity };
-          setPaused(false);
           latest.current.first();
           setRestart(v => v + 1);
           return;
@@ -98,11 +96,8 @@ export function useRolloutPage<T>(options: PageOptions<T>) {
     lastRevision.current = revision;
   }, [revision, pinned]);
 
-  const toggle = () => {
-    if (pinned) {
-      latest.current.first();
-      setPaused(false);
-    } else setPaused(true);
+  const jumpToLatest = () => {
+    latest.current.first();
   };
-  return { loading, error, pinned, toggle, retry: () => request.current() };
+  return { loading, error, pinned, jumpToLatest, retry: () => request.current() };
 }

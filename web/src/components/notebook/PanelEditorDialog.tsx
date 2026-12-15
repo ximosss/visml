@@ -1,8 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Activity,
-  AreaChart,
-  Layers,
+  Check,
   RotateCcw,
   Search,
   X,
@@ -1309,8 +1307,8 @@ export function PanelEditorDialog({
                   {/* W&B-style underline tabs: Data | Display (grouping lives inside Display) */}
                   <div className="flex shrink-0 border-b border-[var(--border-subtle)] px-4 text-xs">
                     {([
-                      ['data', zh ? '数据 (Data)' : 'Data'],
-                      ['display', zh ? '显示 (Display)' : 'Display'],
+                      ['data', zh ? '数据' : 'Data'],
+                      ['display', zh ? '显示' : 'Display'],
                     ] as const).map(([id, label]) => (
                       <button
                         key={id}
@@ -1358,7 +1356,7 @@ export function PanelEditorDialog({
                         </div>
 
                         {/* X Axis block */}
-                        <div className="space-y-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/40 p-3">
+                        <div className="space-y-2.5 border-t border-[var(--border-subtle)] pt-3">
                           <div className="flex items-center justify-between gap-2">
                             <label className="font-medium text-[var(--ink-primary)]">{t('metrics.xAxis')}</label>
                             <div className="flex flex-1 items-center gap-1.5 pl-4">
@@ -1367,12 +1365,12 @@ export function PanelEditorDialog({
                                 value={xAxisChoice}
                                 onValueChange={setXAxisChoice}
                                 options={[
-                                  { value: '', label: `${t('metrics.followWorkspace')} (${defaults.xAxis})` },
-                                  { value: 'defined', label: `Axis: ${t('metrics.axis.defined')}` },
-                                  { value: 'step', label: `Axis: ${t('metrics.axis.step')}` },
-                                  { value: 'record', label: `Axis: ${t('metrics.axis.record')}` },
-                                  { value: 'timestamp', label: `Axis: ${t('metrics.axis.timestamp')}` },
-                                  ...numericMetrics.map(m => ({ value: `metric:${m.key}`, label: `# ${m.key}` })),
+                                  { value: '', label: `${t('metrics.followWorkspace')} (${t(`metrics.axis.${defaults.xAxis}` as const)})` },
+                                  { value: 'defined', label: t('metrics.axis.defined') },
+                                  { value: 'step', label: t('metrics.axis.step') },
+                                  { value: 'record', label: t('metrics.axis.record') },
+                                  { value: 'timestamp', label: t('metrics.axis.timestamp') },
+                                  ...numericMetrics.map(m => ({ value: `metric:${m.key}`, label: m.key })),
                                 ]}
                                 className="w-full"
                               />
@@ -1389,19 +1387,19 @@ export function PanelEditorDialog({
                             </div>
                           </div>
 
-                          <div className="ml-2 space-y-2 border-l-2 border-[var(--border-subtle)] pl-3">
+                          <div className="space-y-2">
                             <div className="flex items-center gap-2">
-                              <span className="w-12 shrink-0 text-[var(--ink-muted)]">Range</span>
+                              <span className="w-12 shrink-0 text-[var(--ink-muted)]">{zh ? '范围' : 'Range'}</span>
                               <Input
                                 value={xMin}
                                 onChange={e => setXMin(e.target.value)}
-                                placeholder="min"
+                                placeholder={t('metrics.rangeStart')}
                                 className="h-7 font-mono-num text-xs"
                               />
                               <Input
                                 value={xMax}
                                 onChange={e => setXMax(e.target.value)}
-                                placeholder="max"
+                                placeholder={t('metrics.rangeEnd')}
                                 className="h-7 font-mono-num text-xs"
                               />
                               <button
@@ -1415,11 +1413,11 @@ export function PanelEditorDialog({
                                     : 'border-[var(--border-subtle)] text-[var(--ink-muted)] hover:text-[var(--ink-primary)]',
                                 )}
                               >
-                                log
+                                {zh ? '对数' : 'Log'}
                               </button>
                             </div>
                             <div className="flex items-center gap-2">
-                              <span className="w-12 shrink-0 text-[var(--ink-muted)]">Label</span>
+                              <span className="w-12 shrink-0 text-[var(--ink-muted)]">{zh ? '标签' : 'Label'}</span>
                               <Input
                                 value={xLabel}
                                 onChange={e => setXLabel(e.target.value)}
@@ -1431,8 +1429,8 @@ export function PanelEditorDialog({
                           </div>
                         </div>
 
-                        {/* Y Axis block (W&B multi-chip combobox + regex button) */}
-                        <div ref={yPickerRef} className="space-y-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/40 p-3">
+                        {/* Y Axis block */}
+                        <div ref={yPickerRef} className="space-y-2.5 border-t border-[var(--border-subtle)] pt-3">
                           <div className="flex items-center justify-between gap-2">
                             <label className="font-medium text-[var(--ink-primary)]">
                               {t('metrics.yAxis')} ({yKeys.length})
@@ -1505,7 +1503,7 @@ export function PanelEditorDialog({
                           {yDropdownOpen && (
                             <div className="max-h-40 overflow-y-auto rounded-lg border border-[var(--border-default)] bg-[var(--bg-surface)] p-1 shadow-xs">
                               <div className="sticky top-0 mb-1 flex items-center justify-between bg-[var(--bg-surface)] px-2 py-0.5 text-[10px] text-[var(--ink-muted)]">
-                                <span>{filteredYMetrics.length} metrics</span>
+                                <span>{zh ? `${filteredYMetrics.length} 个指标` : `${filteredYMetrics.length} metrics`}</span>
                                 <button
                                   type="button"
                                   onClick={() => setYDropdownOpen(false)}
@@ -1531,27 +1529,27 @@ export function PanelEditorDialog({
                                         : 'text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]',
                                     )}
                                   >
-                                    <span className="min-w-0 truncate"># {m.key}</span>
-                                    {picked && <span className="shrink-0 text-[10px]">✓</span>}
+                                    <span className="min-w-0 truncate">{m.key}</span>
+                                    {picked && <Check className="h-3 w-3 shrink-0" />}
                                   </button>
                                 );
                               })}
                             </div>
                           )}
 
-                          <div className="ml-2 space-y-2 border-l-2 border-[var(--border-subtle)] pl-3">
+                          <div className="space-y-2">
                             <div className="flex items-center gap-2">
-                              <span className="w-12 shrink-0 text-[var(--ink-muted)]">Range</span>
+                              <span className="w-12 shrink-0 text-[var(--ink-muted)]">{zh ? '范围' : 'Range'}</span>
                               <Input
                                 value={yMin}
                                 onChange={e => setYMin(e.target.value)}
-                                placeholder="min"
+                                placeholder={t('metrics.rangeStart')}
                                 className="h-7 font-mono-num text-xs"
                               />
                               <Input
                                 value={yMax}
                                 onChange={e => setYMax(e.target.value)}
-                                placeholder="max"
+                                placeholder={t('metrics.rangeEnd')}
                                 className="h-7 font-mono-num text-xs"
                               />
                               <button
@@ -1565,7 +1563,7 @@ export function PanelEditorDialog({
                                     : 'border-[var(--border-subtle)] text-[var(--ink-muted)] hover:text-[var(--ink-primary)]',
                                 )}
                               >
-                                log
+                                {zh ? '对数' : 'Log'}
                               </button>
                               {logYOverride !== undefined && (
                                 <button
@@ -1579,7 +1577,7 @@ export function PanelEditorDialog({
                               )}
                             </div>
                             <div className="flex items-center gap-2">
-                              <span className="w-12 shrink-0 text-[var(--ink-muted)]">Label</span>
+                              <span className="w-12 shrink-0 text-[var(--ink-muted)]">{zh ? '标签' : 'Label'}</span>
                               <Input
                                 value={yLabel}
                                 onChange={e => setYLabel(e.target.value)}
@@ -1670,29 +1668,27 @@ export function PanelEditorDialog({
                           </div>
                         </div>
 
-                        {/* Chart Style: Line | Area | Stacked area */}
+                        {/* Chart Style: Line | Area | Stacked */}
                         <div className="flex items-center justify-between gap-4 border-t border-[var(--border-subtle)] pt-3">
-                          <span className="font-medium text-[var(--ink-primary)]">{zh ? '图表样式' : 'Chart type'}</span>
+                          <span className="font-medium text-[var(--ink-primary)]">{zh ? '线条样式' : 'Style'}</span>
                           <div className="inline-flex rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-0.5">
                             {([
-                              ['line', Activity, zh ? '折线' : 'Line'],
-                              ['area', AreaChart, zh ? '面积' : 'Area'],
-                              ['stacked_area', Layers, zh ? '堆叠' : 'Stacked'],
-                            ] as const).map(([id, Icon, label]) => (
+                              ['line', zh ? '折线' : 'Line'],
+                              ['area', zh ? '面积' : 'Area'],
+                              ['stacked_area', zh ? '堆叠' : 'Stacked'],
+                            ] as const).map(([id, label]) => (
                               <button
                                 key={id}
                                 type="button"
                                 onClick={() => setChartStyle(id)}
-                                title={label}
                                 className={cn(
-                                  'inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer',
+                                  'rounded-md px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer',
                                   chartStyle === id
                                     ? 'bg-[var(--accent)] text-white shadow-xs'
                                     : 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]',
                                 )}
                               >
-                                <Icon className="h-3.5 w-3.5" />
-                                <span>{label}</span>
+                                {label}
                               </button>
                             ))}
                           </div>
@@ -1725,19 +1721,24 @@ export function PanelEditorDialog({
                           <div className="flex items-center justify-between gap-4">
                             <span className="font-medium text-[var(--ink-secondary)]">{zh ? '字号' : 'Font size'}</span>
                             <div className="inline-flex rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-0.5">
-                              {(['small', 'medium', 'large', 'auto'] as const).map(sz => (
+                              {([
+                                ['small', zh ? '小' : 'Small'],
+                                ['medium', zh ? '中' : 'Medium'],
+                                ['large', zh ? '大' : 'Large'],
+                                ['auto', t('metrics.auto')],
+                              ] as const).map(([sz, label]) => (
                                 <button
                                   key={sz}
                                   type="button"
                                   onClick={() => setFontSize(sz)}
                                   className={cn(
-                                    'rounded-md px-2.5 py-1 text-xs capitalize transition-colors cursor-pointer',
+                                    'rounded-md px-2.5 py-1 text-xs transition-colors cursor-pointer',
                                     fontSize === sz
                                       ? 'bg-[var(--accent)] text-white shadow-xs'
                                       : 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]',
                                   )}
                                 >
-                                  {sz}
+                                  {label}
                                 </button>
                               ))}
                             </div>
@@ -1747,10 +1748,10 @@ export function PanelEditorDialog({
                             <span className="font-medium text-[var(--ink-secondary)]">{zh ? '图例位置' : 'Legend position'}</span>
                             <div className="inline-flex rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)] p-0.5">
                               {([
-                                ['north', zh ? '上' : 'North'],
-                                ['south', zh ? '下' : 'South'],
-                                ['east', zh ? '右' : 'East'],
-                                ['west', zh ? '左' : 'West'],
+                                ['north', zh ? '上' : 'Top'],
+                                ['south', zh ? '下' : 'Bottom'],
+                                ['east', zh ? '右' : 'Right'],
+                                ['west', zh ? '左' : 'Left'],
                               ] as const).map(([pos, label]) => (
                                 <button
                                   key={pos}
@@ -1770,27 +1771,17 @@ export function PanelEditorDialog({
                           </div>
 
                           <div className="flex items-center justify-between">
-                            <div>
-                              <div className="font-medium text-[var(--ink-primary)]">{zh ? '按指标着色' : 'Color metrics'}</div>
-                              <div className="text-[11px] text-[var(--ink-muted)]">
-                                {zh ? '多 Y 指标时，为不同指标分配不同颜色' : 'Assign distinct colors per Y metric when overlaying multiple metrics'}
-                              </div>
-                            </div>
+                            <span className="font-medium text-[var(--ink-primary)]">{zh ? '按指标着色' : 'Color by metric'}</span>
                             <ToggleSwitch
                               checked={colorByMetric}
                               onChange={setColorByMetric}
-                              label="Color metrics"
+                              label={zh ? '按指标着色' : 'Color by metric'}
                             />
                           </div>
                         </div>
                         <div className="space-y-4 border-t border-[var(--border-subtle)] pt-3">
                           <div className="flex items-center justify-between gap-4">
-                            <div>
-                              <div className="font-medium text-[var(--ink-primary)]">{t('metrics.useGrouping')}</div>
-                              <div className="text-[11px] text-[var(--ink-muted)]">
-                                {zh ? '将多条实验曲线按 X 轴对齐聚合，并展示包络区间' : 'Align and aggregate selected runs into a summary line with range envelope'}
-                              </div>
-                            </div>
+                            <span className="font-medium text-[var(--ink-primary)]">{t('metrics.useGrouping')}</span>
                             <ToggleSwitch
                               checked={effectiveGroupAgg !== 'none'}
                               onChange={on => setGroupAggOverride(on ? (defaults.groupAgg || 'mean') : 'none')}
@@ -1890,7 +1881,7 @@ export function PanelEditorDialog({
                   <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                     <div className="space-y-1">
                       <label className="font-medium text-[var(--ink-secondary)]">{t('metrics.panelTitle')}</label>
-                      <Input value={title} onChange={e => setTitle(e.target.value)} placeholder="Auto title" maxLength={500} />
+                      <Input value={title} onChange={e => setTitle(e.target.value)} placeholder={zh ? '自动标题' : 'Auto title'} maxLength={500} />
                     </div>
                     <div className="space-y-1">
                       <label className="font-medium text-[var(--ink-secondary)]">{t('metrics.moveToSection')}</label>
@@ -1907,51 +1898,51 @@ export function PanelEditorDialog({
                   {chartKind === 'bar' && (
                     <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                       <div className="space-y-1">
-                        <label className="font-medium text-[var(--ink-secondary)]">Metric</label>
+                        <label className="font-medium text-[var(--ink-secondary)]">{zh ? '指标' : 'Metric'}</label>
                         <Select
                           mono
                           value={yPath}
                           onValueChange={setYPath}
-                          options={[{ value: '', label: 'Select metric…' }, ...numericFields.map(f => ({ value: f.path, label: f.path }))]}
+                          options={[{ value: '', label: zh ? '选择指标…' : 'Select metric…' }, ...numericFields.map(f => ({ value: f.path, label: f.key }))]}
                           className="w-full"
                         />
                       </div>
                       <div className="space-y-1">
-                        <label className="font-medium text-[var(--ink-secondary)]">Group by (optional)</label>
+                        <label className="font-medium text-[var(--ink-secondary)]">{zh ? '分组（可选）' : 'Group by (optional)'}</label>
                         <Select
                           mono
                           value={groupBy}
                           onValueChange={setGroupBy}
                           options={[
-                            { value: '', label: 'None (per run)' },
-                            { value: 'status', label: 'status' },
-                            { value: 'groups', label: 'groups' },
-                            ...runFields.map(f => ({ value: f.path, label: f.path })),
+                            { value: '', label: zh ? '不分组（按实验）' : 'None (per run)' },
+                            { value: 'status', label: t('runs.fieldStatus') },
+                            { value: 'groups', label: t('runs.fieldGroup') },
+                            ...runFields.map(f => ({ value: f.path, label: f.key })),
                           ]}
                           className="w-full"
                         />
                       </div>
                       <div className="space-y-1">
-                        <label className="font-medium text-[var(--ink-secondary)]">Orientation</label>
+                        <label className="font-medium text-[var(--ink-secondary)]">{zh ? '方向' : 'Orientation'}</label>
                         <Select
                           value={orientation}
                           onValueChange={v => setOrientation(v as 'horizontal' | 'vertical')}
                           options={[
-                            { value: 'horizontal', label: 'Horizontal' },
-                            { value: 'vertical', label: 'Vertical' },
+                            { value: 'horizontal', label: zh ? '水平' : 'Horizontal' },
+                            { value: 'vertical', label: zh ? '垂直' : 'Vertical' },
                           ]}
                           className="w-full"
                         />
                       </div>
                       <div className="space-y-1">
-                        <label className="font-medium text-[var(--ink-secondary)]">Sort</label>
+                        <label className="font-medium text-[var(--ink-secondary)]">{t('runs.sort')}</label>
                         <Select
                           value={sortOrder}
                           onValueChange={v => setSortOrder(v as 'desc' | 'asc' | 'none')}
                           options={[
-                            { value: 'desc', label: 'Descending' },
-                            { value: 'asc', label: 'Ascending' },
-                            { value: 'none', label: 'Original order' },
+                            { value: 'desc', label: t('runs.sortDesc') },
+                            { value: 'asc', label: t('runs.sortAsc') },
+                            { value: 'none', label: zh ? '原始顺序' : 'Original order' },
                           ]}
                           className="w-full"
                         />
@@ -1963,46 +1954,46 @@ export function PanelEditorDialog({
                     <div className="space-y-3">
                       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                         <div className="space-y-1">
-                          <label className="font-medium text-[var(--ink-secondary)]">X axis</label>
+                          <label className="font-medium text-[var(--ink-secondary)]">{t('metrics.xAxis')}</label>
                           <Select
                             mono
                             value={xPath}
                             onValueChange={setXPath}
-                            options={[{ value: '', label: 'Select numeric field…' }, ...numericFields.map(f => ({ value: f.path, label: f.path }))]}
+                            options={[{ value: '', label: zh ? '选择数值字段…' : 'Select numeric field…' }, ...numericFields.map(f => ({ value: f.path, label: f.key }))]}
                             className="w-full"
                           />
                         </div>
                         <div className="space-y-1">
-                          <label className="font-medium text-[var(--ink-secondary)]">Y axis</label>
+                          <label className="font-medium text-[var(--ink-secondary)]">{t('metrics.yAxis')}</label>
                           <Select
                             mono
                             value={yPath}
                             onValueChange={setYPath}
-                            options={[{ value: '', label: 'Select numeric field…' }, ...numericFields.map(f => ({ value: f.path, label: f.path }))]}
+                            options={[{ value: '', label: zh ? '选择数值字段…' : 'Select numeric field…' }, ...numericFields.map(f => ({ value: f.path, label: f.key }))]}
                             className="w-full"
                           />
                         </div>
                         <div className="space-y-1">
-                          <label className="font-medium text-[var(--ink-secondary)]">Color by (optional)</label>
+                          <label className="font-medium text-[var(--ink-secondary)]">{zh ? '着色（可选）' : 'Color by (optional)'}</label>
                           <Select
                             mono
                             value={colorPath}
                             onValueChange={setColorPath}
                             options={[
-                              { value: '', label: 'Run color' },
-                              { value: 'status', label: 'status' },
-                              ...runFields.map(f => ({ value: f.path, label: f.path })),
+                              { value: '', label: zh ? '实验颜色' : 'Run color' },
+                              { value: 'status', label: t('runs.fieldStatus') },
+                              ...runFields.map(f => ({ value: f.path, label: f.key })),
                             ]}
                             className="w-full"
                           />
                         </div>
                         <div className="space-y-1">
-                          <label className="font-medium text-[var(--ink-secondary)]">Point size (optional)</label>
+                          <label className="font-medium text-[var(--ink-secondary)]">{zh ? '点大小（可选）' : 'Point size (optional)'}</label>
                           <Select
                             mono
                             value={sizePath}
                             onValueChange={setSizePath}
-                            options={[{ value: '', label: 'Uniform' }, ...numericFields.map(f => ({ value: f.path, label: f.path }))]}
+                            options={[{ value: '', label: zh ? '固定大小' : 'Uniform' }, ...numericFields.map(f => ({ value: f.path, label: f.key }))]}
                             className="w-full"
                           />
                         </div>
@@ -2010,15 +2001,15 @@ export function PanelEditorDialog({
                       <div className="flex flex-wrap items-center gap-4">
                         <label className="flex items-center gap-1.5 cursor-pointer">
                           <input type="checkbox" checked={showTrendline} onChange={e => setShowTrendline(e.target.checked)} />
-                          <span>Trendline & r / ρ</span>
+                          <span>{zh ? '趋势线与相关系数' : 'Trendline & r / ρ'}</span>
                         </label>
                         <label className="flex items-center gap-1.5 cursor-pointer">
                           <input type="checkbox" checked={logX} onChange={e => setLogX(e.target.checked)} />
-                          <span>Log X</span>
+                          <span>{t('metrics.logX')}</span>
                         </label>
                         <label className="flex items-center gap-1.5 cursor-pointer">
                           <input type="checkbox" checked={Boolean(logYOverride)} onChange={e => setLogYOverride(e.target.checked)} />
-                          <span>Log Y</span>
+                          <span>{t('metrics.logY')}</span>
                         </label>
                       </div>
                     </div>
@@ -2027,7 +2018,9 @@ export function PanelEditorDialog({
                   {chartKind === 'parallel' && (
                     <div className="space-y-3">
                       <div className="space-y-1">
-                        <label className="font-medium text-[var(--ink-secondary)]">Dimensions ({parallelDims.size}, min 2)</label>
+                        <label className="font-medium text-[var(--ink-secondary)]">
+                          {zh ? `维度 (${parallelDims.size}，至少 2 项)` : `Dimensions (${parallelDims.size}, min 2)`}
+                        </label>
                         <div className="max-h-44 space-y-1 overflow-y-auto rounded-lg border border-[var(--border-subtle)] p-2">
                           {numericFields.slice(0, 80).map(f => (
                             <label key={f.path} className="flex items-center gap-2 rounded px-1.5 py-1 hover:bg-[var(--bg-hover)] cursor-pointer">
@@ -2043,18 +2036,18 @@ export function PanelEditorDialog({
                                   });
                                 }}
                               />
-                              <span className="truncate font-mono-num">{f.path}</span>
+                              <span className="truncate font-mono-num">{f.key}</span>
                             </label>
                           ))}
                         </div>
                       </div>
                       <div className="space-y-1">
-                        <label className="font-medium text-[var(--ink-secondary)]">Color dimension</label>
+                        <label className="font-medium text-[var(--ink-secondary)]">{zh ? '着色维度' : 'Color dimension'}</label>
                         <Select
                           mono
                           value={parallelColor}
                           onValueChange={setParallelColor}
-                          options={[{ value: '', label: 'Last dimension' }, ...numericFields.map(f => ({ value: f.path, label: f.path }))]}
+                          options={[{ value: '', label: zh ? '最后一个维度' : 'Last dimension' }, ...numericFields.map(f => ({ value: f.path, label: f.key }))]}
                           className="w-full"
                         />
                       </div>
@@ -2065,41 +2058,41 @@ export function PanelEditorDialog({
                     <div className="space-y-3">
                       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                         <div className="space-y-1">
-                          <label className="font-medium text-[var(--ink-secondary)]">Mode</label>
+                          <label className="font-medium text-[var(--ink-secondary)]">{zh ? '统计方式' : 'Mode'}</label>
                           <Select
                             value={pieMode}
                             onValueChange={v => setPieMode(v as 'count' | 'metric')}
                             options={[
-                              { value: 'count', label: 'Run count by category' },
-                              { value: 'metric', label: 'Metric share across runs' },
+                              { value: 'count', label: zh ? '按分类统计实验数' : 'Run count by category' },
+                              { value: 'metric', label: zh ? '按指标占比' : 'Metric share across runs' },
                             ]}
                             className="w-full"
                           />
                         </div>
                         {pieMode === 'count' ? (
                           <div className="space-y-1">
-                            <label className="font-medium text-[var(--ink-secondary)]">Category field</label>
+                            <label className="font-medium text-[var(--ink-secondary)]">{zh ? '分类字段' : 'Category field'}</label>
                             <Select
                               mono
                               value={groupBy}
                               onValueChange={setGroupBy}
                               options={[
-                                { value: 'status', label: 'status' },
-                                { value: 'groups', label: 'groups' },
-                                ...categoricalFields.map(f => ({ value: f.path, label: f.path })),
-                                ...numericFields.map(f => ({ value: f.path, label: f.path })),
+                                { value: 'status', label: t('runs.fieldStatus') },
+                                { value: 'groups', label: t('runs.fieldGroup') },
+                                ...categoricalFields.map(f => ({ value: f.path, label: f.key })),
+                                ...numericFields.map(f => ({ value: f.path, label: f.key })),
                               ]}
                               className="w-full"
                             />
                           </div>
                         ) : (
                           <div className="space-y-1">
-                            <label className="font-medium text-[var(--ink-secondary)]">Metric</label>
+                            <label className="font-medium text-[var(--ink-secondary)]">{zh ? '指标' : 'Metric'}</label>
                             <Select
                               mono
                               value={yPath}
                               onValueChange={setYPath}
-                              options={[{ value: '', label: 'Select metric…' }, ...numericFields.map(f => ({ value: f.path, label: f.path }))]}
+                              options={[{ value: '', label: zh ? '选择指标…' : 'Select metric…' }, ...numericFields.map(f => ({ value: f.path, label: f.key }))]}
                               className="w-full"
                             />
                           </div>
@@ -2107,7 +2100,7 @@ export function PanelEditorDialog({
                       </div>
                       <label className="flex items-center gap-1.5 cursor-pointer">
                         <input type="checkbox" checked={pieDonut} onChange={e => setPieDonut(e.target.checked)} />
-                        <span>Donut style</span>
+                        <span>{zh ? '环图样式' : 'Donut style'}</span>
                       </label>
                     </div>
                   )}
@@ -2115,18 +2108,18 @@ export function PanelEditorDialog({
                   {chartKind === 'histogram' && (
                     <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                       <div className="space-y-1">
-                        <label className="font-medium text-[var(--ink-secondary)]">Numeric field</label>
+                        <label className="font-medium text-[var(--ink-secondary)]">{zh ? '数值字段' : 'Numeric field'}</label>
                         <Select
                           mono
                           value={yPath}
                           onValueChange={setYPath}
-                          options={[{ value: '', label: 'Select numeric field…' }, ...numericFields.map(f => ({ value: f.path, label: f.path }))]}
+                          options={[{ value: '', label: zh ? '选择数值字段…' : 'Select numeric field…' }, ...numericFields.map(f => ({ value: f.path, label: f.key }))]}
                           className="w-full"
                         />
                       </div>
                       <div className="space-y-1">
-                        <label className="font-medium text-[var(--ink-secondary)]">Bins (optional, 2–100)</label>
-                        <Input type="number" min={2} max={100} value={histBins} onChange={e => setHistBins(e.target.value)} placeholder="Auto" />
+                        <label className="font-medium text-[var(--ink-secondary)]">{zh ? '分箱数（2–100）' : 'Bins (optional, 2–100)'}</label>
+                        <Input type="number" min={2} max={100} value={histBins} onChange={e => setHistBins(e.target.value)} placeholder={t('metrics.auto')} />
                       </div>
                     </div>
                   )}
@@ -2134,26 +2127,26 @@ export function PanelEditorDialog({
                   {chartKind === 'boxplot' && (
                     <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                       <div className="space-y-1">
-                        <label className="font-medium text-[var(--ink-secondary)]">Metric</label>
+                        <label className="font-medium text-[var(--ink-secondary)]">{zh ? '指标' : 'Metric'}</label>
                         <Select
                           mono
                           value={yPath}
                           onValueChange={setYPath}
-                          options={[{ value: '', label: 'Select numeric field…' }, ...numericFields.map(f => ({ value: f.path, label: f.path }))]}
+                          options={[{ value: '', label: zh ? '选择数值字段…' : 'Select numeric field…' }, ...numericFields.map(f => ({ value: f.path, label: f.key }))]}
                           className="w-full"
                         />
                       </div>
                       <div className="space-y-1">
-                        <label className="font-medium text-[var(--ink-secondary)]">Group by (optional)</label>
+                        <label className="font-medium text-[var(--ink-secondary)]">{zh ? '分组（可选）' : 'Group by (optional)'}</label>
                         <Select
                           mono
                           value={groupBy}
                           onValueChange={setGroupBy}
                           options={[
-                            { value: '', label: 'All selected runs' },
-                            { value: 'status', label: 'status' },
-                            { value: 'groups', label: 'groups' },
-                            ...runFields.map(f => ({ value: f.path, label: f.path })),
+                            { value: '', label: zh ? '全部已选实验' : 'All selected runs' },
+                            { value: 'status', label: t('runs.fieldStatus') },
+                            { value: 'groups', label: t('runs.fieldGroup') },
+                            ...runFields.map(f => ({ value: f.path, label: f.key })),
                           ]}
                           className="w-full"
                         />
@@ -2164,32 +2157,32 @@ export function PanelEditorDialog({
                   {chartKind === 'heatmap' && (
                     <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                       <div className="space-y-1">
-                        <label className="font-medium text-[var(--ink-secondary)]">X field</label>
+                        <label className="font-medium text-[var(--ink-secondary)]">{zh ? 'X 字段' : 'X field'}</label>
                         <Select
                           mono
                           value={xPath}
                           onValueChange={setXPath}
-                          options={[{ value: '', label: 'Select…' }, ...runFields.map(f => ({ value: f.path, label: f.path }))]}
+                          options={[{ value: '', label: zh ? '选择字段…' : 'Select field…' }, ...runFields.map(f => ({ value: f.path, label: f.key }))]}
                           className="w-full"
                         />
                       </div>
                       <div className="space-y-1">
-                        <label className="font-medium text-[var(--ink-secondary)]">Y field</label>
+                        <label className="font-medium text-[var(--ink-secondary)]">{zh ? 'Y 字段' : 'Y field'}</label>
                         <Select
                           mono
                           value={yPath}
                           onValueChange={setYPath}
-                          options={[{ value: '', label: 'Select…' }, ...runFields.map(f => ({ value: f.path, label: f.path }))]}
+                          options={[{ value: '', label: zh ? '选择字段…' : 'Select field…' }, ...runFields.map(f => ({ value: f.path, label: f.key }))]}
                           className="w-full"
                         />
                       </div>
                       <div className="space-y-1">
-                        <label className="font-medium text-[var(--ink-secondary)]">Value metric</label>
+                        <label className="font-medium text-[var(--ink-secondary)]">{zh ? '数值指标' : 'Value metric'}</label>
                         <Select
                           mono
                           value={colorPath}
                           onValueChange={setColorPath}
-                          options={[{ value: '', label: 'Select…' }, ...numericFields.map(f => ({ value: f.path, label: f.path }))]}
+                          options={[{ value: '', label: zh ? '选择指标…' : 'Select metric…' }, ...numericFields.map(f => ({ value: f.path, label: f.key }))]}
                           className="w-full"
                         />
                       </div>
@@ -2199,10 +2192,12 @@ export function PanelEditorDialog({
                   {chartKind === 'radar' && (
                     <div className="space-y-2">
                       <div className="flex items-center justify-between">
-                        <label className="font-medium text-[var(--ink-secondary)]">Metrics ({radarMetrics.size}, min 3)</label>
+                        <label className="font-medium text-[var(--ink-secondary)]">
+                          {zh ? `指标 (${radarMetrics.size}，至少 3 项)` : `Metrics (${radarMetrics.size}, min 3)`}
+                        </label>
                         <label className="flex items-center gap-1.5 cursor-pointer text-[var(--ink-muted)]">
                           <input type="checkbox" checked={radarNormalize} onChange={e => setRadarNormalize(e.target.checked)} />
-                          <span>Normalize 0–100%</span>
+                          <span>{zh ? '归一化 0–100%' : 'Normalize 0–100%'}</span>
                         </label>
                       </div>
                       <div className="max-h-48 space-y-1 overflow-y-auto rounded-lg border border-[var(--border-subtle)] p-2">
@@ -2220,7 +2215,7 @@ export function PanelEditorDialog({
                                 });
                               }}
                             />
-                            <span className="truncate font-mono-num">{f.path}</span>
+                            <span className="truncate font-mono-num">{f.key}</span>
                           </label>
                         ))}
                       </div>
@@ -2230,17 +2225,17 @@ export function PanelEditorDialog({
                   {chartKind === 'importance' && (
                     <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                       <div className="space-y-1">
-                        <label className="font-medium text-[var(--ink-secondary)]">Target metric</label>
+                        <label className="font-medium text-[var(--ink-secondary)]">{zh ? '目标指标' : 'Target metric'}</label>
                         <Select
                           mono
                           value={yPath}
                           onValueChange={setYPath}
-                          options={[{ value: '', label: 'Select metric…' }, ...numericFields.map(f => ({ value: f.path, label: f.path }))]}
+                          options={[{ value: '', label: zh ? '选择指标…' : 'Select metric…' }, ...numericFields.map(f => ({ value: f.path, label: f.key }))]}
                           className="w-full"
                         />
                       </div>
                       <div className="space-y-1">
-                        <label className="font-medium text-[var(--ink-secondary)]">Method</label>
+                        <label className="font-medium text-[var(--ink-secondary)]">{zh ? '相关性方法' : 'Method'}</label>
                         <Select
                           value={impMethod}
                           onValueChange={v => setImpMethod(v as 'pearson' | 'spearman')}

@@ -30,7 +30,7 @@ export const STAGE_META: Record<ThoughtStage, {
   active: {
     label: '验证中',
     shortLabel: 'Active',
-    description: '已关联实验或正在推进中的思维块',
+    description: '已关联实验或正在推进中的想法卡片',
     backendStatus: 'doing',
   },
   review: {

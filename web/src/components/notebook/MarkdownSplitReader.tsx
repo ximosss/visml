@@ -224,7 +224,7 @@ export function MarkdownSplitReader({
           {outlineHover && (
             <div className="absolute left-full top-1/2 z-30 -translate-y-1/2 pl-1.5">
               <div
-                className="w-64 max-h-[58vh] overflow-y-auto rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]/95 p-2 backdrop-blur-md nb-animate-fade"
+                className="w-64 max-h-[58vh] overflow-y-auto rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2 nb-animate-fade"
                 style={{ boxShadow: 'var(--shadow-popover)' }}
               >
                 <div className="space-y-0.5">
@@ -308,7 +308,7 @@ export function MarkdownSplitReader({
         style={{ width: `${splitRatio * 100}%` }}
       >
         <div className="flex h-7 shrink-0 items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 px-3 text-[11px] text-[var(--ink-muted)]">
-          <span className="font-medium uppercase tracking-wider">{t('notes.paneMarkdown')}</span>
+          <span className="font-medium">{t('notes.paneMarkdown')}</span>
           <span className="font-mono-num">{t('notes.lineCount', { n: lineCount })}</span>
         </div>
         <textarea
@@ -344,7 +344,7 @@ export function MarkdownSplitReader({
 
       <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-[var(--bg-surface)]">
         <div className="flex h-7 shrink-0 items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 px-3 text-[11px] text-[var(--ink-muted)]">
-          <span className="font-medium uppercase tracking-wider">{t('notes.mode.preview')}</span>
+          <span className="font-medium">{t('notes.mode.preview')}</span>
           <button
             type="button"
             onClick={() => setSyncScroll(v => !v)}

@@ -1,9 +1,9 @@
 import {
-  Activity, Columns2, FolderKanban, GitCompare, Home, Info, LineChart, ListTree, Moon, MoreHorizontal,
-  Pause, Play, RefreshCw, Rows3, Settings2, Sun, Table2, X, type LucideIcon,
+  Activity, Check, Columns2, FolderKanban, GitCompare, Home, Info, LineChart, ListTree,
+  MoreHorizontal, Radio, RefreshCw, Rows3, Settings2, Table2, X, type LucideIcon,
 } from 'lucide-react';
 import type {
-  ConnectionStatus, Project, Run,
+  ConnectionStatus, Project,
 } from '../../lib/api';
 import type { LiveSection } from '../../lib/liveRoute';
 import type { TabTarget } from '../../lib/openTab';
@@ -45,13 +45,10 @@ interface TopBarProps {
   projects: Project[];
   activeSection: LiveSection;
   openTabs: TopBarTab[];
-  runs: Run[];
   connectionStatus: ConnectionStatus;
   autoRefresh: boolean;
   pendingUpdates: boolean;
   connectionError: string | null;
-  theme: 'light' | 'dark';
-  onToggleTheme: () => void;
   onToggleAutoRefresh: () => void;
   onSelectProject: (id: string) => void;
   onGoHome: () => void;
@@ -69,13 +66,10 @@ export function TopBar({
   projects,
   activeSection,
   openTabs,
-  runs,
   connectionStatus,
   autoRefresh,
   pendingUpdates,
   connectionError,
-  theme,
-  onToggleTheme,
   onToggleAutoRefresh,
   onSelectProject,
   onGoHome,
@@ -89,20 +83,17 @@ export function TopBar({
 }: TopBarProps) {
   const { t } = useI18n();
 
-  const runningRuns = runs.filter(r => r.status === 'running');
-  const dotColor =
-    connectionStatus === 'live'
-      ? (autoRefresh ? 'var(--status-ok)' : 'var(--status-warn)')
-      : connectionStatus === 'connecting' || connectionStatus === 'reconnecting'
-      ? 'var(--status-warn)'
-      : 'var(--status-err)';
+  const isPaused = connectionStatus === 'live' && !autoRefresh;
+  const showStatusPill = connectionStatus !== 'live' || isPaused;
+  const statusTone =
+    connectionStatus === 'forbidden'
+      ? 'err'
+      : isPaused && pendingUpdates
+      ? 'accent'
+      : 'warn';
   const statusLabel =
-    connectionStatus === 'live'
-      ? (
-        autoRefresh
-          ? t('conn.live')
-          : (pendingUpdates ? `${t('conn.paused')} · ${t('conn.pendingUpdates')}` : t('conn.paused'))
-      )
+    isPaused
+      ? (pendingUpdates ? t('conn.pausedUpdate') : t('conn.paused'))
       : connectionStatus === 'reconnecting'
       ? t('conn.reconnecting')
       : connectionStatus === 'connecting'
@@ -260,30 +251,57 @@ export function TopBar({
 
       {!project && <div className="flex-1" />}
 
-      {/* Right Utility Strip: Read-only Connection Status + concise [...] Menu */}
+      {/* Right Utility Strip: Exceptional Status Pill + Reload + Menu */}
       <div className="flex shrink-0 items-center gap-1 pl-2">
-        <span
-          role="status"
-          aria-label={statusTitle}
-          title={statusTitle}
-          className="relative inline-flex h-7 w-7 items-center justify-center rounded-lg"
-        >
-          <span
-            className={cn(
-              'h-2 w-2 rounded-full',
-              runningRuns.length > 0 && connectionStatus === 'live' && autoRefresh && 'animate-pulse',
-            )}
-            style={{ background: dotColor }}
-          />
-          {!autoRefresh && pendingUpdates && (
+        {showStatusPill && (
+          <button
+            type="button"
+            role="status"
+            onClick={isPaused ? onToggleAutoRefresh : onRefresh}
+            title={isPaused ? t('conn.resumeAndUpdate') : statusTitle}
+            aria-label={statusTitle}
+            className="inline-flex h-7 items-center gap-1.5 rounded-lg px-2 text-xs font-medium transition-opacity hover:opacity-85 cursor-pointer"
+            style={{
+              background:
+                statusTone === 'err'
+                  ? 'var(--status-err-soft)'
+                  : statusTone === 'accent'
+                  ? 'var(--accent-soft)'
+                  : 'var(--status-warn-soft)',
+              color:
+                statusTone === 'err'
+                  ? 'var(--status-err)'
+                  : statusTone === 'accent'
+                  ? 'var(--accent)'
+                  : 'var(--status-warn)',
+            }}
+          >
             <span
-              className="absolute right-1.5 top-1.5 h-1.5 w-1.5 rounded-full bg-[var(--accent)]"
-              aria-hidden="true"
+              className="h-1.5 w-1.5 shrink-0 rounded-full"
+              style={{
+                background:
+                  statusTone === 'err'
+                    ? 'var(--status-err)'
+                    : statusTone === 'accent'
+                    ? 'var(--accent)'
+                    : 'var(--status-warn)',
+              }}
             />
-          )}
-        </span>
+            <span>{statusLabel}</span>
+          </button>
+        )}
 
-        {/* Concise [...] menu: Settings, Theme, Auto-refresh pause/resume, Refresh */}
+        <Button
+          variant="ghost"
+          size="icon-sm"
+          onClick={onRefresh}
+          aria-label={t('nav.refresh')}
+          title={t('nav.refresh')}
+        >
+          <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.6} />
+        </Button>
+
+        {/* Concise [...] menu: Auto-refresh toggle, Settings */}
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
             <Button variant="ghost" size="icon-sm" aria-label={t('nav.moreActions')} title={t('nav.moreActions')}>
@@ -291,30 +309,14 @@ export function TopBar({
             </Button>
           </DropdownMenuTrigger>
           <DropdownMenuContent align="end" className="w-48">
+            <DropdownMenuItem onSelect={onToggleAutoRefresh}>
+              <Radio className="h-3.5 w-3.5 text-[var(--ink-muted)]" strokeWidth={1.6} />
+              <span className="flex-1">{t('conn.autoRefresh')}</span>
+              {autoRefresh && <Check className="h-3.5 w-3.5 text-[var(--accent)]" strokeWidth={1.8} />}
+            </DropdownMenuItem>
             <DropdownMenuItem onSelect={() => onOpenSettings('general')}>
               <Settings2 className="h-3.5 w-3.5 text-[var(--ink-muted)]" strokeWidth={1.6} />
               <span>{t('nav.settings')}</span>
-            </DropdownMenuItem>
-            <DropdownMenuSeparator />
-            <DropdownMenuItem onSelect={onToggleTheme}>
-              {theme === 'light'
-                ? <Moon className="h-3.5 w-3.5 text-[var(--ink-muted)]" strokeWidth={1.6} />
-                : <Sun className="h-3.5 w-3.5 text-[var(--ink-muted)]" strokeWidth={1.6} />}
-              <span>{theme === 'light' ? t('nav.darkMode') : t('nav.lightMode')}</span>
-            </DropdownMenuItem>
-            <DropdownMenuItem onSelect={onToggleAutoRefresh}>
-              {autoRefresh
-                ? <Pause className="h-3.5 w-3.5 text-[var(--ink-muted)]" strokeWidth={1.6} />
-                : <Play className="h-3.5 w-3.5 text-[var(--accent)]" strokeWidth={1.6} />}
-              <span>
-                {autoRefresh
-                  ? t('conn.pauseAutoRefresh')
-                  : (pendingUpdates ? t('conn.resumeAndUpdate') : t('conn.resumeAutoRefresh'))}
-              </span>
-            </DropdownMenuItem>
-            <DropdownMenuItem onSelect={onRefresh}>
-              <RefreshCw className="h-3.5 w-3.5 text-[var(--ink-muted)]" strokeWidth={1.6} />
-              <span>{t('nav.refresh')}</span>
             </DropdownMenuItem>
           </DropdownMenuContent>
         </DropdownMenu>

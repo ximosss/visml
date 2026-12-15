@@ -263,10 +263,10 @@ export function RunsSectionList({
           {layoutConflict ? (
             <>
               <Button size="sm" variant="outline" onClick={onReloadLayout}>
-                Reload remote
+                {t('metrics.reloadRemote')}
               </Button>
               <Button size="sm" variant="outline" onClick={onKeepLocalLayout}>
-                Keep local
+                {t('metrics.keepLocal')}
               </Button>
             </>
           ) : (
@@ -660,7 +660,7 @@ export function RunsSectionList({
                   <>
                     {slice.totalCards === 0 && sectionTables.length === 0 ? (
                       <div className="rounded-xl border border-dashed border-[var(--border-subtle)] px-4 py-8 text-center text-xs text-[var(--ink-muted)]">
-                        {t('idea.dropHere')}
+                        {t('metrics.dropPanelHere')}
                       </div>
                     ) : slice.totalCards > 0 && !isSectionInViewport ? (
                       <div

@@ -50,7 +50,7 @@ export function OpenInTabButton({ target, title, variant = 'labeled', onOpened, 
     <>
       {separated && <span className="mx-1 h-4 w-px shrink-0 bg-[var(--border-default)]" aria-hidden />}
       <Button asChild size="sm" variant="ghost" className={cn('h-7 shrink-0 gap-1.5 px-2 text-xs', className)}>
-        <a href={tabs.href(target, title)} onClick={handleClick} title={label}>
+        <a href={tabs.href(target, title)} onClick={handleClick}>
           {icon}
           <span>{label}</span>
         </a>

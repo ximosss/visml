@@ -169,7 +169,7 @@ export function RunsToolbar({
             className="inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-mono-num text-xs cursor-pointer"
             style={{ background: 'var(--accent-soft)', color: 'var(--accent)' }}
           >
-            X {appliedRange[0]}..{appliedRange[1]} <X className="h-3 w-3" />
+            X: {appliedRange[0]}–{appliedRange[1]} <X className="h-3 w-3" />
           </button>
         )}
 
@@ -187,7 +187,7 @@ export function RunsToolbar({
               }}
               className="inline-flex items-center gap-1 font-mono-num font-medium cursor-pointer"
             >
-              <span>{t('metrics.inspectSamplesAtStep', { step: clickedStepJump.step })}</span>
+              <span>{t(hasSampleTables ? 'metrics.inspectSamplesAtStep' : 'metrics.inspectRolloutsAtStep', { step: clickedStepJump.step })}</span>
               <ArrowUpRight className="h-3.5 w-3.5" />
             </button>
             <button
@@ -240,7 +240,7 @@ export function RunsToolbar({
                     onClick={() => onChangeSmoothing(0, 800)}
                     className="text-[11px] text-[var(--accent)] hover:underline cursor-pointer"
                   >
-                    {t('metrics.resetDefaults')}
+                    {t('common.reset')}
                   </button>
                 )}
               </div>

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
-  FileText, Layers, Link2, Save, Sparkles,
+  FileText, Layers, Link2, Save,
 } from 'lucide-react';
 import type { Api, NoteFile, RunGroup } from '../../lib/api';
 import type { ThoughtBlock } from '../../lib/thoughtBlocks';
@@ -265,15 +265,9 @@ export function ThoughtBlockPeek({
               />
             )}
 
-            {/* Agent-populated Supplementary Links: Related Runs, Related Thought Cards, Related Notes */}
+            {/* Linked Runs, Cards, and Notes */}
+            {hasAnyAgentLinks && (
             <div className="space-y-4 border-t border-[var(--border-subtle)] pt-5">
-              {!hasAnyAgentLinks ? (
-                <div className="flex items-center gap-1.5 text-xs text-[var(--ink-muted)]">
-                  <Sparkles className="h-3.5 w-3.5 shrink-0 opacity-70" />
-                  <span>{t('block.agentLinksHint')}</span>
-                </div>
-              ) : (
-                <>
                   {(card.runs.length > 0 || linkedGroups.length > 0) && (
                     <div className="space-y-2">
                       <div className="text-xs font-medium text-[var(--ink-muted)]">{t('block.linkedRuns')}</div>
@@ -382,9 +376,8 @@ export function ThoughtBlockPeek({
                       </div>
                     </div>
                   )}
-                </>
-              )}
             </div>
+            )}
           </div>
         </div>
       </DialogContent>

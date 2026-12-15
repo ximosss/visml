@@ -51,7 +51,7 @@ export function ArtifactsView({
   onInspectRun,
   onVisLink,
 }: ArtifactsViewProps) {
-  const { locale } = useI18n();
+  const { locale, t } = useI18n();
   const zh = locale === 'zh-CN';
   const isActive = useActivityState() === 'active';
 
@@ -192,9 +192,9 @@ export function ArtifactsView({
   }, [lineageSelection, lineage]);
 
   const subTabs: { id: ArtifactSubTab; label: string; icon: typeof Box; count?: number }[] = [
-    { id: 'model', label: zh ? '模型' : 'Model', icon: Box, count: models.length },
-    { id: 'dataset', label: zh ? '数据集' : 'Dataset', icon: Database, count: datasets.length + (includeOthers ? others.length : 0) },
-    { id: 'lineage', label: zh ? '血缘' : 'Lineage', icon: GitBranch, count: lineage.edges.length > 0 ? lineage.edges.length : undefined },
+    { id: 'model', label: t('artifacts.model'), icon: Box, count: models.length },
+    { id: 'dataset', label: t('artifacts.dataset'), icon: Database, count: datasets.length + (includeOthers ? others.length : 0) },
+    { id: 'lineage', label: t('artifacts.lineage'), icon: GitBranch, count: lineage.edges.length > 0 ? lineage.edges.length : undefined },
   ];
 
   return (
@@ -275,21 +275,21 @@ export function ArtifactsView({
                   {[1, 2, 3].map(i => <div key={i} className="h-14 animate-pulse rounded-xl bg-[var(--bg-subtle)]" />)}
                 </div>
               ) : visibleCatalog.length === 0 ? (
-                <div className="mx-auto mt-10 max-w-lg rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-8 py-12 text-center space-y-2.5" style={{ boxShadow: 'var(--shadow-card)' }}>
+                <div className="mx-auto mt-14 max-w-md px-6 py-8 text-center space-y-2">
                   {activeTab === 'model' ? (
-                    <Box className="mx-auto h-7 w-7 text-[var(--ink-muted)]" strokeWidth={1.5} />
+                    <Box className="mx-auto h-6 w-6 text-[var(--ink-muted)]" strokeWidth={1.5} />
                   ) : (
-                    <Database className="mx-auto h-7 w-7 text-[var(--ink-muted)]" strokeWidth={1.5} />
+                    <Database className="mx-auto h-6 w-6 text-[var(--ink-muted)]" strokeWidth={1.5} />
                   )}
                   <div className="text-sm font-medium text-[var(--ink-primary)]">
                     {zh
-                      ? (activeTab === 'model' ? '暂无模型引用记录' : '暂无数据集引用记录')
-                      : (activeTab === 'model' ? 'No model references yet' : 'No dataset references yet')}
+                      ? (activeTab === 'model' ? '暂无模型' : '暂无数据集')
+                      : (activeTab === 'model' ? 'No models yet' : 'No datasets yet')}
                   </div>
                   <p className="text-xs leading-relaxed text-[var(--ink-muted)]">
                     {zh
-                      ? 'Vis-ML 仅登记本地模型权重与数据集的引用、版本与别名，不复制原始大文件。在训练脚本中登记产物后即可自动显示。'
-                      : 'Vis-ML records references, versions, and aliases for local model weights and datasets without copying large raw files. Register artifacts in your training script to see them here.'}
+                      ? '在训练脚本中登记模型或数据集后将显示在此处。'
+                      : 'Models and datasets logged from your training scripts will appear here.'}
                   </p>
                 </div>
               ) : (
@@ -393,15 +393,15 @@ export function ArtifactsView({
 
                 <dl className="space-y-2 border-t border-[var(--border-subtle)] pt-3 font-mono-num">
                   <div className="flex justify-between">
-                    <dt className="text-[var(--ink-muted)]">{zh ? '最新版本' : 'latest version'}</dt>
+                    <dt className="text-[var(--ink-muted)]">{zh ? '最新版本' : 'Latest version'}</dt>
                     <dd>{selectedArtifact.latest_version !== null ? `v${selectedArtifact.latest_version}` : '—'}</dd>
                   </div>
                   <div className="flex justify-between">
-                    <dt className="text-[var(--ink-muted)]">{zh ? '大小' : 'size'}</dt>
+                    <dt className="text-[var(--ink-muted)]">{zh ? '大小' : 'Size'}</dt>
                     <dd>{formatArtifactBytes(selectedArtifact.size_bytes)}</dd>
                   </div>
                   <div className="flex justify-between">
-                    <dt className="text-[var(--ink-muted)]">{zh ? '创建时间' : 'created'}</dt>
+                    <dt className="text-[var(--ink-muted)]">{zh ? '创建时间' : 'Created'}</dt>
                     <dd className="truncate max-w-[160px]">{selectedArtifact.created_at ?? '—'}</dd>
                   </div>
                 </dl>
@@ -435,7 +435,7 @@ export function ArtifactsView({
                   ) : (
                     <>
                       <div className="space-y-1.5">
-                        <div className="text-[10.5px] uppercase tracking-wider text-[var(--ink-muted)]">
+                        <div className="text-xs font-medium text-[var(--ink-muted)]">
                           {zh ? `产出实验 (${relatedRuns?.producers.length ?? 0})` : `Produced by (${relatedRuns?.producers.length ?? 0})`}
                         </div>
                         {relatedRuns && relatedRuns.producers.length > 0 ? (
@@ -471,7 +471,7 @@ export function ArtifactsView({
                       </div>
 
                       <div className="space-y-1.5">
-                        <div className="text-[10.5px] uppercase tracking-wider text-[var(--ink-muted)]">
+                        <div className="text-xs font-medium text-[var(--ink-muted)]">
                           {zh ? `使用实验 (${relatedRuns?.consumers.length ?? 0})` : `Used by (${relatedRuns?.consumers.length ?? 0})`}
                         </div>
                         {relatedRuns && relatedRuns.consumers.length > 0 ? (
@@ -512,7 +512,7 @@ export function ArtifactsView({
                 {selectedArtifact.moved_producers && selectedArtifact.moved_producers.length > 0 && (
                   <div className="space-y-1.5 border-t border-[var(--border-subtle)] pt-3">
                     <div className="text-[11px] font-medium text-[var(--ink-muted)]">
-                      {zh ? '已迁移来源' : 'Moved Producers'}
+                      {zh ? '原始来源' : 'Original source'}
                     </div>
                     {selectedArtifact.moved_producers.map((mp, idx) => (
                       <button
@@ -539,13 +539,13 @@ export function ArtifactsView({
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
                   <h2 className="text-sm font-semibold text-[var(--ink-primary)]">
-                    {zh ? '产物血缘' : 'Artifact Lineage'}
+                    {zh ? '产物血缘' : 'Lineage'}
                   </h2>
-                  <p className="text-xs text-[var(--ink-muted)]">
-                    {zh
-                      ? `点击任意节点高亮其上下游关联链路${runs.length > MAX_LINEAGE_RUNS ? `（当前展示最近 ${MAX_LINEAGE_RUNS} 个实验）` : ''}。`
-                      : `Click any node to highlight its upstream and downstream path${runs.length > MAX_LINEAGE_RUNS ? ` (showing latest ${MAX_LINEAGE_RUNS} runs)` : ''}.`}
-                  </p>
+                  {runs.length > MAX_LINEAGE_RUNS && (
+                    <p className="text-xs text-[var(--ink-muted)]">
+                      {zh ? `展示最近 ${MAX_LINEAGE_RUNS} 个实验` : `Showing latest ${MAX_LINEAGE_RUNS} runs`}
+                    </p>
+                  )}
                 </div>
                 <div className="flex items-center gap-2">
                   {lineageSelection && selectionLabel && (
@@ -571,30 +571,28 @@ export function ArtifactsView({
                   {[1, 2, 3].map(i => <div key={i} className="h-44 animate-pulse rounded-2xl bg-[var(--bg-subtle)]" />)}
                 </div>
               ) : lineage.edges.length === 0 ? (
-                <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-8 py-12 text-center space-y-2.5" style={{ boxShadow: 'var(--shadow-card)' }}>
-                  <GitBranch className="mx-auto h-7 w-7 text-[var(--ink-muted)]" strokeWidth={1.5} />
+                <div className="mx-auto mt-10 max-w-md px-6 py-8 text-center space-y-2">
+                  <GitBranch className="mx-auto h-6 w-6 text-[var(--ink-muted)]" strokeWidth={1.5} />
                   <div className="text-sm font-medium text-[var(--ink-primary)]">
-                    {zh ? '暂无实验与产物血缘关系' : 'No run-to-artifact lineage yet'}
+                    {zh ? '暂无血缘关系' : 'No lineage yet'}
                   </div>
                   <p className="mx-auto max-w-md text-xs leading-relaxed text-[var(--ink-muted)]">
-                    {zh ? (
-                      <>当实验通过 <code className="rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono-num">run.use_artifact(...)</code> 或 <code className="rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono-num">run.log_artifact(...)</code> 登记输入与产出时，此处自动绘制三段血缘图与明细表。</>
-                    ) : (
-                      <>When runs register inputs or outputs via <code className="rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono-num">run.use_artifact(...)</code> or <code className="rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono-num">run.log_artifact(...)</code>, the three-stage lineage graph and edge table appear here automatically.</>
-                    )}
+                    {zh
+                      ? '当实验记录输入或产出产物后，此处会显示对应的关联关系。'
+                      : 'Connections between datasets, runs, and models will appear here once logged.'}
                   </p>
                 </div>
               ) : (
                 <>
                   {/* 3-Column Visual Flow: Inputs -> Runs -> Outputs */}
                   <div className="grid grid-cols-1 items-start gap-4 md:grid-cols-[1fr_24px_1fr_24px_1fr]">
-                    <div className="space-y-2 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4" style={{ boxShadow: 'var(--shadow-card)' }}>
-                      <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--ink-muted)]">
-                        {zh ? `输入产物 (${lineage.inputs.length})` : `Input Artifacts (${lineage.inputs.length})`}
+                    <div className="space-y-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
+                      <div className="text-xs font-medium text-[var(--ink-secondary)]">
+                        {zh ? `输入 (${lineage.inputs.length})` : `Inputs (${lineage.inputs.length})`}
                       </div>
                       {lineage.inputs.length === 0 ? (
                         <div className="py-4 text-xs text-[var(--ink-muted)]">
-                          {zh ? '无输入产物' : 'No input artifacts'}
+                          {zh ? '无输入' : 'No inputs'}
                         </div>
                       ) : (
                         lineage.inputs.map(node => {
@@ -633,8 +631,8 @@ export function ArtifactsView({
                       <ArrowRight className="h-4 w-4" />
                     </div>
 
-                    <div className="space-y-2 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4" style={{ boxShadow: 'var(--shadow-card)' }}>
-                      <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--ink-muted)]">
+                    <div className="space-y-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
+                      <div className="text-xs font-medium text-[var(--ink-secondary)]">
                         {zh ? `实验 (${lineage.runs.length})` : `Runs (${lineage.runs.length})`}
                       </div>
                       {lineage.runs.map((r, idx) => {
@@ -683,13 +681,13 @@ export function ArtifactsView({
                       <ArrowRight className="h-4 w-4" />
                     </div>
 
-                    <div className="space-y-2 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4" style={{ boxShadow: 'var(--shadow-card)' }}>
-                      <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--ink-muted)]">
-                        {zh ? `产出产物 (${lineage.outputs.length})` : `Output Artifacts (${lineage.outputs.length})`}
+                    <div className="space-y-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
+                      <div className="text-xs font-medium text-[var(--ink-secondary)]">
+                        {zh ? `产出 (${lineage.outputs.length})` : `Outputs (${lineage.outputs.length})`}
                       </div>
                       {lineage.outputs.length === 0 ? (
                         <div className="py-4 text-xs text-[var(--ink-muted)]">
-                          {zh ? '无产出产物' : 'No output artifacts'}
+                          {zh ? '无产出' : 'No outputs'}
                         </div>
                       ) : (
                         lineage.outputs.map(node => {
@@ -729,8 +727,8 @@ export function ArtifactsView({
                       <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-4 py-2 text-xs text-[var(--ink-muted)]">
                         <span>
                           {zh
-                            ? `已筛选关联边：${visibleEdges.length} / ${lineage.edges.length}`
-                            : `Filtered lineage edges: ${visibleEdges.length} / ${lineage.edges.length}`}
+                            ? `已筛选关联：${visibleEdges.length} / ${lineage.edges.length}`
+                            : `Filtered connections: ${visibleEdges.length} / ${lineage.edges.length}`}
                         </span>
                         <button
                           type="button"

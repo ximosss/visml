@@ -1,7 +1,7 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDown, ArrowUp, ArrowUpDown, Check, ChevronDown, ChevronLeft, ChevronRight,
-  Database, Eye, EyeOff, Filter, Focus, FolderPlus, GitCompare, GripVertical, Info,
+  Eye, EyeOff, Filter, Focus, FolderPlus, GitCompare, GripVertical, Info,
   Layers, List, MinusCircle, MoreHorizontal, Pencil, Pin, Plus, RotateCcw, Search,
   Table2, Trash2, Users, X,
 } from 'lucide-react';
@@ -37,9 +37,15 @@ function groupSourceOf(group: RunGroup): 'recorded' | 'manual' {
   return 'manual';
 }
 
-function pad2(n: number): string {
-  return n < 10 ? `0${n}` : String(n);
-}
+const FILTER_OP_SYMBOL: Record<ExplorerFilterOp, string> = {
+  eq: '=',
+  ne: '!=',
+  contains: '~',
+  gt: '>',
+  gte: '>=',
+  lt: '<',
+  lte: '<=',
+};
 
 function TriCheckbox({
   checked,
@@ -1263,13 +1269,13 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
         )}
         {run.status === 'running' && (
           <span
-            title="running"
-            className="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-emerald-500 transition-opacity group-hover:opacity-0"
+            title={t('overview.statRunning', { n: 1 }).replace(/^1\s*/, '')}
+            className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500 transition-opacity group-hover:opacity-0"
           />
         )}
         {run.status === 'failed' && (
           <span
-            title="failed"
+            title={t('overview.statFailed', { n: 1 }).replace(/^1\s*/, '')}
             className="h-1.5 w-1.5 shrink-0 rounded-full bg-red-500 transition-opacity group-hover:opacity-0"
           />
         )}
@@ -1517,7 +1523,7 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
                       <div className="space-y-1">
                         {runFilters.map(rule => (
                           <div key={rule.id} className="flex items-center justify-between gap-2 rounded-lg bg-[var(--bg-subtle)] px-2.5 py-1 font-mono-num text-xs">
-                            <span className="truncate">{fieldLabelFor(rule.field)} {rule.op} {rule.value}</span>
+                            <span className="truncate">{fieldLabelFor(rule.field)} {FILTER_OP_SYMBOL[rule.op] ?? rule.op} {rule.value}</span>
                             <button
                               type="button"
                               onClick={() => setRunFilters(prev => prev.filter(f => f.id !== rule.id))}
@@ -1910,11 +1916,7 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
             {!editingWorkingSet && !hasActiveWorkingSet && activeGroup && (
               <div className="flex items-center justify-between gap-1.5 rounded-lg border border-[var(--accent-border)] bg-[var(--accent-soft)] px-2 py-1.5 text-xs">
                 <div className="flex min-w-0 items-center gap-1.5">
-                  {groupSourceOf(activeGroup) === 'recorded' ? (
-                    <Database className="h-3 w-3 shrink-0 text-[var(--accent)]" strokeWidth={1.7} />
-                  ) : (
-                    <Users className="h-3 w-3 shrink-0 text-[var(--accent)]" strokeWidth={1.7} />
-                  )}
+                  <Users className="h-3 w-3 shrink-0 text-[var(--accent)]" strokeWidth={1.7} />
                   <span className="truncate font-medium text-[var(--accent)]" title={activeGroup.name}>
                     {activeGroup.name}
                   </span>
@@ -2025,7 +2027,7 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
                 title={t('runs.checkAllShown')}
                 ariaLabel={t('runs.checkAllShown')}
               />
-              <span className="font-semibold tracking-wider text-[11px]">{t('runs.nameCol')}</span>
+              <span className="font-medium text-xs">{t('runs.nameCol')}</span>
             </div>
 
             <Popover>
@@ -2277,7 +2279,7 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
                                 <ChevronLeft className="h-3 w-3" />
                               </button>
                               <span className="rounded border border-[var(--border-subtle)] bg-[var(--bg-subtle)]/60 px-2 py-0.5 font-mono-num text-[10.5px]">
-                                {pad2(innerStart + 1)}–{pad2(innerEnd)} of {grpRuns.length}
+                                {innerStart + 1}–{innerEnd} / {grpRuns.length}
                               </span>
                               <button
                                 type="button"
@@ -2301,7 +2303,7 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
               <div className="space-y-0.5 px-1.5">
                 {pinnedUngroupedRuns.length > 0 && (
                   <div className="mb-1.5 border-b border-[var(--border-subtle)] pb-1.5">
-                    <div className="px-2 pb-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--ink-muted)]">
+                    <div className="px-2 pb-1 text-xs font-medium text-[var(--ink-muted)]">
                       {t('runs.pinnedSection')} ({pinnedUngroupedRuns.length})
                     </div>
                     {pinnedUngroupedRuns.map(run => renderRunRow(run))}
@@ -2348,7 +2350,7 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
                     ))}
                   </PopoverContent>
                 </Popover>
-                <span className="font-mono-num text-[11.5px]">of {outerTotal}</span>
+                <span className="font-mono-num text-[11.5px]">/ {outerTotal}</span>
               </div>
 
               <div className="flex items-center gap-0.5">
@@ -2406,7 +2408,7 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
                 </div>
               )}
               <div className="space-y-1.5">
-                <label className="font-medium text-[var(--ink-secondary)]">{t('runs.groupsTitle')}</label>
+                <label className="font-medium text-[var(--ink-secondary)]">{t('overview.groupName')}</label>
                 <Input
                   autoFocus
                   value={groupEditor.name}
@@ -2433,7 +2435,7 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
                       }
                       className="text-[11px] text-[var(--accent)] hover:underline cursor-pointer"
                     >
-                      {t('runs.showAll')}
+                      {t('common.selectAll')}
                     </button>
                     <button
                       type="button"
@@ -2442,7 +2444,7 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
                       }
                       className="text-[11px] text-[var(--ink-muted)] hover:underline cursor-pointer"
                     >
-                      {t('runs.clearFilters')}
+                      {t('common.clear')}
                     </button>
                   </div>
                 </div>

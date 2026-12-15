@@ -135,7 +135,7 @@ export function RunsView({
   openCompareSignal,
   focus = null,
 }: RunsViewProps) {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
   const activityScope = useActivityScope();
   const [viewMode, setViewMode] = useState<'explorer' | 'full-table'>('explorer');
   const [internalWorkingSetIds, setInternalWorkingSetIds] = useState<Set<string> | null>(null);
@@ -442,14 +442,14 @@ export function RunsView({
       if (scope?.axes) {
         for (const rid of selectedRunList) {
           const defAxis = scope.axes[rid]?.[metricKey];
-          if (defAxis) return defAxis === '_step' ? 'step' : defAxis;
+          if (defAxis) return defAxis === '_step' ? t('metrics.axis.step') : defAxis;
         }
       }
-      return 'step';
+      return t('metrics.axis.step');
     }
     if (spec.axis === 'timestamp') return layout.relativeTime ? t('metrics.relativeTime') : t('metrics.wallTime');
     if (spec.axis === 'record') return t('metrics.axis.record');
-    return 'step';
+    return t('metrics.axis.step');
   }
 
   function buildLineChartView(
@@ -479,7 +479,7 @@ export function RunsView({
       const aggMetric = aggByMetric.get(keys[0]);
       if (aggMetric) {
         seedBand = {
-          label: `${activeGroup?.name ?? 'Group'} mean±std (n=${aggregateResult?.replicates.length ?? 0})`,
+          label: `${activeGroup?.name ?? t('runs.fieldGroup')} (${t('metrics.agg.mean')} ± ${t('metrics.shading.std')}, n=${aggregateResult?.replicates.length ?? 0})`,
           color: '#2563eb',
           points: aggMetric.points.filter(p => p.mean !== null).map(p => ({ x: p.x, mean: p.mean as number, std: p.std, n: p.n })),
         };
@@ -590,7 +590,7 @@ export function RunsView({
     } else if (a === null && b === null) {
       setAppliedRange(null);
     } else {
-      setQueryError('Enter two finite bounds or clear both.');
+      setQueryError(locale === 'zh-CN' ? '请输入完整的起止数值，或同时清空。' : 'Enter both min and max, or leave both empty.');
     }
   }
   function openAddPanelDialog(targetSection?: string) {

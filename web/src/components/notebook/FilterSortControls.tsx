@@ -14,16 +14,6 @@ export interface FieldOption {
   label: string;
 }
 
-const OP_OPTIONS: Array<{ value: StructuredFilterOp; label: string }> = [
-  { value: 'eq', label: '=' },
-  { value: 'ne', label: '≠' },
-  { value: 'contains', label: 'contains' },
-  { value: 'gte', label: '≥' },
-  { value: 'gt', label: '>' },
-  { value: 'lte', label: '≤' },
-  { value: 'lt', label: '<' },
-];
-
 export interface UniversalFilterPopoverProps {
   fields: FieldOption[];
   filters: StructuredFilterRule[];
@@ -41,6 +31,17 @@ export function UniversalFilterPopover({
   const [fieldDraft, setFieldDraft] = useState(() => fields[0]?.value ?? '');
   const [opDraft, setOpDraft] = useState<StructuredFilterOp>('eq');
   const [valueDraft, setValueDraft] = useState('');
+
+  const opOptions: Array<{ value: StructuredFilterOp; label: string }> = [
+    { value: 'eq', label: '=' },
+    { value: 'ne', label: '≠' },
+    { value: 'contains', label: zh ? '包含' : 'contains' },
+    { value: 'gte', label: '≥' },
+    { value: 'gt', label: '>' },
+    { value: 'lte', label: '≤' },
+    { value: 'lt', label: '<' },
+  ];
+  const fieldLabelMap = new Map(fields.map(f => [f.value, f.label]));
 
   useEffect(() => {
     if (fields.length > 0 && !fields.some(f => f.value === fieldDraft)) {
@@ -75,7 +76,7 @@ export function UniversalFilterPopover({
           size="sm"
           variant={filters.length > 0 ? 'secondary' : 'ghost'}
           className={cn('h-7 gap-1 px-2 text-xs', filters.length > 0 && 'text-[var(--accent)]')}
-          title={zh ? '添加通用筛选条件' : 'Filter by any field'}
+          title={zh ? '筛选' : 'Filter'}
         >
           <Filter className="h-3.5 w-3.5" strokeWidth={1.65} />
           <span>{zh ? '筛选' : 'Filter'}</span>
@@ -110,7 +111,7 @@ export function UniversalFilterPopover({
                 className="flex items-center justify-between gap-2 rounded-lg bg-[var(--bg-subtle)] px-2 py-1 font-mono-num text-[11px]"
               >
                 <span className="truncate text-[var(--ink-primary)]">
-                  <span className="text-[var(--ink-secondary)]">{rule.field}</span>{' '}
+                  <span className="text-[var(--ink-secondary)]">{fieldLabelMap.get(rule.field) ?? rule.field}</span>{' '}
                   <span className="text-[var(--accent)]">{formatFilterOp(rule.op)}</span>{' '}
                   <span>{rule.value}</span>
                 </span>
@@ -118,7 +119,7 @@ export function UniversalFilterPopover({
                   type="button"
                   onClick={() => handleRemove(rule.id)}
                   className="shrink-0 text-[var(--ink-muted)] hover:text-[var(--ink-primary)] cursor-pointer"
-                  aria-label={zh ? '移除条件' : 'Remove filter'}
+                  aria-label={zh ? '移除筛选条件' : 'Remove filter'}
                 >
                   <X className="h-3 w-3" />
                 </button>
@@ -149,14 +150,14 @@ export function UniversalFilterPopover({
               value={opDraft}
               onValueChange={v => setOpDraft(v as StructuredFilterOp)}
               ariaLabel={zh ? '运算符' : 'Operator'}
-              options={OP_OPTIONS}
+              options={opOptions}
             />
           </div>
           <div className="flex items-center gap-1.5">
             <Input
               value={valueDraft}
               onChange={e => setValueDraft(e.target.value)}
-              placeholder={zh ? '输入值后回车…' : 'Value…'}
+              placeholder={zh ? '值…' : 'Value…'}
               className="h-7 flex-1 font-mono-num text-xs"
             />
             <Button
@@ -209,7 +210,7 @@ export function UniversalSortPopover({
       </PopoverTrigger>
       <PopoverContent align="start" className="w-64 space-y-2.5 p-3 text-xs">
         <div className="font-medium text-[var(--ink-primary)]">
-          {zh ? '排序属性' : 'Sort by'}
+          {zh ? '排序字段' : 'Sort by'}
         </div>
         <Select
           size="sm"
@@ -300,7 +301,7 @@ export function ActiveFilterChips({
         onClick={onClearAll}
         className="px-1 text-[11px] text-[var(--ink-muted)] hover:text-[var(--ink-primary)] cursor-pointer"
       >
-        {zh ? '全部清空' : 'Clear all'}
+        {zh ? '清空' : 'Clear all'}
       </button>
     </div>
   );

@@ -76,7 +76,8 @@ export function ExpandedMetricPanelBody({
   onInspectRun,
   onLegendClick,
 }: ExpandedMetricPanelBodyProps) {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
+  const zh = locale === 'zh-CN';
 
   return (
     <>
@@ -85,7 +86,7 @@ export function ExpandedMetricPanelBody({
           <div className="min-w-0 flex-1">
             <DialogTitle className="truncate font-mono-num text-base">{expandedMetric.title}</DialogTitle>
             <DialogDescription className="mt-0.5 font-mono-num">
-              {expandedMetric.panel?.x_metric || view.xLabel} · {(expandedMetric.panel?.smooth ?? smoothing).toFixed(2)} · {view.isBar ? 'Bar' : view.logY ? 'Log' : 'Linear'}
+              {expandedMetric.panel?.x_metric || view.xLabel} · {(expandedMetric.panel?.smooth ?? smoothing).toFixed(2)} · {view.isBar ? t('metrics.chartMode.bar') : view.logY ? (zh ? '对数' : 'Log') : (zh ? '线性' : 'Linear')}
             </DialogDescription>
           </div>
           <div className="flex shrink-0 items-center gap-1.5">
@@ -104,7 +105,7 @@ export function ExpandedMetricPanelBody({
                   });
                 }}
               >
-                <span>{t('metrics.inspectSamplesAtStep', { step: clickedStepJump.step })}</span>
+                <span>{t(hasSampleTables ? 'metrics.inspectSamplesAtStep' : 'metrics.inspectRolloutsAtStep', { step: clickedStepJump.step })}</span>
                 <ArrowUpRight className="h-3.5 w-3.5" />
               </Button>
             )}
@@ -189,13 +190,12 @@ export function ExpandedMetricPanelBody({
           <Table>
             <TableHeader>
               <TableRow>
-                <TableHead>Run</TableHead>
-                <TableHead>Axis</TableHead>
-                <TableHead>Points</TableHead>
-                <TableHead>Sampling</TableHead>
-                <TableHead>Min</TableHead>
-                <TableHead>Mean</TableHead>
-                <TableHead>Max</TableHead>
+                <TableHead>{zh ? '实验' : 'Run'}</TableHead>
+                <TableHead>{zh ? '横轴' : 'Axis'}</TableHead>
+                <TableHead>{zh ? '点数' : 'Points'}</TableHead>
+                <TableHead>{t('metrics.agg.min')}</TableHead>
+                <TableHead>{t('metrics.agg.mean')}</TableHead>
+                <TableHead>{t('metrics.agg.max')}</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -217,10 +217,11 @@ export function ExpandedMetricPanelBody({
                       </button>
                     </TableCell>
                     <TableCell className="font-mono-num text-xs text-[var(--ink-secondary)]">
-                      {expandedMetric.spec.axis === 'defined' ? expandedScope?.axes[s.run_id]?.[mk] || '_step' : expandedMetric.spec.axis}
+                      {expandedMetric.spec.axis === 'defined'
+                        ? (expandedScope?.axes[s.run_id]?.[mk]?.replace(/^_step$/, t('metrics.axis.step')) || t('metrics.axis.step'))
+                        : t(`metrics.axis.${expandedMetric.spec.axis}` as const)}
                     </TableCell>
                     <TableCell className="font-mono-num text-xs">{s.points.length} / {s.original_count}</TableCell>
-                    <TableCell className="font-mono-num text-xs">{s.algorithm}</TableCell>
                     <TableCell className="font-mono-num text-xs">{formatCompactNumber(s.statistics.min, 5)}</TableCell>
                     <TableCell className="font-mono-num text-xs font-medium">{formatCompactNumber(s.statistics.mean, 6)}</TableCell>
                     <TableCell className="font-mono-num text-xs">{formatCompactNumber(s.statistics.max, 5)}</TableCell>
@@ -258,7 +259,19 @@ export function ExpandedVizPanelBody({
   onClose,
   onInspectRun,
 }: ExpandedVizPanelBodyProps) {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
+  const zh = locale === 'zh-CN';
+  const kindLabels: Record<string, string> = {
+    scatter: t('metrics.tabScatter'),
+    bar: t('metrics.tabBar'),
+    parallel: t('metrics.tabParallel'),
+    pie: t('metrics.tabPie'),
+    histogram: t('metrics.tabHistogram'),
+    boxplot: t('metrics.tabBoxplot'),
+    heatmap: t('metrics.tabHeatmap'),
+    radar: t('metrics.tabRadar'),
+    importance: t('metrics.tabImportance'),
+  };
 
   return (
     <>
@@ -266,8 +279,8 @@ export function ExpandedVizPanelBody({
         <div className="flex items-center justify-between gap-4">
           <div className="min-w-0 flex-1">
             <DialogTitle className="truncate text-base">{panel.title}</DialogTitle>
-            <DialogDescription className="mt-0.5 font-mono-num">
-              {panel.kind} · {runs.length} runs
+            <DialogDescription className="mt-0.5">
+              {kindLabels[panel.kind] ?? panel.kind} · {zh ? `${runs.length} 个实验` : `${runs.length} runs`}
             </DialogDescription>
           </div>
           <div className="flex shrink-0 items-center gap-1.5">
@@ -415,6 +428,8 @@ export function RunsSectionDialogs({
             <DialogTitle>
               {pendingDelete?.kind === 'section'
                 ? t('metrics.confirmDeleteSectionTitle')
+                : pendingDelete?.kind === 'logged'
+                ? t('metrics.confirmHidePanelTitle')
                 : t('metrics.confirmDeletePanelTitle')}
             </DialogTitle>
           </DialogHeader>
@@ -434,9 +449,13 @@ export function RunsSectionDialogs({
                 <Button
                   type="button"
                   onClick={onConfirmDelete}
-                  className="bg-[var(--status-error,#dc2626)] text-white hover:opacity-90"
+                  className={
+                    pendingDelete.kind === 'logged'
+                      ? undefined
+                      : 'bg-[var(--status-error,#dc2626)] text-white hover:opacity-90'
+                  }
                 >
-                  {t('common.delete')}
+                  {pendingDelete.kind === 'logged' ? t('metrics.hide') : t('common.delete')}
                 </Button>
               </div>
             </div>

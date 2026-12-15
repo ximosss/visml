@@ -127,12 +127,11 @@ export function RolloutsView({
   zhRef.current = zh;
 
   const statusLabel = (status: string) => {
-    if (!zh) return status;
-    if (status === 'unknown') return '未记录';
-    if (status === 'normal') return '正常';
-    if (status === 'error') return '错误';
-    if (status === 'timeout') return '超时';
-    if (status === 'truncated') return '截断';
+    if (status === 'unknown') return zh ? '未记录' : 'Unknown';
+    if (status === 'normal') return zh ? '正常' : 'Normal';
+    if (status === 'error') return zh ? '错误' : 'Error';
+    if (status === 'timeout') return zh ? '超时' : 'Timeout';
+    if (status === 'truncated') return zh ? '截断' : 'Truncated';
     return status;
   };
 
@@ -409,27 +408,27 @@ export function RolloutsView({
       ...[...scKeys].sort().map(k => `scores.${k}`),
     ];
     const base: FieldOption[] = [
-      { value: 'step', label: 'step' },
-      { value: 'status', label: 'status' },
-      { value: 'reward', label: 'reward' },
-      { value: 'sample_id', label: 'sample_id' },
-      { value: 'num_turns', label: 'num_turns' },
-      { value: 'num_tokens', label: 'num_tokens' },
-      { value: 'split', label: 'split' },
-      { value: 'run_id', label: 'run_id' },
-      { value: 'sampling_group', label: 'sampling_group' },
-      ...extra.map(k => ({ value: k, label: k })),
+      { value: 'step', label: zh ? '步数' : 'Step' },
+      { value: 'status', label: zh ? '状态' : 'Status' },
+      { value: 'reward', label: zh ? '奖励' : 'Reward' },
+      { value: 'sample_id', label: zh ? '样本 ID' : 'Sample ID' },
+      { value: 'num_turns', label: zh ? '轮数' : 'Turns' },
+      { value: 'num_tokens', label: 'Tokens' },
+      { value: 'split', label: zh ? '划分' : 'Split' },
+      { value: 'run_id', label: zh ? '实验' : 'Run' },
+      { value: 'sampling_group', label: zh ? '采样分组' : 'Sampling group' },
+      ...extra.map(k => ({ value: k, label: k.replace(/^(reward_components|scores)\./, '') })),
     ];
     const sortable: FieldOption[] = base.filter(f => f.value !== 'sampling_group');
     return { dynamicTraceKeys: extra, traceFilterFields: base, traceSortFields: sortable };
-  }, [items]);
+  }, [items, zh]);
 
   // Dynamic fields for Samples Filter / Sort
   const sampleFieldOptions = useMemo<FieldOption[]>(() => {
     const seen = new Set<string>(['step', 'run_id']);
     const out: FieldOption[] = [
-      { value: 'step', label: 'step' },
-      { value: 'run_id', label: 'run_id' },
+      { value: 'step', label: zh ? '步数' : 'Step' },
+      { value: 'run_id', label: zh ? '实验' : 'Run' },
     ];
     for (const entry of matchingTableEntries) {
       for (const col of entry.columns) {
@@ -440,7 +439,7 @@ export function RolloutsView({
       }
     }
     return out;
-  }, [matchingTableEntries]);
+  }, [matchingTableEntries, zh]);
 
   // Trace column definitions
   const traceAllColumns = useMemo(
@@ -449,7 +448,7 @@ export function RolloutsView({
       { id: 'step', label: zh ? '步数' : 'Step' },
       { id: 'reward', label: zh ? '奖励' : 'Reward' },
       { id: 'status', label: zh ? '状态' : 'Status' },
-      { id: 'turns', label: zh ? '轮数 / 词元' : 'Turns / Tok' },
+      { id: 'turns', label: zh ? '轮数 / Token' : 'Turns / Tokens' },
       { id: 'split', label: zh ? '划分' : 'Split' },
       ...dynamicTraceKeys.map(k => ({ id: k, label: k.replace(/^(reward_components|scores)\./, '') })),
     ],
@@ -827,7 +826,7 @@ export function RolloutsView({
                       </Button>
                     ) : comparableSampleTables.length === 0 ? (
                       <div className="px-1 py-1 text-[11px] text-[var(--ink-muted)]">
-                        {zh ? '暂无可对比的已展开表格' : 'No expanded table with 2+ rows'}
+                        {zh ? '请先展开包含至少 2 行的表格' : 'Expand a table with at least 2 rows to compare'}
                       </div>
                     ) : (
                       <div className="max-h-40 space-y-1 overflow-y-auto">
@@ -891,9 +890,9 @@ export function RolloutsView({
             </div>
 
             <div className="flex shrink-0 items-center gap-2">
-              {rolloutTab === 'traces' && (
-                <Button size="sm" variant="outline" onClick={tracePage.toggle}>
-                  {tracePage.pinned ? (zh ? '回到最新' : 'Jump to latest') : (zh ? '暂停跟随' : 'Pause live')}
+              {rolloutTab === 'traces' && tracePage.pinned && (
+                <Button size="sm" variant="outline" onClick={tracePage.jumpToLatest}>
+                  {zh ? '回到最新' : 'Jump to latest'}
                 </Button>
               )}
               <span className="font-mono-num text-[11px] text-[var(--ink-muted)]">
@@ -912,7 +911,7 @@ export function RolloutsView({
                     <div className="font-medium text-[var(--ink-primary)]">{zh ? '轨迹查看选项' : 'Trace options'}</div>
                     <label className="flex items-center justify-between gap-2 cursor-pointer">
                       <span className="text-[var(--ink-secondary)]">
-                        {zh ? '默认展开 SYSTEM 提示词' : 'Expand SYSTEM prompt by default'}
+                        {zh ? '默认展开系统提示词' : 'Expand system prompt by default'}
                       </span>
                       <input
                         type="checkbox"
@@ -944,14 +943,14 @@ export function RolloutsView({
           {rolloutTab === 'samples' ? (
             <div className="flex-1 overflow-y-auto p-4">
               {runs.length > 0 && selectedRunList.length === 0 ? (
-                <div className="mx-auto mt-10 max-w-lg rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-8 py-12 text-center text-sm text-[var(--ink-muted)]" style={{ boxShadow: 'var(--shadow-card)' }}>
+                <div className="mx-auto mt-14 max-w-md px-6 py-8 text-center text-sm text-[var(--ink-muted)]">
                   {t('rollouts.selectRunHint')}
                 </div>
               ) : tableCatalogLoading && !tableCatalog.length ? (
                 <div className="p-4 text-xs">{zh ? '正在加载样本…' : 'Loading samples…'}</div>
               ) : matchingTableEntries.length === 0 ? (
-                <div className="mx-auto mt-10 max-w-lg rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-8 py-12 text-center space-y-2" style={{ boxShadow: 'var(--shadow-card)' }}>
-                  <GalleryThumbnails className="mx-auto h-7 w-7 text-[var(--ink-muted)]" strokeWidth={1.5} />
+                <div className="mx-auto mt-14 max-w-md px-6 py-8 text-center space-y-2">
+                  <GalleryThumbnails className="mx-auto h-6 w-6 text-[var(--ink-muted)]" strokeWidth={1.5} />
                   <div className="text-sm font-medium text-[var(--ink-primary)]">{t('tables.emptyTitle')}</div>
                   <p className="text-xs leading-relaxed text-[var(--ink-muted)]">{t('tables.emptyDesc')}</p>
                 </div>
@@ -959,10 +958,7 @@ export function RolloutsView({
                 <div className="space-y-4">
                   {/* Visible Section Controls Strip (matches Metrics Expand all · Collapse all) */}
                   {matchingTableEntries.length > 1 && (
-                    <div className="flex items-center justify-between text-xs text-[var(--ink-muted)]">
-                      <span className="font-mono-num">
-                        {zh ? `${matchingTableEntries.length} 张表` : `${matchingTableEntries.length} tables`}
-                      </span>
+                    <div className="flex items-center justify-end text-xs text-[var(--ink-muted)]">
                       <div className="flex items-center gap-2">
                         <button
                           type="button"
@@ -1045,7 +1041,7 @@ export function RolloutsView({
               )}
 
               {runs.length > 0 && selectedRunList.length === 0 ? (
-                <div className="mx-auto mt-10 max-w-lg rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-8 py-12 text-center text-sm text-[var(--ink-muted)]" style={{ boxShadow: 'var(--shadow-card)' }}>
+                <div className="mx-auto mt-14 max-w-md px-6 py-8 text-center text-sm text-[var(--ink-muted)]">
                   {t('rollouts.selectRunHint')}
                 </div>
               ) : loading && items.length === 0 ? (
@@ -1055,18 +1051,20 @@ export function RolloutsView({
                   ))}
                 </div>
               ) : items.length === 0 ? (
-                <div className="mx-auto mt-10 max-w-lg rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-8 py-12 text-center space-y-2.5" style={{ boxShadow: 'var(--shadow-card)' }}>
-                  <MessageSquareText className="mx-auto h-7 w-7 text-[var(--ink-muted)]" strokeWidth={1.5} />
+                <div className="mx-auto mt-14 max-w-md px-6 py-8 text-center space-y-2">
+                  <MessageSquareText className="mx-auto h-6 w-6 text-[var(--ink-muted)]" strokeWidth={1.5} />
                   <div className="text-sm font-medium text-[var(--ink-primary)]">
-                    {zh ? '暂无匹配的轨迹记录' : 'No matching traces'}
+                    {debouncedSearch || activeFilters.length > 0
+                      ? (zh ? '没有匹配的轨迹' : 'No matching traces')
+                      : (zh ? '暂无轨迹记录' : 'No traces yet')}
                   </div>
-                  <p className="text-xs leading-relaxed text-[var(--ink-muted)]">
-                    {zh ? (
-                      <>训练脚本调用 <code className="rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono-num">visml.log_episode(...)</code> 记录多轮对话、工具调用、奖励分量与样本指标后，可在此筛选、点击查看与对比。</>
-                    ) : (
-                      <>Call <code className="rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono-num">visml.log_episode(...)</code> to log multi-turn traces, tool calls, rewards, and scores, then filter and inspect them here.</>
-                    )}
-                  </p>
+                  {!debouncedSearch && activeFilters.length === 0 && (
+                    <p className="text-xs leading-relaxed text-[var(--ink-muted)]">
+                      {zh
+                        ? '在训练或评测脚本中记录对话与工具调用轨迹后，将显示在此处。'
+                        : 'Conversation and tool-call traces logged from your runs will appear here.'}
+                    </p>
+                  )}
                 </div>
               ) : (
                 <div className="overflow-hidden rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]" style={{ boxShadow: 'var(--shadow-card)' }}>
@@ -1144,7 +1142,6 @@ export function RolloutsView({
                               <td className="max-w-[260px] px-3 py-2.5">
                                 <div className="flex items-center gap-1.5">
                                   <span className="truncate font-mono-num font-medium text-[var(--ink-primary)]">{ep.sample_id}</span>
-                                  {ep.source === 'trackio' && <span className="ml-1 text-[10px] text-[var(--ink-muted)]">Trackio</span>}
                                   {ep.sampling_group && (
                                     <span className="shrink-0 rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono-num text-[10px] text-[var(--ink-muted)]">
                                       {ep.sampling_group}
@@ -1245,9 +1242,9 @@ export function RolloutsView({
       <Dialog open={openTraceId !== null} onOpenChange={open => { if (!open) setOpenTraceId(null); }}>
         <DialogContent className="flex h-[88vh] max-w-5xl flex-col overflow-hidden p-0">
           <DialogHeader className="sr-only">
-            <DialogTitle>{openedDetail?.sample_id ?? (zh ? '轨迹检视器' : 'Trace Inspector')}</DialogTitle>
+            <DialogTitle>{openedDetail?.sample_id ?? (zh ? '轨迹详情' : 'Trace Details')}</DialogTitle>
             <DialogDescription>
-              {zh ? '完整原始轨迹对话、工具调用与逐词元数值流' : 'Full raw trace conversation, tool calls, and per-token streams'}
+              {zh ? '对话内容、工具调用与 Token 数值流' : 'Conversation, tool calls, and token streams'}
             </DialogDescription>
           </DialogHeader>
           {detailLoadingId === openTraceId && !openedDetail ? (

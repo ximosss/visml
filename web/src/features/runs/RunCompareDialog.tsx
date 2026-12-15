@@ -46,10 +46,16 @@ export function RunCompareDialog({
   zhRef.current = zh;
 
   const defStatusLabel = (status: string) => {
-    if (!zh) return status;
-    if (status === 'same') return '一致';
-    if (status === 'different') return '不一致';
-    if (status === 'unknown') return '未知';
+    if (status === 'same') return zh ? '一致' : 'Matching';
+    if (status === 'different') return zh ? '不一致' : 'Different';
+    if (status === 'unknown') return zh ? '未知' : 'Unknown';
+    return status;
+  };
+
+  const codeStatusLabel = (status: string) => {
+    if (status === 'available') return zh ? '可用' : 'Available';
+    if (status === 'disabled') return zh ? '未启用' : 'Not requested';
+    if (status === 'unavailable') return zh ? '不可用' : 'Unavailable';
     return status;
   };
 
@@ -111,15 +117,13 @@ export function RunCompareDialog({
             <DialogTitle className="flex items-center gap-2">
               <GitCompare className="h-4 w-4 text-[var(--accent)]" />
               <span>
-                {zh
-                  ? '双实验差异对比（配置 / 指标差值曲线 / 历史代码差异）'
-                  : 'Compare Runs (Config / Metric Deltas / Code Diff)'}
+                {zh ? '对比实验' : 'Compare Runs'}
               </span>
             </DialogTitle>
             <DialogDescription>
               {zh
-                ? '差值按右侧减去左侧计算；仅在精确公共横轴与一致指标定义下输出逐点差值，不做插值。'
-                : 'Deltas are computed as right − left on exact shared x-values with matching metric definitions (no interpolation).'}
+                ? '差值按右侧减去左侧计算。'
+                : 'Deltas are computed as right minus left on matching x values.'}
             </DialogDescription>
           </div>
           {leftId && rightId && (
@@ -164,14 +168,14 @@ export function RunCompareDialog({
               value={xAxis}
               onValueChange={v => setXAxis(v as 'step' | 'defined' | 'timestamp')}
               options={[
-                { value: 'step', label: zh ? '步数' : 'step' },
-                { value: 'defined', label: zh ? '声明轴' : 'defined' },
-                { value: 'timestamp', label: zh ? '时间' : 'timestamp' },
+                { value: 'step', label: zh ? '步数' : 'Step' },
+                { value: 'defined', label: zh ? '默认' : 'Default' },
+                { value: 'timestamp', label: zh ? '时间' : 'Time' },
               ]}
             />
             <label className="flex items-center gap-1.5 cursor-pointer">
               <input type="checkbox" checked={includeCode} onChange={e => setIncludeCode(e.target.checked)} />
-              <span>{zh ? '历史代码差异' : 'Historical code diff'}</span>
+              <span>{zh ? '包含代码差异' : 'Include code diff'}</span>
             </label>
             <Button size="sm" variant="outline" disabled={loading || !leftId || !rightId || leftId === rightId || !selectedMetrics.length} onClick={() => setReload(value => value + 1)} className="ml-auto">
               {loading ? (zh ? '计算中…' : 'Comparing…') : (zh ? '重新对比' : 'Compare again')}
@@ -243,10 +247,10 @@ export function RunCompareDialog({
                 {zh ? `配置差异 (${result.config_diff.length})` : `Config Diff (${result.config_diff.length})`}
               </TabsTrigger>
               <TabsTrigger value="metrics">
-                {zh ? `指标差异与差值曲线 (${result.metrics.length})` : `Metric Deltas (${result.metrics.length})`}
+                {zh ? `指标差异 (${result.metrics.length})` : `Metric Deltas (${result.metrics.length})`}
               </TabsTrigger>
               <TabsTrigger value="code">
-                {zh ? `代码差异 (${result.code.status})` : `Code Diff (${result.code.status})`}
+                {zh ? '代码差异' : 'Code Diff'}
               </TabsTrigger>
             </TabsList>
 
@@ -335,17 +339,14 @@ export function RunCompareDialog({
                   <div key={m.metric_key} className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5">
                     <div className="mb-1.5 flex items-center justify-between gap-2">
                       <span className="truncate font-mono-num text-xs font-medium">Δ {m.metric_key}</span>
-                      <Badge variant={m.definition_status === 'same' ? 'ok' : 'warn'}>
-                        {defStatusLabel(m.definition_status)}
-                      </Badge>
                     </div>
                     {m.delta_points.length > 0 ? (
                       <DeltaLineChart points={m.delta_points} height={165} theme={theme} />
                     ) : (
                       <div className="flex h-[165px] items-center justify-center text-center text-xs text-[var(--ink-muted)]">
                         {m.definition_status !== 'same'
-                          ? (zh ? '指标定义未知或不一致，已抑制逐点差值' : 'Pointwise delta suppressed due to unknown or mismatched metric definitions')
-                          : (zh ? '无精确公共横轴点' : 'No exact shared x-axis points')}
+                          ? (zh ? '指标定义不同，暂不计算逐点差值' : 'Pointwise delta unavailable when metric definitions differ')
+                          : (zh ? '没有共同的横轴数据点' : 'No shared x-axis points')}
                       </div>
                     )}
                   </div>
@@ -355,7 +356,9 @@ export function RunCompareDialog({
 
             <TabsContent value="code" className="mt-3 space-y-2">
               <div className="flex flex-wrap items-center gap-2">
-                <Badge variant={result.code.status === 'available' ? 'ok' : 'warn'}>{result.code.status}</Badge>
+                {result.code.status !== 'available' && (
+                  <Badge variant="warn">{codeStatusLabel(result.code.status)}</Badge>
+                )}
                 {result.code.commits && (
                   <span className="font-mono-num text-[var(--ink-muted)]">
                     {result.code.commits[0]?.slice(0, 10)} .. {result.code.commits[1]?.slice(0, 10)}
@@ -374,8 +377,8 @@ export function RunCompareDialog({
                   {result.code.status === 'available'
                     ? (zh ? '两个提交之间无代码差异。' : 'No code differences between the two commits.')
                     : (zh
-                      ? `历史代码差异不可用（${result.code.status}）；需两端均为干净的已记录提交且位于项目允许仓库内。`
-                      : `Historical code diff unavailable (${result.code.status}); both runs require clean recorded Git commits inside the project's allowed repository.`)}
+                      ? '需要两端均为同一仓库的干净 Git 提交才能查看代码差异。'
+                      : 'Code diff requires clean Git commits from the same project repository.')}
                 </p>
               )}
             </TabsContent>

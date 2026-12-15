@@ -1019,7 +1019,7 @@ export function NotebookChart({
               .join('');
 
             const footer = hiddenCount > 0
-              ? `<div style="margin-top:3px;color:${inkMuted};font-size:10px;">+${hiddenCount} more</div>`
+              ? `<div style="margin-top:3px;color:${inkMuted};font-size:10px;">${echarts.format.encodeHTML(t('metrics.moreLegend', { n: hiddenCount }))}</div>`
               : '';
             return header + rows + footer;
           },
@@ -1314,8 +1314,7 @@ export function NotebookChart({
           <button
             type="button"
             onClick={() => setLocalZoom(null)}
-            title={t('metrics.resetZoom')}
-            className="absolute right-2 top-1.5 z-30 inline-flex items-center gap-1 rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)]/92 px-1.5 py-0.5 text-[10px] font-medium text-[var(--ink-secondary)] shadow-xs backdrop-blur-xs hover:text-[var(--ink-primary)] cursor-pointer"
+            className="absolute right-2 top-1.5 z-30 inline-flex items-center gap-1 rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--ink-secondary)] shadow-xs hover:text-[var(--ink-primary)] cursor-pointer"
           >
             <RotateCcw className="h-2.5 w-2.5" />
             <span>{t('metrics.resetZoom')}</span>

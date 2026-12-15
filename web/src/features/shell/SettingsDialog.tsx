@@ -190,10 +190,7 @@ export function SettingsDialog({
                       <span className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-black/10 bg-[#faf9f7] text-[#1c1b19]">
                         <Sun className="h-3.5 w-3.5" />
                       </span>
-                      <div>
-                        <div className="text-sm font-medium">{t('settings.theme.light')}</div>
-                        <div className="text-xs text-[var(--ink-muted)]">{t('settings.theme.lightSub')}</div>
-                      </div>
+                      <div className="text-sm font-medium">{t('settings.theme.light')}</div>
                     </div>
                     {theme === 'light' && <Check className="h-4 w-4 text-[var(--accent)]" />}
                   </button>
@@ -212,10 +209,7 @@ export function SettingsDialog({
                       <span className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-white/15 bg-[#131315] text-[#eeede9]">
                         <Moon className="h-3.5 w-3.5" />
                       </span>
-                      <div>
-                        <div className="text-sm font-medium">{t('settings.theme.dark')}</div>
-                        <div className="text-xs text-[var(--ink-muted)]">{t('settings.theme.darkSub')}</div>
-                      </div>
+                      <div className="text-sm font-medium">{t('settings.theme.dark')}</div>
                     </div>
                     {theme === 'dark' && <Check className="h-4 w-4 text-[var(--accent)]" />}
                   </button>
@@ -254,9 +248,12 @@ export function SettingsDialog({
                     <Badge variant={diagnostics.healthy === false ? 'err' : 'ok'}>
                       {diagnostics.healthy === false ? t('settings.storageUnhealthy') : t('settings.storageHealthy')}
                     </Badge>
-                    <span>service: {diagnostics.service ?? '—'}</span>
-                    <span className="truncate">dir: {diagnostics.data_dir}</span>
-                    {diagnostics.inbox && <span>inbox: {diagnostics.inbox.files} files</span>}
+                    <span className="truncate text-[var(--ink-secondary)]">{diagnostics.data_dir}</span>
+                    {diagnostics.inbox && diagnostics.inbox.files > 0 && (
+                      <span className="text-[var(--ink-muted)]">
+                        {locale === 'zh-CN' ? `待处理 ${diagnostics.inbox.files} 个文件` : `${diagnostics.inbox.files} pending files`}
+                      </span>
+                    )}
                   </div>
                   {diagnostics.action && <div style={{ color: 'var(--status-warn)' }}>{diagnostics.action}</div>}
                 </div>

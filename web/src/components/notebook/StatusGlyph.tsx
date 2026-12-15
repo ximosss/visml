@@ -45,7 +45,7 @@ export function RunStatusDot({ status }: { status: string }) {
   if (s === 'running' || s === 'active') {
     return (
       <span
-        className="inline-block h-1.5 w-1.5 shrink-0 rounded-full animate-pulse"
+        className="inline-block h-1.5 w-1.5 shrink-0 rounded-full"
         style={{ background: 'var(--status-ok)' }}
         title="Running"
       />

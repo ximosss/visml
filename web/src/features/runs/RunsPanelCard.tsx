@@ -77,7 +77,7 @@ export function RunsVizPanelCard({
           </span>
         </div>
       </div>
-      <div className="pointer-events-none absolute right-2.5 top-2.5 z-10 flex select-none items-center gap-0.5 rounded-lg bg-[var(--bg-surface)]/95 px-1 py-0.5 opacity-0 shadow-xs backdrop-blur-xs transition-opacity duration-150 group-has-[:focus-visible]:pointer-events-auto group-has-[:focus-visible]:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100">
+      <div className="pointer-events-none absolute right-2.5 top-2.5 z-10 flex select-none items-center gap-0.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1 py-0.5 opacity-0 shadow-xs transition-opacity duration-150 group-has-[:focus-visible]:pointer-events-auto group-has-[:focus-visible]:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100">
         <button
           type="button"
           onClick={() => onSetPanelEditorMode({ kind: 'edit-viz', panel: vp, section: sectionName })}
@@ -230,11 +230,11 @@ export function RunsLinePanelCard({
               <AlertTriangle className="h-3 w-3" />NaN
             </span>
           )}
-          {view.logY && !view.isBar && <Badge variant="neutral">log</Badge>}
+          {view.logY && !view.isBar && <Badge variant="neutral">{t('metrics.logY')}</Badge>}
         </div>
       </div>
 
-      <div className="pointer-events-none absolute right-2.5 top-2.5 z-10 flex select-none items-center gap-0.5 rounded-lg bg-[var(--bg-surface)]/95 px-1 py-0.5 opacity-0 shadow-xs backdrop-blur-xs transition-opacity duration-150 group-has-[:focus-visible]:pointer-events-auto group-has-[:focus-visible]:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100">
+      <div className="pointer-events-none absolute right-2.5 top-2.5 z-10 flex select-none items-center gap-0.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1 py-0.5 opacity-0 shadow-xs transition-opacity duration-150 group-has-[:focus-visible]:pointer-events-auto group-has-[:focus-visible]:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100">
         <button
           type="button"
           onClick={() =>

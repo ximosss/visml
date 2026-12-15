@@ -1309,7 +1309,7 @@ export function IdeaView({
                     )}
 
                     <div className="space-y-1.5 border-t border-[var(--border-subtle)] pt-2.5">
-                      <div className="px-2 text-[10px] font-semibold uppercase tracking-wider text-[var(--ink-muted)]">
+                      <div className="px-2 text-xs font-medium text-[var(--ink-muted)]">
                         {t('notes.globalOtherProjects')}
                       </div>
                       {otherProjectGroups.length === 0 ? (

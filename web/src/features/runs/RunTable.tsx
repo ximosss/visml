@@ -333,13 +333,13 @@ export function RunTable({
               placeholder={zh ? '选择字段…' : 'Select field…'}
               options={[
                 { value: '', label: zh ? '选择字段…' : 'Select field…' },
-                { value: 'name', label: zh ? '名称' : 'name' },
-                { value: 'status', label: zh ? '状态' : 'status' },
-                { value: 'source', label: zh ? '来源' : 'source' },
-                { value: 'row_count', label: zh ? '记录行数' : 'row_count' },
-                { value: 'last_step', label: zh ? '最新步数' : 'last_step' },
-                ...configCols.slice(0, 80).map(c => ({ value: c.path, label: c.path })),
-                ...summaryCols.slice(0, 80).map(c => ({ value: c.path, label: c.path })),
+                { value: 'name', label: zh ? '名称' : 'Name' },
+                { value: 'status', label: zh ? '状态' : 'Status' },
+                { value: 'source', label: zh ? '来源' : 'Source' },
+                { value: 'row_count', label: zh ? '记录数' : 'Records' },
+                { value: 'last_step', label: zh ? '步数' : 'Step' },
+                ...configCols.slice(0, 80).map(c => ({ value: c.path, label: c.key })),
+                ...summaryCols.slice(0, 80).map(c => ({ value: c.path, label: c.key })),
               ]}
               className="w-full"
             />
@@ -375,7 +375,9 @@ export function RunTable({
               <div className="space-y-1 border-t border-[var(--border-subtle)] pt-2">
                 {filters.map((f, idx) => (
                   <div key={`${f.field}-${idx}`} className="flex items-center justify-between gap-2 rounded bg-[var(--bg-subtle)] px-2 py-1 font-mono-num">
-                    <span className="truncate">{f.field} {f.op} {String(f.value ?? '')}</span>
+                    <span className="truncate">
+                      {f.field.replace(/^(config|summary)\./, '')} {({ eq: '=', ne: '!=', gt: '>', gte: '>=', lt: '<', lte: '<=', contains: zh ? '包含' : '~', exists: zh ? '存在' : 'exists' } as Record<string, string>)[f.op] ?? f.op} {String(f.value ?? '')}
+                    </span>
                     <button type="button" onClick={() => setFilters(prev => prev.filter((_, i) => i !== idx))} className="cursor-pointer hover:text-[var(--status-err)]">
                       <X className="h-3 w-3" />
                     </button>
@@ -409,8 +411,8 @@ export function RunTable({
           variant="ghost"
           onClick={handleExportCsv}
           disabled={sortedRuns.length === 0}
-          title={zh ? '导出当前页为表格文件' : 'Export current page to CSV'}
-          aria-label={zh ? '导出表格' : 'Export CSV'}
+          title={zh ? '导出当前页为 CSV' : 'Export current page to CSV'}
+          aria-label={zh ? '导出 CSV' : 'Export CSV'}
         >
           <Download className="h-3.5 w-3.5" />
         </Button>
@@ -446,7 +448,9 @@ export function RunTable({
               key={`${f.field}-${idx}`}
               className="inline-flex items-center gap-1 rounded-md border border-[var(--accent-border)] bg-[var(--accent-soft)] px-2 py-0.5 font-mono-num text-[11px] text-[var(--accent)]"
             >
-              <span>{f.field} {f.op} {String(f.value ?? '')}</span>
+              <span>
+                {f.field.replace(/^(config|summary)\./, '')} {({ eq: '=', ne: '!=', gt: '>', gte: '>=', lt: '<', lte: '<=', contains: zh ? '包含' : '~', exists: zh ? '存在' : 'exists' } as Record<string, string>)[f.op] ?? f.op} {String(f.value ?? '')}
+              </span>
               <button type="button" onClick={() => setFilters(prev => prev.filter((_, i) => i !== idx))} className="cursor-pointer">
                 <X className="h-3 w-3" />
               </button>
@@ -511,11 +515,11 @@ export function RunTable({
                 <>
                   <TableHead className="whitespace-nowrap">
                     <button type="button" onClick={() => toggleSort('rows')} className="inline-flex items-center gap-1 hover:text-[var(--ink-primary)] cursor-pointer">
-                      <span>{zh ? '行数' : 'Rows'}</span>
+                      <span>{zh ? '记录数' : 'Records'}</span>
                       {renderSortIcon('rows')}
                     </button>
                   </TableHead>
-                  <TableHead className="whitespace-nowrap">{zh ? '来源 / 分组' : 'Source / Groups'}</TableHead>
+                  <TableHead className="whitespace-nowrap">{zh ? '分组' : 'Groups'}</TableHead>
                 </>
               )}
               {activeConfigCols.map(key => (
@@ -658,10 +662,13 @@ function GroupRows({
                 </TableCell>
                 <TableCell className="whitespace-nowrap text-xs">
                   <div className="flex items-center gap-1">
-                    <Badge variant="neutral">{run.source}</Badge>
-                    {run.groups.slice(0, 2).map(g => (
-                      <Badge key={g} variant="accent">{groupNameMap.get(g) ?? g}</Badge>
-                    ))}
+                    {run.groups.length === 0 ? (
+                      <span className="text-[var(--ink-muted)]">—</span>
+                    ) : (
+                      run.groups.slice(0, 2).map(g => (
+                        <Badge key={g} variant="accent">{groupNameMap.get(g) ?? g}</Badge>
+                      ))
+                    )}
                   </div>
                 </TableCell>
               </>

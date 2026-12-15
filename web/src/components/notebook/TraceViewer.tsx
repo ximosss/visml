@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
-  Check, ChevronDown, ChevronRight, Copy, ExternalLink, Sparkles,
+  Check, ChevronDown, ChevronRight, Copy, ExternalLink, Hash,
 } from 'lucide-react';
 import type { Api, EpisodeContentPart, EpisodeDetail } from '../../lib/api';
 import {
@@ -20,7 +20,7 @@ function roleTagClasses(kind: TraceEntry['kind']): string {
   if (kind === 'user') return 'text-[#b45309] dark:text-[#eab308]';
   if (kind === 'assistant') return 'text-[var(--accent)]';
   if (kind === 'tool_call') return 'text-[#0f766e] dark:text-[#34d399]';
-  return 'text-[#7c3aed] dark:text-[#c084fc]';
+  return 'text-[var(--series-5)]';
 }
 
 function renderRawParts(
@@ -250,8 +250,8 @@ export function TraceStreamPanel({
                   type="button"
                   onClick={() => handleCopy(entry.id, copyPayload)}
                   className="inline-flex h-5 w-5 items-center justify-center rounded text-[var(--ink-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
-                  title={zh ? '复制原文' : 'Copy raw'}
-                  aria-label={zh ? '复制原文' : 'Copy raw'}
+                  title={zh ? '复制' : 'Copy'}
+                  aria-label={zh ? '复制' : 'Copy'}
                 >
                   {copiedId === entry.id ? <Check className="h-3 w-3 text-[var(--status-ok)]" /> : <Copy className="h-3 w-3" />}
                 </button>
@@ -331,12 +331,11 @@ export function TraceInspector({
   }, [streamNames]);
 
   const statusLabel = (status: string) => {
-    if (!zh) return status;
-    if (status === 'unknown') return '未记录';
-    if (status === 'normal') return '正常';
-    if (status === 'error') return '错误';
-    if (status === 'timeout') return '超时';
-    if (status === 'truncated') return '截断';
+    if (status === 'unknown') return zh ? '未记录' : 'Unknown';
+    if (status === 'normal') return zh ? '正常' : 'Normal';
+    if (status === 'error') return zh ? '错误' : 'Error';
+    if (status === 'timeout') return zh ? '超时' : 'Timeout';
+    if (status === 'truncated') return zh ? '截断' : 'Truncated';
     return status;
   };
 
@@ -373,7 +372,7 @@ export function TraceInspector({
                 type="button"
                 onClick={() => setViewMode('messages')}
                 className={cn(
-                  'rounded-md px-2 py-0.5 font-mono-num transition-colors cursor-pointer',
+                  'rounded-md px-2 py-0.5 transition-colors cursor-pointer',
                   viewMode === 'messages'
                     ? 'bg-[var(--bg-subtle)] font-medium text-[var(--ink-primary)]'
                     : 'text-[var(--ink-muted)] hover:text-[var(--ink-primary)]',
@@ -385,14 +384,15 @@ export function TraceInspector({
                 type="button"
                 onClick={() => setViewMode('tokens')}
                 className={cn(
-                  'inline-flex items-center gap-1 rounded-md px-2 py-0.5 font-mono-num transition-colors cursor-pointer',
+                  'inline-flex items-center gap-1 rounded-md px-2 py-0.5 transition-colors cursor-pointer',
                   viewMode === 'tokens'
                     ? 'bg-[var(--bg-subtle)] font-medium text-[var(--ink-primary)]'
                     : 'text-[var(--ink-muted)] hover:text-[var(--ink-primary)]',
                 )}
               >
-                <Sparkles className="h-3 w-3" />
-                <span>{detail.tokens.length}</span>
+                <Hash className="h-3 w-3" />
+                <span>Tokens</span>
+                <span className="font-mono-num text-[10px] opacity-75">{detail.tokens.length}</span>
               </button>
             </div>
           )}
@@ -402,7 +402,7 @@ export function TraceInspector({
               <Button
                 size="sm"
                 variant="ghost"
-                className="h-6 px-2 font-mono-num text-[11px]"
+                className="h-6 px-2 text-[11px]"
                 onClick={() => setCollapseSignal(s => s + 1)}
               >
                 {zh ? '全部折叠' : 'Collapse'}
@@ -410,7 +410,7 @@ export function TraceInspector({
               <Button
                 size="sm"
                 variant="ghost"
-                className="h-6 px-2 font-mono-num text-[11px]"
+                className="h-6 px-2 text-[11px]"
                 onClick={() => setExpandSignal(s => s + 1)}
               >
                 {zh ? '全部展开' : 'Expand'}
@@ -431,36 +431,36 @@ export function TraceInspector({
       <div className="grid min-h-0 flex-1 grid-cols-1 divide-y divide-[var(--border-subtle)] overflow-hidden lg:grid-cols-[224px_1fr] lg:divide-x lg:divide-y-0">
         <aside className="space-y-4 overflow-y-auto bg-[var(--bg-canvas)]/55 p-4 text-xs">
           <div className="space-y-2">
-            <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--ink-muted)]">
-              {zh ? '基本信息' : 'Info'}
+            <div className="text-xs font-medium text-[var(--ink-secondary)]">
+              {zh ? '基本信息' : 'Details'}
             </div>
             <dl className="space-y-1.5 font-mono-num">
               <div className="flex items-center justify-between gap-2">
-                <dt className="text-[var(--ink-muted)]">{zh ? '奖励' : 'reward'}</dt>
+                <dt className="text-[var(--ink-muted)]">{zh ? '奖励' : 'Reward'}</dt>
                 <dd className="font-semibold text-[var(--ink-primary)]">
                   {detail.reward !== null ? formatCompactNumber(detail.reward, 4) : '—'}
                 </dd>
               </div>
               <div className="flex items-center justify-between gap-2">
-                <dt className="text-[var(--ink-muted)]">{zh ? '步数' : 'step'}</dt>
+                <dt className="text-[var(--ink-muted)]">{zh ? '步数' : 'Step'}</dt>
                 <dd>{detail.step}</dd>
               </div>
               <div className="flex items-center justify-between gap-2">
-                <dt className="text-[var(--ink-muted)]">{zh ? '划分' : 'split'}</dt>
+                <dt className="text-[var(--ink-muted)]">{zh ? '划分' : 'Split'}</dt>
                 <dd>{detail.split || '—'}</dd>
               </div>
               <div className="flex items-center justify-between gap-2">
-                <dt className="text-[var(--ink-muted)]">{zh ? '样本序号' : 'sample #'}</dt>
+                <dt className="text-[var(--ink-muted)]">{zh ? '样本序号' : 'Sample #'}</dt>
                 <dd>{detail.sample_index}</dd>
               </div>
               {detail.sampling_group && (
                 <div className="flex items-center justify-between gap-2">
-                  <dt className="text-[var(--ink-muted)]">{zh ? '分组' : 'group'}</dt>
+                  <dt className="text-[var(--ink-muted)]">{zh ? '分组' : 'Group'}</dt>
                   <dd className="truncate">{detail.sampling_group}</dd>
                 </div>
               )}
               <div className="flex items-center justify-between gap-2">
-                <dt className="text-[var(--ink-muted)]">{zh ? '轮数 / 词元' : 'turns / tok'}</dt>
+                <dt className="text-[var(--ink-muted)]">{zh ? '轮数 / Token' : 'Turns / Tokens'}</dt>
                 <dd>{detail.num_turns} / {detail.num_tokens}</dd>
               </div>
             </dl>
@@ -468,7 +468,7 @@ export function TraceInspector({
 
           {rewardEntries.length > 0 && (
             <div className="space-y-2 border-t border-[var(--border-subtle)] pt-3">
-              <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--ink-muted)]">
+              <div className="text-xs font-medium text-[var(--ink-secondary)]">
                 {zh ? '奖励分量' : 'Reward Components'}
               </div>
               <div className="space-y-1.5">
@@ -484,7 +484,7 @@ export function TraceInspector({
 
           {scoreEntries.length > 0 && (
             <div className="space-y-2 border-t border-[var(--border-subtle)] pt-3">
-              <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--ink-muted)]">
+              <div className="text-xs font-medium text-[var(--ink-secondary)]">
                 {zh ? '样本指标' : 'Scores'}
               </div>
               <div className="space-y-1.5">
@@ -502,14 +502,16 @@ export function TraceInspector({
 
           {detail.native && (
             <details onToggle={event => setShowNative(event.currentTarget.open)}>
-              <summary className="cursor-pointer break-all">Trackio · {detail.native.key}</summary>
+              <summary className="cursor-pointer break-all text-[var(--ink-secondary)]">
+                {detail.native.key || (zh ? '原始记录' : 'Raw record')}
+              </summary>
               {showNative && <pre className="mt-2 max-h-96 overflow-auto whitespace-pre-wrap break-all">{JSON.stringify(detail.native, null, 2)}</pre>}
             </details>
           )}
           {streamNames.length > 0 && (
             <div className="space-y-2 border-t border-[var(--border-subtle)] pt-3">
-              <div className="text-[11px] font-semibold uppercase tracking-wider text-[var(--ink-muted)]">
-                {zh ? '词元数值流' : 'Token Stream'}
+              <div className="text-xs font-medium text-[var(--ink-secondary)]">
+                {zh ? 'Token 数值流' : 'Token Stream'}
               </div>
               <Select
                 size="sm"

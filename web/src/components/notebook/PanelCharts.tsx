@@ -561,18 +561,19 @@ export const ScatterPanelChart = memo(function ScatterPanelChart({
             data?: { runName?: string; value?: number[]; colorVal?: number; colorCat?: string; sizeVal?: number };
           })?.data;
           if (!d?.value || d.value.length < 2) return '';
+          const stripPrefix = (p: string) => p.replace(/^(config|summary)\./, '');
           const lines = [
             `<b>${echarts.format.encodeHTML(d.runName ?? '')}</b>`,
-            `${echarts.format.encodeHTML(xPath)}: <b>${formatCompactNumber(d.value[0], 4)}</b>`,
-            `${echarts.format.encodeHTML(yPath)}: <b>${formatCompactNumber(d.value[1], 4)}</b>`,
+            `${echarts.format.encodeHTML(stripPrefix(xPath))}: <b>${formatCompactNumber(d.value[0], 4)}</b>`,
+            `${echarts.format.encodeHTML(stripPrefix(yPath))}: <b>${formatCompactNumber(d.value[1], 4)}</b>`,
           ];
           if (colorPath && d.colorVal !== undefined) {
-            lines.push(`${echarts.format.encodeHTML(colorPath)}: <b>${formatCompactNumber(d.colorVal, 4)}</b>`);
+            lines.push(`${echarts.format.encodeHTML(stripPrefix(colorPath))}: <b>${formatCompactNumber(d.colorVal, 4)}</b>`);
           } else if (colorPath && d.colorCat !== undefined) {
-            lines.push(`${echarts.format.encodeHTML(colorPath)}: <b>${echarts.format.encodeHTML(d.colorCat)}</b>`);
+            lines.push(`${echarts.format.encodeHTML(stripPrefix(colorPath))}: <b>${echarts.format.encodeHTML(d.colorCat)}</b>`);
           }
           if (sizePath && d.sizeVal !== undefined) {
-            lines.push(`${echarts.format.encodeHTML(sizePath)}: <b>${formatCompactNumber(d.sizeVal, 4)}</b>`);
+            lines.push(`${echarts.format.encodeHTML(stripPrefix(sizePath))}: <b>${formatCompactNumber(d.sizeVal, 4)}</b>`);
           }
           return lines.join('<br/>');
         },
@@ -616,7 +617,7 @@ export const ScatterPanelChart = memo(function ScatterPanelChart({
   );
 
   if (points.length === 0) {
-    return <EmptyChartMessage text={zh ? '所选字段在当前 Run 中没有可用数值' : 'No matching numeric points in selected runs'} height={height} />;
+    return <EmptyChartMessage text={zh ? '所选字段在当前实验中没有可用数值' : 'No matching numeric points in selected runs'} height={height} />;
   }
 
   return (
@@ -786,7 +787,7 @@ export const BarPanelChart = memo(function BarPanelChart({
           if (!first?.data || typeof first.data.value !== 'number') return '';
           const stdStr = typeof first.data.std === 'number' ? ` ± ${formatCompactNumber(first.data.std, 4)}` : '';
           const nStr = first.data.count && first.data.count > 1 ? ` (n=${first.data.count})` : '';
-          return `<b>${echarts.format.encodeHTML(first.name ?? '')}</b><br/>${echarts.format.encodeHTML(yPath)}: <b>${formatCompactNumber(first.data.value, 5)}${stdStr}</b>${nStr}`;
+          return `<b>${echarts.format.encodeHTML(first.name ?? '')}</b><br/>${echarts.format.encodeHTML(yPath.replace(/^(config|summary)\./, ''))}: <b>${formatCompactNumber(first.data.value, 5)}${stdStr}</b>${nStr}`;
         },
       },
       series,
@@ -804,7 +805,7 @@ export const BarPanelChart = memo(function BarPanelChart({
   );
 
   if (items.length === 0) {
-    return <EmptyChartMessage text={zh ? '所选字段在当前 Run 中没有可用数值' : 'No numeric values found for this field'} height={height} />;
+    return <EmptyChartMessage text={zh ? '所选字段在当前实验中没有可用数值' : 'No numeric values found for this field'} height={height} />;
   }
 
   return chartEl;
@@ -1014,7 +1015,7 @@ export const PiePanelChart = memo(function PiePanelChart({
   );
 
   if (slices.length === 0) {
-    return <EmptyChartMessage text={zh ? '暂无可绘制的占比数据（指标模式需正数）' : 'No positive values available for pie chart'} height={height} />;
+    return <EmptyChartMessage text={zh ? '暂无可绘制的正数占比数据' : 'No positive values available for pie chart'} height={height} />;
   }
 
   return chartEl;
@@ -1143,7 +1144,7 @@ export const BoxPlotPanelChart = memo(function BoxPlotPanelChart({
     for (const run of runs) {
       const v = resolveRunField(run, valuePath);
       if (typeof v !== 'number' || !Number.isFinite(v)) continue;
-      const cat = groupBy ? resolveRunCategory(run, groupBy) : (zh ? '全部 Run' : 'All Runs');
+      const cat = groupBy ? resolveRunCategory(run, groupBy) : (zh ? '全部实验' : 'All runs');
       const list = buckets.get(cat) ?? [];
       list.push(v);
       buckets.set(cat, list);
@@ -1203,12 +1204,12 @@ export const BoxPlotPanelChart = memo(function BoxPlotPanelChart({
           const [min, q1, med, q3, max] = g.box;
           return [
             `<b>${echarts.format.encodeHTML(g.label)}</b> (n=${g.count})`,
-            `max: ${formatCompactNumber(max, 4)}`,
+            `${zh ? '最大' : 'Max'}: ${formatCompactNumber(max, 4)}`,
             `Q3: ${formatCompactNumber(q3, 4)}`,
-            `median: <b>${formatCompactNumber(med, 4)}</b>`,
-            `mean: ${formatCompactNumber(g.mean, 4)}`,
+            `${zh ? '中位' : 'Median'}: <b>${formatCompactNumber(med, 4)}</b>`,
+            `${zh ? '均值' : 'Mean'}: ${formatCompactNumber(g.mean, 4)}`,
             `Q1: ${formatCompactNumber(q1, 4)}`,
-            `min: ${formatCompactNumber(min, 4)}`,
+            `${zh ? '最小' : 'Min'}: ${formatCompactNumber(min, 4)}`,
           ].join('<br/>');
         },
       },
@@ -1324,10 +1325,11 @@ export const HeatmapPanelChart = memo(function HeatmapPanelChart({
           const d = (params as { data?: { value?: [number, number, number]; count?: number } })?.data;
           if (!d?.value) return '';
           const [xi, yi, v] = d.value;
+          const stripPrefix = (p: string) => p.replace(/^(config|summary)\./, '');
           return [
-            `${echarts.format.encodeHTML(xPath)}: <b>${echarts.format.encodeHTML(grid.xLabels[xi] ?? '')}</b>`,
-            `${echarts.format.encodeHTML(yPath)}: <b>${echarts.format.encodeHTML(grid.yLabels[yi] ?? '')}</b>`,
-            `${echarts.format.encodeHTML(valuePath)}: <b>${formatCompactNumber(v, 4)}</b> (n=${d.count ?? 1})`,
+            `${echarts.format.encodeHTML(stripPrefix(xPath))}: <b>${echarts.format.encodeHTML(grid.xLabels[xi] ?? '')}</b>`,
+            `${echarts.format.encodeHTML(stripPrefix(yPath))}: <b>${echarts.format.encodeHTML(grid.yLabels[yi] ?? '')}</b>`,
+            `${echarts.format.encodeHTML(stripPrefix(valuePath))}: <b>${formatCompactNumber(v, 4)}</b> (n=${d.count ?? 1})`,
           ].join('<br/>');
         },
       },
@@ -1608,7 +1610,7 @@ export const ImportancePanelChart = memo(function ImportancePanelChart({
   if (items.length === 0) {
     return (
       <EmptyChartMessage
-        text={zh ? '需要至少 3 条含不同数值超参的 Run 才能计算重要性' : 'Requires at least 3 runs with varying numeric hyperparameters'}
+        text={zh ? '需要至少 3 个含不同数值超参的实验才能计算重要性' : 'Requires at least 3 runs with varying numeric hyperparameters'}
         height={height}
       />
     );

@@ -20,8 +20,16 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '../../components/ui/ta
 import { DiffView } from '../../components/notebook/DiffView';
 import { NotebookChart } from '../../components/notebook/NotebookChart';
 import { SystemMetricsGrid } from '../../components/notebook/PanelCharts';
-import { RunStatusDot } from '../../components/notebook/StatusGlyph';
 import { OpenInTabButton } from '../../components/notebook/OpenInTabButton';
+
+function formatRunStatus(status: string, zh: boolean): string {
+  const s = status.toLowerCase();
+  if (s === 'running' || s === 'active') return zh ? '运行中' : 'Running';
+  if (s === 'finished' || s === 'completed') return zh ? '已完成' : 'Finished';
+  if (s === 'failed' || s === 'crashed') return zh ? '失败' : 'Failed';
+  if (s === 'interrupted' || s === 'killed') return zh ? '已中断' : 'Interrupted';
+  return status;
+}
 
 interface SharedRunBodyProps {
   api: Api;
@@ -294,7 +302,6 @@ function RunDetailBody({
   const dirty = provenance.dirty === true || provenance.git_dirty === true;
   const diffText = typeof provenance.diff === 'string' ? provenance.diff : '';
   const repoPath = typeof provenance.repo === 'string' ? provenance.repo : null;
-  const captureStatus = typeof provenance.capture_status === 'string' ? provenance.capture_status : null;
   const command = typeof provenance.command === 'string'
     ? provenance.command
     : typeof detail.config._Command === 'string'
@@ -304,23 +311,23 @@ function RunDetailBody({
   const resolveChartXLabel = (metricKey: string): string => {
     if (chartAxis === 'defined') {
       const defAxis = axisDefByMetric[metricKey];
-      if (defAxis) return defAxis === '_step' ? (zh ? '步数' : 'step') : defAxis;
-      return zh ? '步数' : 'step';
+      if (defAxis) return defAxis === '_step' ? (zh ? '步数' : 'Step') : defAxis;
+      return zh ? '步数' : 'Step';
     }
-    if (chartAxis === 'timestamp') return zh ? '时间' : 'time';
-    if (chartAxis === 'record') return zh ? '记录序号' : 'record';
-    return zh ? '步数' : 'step';
+    if (chartAxis === 'timestamp') return zh ? '时间' : 'Time';
+    if (chartAxis === 'record') return zh ? '序号' : 'Index';
+    return zh ? '步数' : 'Step';
   };
 
   return (
     <div className="space-y-5">
-      {/* Provenance summary (PRD B3 / R5) */}
+      {/* Provenance summary */}
       <div className="grid grid-cols-1 gap-3 rounded-xl bg-[var(--bg-subtle)] p-4 text-xs sm:grid-cols-2">
         <div className="flex items-start gap-2">
           <GitBranch className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--ink-muted)]" strokeWidth={1.6} />
           <div className="min-w-0">
             <div className="text-[var(--ink-muted)]">
-              {zh ? '代码版本' : 'Code Version'}{captureStatus ? ` (${captureStatus})` : ''}
+              {zh ? '代码版本' : 'Code Version'}
             </div>
             <div className="mt-0.5 truncate font-mono-num font-medium" title={commit ?? undefined}>
               {commit
@@ -333,33 +340,34 @@ function RunDetailBody({
         <div className="flex items-start gap-2">
           <Terminal className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--ink-muted)]" strokeWidth={1.6} />
           <div className="min-w-0">
-            <div className="text-[var(--ink-muted)]">{zh ? '启动命令' : 'Startup Command'}</div>
+            <div className="text-[var(--ink-muted)]">{zh ? '启动命令' : 'Command'}</div>
             <div className="mt-0.5 break-all font-mono-num">{command || (zh ? '未记录' : 'Not recorded')}</div>
           </div>
         </div>
       </div>
 
-      {/* Multi-process Shared Producers Table (Vis-ML native shared run) */}
+      {/* Multi-process Writers Table */}
       {detail.shared && detail.shared.producers.length > 0 && (
         <div className="space-y-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4">
           <div className="flex items-center justify-between text-xs">
             <span className="font-medium text-[var(--ink-secondary)]">
-              {zh ? `多进程共享写入 (${detail.shared.producers.length})` : `Shared Producers (${detail.shared.producers.length})`}
+              {zh ? `写入进程 (${detail.shared.producers.length})` : `Writers (${detail.shared.producers.length})`}
             </span>
-            <Badge variant="ok">
-              {zh ? `活跃：${detail.shared.active_count}` : `active: ${detail.shared.active_count}`}
-            </Badge>
+            {detail.shared.active_count > 0 && (
+              <Badge variant="ok">
+                {zh ? `运行中 ${detail.shared.active_count}` : `${detail.shared.active_count} active`}
+              </Badge>
+            )}
           </div>
           <div className="overflow-x-auto">
             <Table>
               <TableHeader>
                 <TableRow>
-                  <TableHead>{zh ? '标识' : 'Label'}</TableHead>
+                  <TableHead>{zh ? '名称' : 'Name'}</TableHead>
                   <TableHead>{zh ? '角色' : 'Role'}</TableHead>
-                  <TableHead>{zh ? '进程号' : 'PID'}</TableHead>
+                  <TableHead>PID</TableHead>
                   <TableHead>{zh ? '状态' : 'Status'}</TableHead>
-                  <TableHead>{zh ? '存活' : 'Alive'}</TableHead>
-                  <TableHead>{zh ? '写失败' : 'Write Failures'}</TableHead>
+                  <TableHead>{zh ? '写入错误' : 'Errors'}</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -367,12 +375,11 @@ function RunDetailBody({
                   <TableRow key={p.id}>
                     <TableCell className="font-mono-num font-medium">{p.label}</TableCell>
                     <TableCell className="space-x-1">
-                      {p.is_primary ? <Badge variant="accent">{zh ? '主进程' : 'primary'}</Badge> : null}
-                      {p.is_finisher ? <Badge variant="neutral">{zh ? '收尾进程' : 'finisher'}</Badge> : null}
+                      {p.is_primary ? <Badge variant="accent">{zh ? '主进程' : 'Primary'}</Badge> : null}
+                      {p.is_finisher ? <Badge variant="neutral">{zh ? '收尾进程' : 'Finisher'}</Badge> : null}
                     </TableCell>
                     <TableCell className="font-mono-num text-xs">{p.pid}</TableCell>
-                    <TableCell><Badge variant={p.status === 'running' ? 'ok' : 'neutral'}>{p.status}</Badge></TableCell>
-                    <TableCell className="text-xs">{p.alive ? (zh ? '是' : 'Yes') : (zh ? '否' : 'No')}</TableCell>
+                    <TableCell><Badge variant={p.status === 'running' ? 'ok' : 'neutral'}>{formatRunStatus(p.status, zh)}</Badge></TableCell>
                     <TableCell className="font-mono-num text-xs">{p.write_failures}</TableCell>
                   </TableRow>
                 ))}
@@ -388,10 +395,10 @@ function RunDetailBody({
           <TabsTrigger value="summary">{zh ? `摘要 (${Object.keys(detail.summary).length})` : `Summary (${Object.keys(detail.summary).length})`}</TabsTrigger>
           <TabsTrigger value="config">{zh ? `配置 (${Object.keys(detail.config).length})` : `Config (${Object.keys(detail.config).length})`}</TabsTrigger>
           <TabsTrigger value="system">{zh ? '系统指标' : 'System'}</TabsTrigger>
-          <TabsTrigger value="console">{zh ? '控制台日志' : 'Console'}</TabsTrigger>
+          <TabsTrigger value="console">{zh ? '日志' : 'Console'}</TabsTrigger>
           <TabsTrigger value="diff">{zh ? '代码差异' : 'Diff'}</TabsTrigger>
           <TabsTrigger value="artifacts">{zh ? '产物' : 'Artifacts'}</TabsTrigger>
-          <TabsTrigger value="resources">{zh ? `媒体与调用 (${detail.origins.length})` : `Media & Origins (${detail.origins.length})`}</TabsTrigger>
+          <TabsTrigger value="resources">{zh ? `媒体与来源 (${detail.origins.length})` : `Media & Code (${detail.origins.length})`}</TabsTrigger>
         </TabsList>
 
         {subError && (
@@ -418,14 +425,14 @@ function RunDetailBody({
               value={chartAxis}
               onValueChange={v => setChartAxis(v as XAxis)}
               options={[
-                { value: 'defined', label: zh ? '声明轴' : 'defined' },
-                { value: 'step', label: zh ? '步数' : 'step' },
-                { value: 'record', label: zh ? '记录序号' : 'record' },
-                { value: 'timestamp', label: zh ? '时间' : 'timestamp' },
+                { value: 'defined', label: zh ? '默认' : 'Default' },
+                { value: 'step', label: zh ? '步数' : 'Step' },
+                { value: 'record', label: zh ? '序号' : 'Index' },
+                { value: 'timestamp', label: zh ? '时间' : 'Time' },
               ]}
             />
             <label className="flex items-center gap-1.5 text-[var(--ink-secondary)]">
-              <span>{zh ? '平滑' : 'EMA'}</span>
+              <span>{zh ? '平滑' : 'Smoothing'}</span>
               <input
                 type="range"
                 min={0}
@@ -522,8 +529,8 @@ function RunDetailBody({
               <div className="flex items-center justify-between text-xs text-[var(--ink-muted)]">
                 <span>
                   {zh
-                    ? `本批 ${sysLogs.items.length} 条采样${sysLogs.next_cursor ? '，还有更多' : ''}`
-                    : `${sysLogs.items.length} samples in batch${sysLogs.next_cursor ? ', more available' : ''}`}
+                    ? `本批 ${sysLogs.items.length} 条记录${sysLogs.next_cursor ? '，还有更多' : ''}`
+                    : `${sysLogs.items.length} records in batch${sysLogs.next_cursor ? ', more available' : ''}`}
                 </span>
                 <div className="flex gap-2">
                   {systemAfter > 0 && (
@@ -533,7 +540,7 @@ function RunDetailBody({
                   )}
                   {sysLogs.next_cursor !== null && (
                     <Button size="sm" variant="outline" onClick={() => setSystemAfter(sysLogs.next_cursor!)}>
-                      {zh ? '下一批采样' : 'Next batch'}
+                      {zh ? '下一批' : 'Next batch'}
                     </Button>
                   )}
                 </div>
@@ -615,24 +622,24 @@ function RunDetailBody({
           ) : (
             <p className="py-4 text-xs text-[var(--ink-muted)]">
               {dirty
-                ? (zh ? '标记为存在未提交改动，但未捕获到差异文本。' : 'Marked dirty, but no uncommitted diff text was captured.')
+                ? (zh ? '检测到未提交改动，但未保存差异内容。' : 'Uncommitted changes detected, but no diff was saved.')
                 : (zh ? '无未提交改动差异。' : 'No uncommitted diff.')}
             </p>
           )}
           {detail.attempts.length > 0 && (
             <div className="space-y-1.5 border-t border-[var(--border-subtle)] pt-3">
               <div className="text-xs font-medium text-[var(--ink-muted)]">
-                {zh ? `续训与执行记录 (${detail.attempts.length})` : `Resume / Attempt History (${detail.attempts.length})`}
+                {zh ? `续训记录 (${detail.attempts.length})` : `Run Attempts (${detail.attempts.length})`}
               </div>
               <div className="divide-y divide-[var(--border-subtle)] rounded-xl border border-[var(--border-subtle)] text-xs font-mono-num">
                 {detail.attempts.map(att => (
                   <div key={att.id} className="flex items-center justify-between gap-3 px-3 py-2">
-                    <span>{zh ? `第 ${att.id} 次执行` : `attempt #${att.id}`}</span>
+                    <span>{zh ? `第 ${att.id} 次执行` : `Attempt #${att.id}`}</span>
                     <span className="truncate text-[var(--ink-muted)]">
                       {typeof att.provenance.commit === 'string'
                         ? att.provenance.commit.slice(0, 12)
                         : (zh ? '无提交记录' : 'no commit')}
-                      {att.provenance.dirty === true ? (zh ? '（未提交）' : ' (dirty)') : ''}
+                      {att.provenance.dirty === true ? (zh ? '（有未提交改动）' : ' (uncommitted changes)') : ''}
                     </span>
                   </div>
                 ))}
@@ -693,13 +700,13 @@ function RunDetailBody({
         <TabsContent value="resources" className="mt-3 space-y-4">
           <div className="space-y-2">
             <div className="text-xs font-medium text-[var(--ink-muted)]">
-              {zh ? `本地资源与媒体 (${resources?.length ?? 0})` : `Local Resources & Media (${resources?.length ?? 0})`}
+              {zh ? `媒体与文件 (${resources?.length ?? 0})` : `Media & Files (${resources?.length ?? 0})`}
             </div>
             {!resources ? (
               <div className="h-16 animate-pulse rounded-xl bg-[var(--bg-subtle)]" />
             ) : resources.length === 0 ? (
               <p className="text-xs text-[var(--ink-muted)]">
-                {zh ? '无本地资源记录' : 'No local resources recorded'}
+                {zh ? '暂无媒体或文件记录' : 'No media or files recorded'}
               </p>
             ) : (
               <div className="divide-y divide-[var(--border-subtle)] rounded-xl border border-[var(--border-subtle)] text-xs font-mono-num">
@@ -714,7 +721,7 @@ function RunDetailBody({
                         <div className="min-w-0">
                           <div className="truncate font-medium">{res.name || res.id}</div>
                           <div className="text-[11px] text-[var(--ink-muted)]">
-                            {rType} · {res.status}
+                            {rType.replace(/^media\./, '')}
                             {res.step !== null && res.step !== undefined
                               ? (zh ? ` · 第 ${res.step} 步` : ` · step ${res.step}`)
                               : ''}
@@ -754,19 +761,11 @@ function RunDetailBody({
 
           <div className="space-y-2 border-t border-[var(--border-subtle)] pt-3">
             <div className="text-xs font-medium text-[var(--ink-muted)]">
-              {zh ? (
-                <>指标 <code className="font-mono-num">log()</code> 调用位置 ({detail.origins.length})</>
-              ) : (
-                <><code className="font-mono-num">log()</code> Call Sites ({detail.origins.length})</>
-              )}
+              {zh ? `指标记录位置 (${detail.origins.length})` : `Metric Sources (${detail.origins.length})`}
             </div>
             {detail.origins.length === 0 ? (
               <p className="text-xs text-[var(--ink-muted)]">
-                {zh ? (
-                  <>未捕获到 <code className="font-mono-num">log()</code> 调用位置</>
-                ) : (
-                  <>No <code className="font-mono-num">log()</code> call sites captured</>
-                )}
+                {zh ? '未捕获到指标记录位置' : 'No metric source locations captured'}
               </p>
             ) : (
               <div className="divide-y divide-[var(--border-subtle)] rounded-xl border border-[var(--border-subtle)] text-xs font-mono-num">
@@ -833,7 +832,7 @@ export function RunDetailPeek({
               <DialogTitle className="truncate">{meta?.name || runId}</DialogTitle>
               {meta && (
                 <Badge variant={meta.status === 'running' ? 'ok' : meta.status === 'failed' ? 'err' : 'neutral'}>
-                  {meta.status}
+                  {formatRunStatus(meta.status, zh)}
                   {meta.exit_code !== null && meta.exit_code !== undefined
                     ? (zh ? `（退出码 ${meta.exit_code}）` : ` (exit ${meta.exit_code})`)
                     : ''}
@@ -853,11 +852,8 @@ export function RunDetailPeek({
             {runId}
             {meta
               ? (zh
-                ? ` · 第 ${meta.last_step ?? 0} 步 · ${meta.row_count} 行 · 来源 ${meta.source}`
-                : ` · step ${meta.last_step ?? 0} · ${meta.row_count} rows · source ${meta.source}`)
-              : ''}
-            {meta?.groups?.length
-              ? (zh ? ` · 分组：${meta.groups.join(', ')}` : ` · groups: ${meta.groups.join(', ')}`)
+                ? ` · 第 ${meta.last_step ?? 0} 步 · ${meta.row_count.toLocaleString()} 条记录`
+                : ` · step ${meta.last_step ?? 0} · ${meta.row_count.toLocaleString()} records`)
               : ''}
           </DialogDescription>
         </DialogHeader>
@@ -924,10 +920,9 @@ export function RunWorkspacePage({
             <div className="min-w-0">
               <div className="flex items-center gap-2">
                 <h1 className="truncate text-lg font-semibold">{meta?.name || runId}</h1>
-                {meta && <RunStatusDot status={meta.status} />}
                 {meta && (
                   <Badge variant={meta.status === 'running' ? 'ok' : meta.status === 'failed' ? 'err' : 'neutral'}>
-                    {meta.status}
+                    {formatRunStatus(meta.status, zh)}
                   </Badge>
                 )}
               </div>
@@ -935,8 +930,8 @@ export function RunWorkspacePage({
                 {runId}
                 {meta
                   ? (zh
-                    ? ` · 第 ${meta.last_step ?? 0} 步 · ${meta.row_count.toLocaleString()} 行 · ${meta.source}`
-                    : ` · step ${meta.last_step ?? 0} · ${meta.row_count.toLocaleString()} rows · ${meta.source}`)
+                    ? ` · 第 ${meta.last_step ?? 0} 步 · ${meta.row_count.toLocaleString()} 条记录`
+                    : ` · step ${meta.last_step ?? 0} · ${meta.row_count.toLocaleString()} records`)
                   : ''}
               </div>
             </div>

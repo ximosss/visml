@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { Film, Image as ImageIcon, Maximize2, Play, Volume2 } from 'lucide-react';
 import type { Api, MediaRef } from '../../lib/api';
 import { cn } from '../../lib/cn';
+import { useI18n } from '../../lib/i18n';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '../ui/dialog';
 
 interface MediaAssetProps {
@@ -21,6 +22,8 @@ export function MediaAsset({
   compact = false,
   className,
 }: MediaAssetProps) {
+  const { locale } = useI18n();
+  const zh = locale === 'zh-CN';
   const [error, setError] = useState<string | null>(null);
   const [lightboxOpen, setLightboxOpen] = useState(false);
   const [inlinePlaying, setInlinePlaying] = useState(false);
@@ -53,7 +56,7 @@ export function MediaAsset({
           'inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-2.5 py-1.5 text-[11px] text-[var(--ink-muted)]',
           className,
         )}
-        title={error || 'Missing media location'}
+        title={error || (zh ? '媒体文件不可用' : 'Media unavailable')}
       >
         {media.kind === 'audio'
           ? <Volume2 className="h-3.5 w-3.5 shrink-0" />
@@ -72,7 +75,7 @@ export function MediaAsset({
           controls
           preload="metadata"
           src={directUrl}
-          onError={() => setError('Failed to load audio')}
+          onError={() => setError(zh ? '无法加载音频' : 'Unable to load audio')}
           className="h-8 w-full"
         />
         {media.caption && (
@@ -93,8 +96,8 @@ export function MediaAsset({
               type="button"
               onClick={() => setInlinePlaying(true)}
               className="relative flex h-24 w-40 items-center justify-center bg-black/85 text-white cursor-pointer"
-              title="Stream video preview"
-              aria-label="Stream video preview"
+              title={zh ? '播放视频' : 'Play video'}
+              aria-label={zh ? '播放视频' : 'Play video'}
             >
               {posterUrl && !posterFailed ? (
                 <img
@@ -126,7 +129,7 @@ export function MediaAsset({
               muted
               playsInline
               preload="metadata"
-              onError={() => setError('Failed to stream video')}
+              onError={() => setError(zh ? '无法加载视频' : 'Unable to load video')}
               className={cn('block bg-black/80 object-contain', compact ? 'max-h-28 max-w-[190px]' : 'max-h-64 max-w-full')}
             />
           )}
@@ -134,8 +137,8 @@ export function MediaAsset({
             type="button"
             onClick={() => setLightboxOpen(true)}
             className="absolute right-1.5 top-1.5 inline-flex h-6 w-6 items-center justify-center rounded-md bg-black/55 text-white opacity-0 transition-opacity hover:bg-black/75 group-hover:opacity-100 cursor-pointer"
-            title="Expand video"
-            aria-label="Expand video"
+            title={zh ? '放大视频' : 'Expand video'}
+            aria-label={zh ? '放大视频' : 'Expand video'}
           >
             <Maximize2 className="h-3.5 w-3.5" />
           </button>
@@ -149,8 +152,8 @@ export function MediaAsset({
         <Dialog open={lightboxOpen} onOpenChange={setLightboxOpen}>
           <DialogContent className="max-w-4xl p-0 overflow-hidden">
             <DialogHeader className="sr-only">
-              <DialogTitle>{media.caption || media.path || 'Video preview'}</DialogTitle>
-              <DialogDescription>{media.mime || 'video'}</DialogDescription>
+              <DialogTitle>{media.caption || media.path?.split('/').pop() || (zh ? '视频预览' : 'Video')}</DialogTitle>
+              <DialogDescription>{zh ? '视频预览' : 'Video preview'}</DialogDescription>
             </DialogHeader>
             <div className="flex flex-col items-center bg-black/95 p-4">
               <video
@@ -182,13 +185,13 @@ export function MediaAsset({
           type="button"
           onClick={() => setLightboxOpen(true)}
           className="relative overflow-hidden rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-left transition-colors hover:border-[var(--accent)] cursor-pointer"
-          title={media.caption || media.path || 'Inspect image'}
+          title={media.caption || (zh ? '查看图片' : 'View image')}
         >
           <img
             src={compactImageUrl ?? directUrl}
-            alt={media.caption || media.path || 'media'}
+            alt={media.caption || media.path?.split('/').pop() || (zh ? '图片' : 'image')}
             loading="lazy"
-            onError={() => setError('Failed to load image')}
+            onError={() => setError(zh ? '无法加载图片' : 'Unable to load image')}
             className={cn(
               'block object-contain',
               compact ? 'max-h-24 max-w-[160px]' : 'max-h-72 max-w-full',
@@ -205,8 +208,8 @@ export function MediaAsset({
       <Dialog open={lightboxOpen} onOpenChange={setLightboxOpen}>
         <DialogContent className="max-w-4xl p-0 overflow-hidden">
           <DialogHeader className="sr-only">
-            <DialogTitle>{media.caption || media.path || 'Image preview'}</DialogTitle>
-            <DialogDescription>{media.mime || 'image'}</DialogDescription>
+            <DialogTitle>{media.caption || media.path?.split('/').pop() || (zh ? '图片预览' : 'Image')}</DialogTitle>
+            <DialogDescription>{zh ? '图片预览' : 'Image preview'}</DialogDescription>
           </DialogHeader>
           <div className="flex items-center justify-center bg-[var(--bg-canvas)] p-6">
             <img src={directUrl} alt={media.caption || media.path || 'media'} className="max-h-[74vh] max-w-full rounded-lg object-contain" />

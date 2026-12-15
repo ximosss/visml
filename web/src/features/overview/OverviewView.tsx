@@ -284,7 +284,7 @@ export function OverviewView({
             <form onSubmit={handleSave} className="mt-5 space-y-4 border-t border-[var(--border-subtle)] pt-4">
               <div className="space-y-1.5">
                 <label className="text-xs font-medium text-[var(--ink-secondary)]">
-                  {locale === 'zh-CN' ? '项目标题' : 'Project title'}
+                  {t('overview.projectTitle')}
                 </label>
                 <Input
                   value={name}
@@ -327,7 +327,7 @@ export function OverviewView({
           style={{ boxShadow: 'var(--shadow-card)' }}
         >
           <div className="flex items-center justify-between gap-2">
-            <h2 className="text-xs font-semibold uppercase tracking-wider text-[var(--ink-muted)]">
+            <h2 className="text-sm font-medium text-[var(--ink-primary)]">
               {t('overview.activity')}
             </h2>
             <Button size="sm" variant="outline" onClick={() => setGroupDialogOpen(true)}>
@@ -341,9 +341,9 @@ export function OverviewView({
               <div className="text-xs text-[var(--ink-muted)]">{t('overview.statRuns')}</div>
               <div className="mt-1 font-mono-num text-xl font-semibold text-[var(--ink-primary)]">{runs.length}</div>
               <div className="mt-1 flex flex-wrap gap-1.5 font-mono-num text-xs text-[var(--ink-muted)]">
-                {stats.running > 0 && <span style={{ color: 'var(--status-ok)' }}>{stats.running} active</span>}
-                <span>{stats.finished} done</span>
-                {stats.failed > 0 && <span style={{ color: 'var(--status-err)' }}>{stats.failed} err</span>}
+                {stats.running > 0 && <span style={{ color: 'var(--status-ok)' }}>{t('overview.statRunning', { n: stats.running })}</span>}
+                <span>{t('overview.statDone', { n: stats.finished })}</span>
+                {stats.failed > 0 && <span style={{ color: 'var(--status-err)' }}>{t('overview.statFailed', { n: stats.failed })}</span>}
               </div>
             </div>
 
@@ -370,7 +370,7 @@ export function OverviewView({
             <div className="rounded-xl bg-[var(--bg-subtle)]/65 p-3.5">
               <div className="text-xs text-[var(--ink-muted)]">{t('overview.statGroupsIdeas')}</div>
               <div className="mt-1 font-mono-num text-xl font-semibold text-[var(--ink-primary)]">
-                {groups.length} <span className="text-sm font-normal text-[var(--ink-muted)]">/ {thoughtBlocks.length}</span>
+                {groups.length + thoughtBlocks.length}
               </div>
               <div className="mt-1 font-mono-num text-xs text-[var(--ink-muted)]">
                 {t('overview.statGroupsIdeasSub', { g: groups.length, i: thoughtBlocks.length })}
@@ -409,7 +409,7 @@ export function OverviewView({
                         <div className="min-w-0">
                           <div className="flex flex-wrap items-center gap-1.5">
                             <span className="truncate text-sm font-medium text-[var(--ink-primary)]">{group.name}</span>
-                            {group.replicate_key && <Badge variant="neutral">rep:{group.replicate_key}</Badge>}
+                            {group.replicate_key && <Badge variant="neutral">{group.replicate_key}</Badge>}
                           </div>
                           {group.objective_metric && (
                             <div className="truncate font-mono-num text-xs text-[var(--ink-muted)]">
@@ -431,13 +431,14 @@ export function OverviewView({
                                 key={r.id}
                                 type="button"
                                 onClick={() => void handleToggleGroupMember(group, r.id)}
-                                className={`rounded-md border px-1.5 py-0.5 font-mono-num text-xs transition-colors cursor-pointer ${
+                                className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 font-mono-num text-xs transition-colors cursor-pointer ${
                                   inGroup
                                     ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
                                     : 'border-[var(--border-subtle)] text-[var(--ink-muted)] hover:border-[var(--border-default)]'
                                 }`}
                               >
-                                {inGroup ? '✓ ' : '+ '}{r.name || r.id}
+                                {inGroup ? <Check className="h-3 w-3 shrink-0" /> : <Plus className="h-3 w-3 shrink-0" />}
+                                <span>{r.name || r.id}</span>
                               </button>
                             );
                           })}
@@ -464,8 +465,8 @@ export function OverviewView({
           style={{ boxShadow: 'var(--shadow-card)' }}
         >
           <div className="flex items-center justify-between gap-2">
-            <h2 className="text-xs font-semibold uppercase tracking-wider text-[var(--ink-muted)]">
-              {t('overview.recentRuns')} ({runs.length})
+            <h2 className="text-sm font-medium text-[var(--ink-primary)]">
+              {t('overview.recentRuns')} <span className="font-mono-num text-xs font-normal text-[var(--ink-muted)]">{runs.length}</span>
             </h2>
             <Button size="sm" variant="ghost" onClick={() => onOpenWorkspaceMetrics(null)}>
               <span>{t('overview.openAllRuns')}</span>
@@ -523,9 +524,10 @@ export function OverviewView({
           style={{ boxShadow: 'var(--shadow-card)' }}
         >
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <h2 className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-[var(--ink-muted)]">
-              <Lightbulb className="h-3.5 w-3.5" />
-              <span>{t('overview.thinkingBlocks')} ({thoughtBlocks.length})</span>
+            <h2 className="flex items-center gap-1.5 text-sm font-medium text-[var(--ink-primary)]">
+              <Lightbulb className="h-3.5 w-3.5 text-[var(--ink-muted)]" />
+              <span>{t('overview.thinkingBlocks')}</span>
+              <span className="font-mono-num text-xs font-normal text-[var(--ink-muted)]">{thoughtBlocks.length}</span>
             </h2>
             <Button size="sm" variant="ghost" onClick={onOpenIdea}>
               <span>{t('overview.openIdeaBoard')}</span>
@@ -575,9 +577,10 @@ export function OverviewView({
           style={{ boxShadow: 'var(--shadow-card)' }}
         >
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <h2 className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-[var(--ink-muted)]">
-              <Database className="h-3.5 w-3.5" />
-              <span>{t('overview.datasetAndModel')} ({artifacts.length})</span>
+            <h2 className="flex items-center gap-1.5 text-sm font-medium text-[var(--ink-primary)]">
+              <Database className="h-3.5 w-3.5 text-[var(--ink-muted)]" />
+              <span>{t('overview.datasetAndModel')}</span>
+              <span className="font-mono-num text-xs font-normal text-[var(--ink-muted)]">{artifacts.length}</span>
             </h2>
             <div className="flex items-center gap-1">
               <Button size="sm" variant="ghost" onClick={() => onOpenWorkspaceArtifacts('model')}>
@@ -604,9 +607,9 @@ export function OverviewView({
               {t('overview.noArtifacts')}
             </div>
           ) : (
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              <div className="space-y-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/60 p-3.5">
-                <div className="flex items-center justify-between text-xs font-medium text-[var(--ink-secondary)]">
+            <div className="grid grid-cols-1 gap-6 sm:grid-cols-2">
+              <div className="space-y-2">
+                <div className="flex items-center justify-between border-b border-[var(--border-subtle)] pb-1.5 text-xs font-medium text-[var(--ink-secondary)]">
                   <span className="flex items-center gap-1.5"><Box className="h-3.5 w-3.5 text-[var(--accent)]" />{t('overview.models')} ({models.length})</span>
                   <button type="button" onClick={() => onOpenWorkspaceArtifacts('model')} className="text-xs text-[var(--accent)] hover:underline cursor-pointer">
                     {t('overview.viewAll')}
@@ -615,9 +618,9 @@ export function OverviewView({
                 {models.length === 0 ? (
                   <p className="py-2 text-xs text-[var(--ink-muted)]">{t('overview.noModels')}</p>
                 ) : (
-                  <div className="space-y-1.5">
+                  <div className="divide-y divide-[var(--border-subtle)]">
                     {models.slice(0, 4).map(art => (
-                      <div key={art.name} className="flex items-center justify-between gap-2 rounded-lg bg-[var(--bg-surface)] px-2.5 py-2 text-xs">
+                      <div key={art.name} className="flex items-center justify-between gap-2 py-2 text-xs">
                         <div className="min-w-0">
                           <div className="truncate font-mono-num font-medium text-[var(--ink-primary)]">{art.name}</div>
                           <div className="flex flex-wrap items-center gap-1 pt-0.5">
@@ -642,8 +645,8 @@ export function OverviewView({
                 )}
               </div>
 
-              <div className="space-y-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/60 p-3.5">
-                <div className="flex items-center justify-between text-xs font-medium text-[var(--ink-secondary)]">
+              <div className="space-y-2">
+                <div className="flex items-center justify-between border-b border-[var(--border-subtle)] pb-1.5 text-xs font-medium text-[var(--ink-secondary)]">
                   <span className="flex items-center gap-1.5"><Database className="h-3.5 w-3.5 text-[var(--status-ok)]" />{t('overview.datasetsOther')} ({datasets.length + others.length})</span>
                   <button type="button" onClick={() => onOpenWorkspaceArtifacts('dataset')} className="text-xs text-[var(--accent)] hover:underline cursor-pointer">
                     {t('overview.viewAll')}
@@ -652,9 +655,9 @@ export function OverviewView({
                 {datasets.length + others.length === 0 ? (
                   <p className="py-2 text-xs text-[var(--ink-muted)]">{t('overview.noDatasets')}</p>
                 ) : (
-                  <div className="space-y-1.5">
+                  <div className="divide-y divide-[var(--border-subtle)]">
                     {[...datasets, ...others].slice(0, 4).map(art => (
-                      <div key={art.name} className="flex items-center justify-between gap-2 rounded-lg bg-[var(--bg-surface)] px-2.5 py-2 text-xs">
+                      <div key={art.name} className="flex items-center justify-between gap-2 py-2 text-xs">
                         <div className="min-w-0">
                           <div className="truncate font-mono-num font-medium text-[var(--ink-primary)]">{art.name}</div>
                           <div className="flex flex-wrap items-center gap-1 pt-0.5">

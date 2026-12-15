@@ -137,7 +137,7 @@ export function SampleRowsCompareDialog({
       <DialogHeader className="shrink-0 border-b border-[var(--border-subtle)] px-5 py-3.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <DialogTitle className="font-mono-num text-sm">
+            <DialogTitle className="text-sm">
               {title} · {zh ? `对比 ${rows.length} 行` : `Compare ${rows.length} rows`}
             </DialogTitle>
             <DialogDescription className="sr-only">
@@ -211,7 +211,7 @@ export function SampleRowsCompareDialog({
                           <span className="truncate text-xs font-semibold text-[var(--ink-primary)]">{meta.label}</span>
                         </div>
                         <div className="text-[10.5px] font-normal text-[var(--ink-muted)]">
-                          step {row.step} · #{row.row_index}
+                          {zh ? `第 ${row.step} 步` : `step ${row.step}`} · #{row.row_index}
                           {rows.some(r => r.key !== row.key) ? ` · ${row.key}` : ''}
                         </div>
                       </div>
@@ -345,7 +345,7 @@ export function TraceRowsCompareDialog({
       <DialogHeader className="shrink-0 border-b border-[var(--border-subtle)] px-5 py-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <DialogTitle className="font-mono-num text-sm">
+            <DialogTitle className="text-sm">
               {zh ? `对比 ${episodes.length} 条轨迹` : `Compare ${episodes.length} traces`}
             </DialogTitle>
             <DialogDescription className="sr-only">
@@ -356,7 +356,7 @@ export function TraceRowsCompareDialog({
             <Button
               size="sm"
               variant="ghost"
-              className="h-6 px-2 font-mono-num text-[11px]"
+              className="h-6 px-2 text-[11px]"
               onClick={() => setCollapseSignal(s => s + 1)}
             >
               {zh ? '全部折叠' : 'Collapse'}
@@ -364,7 +364,7 @@ export function TraceRowsCompareDialog({
             <Button
               size="sm"
               variant="ghost"
-              className="h-6 px-2 font-mono-num text-[11px]"
+              className="h-6 px-2 text-[11px]"
               onClick={() => setExpandSignal(s => s + 1)}
             >
               {zh ? '全部展开' : 'Expand'}
@@ -399,11 +399,16 @@ export function TraceRowsCompareDialog({
                       <span className="truncate font-medium text-[var(--ink-primary)]">{ep.sample_id}</span>
                     </div>
                     <div className="mt-0.5 flex flex-wrap items-center gap-2 text-[11px] text-[var(--ink-muted)]">
-                      <span>step {ep.step}</span>
-                      <span>reward {ep.reward !== null ? formatCompactNumber(ep.reward, 3) : '—'}</span>
-                      <span>{ep.num_turns}t · {ep.num_tokens} tok</span>
+                      <span>{zh ? `第 ${ep.step} 步` : `step ${ep.step}`}</span>
+                      <span>{zh ? '奖励' : 'reward'} {ep.reward !== null ? formatCompactNumber(ep.reward, 3) : '—'}</span>
+                      <span>{zh ? `${ep.num_turns} 轮 · ${ep.num_tokens} tok` : `${ep.num_turns}t · ${ep.num_tokens} tok`}</span>
                       <Badge variant={ep.status === 'normal' ? 'ok' : ep.status === 'error' ? 'err' : 'warn'}>
-                        {ep.status}
+                        {ep.status === 'normal' ? (zh ? '正常' : 'Normal')
+                          : ep.status === 'error' ? (zh ? '错误' : 'Error')
+                          : ep.status === 'timeout' ? (zh ? '超时' : 'Timeout')
+                          : ep.status === 'truncated' ? (zh ? '截断' : 'Truncated')
+                          : ep.status === 'unknown' ? (zh ? '未记录' : 'Unknown')
+                          : ep.status}
                       </Badge>
                     </div>
                   </div>

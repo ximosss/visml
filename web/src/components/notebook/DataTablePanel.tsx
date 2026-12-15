@@ -481,9 +481,9 @@ export function CollapsibleTableSection({
             />
           )}
           {headerActionsExtra}
-          {expanded && !asCard && (
-            <Button size="sm" variant="ghost" onClick={event => { event.stopPropagation(); page.toggle(); }}>
-              {page.pinned ? (zh ? '回到最新' : 'Jump to latest') : (zh ? '暂停跟随' : 'Pause live')}
+          {expanded && !asCard && page.pinned && (
+            <Button size="sm" variant="ghost" onClick={event => { event.stopPropagation(); page.jumpToLatest(); }}>
+              {zh ? '回到最新' : 'Jump to latest'}
             </Button>
           )}
           {(onMoveUp || onMoveDown) && (
@@ -584,8 +584,8 @@ export function CollapsibleTableSection({
       {expanded && (
         <div
           className={cn(
-            'overflow-hidden border border-[var(--border-subtle)] bg-[var(--bg-surface)]',
-            asCard ? 'rounded-lg' : 'rounded-2xl',
+            'overflow-hidden bg-[var(--bg-surface)]',
+            asCard ? 'rounded-lg border-t border-[var(--border-subtle)]' : 'rounded-2xl border border-[var(--border-subtle)]',
           )}
           style={asCard ? undefined : { boxShadow: 'var(--shadow-card)' }}
         >
