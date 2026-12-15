@@ -1,4 +1,5 @@
 import { useRolloutPage } from '../../lib/useRolloutPage';
+import { useProjectResource } from '../../lib/useResourceStore';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDown, ArrowUp, Columns3, GalleryThumbnails, GitCompare,
@@ -32,9 +33,9 @@ interface RolloutsViewProps {
   runs: Run[];
   groups: RunGroup[];
   catalog: Metric[];
-  revision: number;
-  episodesRevision?: number;
-  samplesRevision?: number;
+  revision: number | string;
+  episodesRevision?: number | string;
+  samplesRevision?: number | string;
   theme: 'light' | 'dark';
   activeGroupId: string | null;
   workingSetIds?: Set<string> | null;
@@ -143,7 +144,6 @@ export function RolloutsView({
   }, [projectId]);
   const [rolloutTab, setRolloutTab] = useState<'traces' | 'samples'>(() => initialRolloutTab ?? 'traces');
   const userChoseTab = useRef(Boolean(initialRolloutTab));
-  const [tableCatalog, setTableCatalog] = useState<TableCatalogEntry[]>([]);
   const [hoverRunId, setHoverRunId] = useState<string | null>(null);
   const [compareRunsOpen, setCompareRunsOpen] = useState(false);
   const [compareRunsInitial, setCompareRunsInitial] = useState<[string, string] | null>(null);
@@ -265,15 +265,11 @@ export function RolloutsView({
   }, [runs, selectedRunIds, sidebarMatchedRunIds, workingSetIds]);
   const effectiveRunIdSet = useMemo(() => new Set(selectedRunList), [selectedRunList]);
 
-  const catalogPage = useRolloutPage({
-    identity: projectId,
+  const tableCatalogRes = useProjectResource(projectId, 'tableCatalog', {
     enabled: rolloutTab === 'samples' || (traceReady && total === 0 && !userChoseTab.current),
-    revision: samplesRevision,
-    offset: 0,
-    first: () => {},
-    load: signal => api.tableCatalog(projectId, signal, true),
-    accept: list => setTableCatalog(list),
   });
+  const tableCatalog = useMemo<TableCatalogEntry[]>(() => tableCatalogRes.data ?? [], [tableCatalogRes.data]);
+  const tableCatalogLoading = tableCatalogRes.status === 'loading';
 
   const matchingTableEntries = useMemo(() => {
     const filtered = tableCatalog.filter(
@@ -931,10 +927,10 @@ export function RolloutsView({
             </div>
           </div>
 
-          {(catalogPage.error || (rolloutTab === 'traces' && tracePage.error)) && (
+          {(tableCatalogRes.error || (rolloutTab === 'traces' && tracePage.error)) && (
             <div role="alert" className="px-4 text-xs text-[var(--status-err)]">
-              {catalogPage.error || tracePage.error}
-              <Button size="sm" variant="ghost" onClick={catalogPage.error ? catalogPage.retry : tracePage.retry}>{zh ? '重试' : 'Retry'}</Button>
+              {tableCatalogRes.error || tracePage.error}
+              <Button size="sm" variant="ghost" onClick={tableCatalogRes.error ? tableCatalogRes.retry : tracePage.retry}>{zh ? '重试' : 'Retry'}</Button>
             </div>
           )}
           {/* Active Universal Filter Chips Strip */}
@@ -951,7 +947,7 @@ export function RolloutsView({
                 <div className="mx-auto mt-10 max-w-lg rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-8 py-12 text-center text-sm text-[var(--ink-muted)]" style={{ boxShadow: 'var(--shadow-card)' }}>
                   {t('rollouts.selectRunHint')}
                 </div>
-              ) : catalogPage.loading && !tableCatalog.length ? (
+              ) : tableCatalogLoading && !tableCatalog.length ? (
                 <div className="p-4 text-xs">{zh ? '正在加载样本…' : 'Loading samples…'}</div>
               ) : matchingTableEntries.length === 0 ? (
                 <div className="mx-auto mt-10 max-w-lg rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-8 py-12 text-center space-y-2" style={{ boxShadow: 'var(--shadow-card)' }}>

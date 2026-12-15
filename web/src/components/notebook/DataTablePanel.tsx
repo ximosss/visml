@@ -30,7 +30,7 @@ export interface CollapsibleTableSectionProps {
   entry: TableCatalogEntry;
   /** Optional display title overriding entry.key (e.g. stripping redundant section prefix). */
   displayTitle?: string;
-  revision: number;
+  revision: number | string;
   expanded: boolean;
   onToggleExpanded: () => void;
   /** Optional badge/icon rendered after title + grip (e.g. standalone section pin indicator). */

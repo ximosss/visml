@@ -14,6 +14,8 @@ import {
 import { runColor, shortRunLabel } from '../../lib/colors';
 import { cn } from '../../lib/cn';
 import { useI18n } from '../../lib/i18n';
+import { useActivityState } from '../../lib/useActivity';
+import { useProjectResource } from '../../lib/useResourceStore';
 import { Badge } from '../../components/ui/badge';
 import { Button } from '../../components/ui/button';
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '../../components/ui/table';
@@ -24,7 +26,7 @@ interface ArtifactsViewProps {
   project: Project;
   runs: Run[];
   runColorMap?: Map<string, string>;
-  revision: number;
+  revision: number | string;
   activeTab: ArtifactSubTab;
   onChangeTab: (tab: ArtifactSubTab) => void;
   onInspectRun: (runId: string) => void;
@@ -51,12 +53,12 @@ export function ArtifactsView({
 }: ArtifactsViewProps) {
   const { locale } = useI18n();
   const zh = locale === 'zh-CN';
-  const zhRef = useRef(zh);
-  zhRef.current = zh;
+  const isActive = useActivityState() === 'active';
 
-  const [artifacts, setArtifacts] = useState<ArtifactCatalogEntry[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const artifactsRes = useProjectResource(project.id, 'artifactsCatalog');
+  const artifacts = useMemo<ArtifactCatalogEntry[]>(() => artifactsRes.data ?? [], [artifactsRes.data]);
+  const loading = artifactsRes.status === 'loading' && artifacts.length === 0;
+  const error = artifactsRes.error;
   const [search, setSearch] = useState('');
   const [includeOthers, setIncludeOthers] = useState(true);
   const [selectedArtifactName, setSelectedArtifactName] = useState<string | null>(null);
@@ -81,27 +83,8 @@ export function ArtifactsView({
     loadedLineageKeyRef.current = '';
   }, [project.id]);
 
-  useEffect(() => {
-    const ctrl = new AbortController();
-    setLoading(true);
-    setError(null);
-    api
-      .artifacts(project.id, ctrl.signal)
-      .then(list => {
-        setArtifacts(list);
-      })
-      .catch(err => {
-        if (err instanceof Error && err.name === 'AbortError') return;
-        setError(err instanceof Error ? err.message : (zhRef.current ? '加载产物列表失败' : 'Failed to load artifacts'));
-      })
-      .finally(() => {
-        if (!ctrl.signal.aborted) setLoading(false);
-      });
-    return () => ctrl.abort();
-  }, [api, project.id, revision]);
-
   // Lazily fetch run input/output links when Lineage tab is open or an artifact detail drawer is inspected
-  const needsLineageData = activeTab === 'lineage' || selectedArtifactName !== null;
+  const needsLineageData = isActive && (activeTab === 'lineage' || selectedArtifactName !== null);
   useEffect(() => {
     if (!needsLineageData || runsSlice.length === 0) return;
     if (loadedLineageKeyRef.current === lineageCacheKey) return;

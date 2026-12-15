@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useRolloutPage } from '../../lib/useRolloutPage';
+import { useActivityScope } from '../../lib/useActivity';
+import { useProjectResource } from '../../lib/useResourceStore';
 import { buildChartData, prettyMetricTitle, type NotebookBandSeries } from '../../lib/lineChart';
 import type {
   Api, GroupAggregateResult, IndexingProgress, LayoutPanel, LayoutRecord, Metric,
@@ -54,9 +55,9 @@ export interface RunsViewProps {
   initialLayout?: LayoutRecord | null;
   initialLayoutLoading?: boolean;
   onSyncLayout?: (record: LayoutRecord) => void;
-  revision: number;
+  revision: number | string;
   metricsRevision?: number;
-  samplesRevision?: number;
+  samplesRevision?: number | string;
   liveRunRevisions?: ReadonlyMap<string, number>;
   theme: 'light' | 'dark';
   activeGroupId: string | null;
@@ -135,6 +136,7 @@ export function RunsView({
   focus = null,
 }: RunsViewProps) {
   const { t } = useI18n();
+  const activityScope = useActivityScope();
   const [viewMode, setViewMode] = useState<'explorer' | 'full-table'>('explorer');
   const [internalWorkingSetIds, setInternalWorkingSetIds] = useState<Set<string> | null>(null);
   const workingSetIds = controlledWorkingSetIds !== undefined ? controlledWorkingSetIds : internalWorkingSetIds;
@@ -197,8 +199,9 @@ export function RunsView({
   const [panelEditorMode, setPanelEditorMode] = useState<PanelEditorMode | null>(null);
   const [compareOpen, setCompareOpen] = useState(false);
   const [compareInitial, setCompareInitial] = useState<[string, string] | null>(null);
-  const [tableCatalog, setTableCatalog] = useState<TableCatalogEntry[]>([]);
   const [catalogEnabled, setCatalogEnabled] = useState(false);
+  const tableCatalogRes = useProjectResource(projectId, 'tableCatalog', { enabled: catalogEnabled });
+  const tableCatalog = useMemo<TableCatalogEntry[]>(() => tableCatalogRes.data ?? [], [tableCatalogRes.data]);
   const [pickedSummaryRows, setPickedSummaryRows] = useState<Record<string, TableRowRecord>>({});
   const [summaryCompareState, setSummaryCompareState] = useState<{ title: string; rows: TableRowRecord[] } | null>(null);
   const [clickedStepJump, setClickedStepJump] = useState<{ step: number; runId?: string } | null>(null);
@@ -246,12 +249,6 @@ export function RunsView({
     const timer = window.setTimeout(() => setCatalogEnabled(true), 220);
     return () => window.clearTimeout(timer);
   }, []);
-  useRolloutPage({
-    identity: projectId, enabled: catalogEnabled, revision: samplesRevision,
-    offset: 0, first: () => {},
-    load: signal => api.tableCatalog(projectId, signal, true),
-    accept: list => setTableCatalog(list),
-  });
 
   // Derived run & group lookups
   const runByIdMap = useMemo(() => new Map(runs.map(r => [r.id, r])), [runs]);
@@ -518,22 +515,50 @@ export function RunsView({
       setAggregateError(null);
       return;
     }
-    const ctrl = new AbortController();
-    setAggregateError(null);
-    api
-      .aggregateGroup(projectId, activeGroup.id, {
-        metric_keys: JSON.parse(aggregateKeys) as string[],
-        x_axis: layout.xAxis,
-        max_points: 500,
-      }, ctrl.signal)
-      .then(res => { if (!ctrl.signal.aborted) setAggregateResult(res); })
-      .catch(err => {
-        if (ctrl.signal.aborted) return;
-        setAggregateResult(null);
-        setAggregateError(err instanceof Error ? err.message : 'Seed aggregation failed');
-      });
-    return () => ctrl.abort();
-  }, [api, projectId, aggregateEnabled, activeGroup, layout.xAxis, revision, aggregateKeys]);
+    const aggAxis = layout.xAxis;
+    let ctrl: AbortController | null = null;
+    let settled = false;
+    const runFetch = () => {
+      if (ctrl || settled) return;
+      const nextCtrl = new AbortController();
+      ctrl = nextCtrl;
+      setAggregateError(null);
+      api
+        .aggregateGroup(projectId, activeGroup.id, {
+          metric_keys: JSON.parse(aggregateKeys) as string[],
+          x_axis: aggAxis,
+          max_points: 500,
+        }, nextCtrl.signal)
+        .then(res => {
+          if (nextCtrl.signal.aborted) return;
+          settled = true;
+          setAggregateResult(res);
+        })
+        .catch(err => {
+          if (nextCtrl.signal.aborted) return;
+          setAggregateResult(null);
+          setAggregateError(err instanceof Error ? err.message : 'Seed aggregation failed');
+        })
+        .finally(() => {
+          if (ctrl === nextCtrl) ctrl = null;
+        });
+    };
+    const stopFetch = () => {
+      if (ctrl) {
+        ctrl.abort();
+        ctrl = null;
+      }
+    };
+    if (activityScope.isActive()) runFetch();
+    const unsub = activityScope.subscribe(nextState => {
+      if (nextState === 'active') runFetch();
+      else stopFetch();
+    });
+    return () => {
+      unsub();
+      stopFetch();
+    };
+  }, [api, projectId, activityScope, aggregateEnabled, activeGroup, layout.xAxis, revision, aggregateKeys]);
 
   function toggleRun(id: string) {
     hoverBus.emit(null);

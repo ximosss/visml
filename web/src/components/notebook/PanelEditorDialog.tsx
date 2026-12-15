@@ -20,8 +20,7 @@ import type {
 } from '../../lib/extendedTypes';
 import { cn } from '../../lib/cn';
 import { getSeriesPalette, runColor, type XAxisFormatMode } from '../../lib/colors';
-import { metricScopeKey } from '../../lib/metricScheduler';
-import type { MetricScope } from '../../features/runs/useWorkspaceMetrics';
+import { metricScopeKey, type MetricScope } from '../../lib/metricScheduler';
 import { useI18n } from '../../lib/i18n';
 import {
   alignMetricXYSeries,

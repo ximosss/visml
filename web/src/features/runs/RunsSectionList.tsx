@@ -60,7 +60,7 @@ export interface RunsSectionListProps {
   selectedRunList: string[];
   selectedRunsObj: Run[];
   runColorMap: Map<string, string>;
-  samplesRevision: number;
+  samplesRevision: number | string;
   theme: 'light' | 'dark';
   showLegend: boolean;
   syncCrosshair: boolean;

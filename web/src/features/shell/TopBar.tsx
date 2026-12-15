@@ -1,6 +1,6 @@
 import {
   Activity, Columns2, FolderKanban, GitCompare, Home, Info, LineChart, ListTree, Moon, MoreHorizontal,
-  RefreshCw, Rows3, Settings2, Sun, Table2, X, type LucideIcon,
+  Pause, Play, RefreshCw, Rows3, Settings2, Sun, Table2, X, type LucideIcon,
 } from 'lucide-react';
 import type {
   ConnectionStatus, Project, Run,
@@ -71,9 +71,12 @@ export function TopBar({
   openTabs,
   runs,
   connectionStatus,
+  autoRefresh,
+  pendingUpdates,
   connectionError,
   theme,
   onToggleTheme,
+  onToggleAutoRefresh,
   onSelectProject,
   onGoHome,
   onShowAllProjects,
@@ -89,13 +92,17 @@ export function TopBar({
   const runningRuns = runs.filter(r => r.status === 'running');
   const dotColor =
     connectionStatus === 'live'
-      ? 'var(--status-ok)'
-      : connectionStatus === 'connecting'
+      ? (autoRefresh ? 'var(--status-ok)' : 'var(--status-warn)')
+      : connectionStatus === 'connecting' || connectionStatus === 'reconnecting'
       ? 'var(--status-warn)'
       : 'var(--status-err)';
   const statusLabel =
     connectionStatus === 'live'
-      ? t('conn.live')
+      ? (
+        autoRefresh
+          ? t('conn.live')
+          : (pendingUpdates ? `${t('conn.paused')} · ${t('conn.pendingUpdates')}` : t('conn.paused'))
+      )
       : connectionStatus === 'reconnecting'
       ? t('conn.reconnecting')
       : connectionStatus === 'connecting'
@@ -259,25 +266,31 @@ export function TopBar({
           role="status"
           aria-label={statusTitle}
           title={statusTitle}
-          className="inline-flex h-7 w-7 items-center justify-center rounded-lg"
+          className="relative inline-flex h-7 w-7 items-center justify-center rounded-lg"
         >
           <span
             className={cn(
               'h-2 w-2 rounded-full',
-              runningRuns.length > 0 && connectionStatus === 'live' && 'animate-pulse',
+              runningRuns.length > 0 && connectionStatus === 'live' && autoRefresh && 'animate-pulse',
             )}
             style={{ background: dotColor }}
           />
+          {!autoRefresh && pendingUpdates && (
+            <span
+              className="absolute right-1.5 top-1.5 h-1.5 w-1.5 rounded-full bg-[var(--accent)]"
+              aria-hidden="true"
+            />
+          )}
         </span>
 
-        {/* Concise [...] menu: Settings, Agents, Dark/Light mode, Refresh (no redundant Home) */}
+        {/* Concise [...] menu: Settings, Theme, Auto-refresh pause/resume, Refresh */}
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
             <Button variant="ghost" size="icon-sm" aria-label={t('nav.moreActions')} title={t('nav.moreActions')}>
               <MoreHorizontal className="h-3.5 w-3.5" strokeWidth={1.6} />
             </Button>
           </DropdownMenuTrigger>
-          <DropdownMenuContent align="end" className="w-40">
+          <DropdownMenuContent align="end" className="w-48">
             <DropdownMenuItem onSelect={() => onOpenSettings('general')}>
               <Settings2 className="h-3.5 w-3.5 text-[var(--ink-muted)]" strokeWidth={1.6} />
               <span>{t('nav.settings')}</span>
@@ -288,6 +301,16 @@ export function TopBar({
                 ? <Moon className="h-3.5 w-3.5 text-[var(--ink-muted)]" strokeWidth={1.6} />
                 : <Sun className="h-3.5 w-3.5 text-[var(--ink-muted)]" strokeWidth={1.6} />}
               <span>{theme === 'light' ? t('nav.darkMode') : t('nav.lightMode')}</span>
+            </DropdownMenuItem>
+            <DropdownMenuItem onSelect={onToggleAutoRefresh}>
+              {autoRefresh
+                ? <Pause className="h-3.5 w-3.5 text-[var(--ink-muted)]" strokeWidth={1.6} />
+                : <Play className="h-3.5 w-3.5 text-[var(--accent)]" strokeWidth={1.6} />}
+              <span>
+                {autoRefresh
+                  ? t('conn.pauseAutoRefresh')
+                  : (pendingUpdates ? t('conn.resumeAndUpdate') : t('conn.resumeAutoRefresh'))}
+              </span>
             </DropdownMenuItem>
             <DropdownMenuItem onSelect={onRefresh}>
               <RefreshCw className="h-3.5 w-3.5 text-[var(--ink-muted)]" strokeWidth={1.6} />

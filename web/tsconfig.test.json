@@ -28,6 +28,8 @@
     "src/lib/tables.ts",
     "src/lib/lineChart.ts",
     "src/lib/sectionPages.ts",
-    "src/lib/metricScheduler.ts"
+    "src/lib/metricScheduler.ts",
+    "src/lib/viewActivity.ts",
+    "src/lib/resourceStore.ts"
   ]
 }

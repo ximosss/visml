@@ -1,6 +1,6 @@
 # Vis-ML 系统架构与工程知识库
 
-更新：2026-12-12 · 对应基线：`main`（`trackio@0.45.1` fork + Vis-ML 领域层 + Notebook 工作区）。
+更新：2026-12-15 · 对应基线：`main`（`trackio@0.45.1` fork + Vis-ML 领域层 + Notebook 工作区）。
 
 本文是项目当前的**活体架构与工程知识库**，供开发者与外部 coding agent 快速理解模块边界、数据流、存储与缓存表、并发与取消机制、前端调度与交互模型，以及当前已知的工程边界。早期讨论与已淘汰的嵌入式 ACP/研究页方案见[历史架构提案](BACKEND_ARCHITECTURE.md)和[设计纪要](DESIGN.md)。
 
@@ -57,6 +57,8 @@ Vis-ML 采用**单进程本机服务 + 本地 SQLite/Markdown 双源存储 + Rea
 | 模块 | 核心职责 |
 |---|---|
 | `admission.py` | 零领域依赖的 Layer-0 基础设施：移动准入锁（`admission`）、只读重定向查询、已删除移动身份保留校验、进程存活检测与公共错误类型（`Conflict` / `BackupError` / `RunMoveError`） |
+| `projections.py` | 零领域依赖的 Layer-0 Run 表生命周期唯一清单（`RunTableSpec` / `RUN_TABLE_SPECS`）：统一声明所有含 `run_id` 表的删除清理策略与跨项目移动策略，由 `storage` 清理与 `run_moves` 共同消费，并受全量 schema 完备性测试守卫 |
+| `fs_ops.py` | Layer-1 离线存储与文件系统原子运维原语（`open_sqlite`、`check_sqlite_integrity`、`assert_no_active_writers`、`fingerprint_tree`、`hash_file`、`fsync_directory`、`publish_directory`），供 `backup`、`project_bundle`、`run_moves` 平级复用 |
 | `uri.py` & `definitions.py` & `import_codec.py` | 纯无状态语法与编解码层：`vis://` 地址解析/格式化（不反向依赖对象解析器）、指标定义匹配与配置落盘（解耦 `sdk`/`shared`/`tracking`/`comparison`）、导出与 JSONL 校验编解码（解耦 `imports`/`import_jobs`） |
 | `facts.py` | 公共事实与版本读端口（T02 Facts）：`db_identity`、`project_info`、`run_data_revisions`、历史 `UPDATE`/`DELETE` 变更追踪器（`vis_metrics_mutations`）、表格/媒体专用变更追踪器（`vis_table_revisions`）与共享查询内存缓存 |
 | `storage.py` | `vis_migrations`（v1–v7，校验 v1 checksum，自包含 DDL 不反向导入领域模块）、项目 DB 上下文管理（SQLite PRAGMA 调优、只读连接隔离、`section="cache"` 派生写隔离与短 busy timeout）、`register_commit_hook` / `register_run_cleanup` 注册机制与安全的 `delete_run_extensions` / `delete_run_files`（`O_NOFOLLOW`） |
@@ -67,7 +69,7 @@ Vis-ML 采用**单进程本机服务 + 本地 SQLite/Markdown 双源存储 + Rea
 | `query_cache.py` | 读路径派生缓存侧车（`.visml-cache/query-v1-<hash>.sqlite`）。基于 `sidecar.py` 隔离目录索引、run 聚合、非标查询缓存与读侧自动摘要检查点，使全部读路径对项目 `.db` 严格只读、与训练零写锁竞争。 |
 | `columnar.py` | 写入期按 key 目录（`vis_run_metric_keys`）与紧凑二进制列式分块（`vis_metric_chunks`），在 `SQLiteStorage._insert_metric_rows` 事务内通过 `SAVEPOINT` 原子追加。使冷启动目录、曲线及 `smooth`/`range` 查询无需解析完整历史 JSON，并按 `mutation_seq` 与水位在历史改写或原始 SQL 写入时自动回退。 |
 | `app.py` | Starlette ASGI 组装、`Security`（Host/Origin 校验）、单 worker `service.lock`、`poll_inbox`（带文件签名跳过空闲项目）、`/api/vis/v1/*` HTTP 路由、`/api/vis/v1/events` WebSocket（项目级单例 `_ProjectEventHub` Pub-Sub 扇出 Broker，多连接共享单路 `metrics_producer` / `workspace_producer`，生产者异常立即摘除通道避免僵尸绑定，零泄漏引用计数回收与 15s `ping` 心跳）与 `orjson` 响应序列化 |
-| `contracts.py` | 全部请求体 Pydantic 契约（`extra="forbid"`），含规模上限（如 `MetricQuery` 最多 200 run × 200 key、`RunQuery`/`TableQuery`/`EpisodeQuery` 单页上限 500） |
+| `contracts.py` | 全部请求体 Pydantic 契约（`extra="forbid"`）与跨前后端单一真值常量（`MAX_METRIC_QUERY_*`、`WORKSPACE_SECTION_KEYS`），由 HTTP 路由、`tracking`、`subscriptions` 与前端 `panelBank.ts` / `coreTypes.ts` 共同守卫对齐 |
 | `read_guard.py` | 重读/指标读的并发信号量（`metric_read_slots=4`、`heavy_read_slots=2`）与客户端断连监听；通过 SQLite `set_progress_handler` 在断连时及时中断长查询并返回 `499` |
 | `tracking.py` | 项目与 Run CRUD/查询/排序/分组、指标目录、曲线真值查询协调（T04/T05），将紧凑曲线提取委托给 `metric_projection.py` |
 | `tables.py` | `trackio.Table` 与独立 `Image/Audio/Video` 归一化为统一 `MediaRef` 与表格行；维护 `vis_table_rows` / `vis_table_key_columns` / `vis_run_table_*` 增量索引，仅通过 `facts.py` 与 `vis_table_revisions` 追踪表/媒体变化（不依赖 `tracking` 内部实现，纯标量追加不重扫表格），并提供轻量 `table_summary` 摘要端口 |
@@ -235,8 +237,12 @@ Metrics 与 Rollouts 共享同一份左侧 `RunExplorerSidebar` 与 4 层筛选�
 
 以下边界基于当前实现与测试事实明确记录，便于后续迭代优先处理：
 
-1. **A0–A5 本机架构边界与验证范围**
-   - **依赖图严格无环且跨包单向（A5 + SPI）**：`visml/` 包内 0 个多节点强连通分量；`trackio/` 对 `visml/` 静态依赖边与直接 `vis_*` 表结构引用均严格为 **0**（通过 `trackio/_spi.py` + 零入度组合根 `visml/trackio_bridge.py` 单向倒置，并区分必需写钩子与可丢弃投影钩子的失败策略）；`visml/notes.py` 零 SQLite / 零 `trackio` 依赖；`.visml-cache/` 侧车统一复用零依赖 `visml/sidecar.py`；前端 `web/src/`（含 `import type`）依赖图同样严格无环（公共 DTO 下沉至零依赖 `coreTypes.ts`）。
+1. **A0–A5 与基础组件演进边界（数据抽象 + 过程抽象）**
+   - **依赖图严格无环、逻辑分层单向且零跨模块私有依赖**：`visml/` 包内 0 个多节点强连通分量且 0 处跨模块 `_private` 成员访问；`trackio/` 对 `visml/` 静态依赖边与直接 `vis_*` 表结构引用均严格为 **0**（通过 `trackio/_spi.py` + 零入度组合根 `visml/trackio_bridge.py` 单向倒置）；`visml/notes.py` 零 SQLite / 零 `trackio` 依赖；`.visml-cache/` 侧车统一复用 `visml/sidecar.py`，离线快照/目录发布原语统一复用 `visml/fs_ops.py`；前端 `web/src/`（含 `import type`）既保证文件级 DAG，也由 `web/tests/architecture-layers.test.cjs` 强制 `shell → features → components/notebook → components/ui → lib` 单向逻辑分层。
+   - **前端统一版本化资源与活动生命周期**：
+     - **`web/src/lib/viewActivity.ts` + `useActivity.tsx`**：统一的层次化视图活动作用域（`active | suspended | disposed`），整合浏览器标签页可见性（`createDocumentActivityScope`）与路由/保活边界（`ActivityScopeProvider`），通过 `useOnDeactivate` 自动清理局部瞬态浮层；`useProjectResource`、`useWorkspaceMetrics`、`useRolloutPage` 统一响应其暂停与恢复。
+     - **`web/src/lib/resourceStore.ts` + `useResourceStore.tsx`**：版本驱动的项目资源存储（`ProjectResourceStore`），直接消费后端 WS `sections` 与 `metrics.changed` 权威版本向量，以 `observedVersion !== loadedVersion` 作为唯一过期判据；彻底移除手工 `dirtyFlagsRef` 与无版本快照缓存，并在 `web/tests/resource-lifecycle.test.cjs` 以纯 TS 状态机覆盖行为独立性测试矩阵（挂起期间更新不丢、暂停/恢复 `autoRefresh`、WS 重连追平、切项目 LRU 版本校验、布局保存零误触发、单资源故障隔离）。
+   - **契约常量与 Run 表清单单一真值**：`visml/contracts.py` 统一维护查询规模预算与 `WORKSPACE_SECTION_KEYS` 并通过测试与前端常量锁死对齐；`visml/projections.py` 的 `RUN_TABLE_SPECS` 统一驱动删除级联与 `run_moves` 迁移，任何迁移新增含 `run_id` 列的表若未登记会直接触发 CI 失败。
    - **正交布局与单 Broker 广播**：`vis_layouts('explorer')` 与 `vis_layouts('runs')` 独立 CAS 与前端队列（`explorerPrefsStore` vs `runsLayoutStore`），消除侧栏与面板编辑的逻辑锁争抢；WS `/events` 收口为每项目单例 `_ProjectEventHub` 扇出，异常通道即时驱逐，消除多标签 $O(N_{\text{ws}})$ 重复轮询。
    - **提交与摘要（A0）**　普通写入、恢复和两条导入路径共享 Trackio 行操作。原生事务确认实际新增行（同批重复 `log_id` 走事实行读取以保证列式投影与主表严格一致），SDK 状态保存另行维护摘要检查点。
    - **投影与追赶（A1、A2）**　按键分块追赶，页面写回仅访问可丢弃的本机缓存。旧版本（v1 列式投影、`query-v1` 与 `series-v3` 曲线缓存自动由 v2 / `series-v4` 失效）、历史变更（遵循追加 / `UPDATE` / `DELETE` 写协议）和库实例轮换分别验证；目录侧车对正向命中走 $O(1)$ 点查，对负向剪枝按侧车变更令牌记忆化校验 `(key_count, keys_digest)`，未经验证的负结果绝不跳过事实读取。
@@ -246,3 +252,15 @@ Metrics 与 Rollouts 共享同一份左侧 `RunExplorerSidebar` 与 4 层筛选�
 3. **本机单用户安全边界**：已移除本机 `service.token`，仅依赖 loopback 绑定与 `Host`/`Origin` 校验。严禁直接暴露到不可信网络；远程使用须通过 SSH 隧道或在受保护反向代理前加鉴权层。
 4. **前端组件体量与持续演进**　`RunsView.tsx` 仍承担编辑控件与页面装配。只有在新增交互能明确独立验证时再提取组件，避免跨组件传递大批状态设置函数。
 5. **非目标与长期留白**：仍不做超参搜索、多租户云托管、第三方训练框架专用适配层，也不以离线单测冒充高并发多 writer 长时间 soak 或真实 GPU 训练验收。
+
+---
+
+## 8. 扩展指南（Extension Recipes）
+
+面向后续开发者与开源贡献者，新增常见功能只需遵循以下 5 条最小改动路径，无需理解全局同步或运维内部实现：
+
+1. **新增一个项目级异步数据源（前端）**：在 `web/src/lib/resourceStore.ts` 的 `ProjectResourceMap` 注册资源键与对应的 WS 版本映射，在 `web/src/lib/useResourceStore.tsx` 补上 fetcher，页面直接调用 `useProjectResource(projectId, key)` 即可自动获得版本校验、在途合流（防请求饥饿）、切项目 LRU、WS 实时同步、`autoRefresh` 暂停/恢复与不可见中止。验证：`make test-web`（`web/tests/resource-lifecycle.test.cjs`）。
+2. **新增一个 Workspace 子页或保活视图（前端）**：在路由边界按需包一层 `<ActivityScopeProvider active={...}>`（构造无副作用，`connect()` 支持 StrictMode 重复挂载），局部 Popover/浮层用 `useOnDeactivate(() => setOpen(false))` 兜底；子页内所有 `useProjectResource` / `useRolloutPage` / `useWorkspaceMetrics` 会自动继承挂起与恢复语义。验证：`make check-web && make test-web`。
+3. **新增一种自定义图表/面板类型（前端）**：在 `web/src/lib/panelBank.ts` 编写纯数据变换与参数类型，在 `web/src/components/notebook/PanelCharts.tsx` 实现 ECharts 视图（依赖容器非零尺寸保护），并在 `PanelEditorDialog.tsx` 接入配置项（严禁在 `components/notebook/` 反向引入 `features/`）。验证：`make check-web && make test-web`（`web/tests/architecture-layers.test.cjs`、`web/tests/panel-bank.test.cjs`）。
+4. **新增一张 Run 关联数据表（后端）**：在 `visml/storage.py` 新增迁移 DDL，并在 `visml/projections.py` 的 `RUN_TABLE_SPECS` 登记一条 `RunTableSpec`（指定 `kind`、`on_delete`、`on_move`）；`delete_run_extensions` 与 `run_moves` 会自动消费该声明（`on_move="reject"` 自动拒绝移动，未实现处理器的 `on_move="custom"` 会显式拒绝移动），漏登记会被 `test_all_run_id_tables_declared_in_projections_manifest` 拦截。验证：`make test-backend`（`tests/visml/test_architecture_decoupling.py`、`tests/visml/test_run_moves.py`）。
+5. **新增离线维护或缓存工具（后端）**：派生缓存侧车统一调用 `visml/sidecar.py`，离线文件系统校验/哈希/SQLite 快照/原子发布统一调用 `visml/fs_ops.py` 公开接口，查询内存缓存统一通过 `visml/facts.py` 读写清理函数访问；禁止跨模块访问其他业务模块的 `_private` 成员。验证：`make check-backend && make test-backend`。

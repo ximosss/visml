@@ -1,27 +1,26 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { Api, MetricQueryResult, XAxis } from '../../lib/api';
+import { useActivityScope } from '../../lib/useActivity';
 import {
   buildWantedScopeKeys,
   computeRetryBackoffMs,
   enforceSeriesLruCap,
   mergeMonotonicMetricSeries,
   metricScopeKey,
+  nextPendingBackoffDelayMs,
   normalizePriorityPanels,
   pickNextMetricTasks, requestPriority,
   scopeMetricId,
   type MetricPriority,
+  type MetricScope,
   type NormalizedScopeRequest,
   type PanelQuerySpec,
   type PlannedMetricTask,
 } from '../../lib/metricScheduler';
 
 export type PanelQuery = PanelQuerySpec;
+export type { MetricScope };
 export { metricScopeKey };
-
-export interface MetricScope {
-  series: Map<string, MetricQueryResult['series']>;
-  axes: NonNullable<MetricQueryResult['axis_definitions']>;
-}
 
 interface MetricCacheEntry {
   projectId: string;
@@ -101,6 +100,9 @@ export function useWorkspaceMetrics(
   runRevisions?: ReadonlyMap<string, number>,
   runByteCounts?: ReadonlyMap<string, number>,
 ) {
+  const activityScope = useActivityScope();
+  const activeRef = useRef(activityScope.isActive());
+  activeRef.current = activityScope.isActive();
   const scopesRequested = useMemo(() => normalizePriorityPanels(panels, runs), [panels, runs]);
   const rangeKey = useMemo(() => JSON.stringify(range), [range]);
   const envKey = useMemo(
@@ -367,18 +369,20 @@ export function useWorkspaceMetrics(
         window.clearTimeout(retryTimerRef.current);
         retryTimerRef.current = null;
       }
-      const now = Date.now();
-      let earliest = Number.POSITIVE_INFINITY;
-      for (const until of backoffUntilRef.current.values()) {
-        if (Number.isFinite(until) && until < earliest) {
-          earliest = until;
-        }
-      }
-      if (!Number.isFinite(earliest)) return;
-      const waitMs = Math.max(20, earliest - now);
+      if (!activeRef.current) return;
+      const target = desiredRef.current;
+      const waitMs = nextPendingBackoffDelayMs({
+        scopesRequested: target.scopesRequested,
+        loadedRunRevs: cacheRef.current.loadedRunRevs,
+        inFlightRunKeys: inFlightTokensRef.current,
+        backoffUntil: backoffUntilRef.current,
+        runRevisions: target.runRevisions,
+        nowMs: Date.now(),
+      });
+      if (waitMs === null) return;
       retryTimerRef.current = window.setTimeout(() => {
         retryTimerRef.current = null;
-        if (epochRef.current !== myEpoch) return;
+        if (epochRef.current !== myEpoch || !activeRef.current) return;
         pump({ allowP1Now: false });
       }, waitMs);
     };
@@ -452,6 +456,22 @@ export function useWorkspaceMetrics(
     const pump = (opts?: { force?: boolean; allowP1Now?: boolean }) => {
       if (epochRef.current !== myEpoch) return;
       const target = desiredRef.current;
+
+      if (!activeRef.current) {
+        if (prefetchTimerRef.current !== null) {
+          window.clearTimeout(prefetchTimerRef.current);
+          prefetchTimerRef.current = null;
+        }
+        if (retryTimerRef.current !== null) {
+          window.clearTimeout(retryTimerRef.current);
+          retryTimerRef.current = null;
+        }
+        for (const req of [...activeRequestsRef.current.values()]) {
+          abortRequest(req);
+        }
+        syncInFlightP0();
+        return;
+      }
 
       if (opts?.force) {
         cacheRef.current.loadedRunRevs = new Map();
@@ -533,6 +553,9 @@ export function useWorkspaceMetrics(
 
       // 3. Only when P0 is completely satisfied (0 active P0 & 0 pending P0), schedule P1 lookahead
       if (activeP0 > 0) {
+        if (retryTimerRef.current === null && backoffUntilRef.current.size > 0) {
+          scheduleNextRetry();
+        }
         syncInFlightP0();
         return;
       }
@@ -565,13 +588,21 @@ export function useWorkspaceMetrics(
         }
       }
 
+      if (retryTimerRef.current === null && backoffUntilRef.current.size > 0) {
+        scheduleNextRetry();
+      }
       syncInFlightP0();
     };
 
     pumpRef.current = pump;
+    const unsubActivity = activityScope.subscribe(nextState => {
+      activeRef.current = nextState === 'active';
+      pump({ allowP1Now: false });
+    });
     pump({ allowP1Now: false });
 
     return () => {
+      unsubActivity();
       epochRef.current += 1;
       if (paint !== null) cancelAnimationFrame(paint);
       if (prefetchTimerRef.current !== null) {
@@ -591,7 +622,7 @@ export function useWorkspaceMetrics(
       backoffUntilRef.current.clear();
       pumpRef.current = null;
     };
-  }, [api, projectId, envKey]);
+  }, [api, projectId, envKey, activityScope]);
 
   useEffect(() => {
     pumpRef.current?.({ allowP1Now: false });

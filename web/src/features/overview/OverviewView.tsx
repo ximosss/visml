@@ -12,6 +12,7 @@ import { formatArtifactBytes, splitArtifactsByCategory } from '../../lib/artifac
 import { buildThoughtBlocks } from '../../lib/thoughtBlocks';
 import { formatCompactNumber, formatRelativeTime, runColor } from '../../lib/colors';
 import { useI18n } from '../../lib/i18n';
+import { useProjectResource } from '../../lib/useResourceStore';
 import { Badge } from '../../components/ui/badge';
 import { Button } from '../../components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '../../components/ui/dialog';
@@ -30,7 +31,6 @@ interface OverviewViewProps {
   groups: RunGroup[];
   catalog: Metric[];
   ideaSnapshot: IdeaSnapshot | null;
-  revision: number;
   onSaveProject: (patch: ProjectPatchRequest) => Promise<void>;
   onRefresh: () => void;
   onOpenWorkspaceMetrics: (groupId: string | null) => void;
@@ -41,6 +41,8 @@ interface OverviewViewProps {
   onVisLink: (href: string) => void;
 }
 
+const INITIAL_VISIBLE_GROUPS = 12;
+
 export function OverviewView({
   api,
   project,
@@ -49,7 +51,6 @@ export function OverviewView({
   groups,
   catalog,
   ideaSnapshot,
-  revision,
   onSaveProject,
   onRefresh,
   onOpenWorkspaceMetrics,
@@ -71,11 +72,13 @@ export function OverviewView({
   const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
   const [copiedDeleteCmd, setCopiedDeleteCmd] = useState(false);
 
-  // Registry (Artifacts: Models / Datasets)
-  const [artifacts, setArtifacts] = useState<ArtifactCatalogEntry[]>([]);
-  const [artifactsError, setArtifactsError] = useState<string | null>(null);
+  // Registry (Artifacts: Models / Datasets) — shared with ArtifactsView via ProjectResourceStore
+  const artifactsRes = useProjectResource(project.id, 'artifactsCatalog');
+  const artifacts = useMemo<ArtifactCatalogEntry[]>(() => artifactsRes.data ?? [], [artifactsRes.data]);
+  const artifactsError = artifactsRes.error;
 
-  // Group Create Dialog
+  // Group list pagination & Create Dialog
+  const [showAllGroups, setShowAllGroups] = useState(false);
   const [groupDialogOpen, setGroupDialogOpen] = useState(false);
   const [groupName, setGroupName] = useState('');
   const [groupObjective, setGroupObjective] = useState('');
@@ -86,19 +89,8 @@ export function OverviewView({
   const [groupError, setGroupError] = useState<string | null>(null);
 
   useEffect(() => {
-    const ctrl = new AbortController();
-    api
-      .artifacts(project.id, ctrl.signal)
-      .then(list => {
-        setArtifacts(list);
-        setArtifactsError(null);
-      })
-      .catch(err => {
-        if (err instanceof Error && err.name === 'AbortError') return;
-        setArtifactsError(err instanceof Error ? err.message : 'Failed to load artifacts');
-      });
-    return () => ctrl.abort();
-  }, [api, project.id, revision]);
+    setShowAllGroups(false);
+  }, [project.id]);
 
   const stats = useMemo(() => {
     const running = runs.filter(r => r.status === 'running').length;
@@ -127,6 +119,12 @@ export function OverviewView({
     for (const g of groups) map.set(g.id, g.name);
     return map;
   }, [groups]);
+
+  const visibleGroups = useMemo(
+    () => (showAllGroups ? groups : groups.slice(0, INITIAL_VISIBLE_GROUPS)),
+    [groups, showAllGroups],
+  );
+  const topMemberRuns = useMemo(() => runs.slice(0, 8), [runs]);
 
   const recentRuns = useMemo(() => {
     return [...runs]
@@ -391,57 +389,80 @@ export function OverviewView({
 
           {groups.length > 0 && (
             <div className="space-y-2 border-t border-[var(--border-subtle)] pt-4">
-              <div className="flex items-center gap-1.5 text-xs font-medium text-[var(--ink-secondary)]">
-                <Layers className="h-3.5 w-3.5 text-[var(--ink-muted)]" />
-                <span>{t('overview.runGroups')} ({groups.length})</span>
+              <div className="flex items-center justify-between gap-2 text-xs font-medium text-[var(--ink-secondary)]">
+                <div className="flex items-center gap-1.5">
+                  <Layers className="h-3.5 w-3.5 text-[var(--ink-muted)]" />
+                  <span>{t('overview.runGroups')} ({groups.length})</span>
+                </div>
+                {groups.length > INITIAL_VISIBLE_GROUPS && (
+                  <button
+                    type="button"
+                    onClick={() => setShowAllGroups(prev => !prev)}
+                    className="text-xs font-medium text-[var(--accent)] hover:underline cursor-pointer"
+                  >
+                    {showAllGroups
+                      ? t('overview.showFewerGroups')
+                      : t('overview.showAllGroups', { n: groups.length })}
+                  </button>
+                )}
               </div>
               <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-                {groups.map(group => (
-                  <div
-                    key={group.id}
-                    className="space-y-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 p-3"
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="min-w-0">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="truncate text-sm font-medium text-[var(--ink-primary)]">{group.name}</span>
-                          {group.replicate_key && <Badge variant="neutral">rep:{group.replicate_key}</Badge>}
-                        </div>
-                        {group.objective_metric && (
-                          <div className="truncate font-mono-num text-xs text-[var(--ink-muted)]">
-                            {group.objective_metric}
+                {visibleGroups.map(group => {
+                  const memberSet = new Set(group.runs);
+                  return (
+                    <div
+                      key={group.id}
+                      className="space-y-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 p-3"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="truncate text-sm font-medium text-[var(--ink-primary)]">{group.name}</span>
+                            {group.replicate_key && <Badge variant="neutral">rep:{group.replicate_key}</Badge>}
                           </div>
-                        )}
+                          {group.objective_metric && (
+                            <div className="truncate font-mono-num text-xs text-[var(--ink-muted)]">
+                              {group.objective_metric}
+                            </div>
+                          )}
+                        </div>
+                        <Button size="sm" variant="outline" onClick={() => onOpenWorkspaceMetrics(group.id)}>
+                          <span>{t('overview.compareCount', { n: group.runs.length })}</span>
+                          <ArrowRight className="h-3 w-3" />
+                        </Button>
                       </div>
-                      <Button size="sm" variant="outline" onClick={() => onOpenWorkspaceMetrics(group.id)}>
-                        <span>{t('overview.compareCount', { n: group.runs.length })}</span>
-                        <ArrowRight className="h-3 w-3" />
-                      </Button>
+                      {topMemberRuns.length > 0 && (
+                        <div className="flex flex-wrap gap-1 border-t border-[var(--border-subtle)] pt-2">
+                          {topMemberRuns.map(r => {
+                            const inGroup = memberSet.has(r.id);
+                            return (
+                              <button
+                                key={r.id}
+                                type="button"
+                                onClick={() => void handleToggleGroupMember(group, r.id)}
+                                className={`rounded-md border px-1.5 py-0.5 font-mono-num text-xs transition-colors cursor-pointer ${
+                                  inGroup
+                                    ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
+                                    : 'border-[var(--border-subtle)] text-[var(--ink-muted)] hover:border-[var(--border-default)]'
+                                }`}
+                              >
+                                {inGroup ? '✓ ' : '+ '}{r.name || r.id}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
                     </div>
-                    {runs.length > 0 && (
-                      <div className="flex flex-wrap gap-1 border-t border-[var(--border-subtle)] pt-2">
-                        {runs.slice(0, 8).map(r => {
-                          const inGroup = group.runs.includes(r.id);
-                          return (
-                            <button
-                              key={r.id}
-                              type="button"
-                              onClick={() => void handleToggleGroupMember(group, r.id)}
-                              className={`rounded-md border px-1.5 py-0.5 font-mono-num text-xs transition-colors cursor-pointer ${
-                                inGroup
-                                  ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
-                                  : 'border-[var(--border-subtle)] text-[var(--ink-muted)] hover:border-[var(--border-default)]'
-                              }`}
-                            >
-                              {inGroup ? '✓ ' : '+ '}{r.name || r.id}
-                            </button>
-                          );
-                        })}
-                      </div>
-                    )}
-                  </div>
-                ))}
+                  );
+                })}
               </div>
+              {!showAllGroups && groups.length > INITIAL_VISIBLE_GROUPS && (
+                <div className="flex justify-center pt-1">
+                  <Button size="sm" variant="outline" onClick={() => setShowAllGroups(true)}>
+                    {t('overview.showAllGroups', { n: groups.length })}
+                  </Button>
+                </div>
+              )}
             </div>
           )}
         </section>
@@ -663,122 +684,126 @@ export function OverviewView({
       </div>
 
       {/* Create Run Group Dialog */}
-      <Dialog open={groupDialogOpen} onOpenChange={setGroupDialogOpen}>
-        <DialogContent className="max-w-lg">
-          <DialogHeader>
-            <DialogTitle>{t('overview.createGroupTitle')}</DialogTitle>
-            <DialogDescription>{t('overview.createGroupDesc')}</DialogDescription>
-          </DialogHeader>
-          <form onSubmit={handleCreateGroup} className="space-y-4 p-6">
-            <div className="space-y-1.5">
-              <label className="text-xs font-medium text-[var(--ink-secondary)]">{t('overview.groupName')}</label>
-              <Input value={groupName} onChange={e => setGroupName(e.target.value)} placeholder={t('overview.groupNamePlaceholder')} required />
-            </div>
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+      {groupDialogOpen && (
+        <Dialog open={groupDialogOpen} onOpenChange={setGroupDialogOpen}>
+          <DialogContent className="max-w-lg">
+            <DialogHeader>
+              <DialogTitle>{t('overview.createGroupTitle')}</DialogTitle>
+              <DialogDescription>{t('overview.createGroupDesc')}</DialogDescription>
+            </DialogHeader>
+            <form onSubmit={handleCreateGroup} className="space-y-4 p-6">
               <div className="space-y-1.5">
-                <label className="text-xs font-medium text-[var(--ink-secondary)]">{t('overview.groupObjective')}</label>
-                <Input
-                  value={groupObjective}
-                  onChange={e => setGroupObjective(e.target.value)}
-                  list="overview-metrics-list"
-                  placeholder="eval/avg@1"
-                  className="font-mono-num text-xs"
-                />
-                <datalist id="overview-metrics-list">
-                  {catalog.slice(0, 60).map(m => <option key={m.key} value={m.key} />)}
-                </datalist>
+                <label className="text-xs font-medium text-[var(--ink-secondary)]">{t('overview.groupName')}</label>
+                <Input value={groupName} onChange={e => setGroupName(e.target.value)} placeholder={t('overview.groupNamePlaceholder')} required />
               </div>
-              <div className="space-y-1.5">
-                <label className="text-xs font-medium text-[var(--ink-secondary)]">{t('overview.groupGoal')}</label>
-                <Select
-                  value={groupGoal}
-                  onValueChange={v => setGroupGoal(v as 'max' | 'min' | '')}
-                  options={[
-                    { value: 'max', label: t('overview.goalMax') },
-                    { value: 'min', label: t('overview.goalMin') },
-                    { value: '', label: t('overview.goalNone') },
-                  ]}
-                  className="w-full"
-                />
-              </div>
-            </div>
-            <div className="space-y-1.5">
-              <label className="text-xs font-medium text-[var(--ink-secondary)]">{t('overview.replicateKey')}</label>
-              <Input value={groupReplicateKey} onChange={e => setGroupReplicateKey(e.target.value)} placeholder={t('overview.replicatePlaceholder')} className="font-mono-num text-xs" />
-            </div>
-            {runs.length > 0 && (
-              <div className="space-y-1.5">
-                <label className="text-xs font-medium text-[var(--ink-secondary)]">{t('overview.groupInitialRuns', { n: groupSelectedRuns.size })}</label>
-                <div className="max-h-36 space-y-1 overflow-y-auto rounded-xl border border-[var(--border-subtle)] p-2 text-xs">
-                  {runs.map(r => (
-                    <label key={r.id} className="flex items-center gap-2 rounded px-1.5 py-1 hover:bg-[var(--bg-hover)] cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={groupSelectedRuns.has(r.id)}
-                        onChange={e => {
-                          setGroupSelectedRuns(prev => {
-                            const next = new Set(prev);
-                            if (e.target.checked) next.add(r.id);
-                            else next.delete(r.id);
-                            return next;
-                          });
-                        }}
-                      />
-                      <span className="truncate font-mono-num">{r.name || r.id}</span>
-                    </label>
-                  ))}
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                <div className="space-y-1.5">
+                  <label className="text-xs font-medium text-[var(--ink-secondary)]">{t('overview.groupObjective')}</label>
+                  <Input
+                    value={groupObjective}
+                    onChange={e => setGroupObjective(e.target.value)}
+                    list="overview-metrics-list"
+                    placeholder="eval/avg@1"
+                    className="font-mono-num text-xs"
+                  />
+                  <datalist id="overview-metrics-list">
+                    {catalog.slice(0, 60).map(m => <option key={m.key} value={m.key} />)}
+                  </datalist>
+                </div>
+                <div className="space-y-1.5">
+                  <label className="text-xs font-medium text-[var(--ink-secondary)]">{t('overview.groupGoal')}</label>
+                  <Select
+                    value={groupGoal}
+                    onValueChange={v => setGroupGoal(v as 'max' | 'min' | '')}
+                    options={[
+                      { value: 'max', label: t('overview.goalMax') },
+                      { value: 'min', label: t('overview.goalMin') },
+                      { value: '', label: t('overview.goalNone') },
+                    ]}
+                    className="w-full"
+                  />
                 </div>
               </div>
-            )}
-            {groupError && <p className="text-xs" style={{ color: 'var(--status-err)' }}>{groupError}</p>}
-            <div className="flex justify-end gap-2">
-              <Button type="button" variant="ghost" onClick={() => setGroupDialogOpen(false)}>{t('common.cancel')}</Button>
-              <Button type="submit" disabled={groupSaving || !groupName.trim()}>
-                <Plus className="h-3.5 w-3.5" />{groupSaving ? t('common.creating') : t('overview.createGroupSubmit')}
-              </Button>
-            </div>
-          </form>
-        </DialogContent>
-      </Dialog>
+              <div className="space-y-1.5">
+                <label className="text-xs font-medium text-[var(--ink-secondary)]">{t('overview.replicateKey')}</label>
+                <Input value={groupReplicateKey} onChange={e => setGroupReplicateKey(e.target.value)} placeholder={t('overview.replicatePlaceholder')} className="font-mono-num text-xs" />
+              </div>
+              {runs.length > 0 && (
+                <div className="space-y-1.5">
+                  <label className="text-xs font-medium text-[var(--ink-secondary)]">{t('overview.groupInitialRuns', { n: groupSelectedRuns.size })}</label>
+                  <div className="max-h-36 space-y-1 overflow-y-auto rounded-xl border border-[var(--border-subtle)] p-2 text-xs">
+                    {runs.map(r => (
+                      <label key={r.id} className="flex items-center gap-2 rounded px-1.5 py-1 hover:bg-[var(--bg-hover)] cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={groupSelectedRuns.has(r.id)}
+                          onChange={e => {
+                            setGroupSelectedRuns(prev => {
+                              const next = new Set(prev);
+                              if (e.target.checked) next.add(r.id);
+                              else next.delete(r.id);
+                              return next;
+                            });
+                          }}
+                        />
+                        <span className="truncate font-mono-num">{r.name || r.id}</span>
+                      </label>
+                    ))}
+                  </div>
+                </div>
+              )}
+              {groupError && <p className="text-xs" style={{ color: 'var(--status-err)' }}>{groupError}</p>}
+              <div className="flex justify-end gap-2">
+                <Button type="button" variant="ghost" onClick={() => setGroupDialogOpen(false)}>{t('common.cancel')}</Button>
+                <Button type="submit" disabled={groupSaving || !groupName.trim()}>
+                  <Plus className="h-3.5 w-3.5" />{groupSaving ? t('common.creating') : t('overview.createGroupSubmit')}
+                </Button>
+              </div>
+            </form>
+          </DialogContent>
+        </Dialog>
+      )}
 
       {/* Safe Delete Project Guidance Dialog */}
-      <Dialog open={deleteDialogOpen} onOpenChange={setDeleteDialogOpen}>
-        <DialogContent className="max-w-lg">
-          <DialogHeader>
-            <DialogTitle className="flex items-center gap-2 text-[var(--status-err)]">
-              <Trash2 className="h-4 w-4" />
-              <span>{t('overview.deleteProjectTitle', { name: project.name || project.id })}</span>
-            </DialogTitle>
-            <DialogDescription>{t('overview.deleteProjectDesc')}</DialogDescription>
-          </DialogHeader>
-          <div className="space-y-4 p-6 text-xs">
-            <p className="leading-relaxed text-[var(--ink-secondary)]">{t('overview.deleteProjectBody')}</p>
-            <div className="relative rounded-xl border border-[var(--border-subtle)] bg-[var(--code-bg)] p-3 font-mono-num text-xs">
-              <div className="flex items-center gap-1.5 pb-1.5 text-[var(--ink-muted)]">
-                <Terminal className="h-3 w-3" />
-                <span>CLI</span>
+      {deleteDialogOpen && (
+        <Dialog open={deleteDialogOpen} onOpenChange={setDeleteDialogOpen}>
+          <DialogContent className="max-w-lg">
+            <DialogHeader>
+              <DialogTitle className="flex items-center gap-2 text-[var(--status-err)]">
+                <Trash2 className="h-4 w-4" />
+                <span>{t('overview.deleteProjectTitle', { name: project.name || project.id })}</span>
+              </DialogTitle>
+              <DialogDescription>{t('overview.deleteProjectDesc')}</DialogDescription>
+            </DialogHeader>
+            <div className="space-y-4 p-6 text-xs">
+              <p className="leading-relaxed text-[var(--ink-secondary)]">{t('overview.deleteProjectBody')}</p>
+              <div className="relative rounded-xl border border-[var(--border-subtle)] bg-[var(--code-bg)] p-3 font-mono-num text-xs">
+                <div className="flex items-center gap-1.5 pb-1.5 text-[var(--ink-muted)]">
+                  <Terminal className="h-3 w-3" />
+                  <span>CLI</span>
+                </div>
+                <pre className="overflow-x-auto whitespace-pre-wrap">{deleteCmd}</pre>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  className="mt-2.5"
+                  onClick={() => {
+                    void navigator.clipboard?.writeText(deleteCmd);
+                    setCopiedDeleteCmd(true);
+                  }}
+                >
+                  {copiedDeleteCmd ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
+                  <span>{copiedDeleteCmd ? t('common.copied') : t('overview.copyDeleteCmd')}</span>
+                </Button>
               </div>
-              <pre className="overflow-x-auto whitespace-pre-wrap">{deleteCmd}</pre>
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                className="mt-2.5"
-                onClick={() => {
-                  void navigator.clipboard?.writeText(deleteCmd);
-                  setCopiedDeleteCmd(true);
-                }}
-              >
-                {copiedDeleteCmd ? <Check className="h-3.5 w-3.5" /> : <Copy className="h-3.5 w-3.5" />}
-                <span>{copiedDeleteCmd ? t('common.copied') : t('overview.copyDeleteCmd')}</span>
-              </Button>
+              <div className="flex justify-end">
+                <Button variant="ghost" onClick={() => setDeleteDialogOpen(false)}>{t('common.close')}</Button>
+              </div>
             </div>
-            <div className="flex justify-end">
-              <Button variant="ghost" onClick={() => setDeleteDialogOpen(false)}>{t('common.close')}</Button>
-            </div>
-          </div>
-        </DialogContent>
-      </Dialog>
+          </DialogContent>
+        </Dialog>
+      )}
     </div>
   );
 }

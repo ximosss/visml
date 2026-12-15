@@ -1,7 +1,12 @@
-import type { MetricQuery, XAxis } from './api';
+import type { MetricQuery, MetricQueryResult, XAxis } from './api';
 import { chunkRunIds, planMetricBatches } from './panelBank';
 
 export type MetricPriority = 0 | 1;
+
+export interface MetricScope {
+  series: Map<string, MetricQueryResult['series']>;
+  axes: NonNullable<MetricQueryResult['axis_definitions']>;
+}
 
 export interface PanelQuerySpec {
   keys: string[];
@@ -490,4 +495,51 @@ export function resolvePanelRuns(
     if (!all && runs.length >= limit) break;
   }
   return runs;
+}
+
+/**
+ * Compute the earliest remaining backoff delay (ms) for any currently needed,
+ * non-in-flight `(scope, key, runId)` token whose retry deadline is still in the future.
+ * Returns `null` when no pending needed token is waiting on a finite backoff timer.
+ */
+export function nextPendingBackoffDelayMs(opts: {
+  scopesRequested: readonly NormalizedScopeRequest[];
+  loadedRunRevs: ReadonlyMap<string, ReadonlyMap<string, number>>;
+  inFlightRunKeys: ReadonlySet<string>;
+  backoffUntil: ReadonlyMap<string, number>;
+  runRevisions?: ReadonlyMap<string, number>;
+  nowMs: number;
+  minDelayMs?: number;
+}): number | null {
+  const {
+    scopesRequested,
+    loadedRunRevs,
+    inFlightRunKeys,
+    backoffUntil,
+    runRevisions,
+    nowMs,
+    minDelayMs = 20,
+  } = opts;
+  if (backoffUntil.size === 0) return null;
+
+  let earliest = Number.POSITIVE_INFINITY;
+  for (const spec of scopesRequested) {
+    for (const item of spec.items) {
+      const sk = scopeMetricId(spec.scope, item.key);
+      const loaded = loadedRunRevs.get(sk);
+      for (const rid of item.runIds) {
+        const wantRev = runRevisions?.get(rid) ?? 0;
+        const loadedRev = loaded?.get(rid);
+        if (loadedRev !== undefined && loadedRev >= wantRev) continue;
+        const tok = `${sk}\u0001${rid}\u0001${wantRev}`;
+        if (inFlightRunKeys.has(tok)) continue;
+        const until = backoffUntil.get(tok);
+        if (until !== undefined && Number.isFinite(until) && until > nowMs && until < earliest) {
+          earliest = until;
+        }
+      }
+    }
+  }
+  if (!Number.isFinite(earliest)) return null;
+  return Math.max(minDelayMs, earliest - nowMs);
 }

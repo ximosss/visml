@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react
 import type { Api, LayoutRecord } from '../../lib/api';
 import { rebaseDraft, runsLayoutStore } from '../../lib/layoutCommit';
 import { isSameLayoutPayload, type LayoutConflictState } from '../../lib/notebookLayout';
+import { useOnDeactivate } from '../../lib/useActivity';
 
 type Payload = LayoutRecord['payload'];
 interface LayoutEditor {
@@ -49,7 +50,6 @@ export function useRunsLayout(editor: LayoutEditor) {
   }, []);
 
   useEffect(() => {
-    if (hydrated.current === projectId) return;
     const load = (record: LayoutRecord) => {
       hydrated.current = projectId;
       base.current = record;
@@ -61,6 +61,21 @@ export function useRunsLayout(editor: LayoutEditor) {
       latest.current.hydrate(record);
       setLoaded(true);
     };
+    if (hydrated.current === projectId) {
+      // Adopt strictly newer server revisions only when the user has no unsaved local draft,
+      // no in-flight write, and no active conflict (CAS queue reconciles dirty edits on save).
+      if (
+        initialLayout
+        && base.current
+        && initialLayout.revision > base.current.revision
+        && edited.current === saved.current
+        && !write.current
+        && !conflict.current
+      ) {
+        load(initialLayout);
+      }
+      return;
+    }
     if (!reload && initialLayout) {
       load(initialLayout);
       return;
@@ -71,6 +86,12 @@ export function useRunsLayout(editor: LayoutEditor) {
     setError(null);
     api.getLayout(projectId, 'runs', ctrl.signal).then(record => {
       if (ctrl.signal.aborted) return;
+      if (
+        write.current
+        || (hydrated.current === projectId && base.current && record.revision <= base.current.revision)
+      ) {
+        return;
+      }
       load(record);
       latest.current.onSyncLayout?.(record);
     }).catch(err => {
@@ -138,11 +159,10 @@ export function useRunsLayout(editor: LayoutEditor) {
     return () => window.clearTimeout(timer);
   }, [saveSeq, layoutLoaded, persist]);
 
-  useEffect(() => {
-    const flush = () => { if (document.visibilityState === 'hidden') void persist(); };
-    document.addEventListener('visibilitychange', flush);
-    return () => document.removeEventListener('visibilitychange', flush);
-  }, [persist]);
+  // Flush pending layout edits whenever the enclosing view deactivates (keep-alive hide or tab hide).
+  useOnDeactivate(() => {
+    void persist();
+  });
 
   return {
     layoutLoaded, layoutError, layoutConflict, showSavingIndicator, markLayoutDirty, reloadLayout,

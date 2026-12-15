@@ -300,7 +300,12 @@ export function NotebookChart({
       echarts.connect(connectGroup);
     }
     const observer = new ResizeObserver(() => {
-      if (!chart.isDisposed()) chart.resize();
+      if (chart.isDisposed()) return;
+      const width = el.clientWidth;
+      const height = el.clientHeight;
+      if (width === 0 || height === 0) return;
+      if (chart.getWidth() === width && chart.getHeight() === height) return;
+      chart.resize();
     });
     observer.observe(el);
     return () => {

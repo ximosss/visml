@@ -1,9 +1,14 @@
-import { useCallback, useEffect, useRef, useState, type UIEvent } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type UIEvent } from 'react';
+import { useActivityScope } from '../../lib/useActivity';
 
 export function useSectionViewport(viewMode: string, focus: unknown) {
+  const activityScope = useActivityScope();
   const [visibleSections, setVisibleSections] = useState<Set<string>>(() => new Set());
   const [scrollDirection, setScrollDirection] = useState<'down' | 'up'>('down');
   const lastScrollTopRef = useRef(0);
+  const savedScrollTopRef = useRef(0);
+  const activeRef = useRef(activityScope.isActive());
+  activeRef.current = activityScope.isActive();
   const canvasScrollRef = useRef<HTMLDivElement | null>(null);
   const sectionNodesRef = useRef<Map<string, HTMLDivElement>>(new Map());
   const sectionObserverRef = useRef<IntersectionObserver | null>(null);
@@ -14,6 +19,7 @@ export function useSectionViewport(viewMode: string, focus: unknown) {
     const rootEl = canvasScrollRef.current;
     const observer = new IntersectionObserver(
       entries => {
+        if (!activeRef.current) return;
         setVisibleSections(prev => {
           let changed = false;
           const next = new Set(prev);
@@ -58,8 +64,24 @@ export function useSectionViewport(viewMode: string, focus: unknown) {
     }
   }, []);
 
+  // Preserve scroll offset across keep-alive hide/show transitions before paint.
+  useLayoutEffect(() => {
+    activeRef.current = activityScope.isActive();
+    return activityScope.subscribe(nextState => {
+      const prev = activeRef.current;
+      const nextActive = nextState === 'active';
+      activeRef.current = nextActive;
+      if (!prev && nextActive && canvasScrollRef.current && savedScrollTopRef.current > 0) {
+        if (canvasScrollRef.current.scrollTop !== savedScrollTopRef.current) {
+          canvasScrollRef.current.scrollTop = savedScrollTopRef.current;
+        }
+      }
+    });
+  }, [activityScope]);
+
   const onScroll = useCallback((e: UIEvent<HTMLDivElement>) => {
     const top = e.currentTarget.scrollTop;
+    savedScrollTopRef.current = top;
     const delta = top - lastScrollTopRef.current;
     if (Math.abs(delta) >= 24) {
       lastScrollTopRef.current = top;

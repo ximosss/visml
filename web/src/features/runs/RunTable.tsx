@@ -18,7 +18,7 @@ interface RunTableProps {
   api: Api;
   projectId: string;
   runs: Run[];
-  revision: number;
+  revision: number | string;
   activeGroupId: string | null;
   groups?: RunGroup[];
   colorMap?: Map<string, string>;

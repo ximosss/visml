@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ChevronsLeft, ChevronsRight, GitBranch, GitCompare, LineChart,
   MessageSquareText, Package, Plus, Sparkles,
@@ -11,6 +11,7 @@ import { buildGroupColorMap, buildRunColorMap } from '../../lib/colors';
 import { groupExplorerRuns } from '../../lib/runExplorer';
 import { cn } from '../../lib/cn';
 import { useI18n } from '../../lib/i18n';
+import { useOnDeactivate } from '../../lib/useActivity';
 import { Popover, PopoverContent, PopoverTrigger } from '../../components/ui/popover';
 
 const RunsView = lazy(() => import('../runs/RunsView').then(m => ({ default: m.RunsView })));
@@ -32,12 +33,13 @@ interface WorkspaceViewProps {
   initialRunsLayoutLoading?: boolean;
   onSyncRunsLayout?: (record: LayoutRecord) => void;
   initialExplorerPrefs?: ExplorerPrefsRecord | null;
+  initialExplorerPrefsLoading?: boolean;
   onSyncExplorerPrefs?: (record: ExplorerPrefsRecord) => void;
-  revision: number;
+  revision: number | string;
   metricsRevision?: number;
-  episodesRevision?: number;
-  samplesRevision?: number;
-  artifactsRevision?: number;
+  episodesRevision?: number | string;
+  samplesRevision?: number | string;
+  artifactsRevision?: number | string;
   liveRunRevisions?: ReadonlyMap<string, number>;
   theme: 'light' | 'dark';
   activeTab: WorkspaceTab;
@@ -56,7 +58,7 @@ interface WorkspaceViewProps {
   focus?: Extract<ViewTarget, { kind: 'panel' | 'table' }> | null;
 }
 
-export function WorkspaceView({
+export const WorkspaceView = memo(function WorkspaceView({
   api,
   project,
   runs,
@@ -71,6 +73,7 @@ export function WorkspaceView({
   initialRunsLayoutLoading = false,
   onSyncRunsLayout,
   initialExplorerPrefs = null,
+  initialExplorerPrefsLoading = false,
   onSyncExplorerPrefs,
   revision,
   metricsRevision = 0,
@@ -100,6 +103,10 @@ export function WorkspaceView({
   const [addPanelSignal, setAddPanelSignal] = useState(0);
   const [compareSignal, setCompareSignal] = useState(0);
 
+  useOnDeactivate(() => {
+    setPlusOpen(prev => (prev ? false : prev));
+  });
+
   // Shared Run Explorer state across Metrics & Rollouts (single consistent runs sidebar!)
   // Layer 1: Working Set (null = All runs; Set = manually narrowed working set)
   const [workingSetIds, setWorkingSetIds] = useState<Set<string> | null>(null);
@@ -126,7 +133,11 @@ export function WorkspaceView({
   groupsCountRef.current = groups.length;
   const userTouchedGroupByRef = useRef(false);
   const loadedLayoutHasGroupByRef = useRef(initialExplorerPrefs?.payload.group_by !== undefined);
-  const hydratedExplorerProjectRef = useRef(initialExplorerPrefs ? project.id : '');
+  const hydratedExplorerRef = useRef<{ projectId: string; revision: number }>({
+    projectId: initialExplorerPrefs ? project.id : '',
+    revision: initialExplorerPrefs ? initialExplorerPrefs.revision : -1,
+  });
+  const inFlightExplorerWritesRef = useRef(0);
 
   const groupNameMap = useMemo(() => {
     const map = new Map<string, string>();
@@ -148,7 +159,7 @@ export function WorkspaceView({
       setExplorerError(null);
       userTouchedGroupByRef.current = false;
       loadedLayoutHasGroupByRef.current = false;
-      hydratedExplorerProjectRef.current = '';
+      hydratedExplorerRef.current = { projectId: '', revision: -1 };
     }
   }, [project.id, runs]);
 
@@ -205,28 +216,44 @@ export function WorkspaceView({
     });
   }, [activeGroup, runs]);
 
-  // Hydrate orthogonal Run Explorer preferences (`layouts/explorer`) strictly independently of `runs` panels
+  // Hydrate orthogonal Run Explorer preferences (`layouts/explorer`) strictly independently of `runs` panels.
+  // Re-applies whenever a strictly newer server revision arrives (e.g. returning to a project modified elsewhere).
   useEffect(() => {
-    if (hydratedExplorerProjectRef.current === project.id) return;
+    const alreadyForProject = hydratedExplorerRef.current.projectId === project.id;
     const applyExplorerRecord = (record: ExplorerPrefsRecord) => {
-      hydratedExplorerProjectRef.current = project.id;
+      hydratedExplorerRef.current = { projectId: project.id, revision: record.revision };
       const payload = record.payload ?? {};
       setPinnedRunIds(new Set(payload.pinned_runs ?? []));
       loadedLayoutHasGroupByRef.current = payload.group_by !== undefined;
       setRunGroupBy(resolveExplorerGroupBy(record, groupsCountRef.current));
-      if (payload.run_colors) {
-        onSyncCustomRunColors(payload.run_colors);
-      }
     };
     if (initialExplorerPrefs) {
-      applyExplorerRecord(initialExplorerPrefs);
+      if (
+        !alreadyForProject
+        || (
+          inFlightExplorerWritesRef.current === 0
+          && initialExplorerPrefs.revision > hydratedExplorerRef.current.revision
+        )
+      ) {
+        applyExplorerRecord(initialExplorerPrefs);
+      }
       return;
     }
+    if (alreadyForProject || initialExplorerPrefsLoading) return;
     const ctrl = new AbortController();
     api
       .getExplorerPrefs(project.id, ctrl.signal)
       .then(record => {
         if (ctrl.signal.aborted) return;
+        if (
+          hydratedExplorerRef.current.projectId === project.id
+          && (
+            inFlightExplorerWritesRef.current > 0
+            || record.revision <= hydratedExplorerRef.current.revision
+          )
+        ) {
+          return;
+        }
         applyExplorerRecord(record);
         onSyncExplorerPrefs?.(record);
       })
@@ -234,13 +261,13 @@ export function WorkspaceView({
         // Non-blocking fallback when explorer endpoint is unreachable
       });
     return () => ctrl.abort();
-  }, [api, project.id, initialExplorerPrefs, onSyncCustomRunColors, onSyncExplorerPrefs]);
+  }, [api, project.id, initialExplorerPrefs, initialExplorerPrefsLoading, onSyncExplorerPrefs]);
 
   // If groups arrive after hydrating preferences with no explicit `group_by`, default to `'groups'` (W&B UX)
   useEffect(() => {
     if (
       groups.length > 0
-      && hydratedExplorerProjectRef.current === project.id
+      && hydratedExplorerRef.current.projectId === project.id
       && !loadedLayoutHasGroupByRef.current
       && !userTouchedGroupByRef.current
       && !runGroupBy
@@ -283,14 +310,20 @@ export function WorkspaceView({
 
   const persistExplorerPref = useCallback(
     async (edit: SidebarEdit) => {
+      inFlightExplorerWritesRef.current += 1;
       try {
         setExplorerError(null);
         const saved = await explorerPrefsStore(api, project.id).patch(edit);
+        if (hydratedExplorerRef.current.projectId === project.id) {
+          hydratedExplorerRef.current = { projectId: project.id, revision: saved.revision };
+        }
         onSyncExplorerPrefs?.(saved);
       } catch (err) {
         setExplorerError(
           err instanceof Error ? err.message : 'Failed to save sidebar preferences',
         );
+      } finally {
+        inFlightExplorerWritesRef.current = Math.max(0, inFlightExplorerWritesRef.current - 1);
       }
     },
     [api, project.id, onSyncExplorerPrefs],
@@ -610,4 +643,4 @@ export function WorkspaceView({
       </div>
     </div>
   );
-}
+});

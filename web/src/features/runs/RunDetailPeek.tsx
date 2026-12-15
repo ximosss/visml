@@ -29,7 +29,7 @@ interface SharedRunBodyProps {
   runId: string;
   color: string;
   catalog?: Metric[];
-  revision?: number;
+  revision?: number | string;
   theme?: 'light' | 'dark';
   fullPage?: boolean;
   onOpenEpisodes?: (runId: string) => void;
@@ -793,7 +793,7 @@ interface RunDetailPeekProps {
   runId: string | null;
   color: string;
   catalog?: Metric[];
-  revision?: number;
+  revision?: number | string;
   theme?: 'light' | 'dark';
   onClose: () => void;
   onOpenEpisodes?: (runId: string) => void;
@@ -896,7 +896,7 @@ export function RunWorkspacePage({
   runId: string;
   color: string;
   catalog: Metric[];
-  revision: number;
+  revision: number | string;
   theme: 'light' | 'dark';
   onBackToRuns: () => void;
   onOpenEpisodes?: (runId: string) => void;

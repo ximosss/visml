@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { ApiError } from './api';
+import { useActivityState } from './useActivity';
 
 interface PageOptions<T> {
   identity: string;
@@ -21,17 +22,11 @@ export function useRolloutPage<T>(options: PageOptions<T>) {
   const [error, setError] = useState<string | null>(null);
   const [paused, setPaused] = useState(false);
   const [restart, setRestart] = useState(0);
-  const [visible, setVisible] = useState(() => !document.hidden);
+  const visible = useActivityState() === 'active';
   const pinned = offset > 0 || paused;
   const cursor = useRef<{ identity: string; token?: string }>({ identity });
   const request = useRef<() => void>(() => {});
   const lastRevision = useRef(revision);
-
-  useEffect(() => {
-    const change = () => setVisible(!document.hidden);
-    document.addEventListener('visibilitychange', change);
-    return () => document.removeEventListener('visibilitychange', change);
-  }, []);
 
   useEffect(() => {
     if (cursor.current.identity !== identity) {

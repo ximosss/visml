@@ -405,7 +405,7 @@ export interface RunExplorerSidebarProps {
   projectId: string;
   runs: Run[];
   groups: RunGroup[];
-  revision: number;
+  revision: number | string;
   activeGroupId: string | null;
   /** Layer 1: Optional active Working Set (null = All runs) */
   workingSetIds?: Set<string> | null;

@@ -60,13 +60,17 @@ function useNotebookEChart(
     if (!el) return;
     const chart = echarts.init(el, undefined, { renderer: 'canvas' });
     chartRef.current = chart;
-    const ro = new ResizeObserver(() => {
-      if (!chart.isDisposed()) chart.resize();
-    });
+    const resizeIfVisible = () => {
+      if (chart.isDisposed()) return;
+      const width = el.clientWidth;
+      const h = el.clientHeight;
+      if (width === 0 || h === 0) return;
+      if (chart.getWidth() === width && chart.getHeight() === h) return;
+      chart.resize();
+    };
+    const ro = new ResizeObserver(resizeIfVisible);
     ro.observe(el);
-    const raf = requestAnimationFrame(() => {
-      if (!chart.isDisposed()) chart.resize();
-    });
+    const raf = requestAnimationFrame(resizeIfVisible);
     chart.on('click', params => clickRef.current?.(params));
     return () => {
       cancelAnimationFrame(raf);
@@ -77,9 +81,18 @@ function useNotebookEChart(
   }, []);
 
   useEffect(() => {
-    if (chartRef.current && !chartRef.current.isDisposed()) {
-      chartRef.current.setOption(option, true);
-      chartRef.current.resize();
+    const chart = chartRef.current;
+    const el = hostRef.current;
+    if (chart && !chart.isDisposed()) {
+      chart.setOption(option, true);
+      if (
+        el
+        && el.clientWidth > 0
+        && el.clientHeight > 0
+        && (chart.getWidth() !== el.clientWidth || chart.getHeight() !== el.clientHeight)
+      ) {
+        chart.resize();
+      }
     }
   }, [option, height]);
 
