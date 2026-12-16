@@ -7,8 +7,8 @@
 
   <h1>Vis-ML</h1>
 
-  <p><strong>Local-first experiment tracking, rollout inspection, and Markdown research notes.</strong></p>
-  <p>A lightweight personal ML workbench built on Trackio, designed for solo researchers working alongside coding agents.</p>
+  <p><strong>Humans understand and decide. Agents execute. Vis-ML provides everything you need to understand.</strong></p>
+  <p>Local-first experiment tracking, rollout inspection, and Markdown research notes — built on Trackio for solo ML researchers.</p>
 
   <p>
     <a href="https://github.com/ximosss/visml/actions/workflows/visml-ci.yml"><img src="https://github.com/ximosss/visml/actions/workflows/visml-ci.yml/badge.svg" alt="VisML CI" /></a>
