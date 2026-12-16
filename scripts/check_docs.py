@@ -17,6 +17,7 @@ from urllib.parse import unquote, urlsplit
 
 DOCUMENTS = (
     "README.md",
+    "README.zh-CN.md",
     "AGENTS.md",
     "CLAUDE.md",
     "CONTRIBUTING.md",

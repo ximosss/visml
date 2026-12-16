@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parents[2]
 def test_canonical_docs_and_clean_root_layout():
     for doc in (
         "README.md",
+        "README.zh-CN.md",
         "AGENTS.md",
         "CLAUDE.md",
         "CONTRIBUTING.md",

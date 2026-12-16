@@ -18,6 +18,10 @@
   </p>
 
   <p>
+    <strong>English</strong> &nbsp;&middot;&nbsp; <a href="README.zh-CN.md">简体中文</a>
+  </p>
+
+  <p>
     <a href="#quick-start">Quick start</a> &nbsp;&middot;&nbsp;
     <a href="#what-it-includes">What it includes</a> &nbsp;&middot;&nbsp;
     <a href="#log-from-python">Python SDK</a> &nbsp;&middot;&nbsp;
