@@ -29,11 +29,15 @@ import time
 import uuid
 import zlib
 from array import array
+from collections.abc import Iterable
 from pathlib import Path
+from typing import Any
 
 import orjson
 
 from visml import read_guard, rollout_index, trace_index
+from visml.import_codec import open_local, unique_object
+from visml.projections import ensure_rollout_trackers
 from visml.rollout_media import decode_episode_blob, encode_episode_blob
 from visml.storage import StaleWrite, data_root, db, digest, dumps
 
@@ -89,6 +93,8 @@ def ensure_schema(conn: sqlite3.Connection):
         payload TEXT NOT NULL, created_at REAL NOT NULL)""")
     conn.execute("""CREATE INDEX IF NOT EXISTS vis_episodes_run_step
         ON vis_episodes(run_id,step,split)""")
+    conn.execute("""CREATE INDEX IF NOT EXISTS idx_vis_episodes_run_id_cursor
+        ON vis_episodes(run_id)""")
     conn.execute("""CREATE INDEX IF NOT EXISTS vis_episodes_sample
         ON vis_episodes(sample_id,step,run_id)""")
     conn.execute("""CREATE INDEX IF NOT EXISTS vis_episodes_reward
@@ -379,6 +385,154 @@ def record_episodes(project, run_id, records, *, writer_token=None):
     )
 
 
+def record_episodes_iter(
+    project: str,
+    run_id: str,
+    records: Iterable[dict[str, Any]],
+    *,
+    batch_size: int = MAX_BATCH_EPISODES,
+    writer_token: str | None = None,
+) -> dict[str, int]:
+    """Stream an arbitrary-length episode iterable in bounded-memory microbatches."""
+    if type(batch_size) is not int or not 1 <= batch_size <= MAX_BATCH_EPISODES:
+        raise ValueError(f"batch_size must be an integer in 1..{MAX_BATCH_EPISODES}")
+    _text(run_id, "run_id")
+    pending: list[tuple[dict, str, str]] = []
+    pending_bytes = 0
+    processed = 0
+    batches = 0
+
+    def flush() -> None:
+        nonlocal pending, pending_bytes, processed, batches
+        if not pending:
+            return
+        commit_episodes(project, run_id, pending, writer_token=writer_token)
+        processed += len(pending)
+        batches += 1
+        pending = []
+        pending_bytes = 0
+
+    for record in records:
+        if not isinstance(record, dict):
+            raise ValueError("Episode record must be a mapping")
+        entry = _prepare_episode(run_id, **record)
+        entry_bytes = len(entry[1].encode())
+        for field in ("messages", "tool_events", "tokens", "streams", "scores"):
+            entry[0].pop(field, None)
+        if pending and (
+            len(pending) >= batch_size or pending_bytes + entry_bytes > MAX_BATCH_BYTES
+        ):
+            flush()
+        pending.append(entry)
+        pending_bytes += entry_bytes
+
+    flush()
+    return {"processed": processed, "batches": batches}
+
+
+def _reject_nonfinite_json(token: str) -> Any:
+    raise ValueError(f"Out of range float values are not JSON compliant: {token}")
+
+
+def _parse_finite_json_float(text: str) -> float:
+    val = float(text)
+    if not math.isfinite(val):
+        raise ValueError("Out of range float values are not JSON compliant")
+    return val
+
+
+def import_episodes_jsonl(
+    project: str,
+    path: str | Path,
+    *,
+    run_id: str | None = None,
+    batch_size: int = MAX_BATCH_EPISODES,
+    max_line_bytes: int = MAX_BYTES,
+) -> dict[str, int]:
+    """Stream-import a local JSONL file of episodes with bounded memory and lock windows."""
+    if type(batch_size) is not int or not 1 <= batch_size <= MAX_BATCH_EPISODES:
+        raise ValueError(f"batch_size must be an integer in 1..{MAX_BATCH_EPISODES}")
+    if type(max_line_bytes) is not int or max_line_bytes < 1024:
+        raise ValueError("max_line_bytes must be an integer >= 1024")
+    if run_id is not None:
+        _text(run_id, "run_id")
+
+    resolved = Path(path).resolve()
+    pending_by_run: dict[str, list[tuple[dict, str, str]]] = {}
+    bytes_by_run: dict[str, int] = {}
+    seen_runs: set[str] = set()
+    processed = 0
+    batches = 0
+
+    def flush_run(target_run: str) -> None:
+        nonlocal processed, batches
+        buf = pending_by_run.get(target_run)
+        if not buf:
+            return
+        commit_episodes(project, target_run, buf, writer_token=None)
+        processed += len(buf)
+        batches += 1
+        pending_by_run[target_run] = []
+        bytes_by_run[target_run] = 0
+
+    with open_local(resolved) as handle:
+        line_no = 0
+        while True:
+            raw = handle.readline(max_line_bytes + 1)
+            if not raw:
+                break
+            line_no += 1
+            if len(raw) > max_line_bytes:
+                raise ValueError(f"JSONL line {line_no} exceeds max_line_bytes")
+            stripped = raw.strip()
+            if not stripped:
+                continue
+            item = json.loads(
+                stripped.decode("utf-8"),
+                object_pairs_hook=unique_object,
+                parse_constant=_reject_nonfinite_json,
+                parse_float=_parse_finite_json_float,
+            )
+            if not isinstance(item, dict):
+                raise ValueError(f"JSONL line {line_no} must be a JSON object")
+            record = dict(item)
+            line_run = record.pop("run_id", None)
+            if run_id is not None:
+                if line_run is not None and line_run != run_id:
+                    raise ValueError(
+                        f"JSONL line {line_no} run_id {line_run!r} does not match --run {run_id!r}"
+                    )
+                target_run = run_id
+            else:
+                if not isinstance(line_run, str) or not line_run:
+                    raise ValueError(
+                        f"JSONL line {line_no} requires run_id when --run is omitted"
+                    )
+                target_run = _text(line_run, "run_id")
+            if "id" in record and "episode_id" not in record:
+                record["episode_id"] = record.pop("id")
+            entry = _prepare_episode(target_run, **record)
+            entry_bytes = len(entry[1].encode())
+            for field in ("messages", "tool_events", "tokens", "streams", "scores"):
+                entry[0].pop(field, None)
+            cur_buf = pending_by_run.setdefault(target_run, [])
+            cur_bytes = bytes_by_run.get(target_run, 0)
+            if cur_buf and (
+                len(cur_buf) >= batch_size or cur_bytes + entry_bytes > MAX_BATCH_BYTES
+            ):
+                flush_run(target_run)
+                cur_buf = pending_by_run[target_run]
+                cur_bytes = 0
+            cur_buf.append(entry)
+            bytes_by_run[target_run] = cur_bytes + entry_bytes
+            seen_runs.add(target_run)
+
+    for target_run in sorted(pending_by_run):
+        flush_run(target_run)
+
+    return {"processed": processed, "runs": len(seen_runs), "batches": batches}
+
+
 def prepare_episodes(run_id, records, *, summaries_only=False):
     """Freeze validated data before enqueueing or acquiring a database lock."""
     prepared: list[tuple[dict, str, str]] = []
@@ -411,6 +565,7 @@ def commit_episodes(project, run_id, prepared, *, writer_token):
         if not conn.in_transaction:
             conn.execute("BEGIN IMMEDIATE")
         ensure_schema(conn)
+        ensure_rollout_trackers(conn)
         tables = {
             row[0]
             for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")

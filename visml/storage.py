@@ -264,6 +264,7 @@ _RUNTIME_SCHEMA = frozenset(
         "vis_episode_payloads",
         "vis_episode_payloads_run",
         "vis_episodes_payload_delete",
+        "idx_vis_episodes_run_id_cursor",
     }
 )
 
@@ -567,12 +568,26 @@ def db(
                         )
                     )
                 )
+                needs_rollout_upgrade = (
+                    "traces" in schema_names
+                    and "idx_traces_run_id_cursor" not in schema_names
+                ) or any(
+                    "excluded.epoch" not in (row[0] or "")
+                    for row in conn.execute(
+                        "SELECT sql FROM sqlite_master WHERE type='trigger' "
+                        "AND name IN ('vis_watch_run_traces_insert', 'vis_watch_run_vis_episodes_insert')"
+                    )
+                )
                 migrated_ok = True
                 if not has_v7:
                     conn.execute("BEGIN IMMEDIATE")
                     migrate(conn)
                     conn.commit()
-                elif not (_RUNTIME_SCHEMA <= schema_names) or needs_summary_col:
+                elif (
+                    not (_RUNTIME_SCHEMA <= schema_names)
+                    or needs_summary_col
+                    or needs_rollout_upgrade
+                ):
                     try:
                         if readonly:
                             conn.execute("PRAGMA busy_timeout=50")

@@ -53,8 +53,8 @@ from visml.import_codec import (
 )
 from visml.storage import db, digest, dumps, project_path
 
-DEFAULT_MAX_BYTES = 10 * 1024**3
-DEFAULT_MAX_LINE_BYTES = 4 * 1024**2
+DEFAULT_MAX_BYTES = 64 * 1024**3
+DEFAULT_MAX_LINE_BYTES = 16 * 1024**2
 DEFAULT_MAX_ROWS = 1_000_000
 UNSUPPORTED = ["media files", "artifacts", "console logs", "structured history values"]
 _SCHEMA = """CREATE TABLE IF NOT EXISTS vis_import_jobs(

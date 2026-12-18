@@ -68,6 +68,7 @@ vis episode list PROJECT --runs RUN_A,RUN_B --include-native \
 vis episode compare PROJECT --sample QUESTION_ID --runs RUN_A,RUN_B
 vis episode show PROJECT --id EPISODE_ID
 vis episode put PROJECT --run RUN_ID --file episode.json
+vis episode import PROJECT --file episodes.jsonl --run RUN_ID
 
 # Console logs, artifacts, resources, workspace layouts & universal vis:// lookup
 vis console PROJECT RUN_ID --stream stderr --limit 65536

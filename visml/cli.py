@@ -183,11 +183,12 @@ def parser():
     s.add_argument("--offline", action="store_true")
 
     s = sub.add_parser("episode", help="List, show, compare, or record rollout traces")
-    s.add_argument("action", choices=["list", "put", "show", "compare"])
+    s.add_argument("action", choices=["list", "put", "import", "show", "compare"])
     s.add_argument("project")
     s.add_argument("--run")
     s.add_argument("--id")
     s.add_argument("--sample")
+    s.add_argument("--batch-size", type=int, default=256)
     s.add_argument(
         "--include-native", action="store_true", help="Include Trackio Trace records"
     )
@@ -776,6 +777,12 @@ def execute(a):
                     prefix + "/runs/" + quote(a.run, safe="") + "/episodes",
                     payload,
                 )
+            )
+        if a.action == "import":
+            if not a.file or str(a.file) == "-":
+                raise ValueError("--file must point to a local JSONL file")
+            return episodes.import_episodes_jsonl(
+                a.project, a.file, run_id=a.run, batch_size=a.batch_size
             )
         if a.action == "compare" and not a.sample:
             raise ValueError("--sample is required")

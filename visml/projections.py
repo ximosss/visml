@@ -649,6 +649,12 @@ def ensure_rollout_trackers(conn: sqlite3.Connection) -> None:
     for table in ("traces", "vis_episodes"):
         if table not in names:
             continue
+        # Single-column (run_id) B-tree index on a rowid table stores (run_id, rowid),
+        # keeping both the AFTER INSERT backfill probe and per-run incremental rowid
+        # cursor scans O(log N) instead of O(N) per insert.
+        conn.execute(
+            f"CREATE INDEX IF NOT EXISTS idx_{table}_run_id_cursor ON {table}(run_id)"
+        )
         for event in ("insert", "update", "delete"):
             # Explicit historical rowids cannot be processed by a tail cursor.
             reset = (
@@ -661,14 +667,23 @@ def ensure_rollout_trackers(conn: sqlite3.Connection) -> None:
                 UPDATE vis_trace_clock SET revision=revision+1,epoch=epoch+({reset}) WHERE id=1;
                 END""")
             if event == "insert":
+                trig_name = f"vis_watch_run_{table}_insert"
+                existing_trig = conn.execute(
+                    "SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?",
+                    (trig_name,),
+                ).fetchone()
+                if existing_trig is not None and "excluded.epoch" not in (
+                    existing_trig[0] or ""
+                ):
+                    conn.execute(f"DROP TRIGGER IF EXISTS {trig_name}")
                 run_reset = f"EXISTS(SELECT 1 FROM {table} WHERE run_id=NEW.run_id AND rowid>NEW.rowid)"
-                conn.execute(f"""CREATE TRIGGER IF NOT EXISTS vis_watch_run_{table}_insert
+                conn.execute(f"""CREATE TRIGGER IF NOT EXISTS {trig_name}
                     AFTER INSERT ON {table} BEGIN
                     INSERT INTO vis_trace_run_clocks(run_id, revision, epoch)
                     VALUES(NEW.run_id, 1, ({run_reset}))
                     ON CONFLICT(run_id) DO UPDATE SET
                         revision = revision + 1,
-                        epoch = epoch + ({run_reset});
+                        epoch = epoch + excluded.epoch;
                     END""")
             elif event == "update":
                 conn.execute(f"""CREATE TRIGGER IF NOT EXISTS vis_watch_run_{table}_update

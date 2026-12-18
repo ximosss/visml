@@ -259,3 +259,110 @@ def test_list_episodes_accepts_large_run_id_batches(runs):
     assert res["total"] == 1
     with pytest.raises(ValueError):
         episodes.list_episodes(runs, run_ids=[f"r-{i}" for i in range(2001)])
+
+
+def test_run_rowid_cursor_indexes_and_legacy_trigger_upgrade(runs):
+    import json as pyjson
+
+    from visml.projections import ensure_rollout_trackers
+    from visml.storage import project_path
+
+    record(runs, sample_index=0)
+    with db(runs, readonly=True) as conn:
+        for table, idx_name in (
+            ("vis_episodes", "idx_vis_episodes_run_id_cursor"),
+            ("traces", "idx_traces_run_id_cursor"),
+        ):
+            if not conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)
+            ).fetchone():
+                continue
+            plan_rows = conn.execute(
+                f"EXPLAIN QUERY PLAN SELECT 1 FROM {table} WHERE run_id='r1' AND rowid>10"
+            ).fetchall()
+            plan_text = " ".join(str(r[-1]) for r in plan_rows)
+            assert idx_name in plan_text
+            assert "run_id=? AND rowid>?" in plan_text
+            trig_sql = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type='trigger' AND name=?",
+                (f"vis_watch_run_{table}_insert",),
+            ).fetchone()[0]
+            assert "excluded.epoch" in trig_sql
+
+    # Simulate an older DB whose trigger lacked excluded.epoch and lacked the cursor index.
+    raw_conn = sqlite3.connect(project_path(runs))
+    try:
+        raw_conn.execute("DROP INDEX IF EXISTS idx_vis_episodes_run_id_cursor")
+        raw_conn.execute("DROP TRIGGER IF EXISTS vis_watch_run_vis_episodes_insert")
+        raw_conn.execute(
+            """CREATE TRIGGER vis_watch_run_vis_episodes_insert
+               AFTER INSERT ON vis_episodes BEGIN
+               INSERT INTO vis_trace_run_clocks(run_id, revision, epoch)
+               VALUES(NEW.run_id, 1, (EXISTS(SELECT 1 FROM vis_episodes WHERE run_id=NEW.run_id AND rowid>NEW.rowid)))
+               ON CONFLICT(run_id) DO UPDATE SET
+                   revision = revision + 1,
+                   epoch = epoch + (EXISTS(SELECT 1 FROM vis_episodes WHERE run_id=NEW.run_id AND rowid>NEW.rowid));
+               END"""
+        )
+        ensure_rollout_trackers(raw_conn)
+        raw_conn.commit()
+        upgraded_sql = raw_conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='vis_watch_run_vis_episodes_insert'"
+        ).fetchone()[0]
+        assert "excluded.epoch" in upgraded_sql
+        has_idx = raw_conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_vis_episodes_run_id_cursor'"
+        ).fetchone()
+        assert has_idx is not None
+    finally:
+        raw_conn.close()
+    assert isinstance(pyjson.dumps({"ok": True}), str)
+
+
+def test_streaming_episode_iter_and_jsonl_import(runs, tmp_path):
+    import json as pyjson
+
+    from visml import cli
+
+    # Stream > MAX_BATCH_EPISODES (256) via record_episodes_iter
+    gen = (
+        {"step": i, "sample_id": f"s-{i}", "reward": float(i % 5)} for i in range(300)
+    )
+    stats = episodes.record_episodes_iter(runs, "r1", gen, batch_size=128)
+    assert stats == {"processed": 300, "batches": 3}
+    assert episodes.list_episodes(runs, run_id="r1")["total"] == 300
+
+    # Stream multi-run JSONL via CLI `vis episode import` (and verify idempotent re-run)
+    jsonl_path = tmp_path / "bulk-episodes.jsonl"
+    lines = []
+    for i in range(60):
+        rid = "r1" if i % 2 == 0 else "r2"
+        lines.append(
+            pyjson.dumps(
+                {
+                    "id": f"bulk-{rid}-{i}",
+                    "run_id": rid,
+                    "step": 1000 + i,
+                    "split": "eval",
+                    "sample_id": f"eval-{i}",
+                    "reward": 1.0,
+                    "messages": [{"turn": 0, "role": "user", "content": f"q {i}"}],
+                }
+            )
+        )
+    jsonl_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    out = cli.execute(
+        cli.parser().parse_args(
+            ["episode", "import", runs, "--file", str(jsonl_path), "--batch-size", "25"]
+        )
+    )
+    assert out == {"processed": 60, "runs": 2, "batches": 4}
+    # Idempotent retry
+    out_retry = episodes.import_episodes_jsonl(runs, jsonl_path, batch_size=25)
+    assert out_retry == {"processed": 60, "runs": 2, "batches": 4}
+    assert episodes.list_episodes(runs)["total"] == 360
+
+    # Mismatched --run vs line run_id is rejected cleanly
+    with pytest.raises(ValueError, match="does not match --run"):
+        episodes.import_episodes_jsonl(runs, jsonl_path, run_id="r1")
