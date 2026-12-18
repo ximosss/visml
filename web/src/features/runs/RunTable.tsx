@@ -11,7 +11,18 @@ import { Button } from '../../components/ui/button';
 import { Input } from '../../components/ui/input';
 import { Popover, PopoverContent, PopoverTrigger } from '../../components/ui/popover';
 import { Select } from '../../components/ui/select';
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '../../components/ui/table';
+import {
+  ResizableTableHead,
+  Table,
+  TableBody,
+  TableCell,
+  TableColGroup,
+  TableHeader,
+  TablePagination,
+  TableRow,
+  useResizableColumns,
+  type ColumnSpec,
+} from '../../components/ui/table';
 import { RunStatusDot } from '../../components/notebook/StatusGlyph';
 
 interface RunTableProps {
@@ -235,6 +246,40 @@ export function RunTable({
 
   const allSelected = sortedRuns.length > 0 && sortedRuns.every(r => selectedIds.has(r.id));
   const extraCoreCols = fullWidth ? 4 : 2;
+  const pageCount = Math.max(1, Math.ceil(total / PAGE_SIZE));
+
+  const runColSpecs = useMemo<ColumnSpec[]>(() => {
+    const specs: ColumnSpec[] = [
+      { id: 'name', defaultWidth: fullWidth ? 260 : 190, minWidth: 120, maxWidth: 960 },
+      { id: 'step', defaultWidth: 88, minWidth: 64, maxWidth: 240 },
+    ];
+    if (fullWidth) {
+      specs.push(
+        { id: 'rows', defaultWidth: 96, minWidth: 68, maxWidth: 240 },
+        { id: 'groups', defaultWidth: 150, minWidth: 84, maxWidth: 480 },
+      );
+    }
+    for (const key of activeConfigCols) {
+      const short = key.split('.').pop() ?? key;
+      specs.push({
+        id: `cfg:${key}`,
+        defaultWidth: Math.min(220, Math.max(120, short.length * 7 + 36)),
+        minWidth: 76,
+        maxWidth: 640,
+      });
+    }
+    for (const key of activeSummaryCols) {
+      const short = key.split('/').pop() ?? key;
+      specs.push({
+        id: `sum:${key}`,
+        defaultWidth: Math.min(220, Math.max(124, short.length * 7 + 36)),
+        minWidth: 76,
+        maxWidth: 640,
+      });
+    }
+    return specs;
+  }, [fullWidth, activeConfigCols, activeSummaryCols]);
+  const runColResize = useResizableColumns(runColSpecs, fullWidth ? 'runs:full' : 'runs:compact');
 
   return (
     <div className={fullWidth ? 'flex h-full min-h-0 min-w-0 flex-1 flex-col gap-3 overflow-hidden p-5' : 'space-y-2 px-2'}>
@@ -262,7 +307,11 @@ export function RunTable({
               <Button
                 size="sm"
                 variant="ghost"
-                onClick={() => { setSelectedConfigs(null); setSelectedSummaries(null); }}
+                onClick={() => {
+                  setSelectedConfigs(null);
+                  setSelectedSummaries(null);
+                  runColResize.resetAllWidths();
+                }}
               >
                 {zh ? '默认' : 'Default'}
               </Button>
@@ -493,11 +542,12 @@ export function RunTable({
             {zh ? '没有符合条件的实验' : 'No matching runs'}
           </p>
         )}
-        <Table>
+        <Table className="table-fixed" style={runColResize.tableStyle}>
+          <TableColGroup columns={runColSpecs} widths={runColResize.widths} />
           <TableHeader>
             <TableRow className="hover:bg-transparent">
-              <TableHead className="whitespace-nowrap">
-                <div className="flex items-center gap-2">
+              <ResizableTableHead colId="name" resize={runColResize} className="whitespace-nowrap">
+                <div className="flex min-w-0 items-center gap-2">
                   {onSetSelectedIds && (
                     <input
                       type="checkbox"
@@ -510,47 +560,49 @@ export function RunTable({
                             : new Set([...selectedIds].filter(id => !sortedRuns.some(r => r.id === id))),
                         )
                       }
-                      className="h-3.5 w-3.5 cursor-pointer accent-[var(--accent)]"
+                      className="h-3.5 w-3.5 shrink-0 cursor-pointer accent-[var(--accent)]"
                     />
                   )}
-                  <button type="button" onClick={() => toggleSort('name')} className="inline-flex items-center gap-1 hover:text-[var(--ink-primary)] cursor-pointer">
-                    <span>{zh ? '实验' : 'Run'}</span>
+                  <button type="button" onClick={() => toggleSort('name')} className="inline-flex min-w-0 items-center gap-1 truncate hover:text-[var(--ink-primary)] cursor-pointer">
+                    <span className="truncate">{zh ? '实验' : 'Run'}</span>
                     {renderSortIcon('name')}
                   </button>
                 </div>
-              </TableHead>
-              <TableHead className="whitespace-nowrap">
-                <button type="button" onClick={() => toggleSort('step')} className="inline-flex items-center gap-1 hover:text-[var(--ink-primary)] cursor-pointer">
-                  <span>{zh ? '步数' : 'Step'}</span>
+              </ResizableTableHead>
+              <ResizableTableHead colId="step" resize={runColResize} className="whitespace-nowrap">
+                <button type="button" onClick={() => toggleSort('step')} className="inline-flex max-w-full items-center gap-1 truncate hover:text-[var(--ink-primary)] cursor-pointer">
+                  <span className="truncate">{zh ? '步数' : 'Step'}</span>
                   {renderSortIcon('step')}
                 </button>
-              </TableHead>
+              </ResizableTableHead>
               {fullWidth && (
                 <>
-                  <TableHead className="whitespace-nowrap">
-                    <button type="button" onClick={() => toggleSort('rows')} className="inline-flex items-center gap-1 hover:text-[var(--ink-primary)] cursor-pointer">
-                      <span>{zh ? '记录数' : 'Records'}</span>
+                  <ResizableTableHead colId="rows" resize={runColResize} className="whitespace-nowrap">
+                    <button type="button" onClick={() => toggleSort('rows')} className="inline-flex max-w-full items-center gap-1 truncate hover:text-[var(--ink-primary)] cursor-pointer">
+                      <span className="truncate">{zh ? '记录数' : 'Records'}</span>
                       {renderSortIcon('rows')}
                     </button>
-                  </TableHead>
-                  <TableHead className="whitespace-nowrap">{zh ? '分组' : 'Groups'}</TableHead>
+                  </ResizableTableHead>
+                  <ResizableTableHead colId="groups" resize={runColResize} className="whitespace-nowrap">
+                    {zh ? '分组' : 'Groups'}
+                  </ResizableTableHead>
                 </>
               )}
               {activeConfigCols.map(key => (
-                <TableHead key={`cfg:${key}`} className="whitespace-nowrap" title={`config.${key}`}>
-                  <button type="button" onClick={() => toggleSort(`cfg:${key}`)} className="inline-flex items-center gap-1 hover:text-[var(--ink-primary)] cursor-pointer">
-                    <span>{key.split('.').pop() ?? key}</span>
+                <ResizableTableHead key={`cfg:${key}`} colId={`cfg:${key}`} resize={runColResize} className="whitespace-nowrap" title={`config.${key}`}>
+                  <button type="button" onClick={() => toggleSort(`cfg:${key}`)} className="inline-flex max-w-full items-center gap-1 truncate hover:text-[var(--ink-primary)] cursor-pointer">
+                    <span className="truncate">{key.split('.').pop() ?? key}</span>
                     {renderSortIcon(`cfg:${key}`)}
                   </button>
-                </TableHead>
+                </ResizableTableHead>
               ))}
               {activeSummaryCols.map(key => (
-                <TableHead key={`sum:${key}`} className="whitespace-nowrap" title={`summary.${key}`}>
-                  <button type="button" onClick={() => toggleSort(`sum:${key}`)} className="inline-flex items-center gap-1 hover:text-[var(--ink-primary)] cursor-pointer">
-                    <span>{key.split('/').pop() ?? key}</span>
+                <ResizableTableHead key={`sum:${key}`} colId={`sum:${key}`} resize={runColResize} className="whitespace-nowrap" title={`summary.${key}`}>
+                  <button type="button" onClick={() => toggleSort(`sum:${key}`)} className="inline-flex max-w-full items-center gap-1 truncate hover:text-[var(--ink-primary)] cursor-pointer">
+                    <span className="truncate">{key.split('/').pop() ?? key}</span>
                     {renderSortIcon(`sum:${key}`)}
                   </button>
-                </TableHead>
+                </ResizableTableHead>
               ))}
             </TableRow>
           </TableHeader>
@@ -575,21 +627,20 @@ export function RunTable({
           </TableBody>
         </Table>
       </div>
-      {total > 0 && <div className="flex flex-wrap items-center justify-between gap-1 px-1 text-xs text-[var(--ink-muted)]">
-        <span role="status">
-          {zh
-            ? `${pageIndex * PAGE_SIZE + 1}–${Math.min((pageIndex + 1) * PAGE_SIZE, total)} / 共 ${total} 个实验`
-            : `${pageIndex * PAGE_SIZE + 1}–${Math.min((pageIndex + 1) * PAGE_SIZE, total)} of ${total} runs`}
-        </span>
-        <div className="flex gap-1">
-          <Button size="sm" variant="ghost" disabled={pageIndex === 0} onClick={() => setPage({ key: queryKey, index: pageIndex - 1 })}>
-            {zh ? '上一页' : 'Previous'}
-          </Button>
-          <Button size="sm" variant="ghost" disabled={(pageIndex + 1) * PAGE_SIZE >= total} onClick={() => setPage({ key: queryKey, index: pageIndex + 1 })}>
-            {zh ? '下一页' : 'Next'}
-          </Button>
-        </div>
-      </div>}
+      {total > 0 && (
+        <TablePagination
+          variant="inline"
+          currentPage={pageIndex + 1}
+          pageCount={pageCount}
+          total={total}
+          summaryText={
+            zh
+              ? `${pageIndex * PAGE_SIZE + 1}–${Math.min((pageIndex + 1) * PAGE_SIZE, total)} / 共 ${total} 个实验`
+              : `${pageIndex * PAGE_SIZE + 1}–${Math.min((pageIndex + 1) * PAGE_SIZE, total)} of ${total} runs`
+          }
+          onPageChange={p => setPage({ key: queryKey, index: p - 1 })}
+        />
+      )}
     </div>
   );
 }
@@ -642,13 +693,13 @@ function GroupRows({
             onMouseLeave={() => onHoverRun(null)}
           >
             <TableCell className="whitespace-nowrap">
-              <div className="flex items-center gap-2">
+              <div className="flex min-w-0 items-center gap-2 overflow-hidden">
                 <input
                   type="checkbox"
                   checked={checked}
                   onChange={() => onToggleRun(run.id)}
                   aria-label={zh ? `选择 ${run.name || run.id}` : `Select ${run.name || run.id}`}
-                  className="h-3.5 w-3.5 cursor-pointer accent-[var(--accent)]"
+                  className="h-3.5 w-3.5 shrink-0 cursor-pointer accent-[var(--accent)]"
                 />
                 <span
                   className="h-2 w-2 shrink-0 rounded-full"
@@ -657,7 +708,7 @@ function GroupRows({
                 <button
                   type="button"
                   onClick={() => onInspectRun(run.id)}
-                  className={fullWidth ? 'max-w-[260px] truncate text-left font-medium cursor-pointer' : 'max-w-[140px] truncate text-left font-medium cursor-pointer'}
+                  className="min-w-0 flex-1 truncate text-left font-medium cursor-pointer"
                   style={{ color: checked ? 'var(--ink-primary)' : 'var(--ink-muted)' }}
                   title={`${run.name || run.id} (${run.id})`}
                 >
@@ -666,16 +717,16 @@ function GroupRows({
                 <RunStatusDot status={run.status} />
               </div>
             </TableCell>
-            <TableCell className="whitespace-nowrap font-mono-num text-xs text-[var(--ink-secondary)]">
+            <TableCell className="truncate whitespace-nowrap font-mono-num text-xs text-[var(--ink-secondary)]">
               {run.last_step ?? '—'}
             </TableCell>
             {fullWidth && (
               <>
-                <TableCell className="whitespace-nowrap font-mono-num text-xs text-[var(--ink-secondary)]">
+                <TableCell className="truncate whitespace-nowrap font-mono-num text-xs text-[var(--ink-secondary)]">
                   {run.row_count.toLocaleString()}
                 </TableCell>
                 <TableCell className="whitespace-nowrap text-xs">
-                  <div className="flex items-center gap-1">
+                  <div className="flex min-w-0 items-center gap-1 overflow-hidden">
                     {run.groups.length === 0 ? (
                       <span className="text-[var(--ink-muted)]">—</span>
                     ) : (
@@ -690,7 +741,7 @@ function GroupRows({
             {configCols.map(key => {
               const v = resolveRunField(run, `config.${key}`);
               return (
-                <TableCell key={`cfg:${key}`} className="whitespace-nowrap font-mono-num text-xs text-[var(--ink-secondary)]" title={v !== undefined ? String(v) : undefined}>
+                <TableCell key={`cfg:${key}`} className="truncate whitespace-nowrap font-mono-num text-xs text-[var(--ink-secondary)]" title={v !== undefined ? String(v) : undefined}>
                   {typeof v === 'number' ? formatCompactNumber(v, 3) : typeof v === 'string' || typeof v === 'boolean' ? String(v) : '—'}
                 </TableCell>
               );
@@ -698,7 +749,7 @@ function GroupRows({
             {summaryCols.map(key => {
               const v = resolveRunField(run, `summary.${key}`);
               return (
-                <TableCell key={`sum:${key}`} className="whitespace-nowrap font-mono-num text-xs font-medium text-[var(--ink-primary)]">
+                <TableCell key={`sum:${key}`} className="truncate whitespace-nowrap font-mono-num text-xs font-medium text-[var(--ink-primary)]" title={typeof v === 'number' ? String(v) : undefined}>
                   {typeof v === 'number' ? formatCompactNumber(v, 4) : '—'}
                 </TableCell>
               );

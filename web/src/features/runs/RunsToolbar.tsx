@@ -117,15 +117,15 @@ export function RunsToolbar({
   const { t } = useI18n();
 
   return (
-    <div className="flex h-10 shrink-0 items-center justify-between gap-3 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-5">
-      <div className="flex max-w-sm flex-1 items-center gap-2 text-[var(--ink-muted)]">
+    <div className="flex min-h-10 shrink-0 flex-wrap items-center justify-between gap-x-3 gap-y-1.5 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-5 py-1">
+      <div className="flex min-w-[10rem] max-w-sm flex-1 items-center gap-2 text-[var(--ink-muted)]">
         <Search className="h-3.5 w-3.5 shrink-0" strokeWidth={1.6} />
         <input
           type="text"
           value={search}
           onChange={e => onChangeSearch(e.target.value)}
           placeholder={t('metrics.searchPlaceholder')}
-          className="w-full bg-transparent text-sm text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:outline-none"
+          className="w-full min-w-0 bg-transparent text-sm text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:outline-none"
         />
         {search && (
           <button type="button" onClick={() => onChangeSearch('')} className="hover:text-[var(--ink-primary)] cursor-pointer">
@@ -134,7 +134,7 @@ export function RunsToolbar({
         )}
       </div>
 
-      <div className="flex items-center gap-1.5">
+      <div className="ml-auto flex flex-wrap items-center gap-1.5">
         {activeGroup?.replicate_key && xAxis !== 'record' && (
           <Button
             size="sm"

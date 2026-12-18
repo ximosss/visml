@@ -10,7 +10,17 @@ import { OpenInTabButton } from '../../components/notebook/OpenInTabButton';
 import { Input } from '../../components/ui/input';
 import { Select } from '../../components/ui/select';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '../../components/ui/tabs';
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '../../components/ui/table';
+import {
+  ResizableTableHead,
+  Table,
+  TableBody,
+  TableCell,
+  TableColGroup,
+  TableHeader,
+  TableRow,
+  useResizableColumns,
+  type ColumnSpec,
+} from '../../components/ui/table';
 import { DiffView } from '../../components/notebook/DiffView';
 import { DeltaLineChart } from '../../components/notebook/PanelCharts';
 
@@ -70,6 +80,28 @@ export function RunCompareDialog({
   const [error, setError] = useState<string | null>(null);
 
   const numericMetrics = useMemo(() => catalog.filter(m => m.numeric), [catalog]);
+  const configDiffSpecs = useMemo<ColumnSpec[]>(
+    () => [
+      { id: 'key', defaultWidth: 260, minWidth: 120, maxWidth: 800 },
+      { id: 'left', defaultWidth: 260, minWidth: 110, maxWidth: 800 },
+      { id: 'right', defaultWidth: 260, minWidth: 110, maxWidth: 800 },
+    ],
+    [],
+  );
+  const configDiffResize = useResizableColumns(configDiffSpecs, 'compare:config-diff');
+
+  const metricDiffSpecs = useMemo<ColumnSpec[]>(
+    () => [
+      { id: 'metric', defaultWidth: 240, minWidth: 120, maxWidth: 800 },
+      { id: 'def', defaultWidth: 110, minWidth: 80, maxWidth: 260 },
+      { id: 'left', defaultWidth: 120, minWidth: 80, maxWidth: 320 },
+      { id: 'right', defaultWidth: 120, minWidth: 80, maxWidth: 320 },
+      { id: 'delta', defaultWidth: 150, minWidth: 96, maxWidth: 360 },
+      { id: 'common', defaultWidth: 116, minWidth: 80, maxWidth: 260 },
+    ],
+    [],
+  );
+  const metricDiffResize = useResizableColumns(metricDiffSpecs, 'compare:metric-diff');
 
   const seededMetrics = useRef(false);
   const [reload, setReload] = useState(0);
@@ -261,22 +293,23 @@ export function RunCompareDialog({
                 </p>
               ) : (
                 <div className="overflow-x-auto rounded-xl border border-[var(--border-subtle)]">
-                  <Table>
+                  <Table className="table-fixed" style={configDiffResize.tableStyle}>
+                    <TableColGroup columns={configDiffSpecs} widths={configDiffResize.widths} />
                     <TableHeader>
                       <TableRow>
-                        <TableHead>{zh ? '配置键' : 'Config Key'}</TableHead>
-                        <TableHead>{zh ? '左侧' : 'Left'}</TableHead>
-                        <TableHead>{zh ? '右侧' : 'Right'}</TableHead>
+                        <ResizableTableHead colId="key" resize={configDiffResize}>{zh ? '配置键' : 'Config Key'}</ResizableTableHead>
+                        <ResizableTableHead colId="left" resize={configDiffResize}>{zh ? '左侧' : 'Left'}</ResizableTableHead>
+                        <ResizableTableHead colId="right" resize={configDiffResize}>{zh ? '右侧' : 'Right'}</ResizableTableHead>
                       </TableRow>
                     </TableHeader>
                     <TableBody>
                       {result.config_diff.map(row => (
                         <TableRow key={row.key}>
-                          <TableCell className="font-mono-num font-medium">{row.key}</TableCell>
-                          <TableCell className="font-mono-num" style={{ color: row.left_present ? 'var(--status-err)' : 'var(--ink-muted)' }}>
+                          <TableCell className="truncate font-mono-num font-medium" title={row.key}>{row.key}</TableCell>
+                          <TableCell className="break-words font-mono-num" style={{ color: row.left_present ? 'var(--status-err)' : 'var(--ink-muted)' }}>
                             {row.left_present ? JSON.stringify(row.left) : '—'}
                           </TableCell>
-                          <TableCell className="font-mono-num" style={{ color: row.right_present ? 'var(--status-ok)' : 'var(--ink-muted)' }}>
+                          <TableCell className="break-words font-mono-num" style={{ color: row.right_present ? 'var(--status-ok)' : 'var(--ink-muted)' }}>
                             {row.right_present ? JSON.stringify(row.right) : '—'}
                           </TableCell>
                         </TableRow>
@@ -289,30 +322,31 @@ export function RunCompareDialog({
 
             <TabsContent value="metrics" className="mt-3 space-y-4">
               <div className="overflow-x-auto rounded-xl border border-[var(--border-subtle)]">
-                <Table>
+                <Table className="table-fixed" style={metricDiffResize.tableStyle}>
+                  <TableColGroup columns={metricDiffSpecs} widths={metricDiffResize.widths} />
                   <TableHeader>
                     <TableRow>
-                      <TableHead>{zh ? '指标' : 'Metric'}</TableHead>
-                      <TableHead>{zh ? '定义' : 'Definition'}</TableHead>
-                      <TableHead>{zh ? '左侧均值' : 'Left Mean'}</TableHead>
-                      <TableHead>{zh ? '右侧均值' : 'Right Mean'}</TableHead>
-                      <TableHead>{zh ? '摘要差值（右−左）' : 'Summary Δ (R−L)'}</TableHead>
-                      <TableHead>{zh ? '公共点数' : 'Shared Points'}</TableHead>
+                      <ResizableTableHead colId="metric" resize={metricDiffResize}>{zh ? '指标' : 'Metric'}</ResizableTableHead>
+                      <ResizableTableHead colId="def" resize={metricDiffResize}>{zh ? '定义' : 'Definition'}</ResizableTableHead>
+                      <ResizableTableHead colId="left" resize={metricDiffResize}>{zh ? '左侧均值' : 'Left Mean'}</ResizableTableHead>
+                      <ResizableTableHead colId="right" resize={metricDiffResize}>{zh ? '右侧均值' : 'Right Mean'}</ResizableTableHead>
+                      <ResizableTableHead colId="delta" resize={metricDiffResize}>{zh ? '摘要差值（右−左）' : 'Summary Δ (R−L)'}</ResizableTableHead>
+                      <ResizableTableHead colId="common" resize={metricDiffResize}>{zh ? '公共点数' : 'Shared Points'}</ResizableTableHead>
                     </TableRow>
                   </TableHeader>
                   <TableBody>
                     {result.metrics.map(m => (
                       <TableRow key={m.metric_key}>
-                        <TableCell className="font-mono-num font-medium">{m.metric_key}</TableCell>
+                        <TableCell className="truncate font-mono-num font-medium" title={m.metric_key}>{m.metric_key}</TableCell>
                         <TableCell>
                           <Badge variant={m.definition_status === 'same' ? 'ok' : 'warn'}>
                             {defStatusLabel(m.definition_status)}
                           </Badge>
                         </TableCell>
-                        <TableCell className="font-mono-num">{formatCompactNumber(m.left.mean, 4)}</TableCell>
-                        <TableCell className="font-mono-num">{formatCompactNumber(m.right.mean, 4)}</TableCell>
+                        <TableCell className="truncate font-mono-num">{formatCompactNumber(m.left.mean, 4)}</TableCell>
+                        <TableCell className="truncate font-mono-num">{formatCompactNumber(m.right.mean, 4)}</TableCell>
                         <TableCell
-                          className="font-mono-num font-medium"
+                          className="truncate font-mono-num font-medium"
                           style={{
                             color:
                               m.stored_summary.delta === null
@@ -326,7 +360,7 @@ export function RunCompareDialog({
                             ? `${m.stored_summary.delta >= 0 ? '+' : ''}${formatCompactNumber(m.stored_summary.delta, 4)}`
                             : '—'}
                         </TableCell>
-                        <TableCell className="font-mono-num text-[var(--ink-muted)]">{m.common_x_count ?? 0}</TableCell>
+                        <TableCell className="truncate font-mono-num text-[var(--ink-muted)]">{m.common_x_count ?? 0}</TableCell>
                       </TableRow>
                     ))}
                   </TableBody>

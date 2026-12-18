@@ -14,6 +14,13 @@ import { Badge } from '../ui/badge';
 import { Button } from '../ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '../ui/dialog';
 import { Popover, PopoverContent, PopoverTrigger } from '../ui/popover';
+import {
+  ResizableTableHead,
+  TableColGroup,
+  TablePagination,
+  useResizableColumns,
+  type ColumnSpec,
+} from '../ui/table';
 import { MediaAsset } from './MediaAsset';
 import { OpenInTabButton } from './OpenInTabButton';
 import type { TabTarget } from '../../lib/openTab';
@@ -116,8 +123,8 @@ function renderCellContent(
     return (
       <span
         className={cn(
-          'block whitespace-pre-wrap break-words text-xs leading-relaxed text-[var(--ink-primary)]',
-          opts.compact ? 'line-clamp-4 max-w-[260px]' : '',
+          'block w-full min-w-0 whitespace-pre-wrap break-words text-xs leading-relaxed text-[var(--ink-primary)]',
+          opts.compact ? 'line-clamp-4' : '',
         )}
         title={value.length > 140 ? value : undefined}
       >
@@ -126,7 +133,7 @@ function renderCellContent(
     );
   }
   return (
-    <pre className="max-h-28 max-w-[260px] overflow-auto rounded bg-[var(--code-bg)] p-1.5 font-mono-num text-[11px] text-[var(--ink-secondary)]">
+    <pre className="max-h-28 w-full min-w-0 overflow-auto rounded bg-[var(--code-bg)] p-1.5 font-mono-num text-[11px] text-[var(--ink-secondary)]">
       {JSON.stringify(value, null, 2)}
     </pre>
   );
@@ -354,6 +361,24 @@ export function CollapsibleTableSection({
   const pageCount = Math.max(1, Math.ceil((total ?? 0) / PAGE_SIZE));
   const currentPage = Math.floor(offset / PAGE_SIZE) + 1;
 
+  const colSpecs = useMemo<ColumnSpec[]>(() => {
+    const specs: ColumnSpec[] = [];
+    if (selectable) specs.push({ id: '__select', defaultWidth: 38, resizable: false });
+    if (showRunColumn) specs.push({ id: 'run_id', defaultWidth: 180, minWidth: 96, maxWidth: 800 });
+    specs.push({ id: 'step', defaultWidth: 84, minWidth: 60, maxWidth: 240 });
+    for (const col of visibleColumns) {
+      specs.push({
+        id: `col:${col}`,
+        defaultWidth: Math.min(280, Math.max(140, col.length * 7 + 44)),
+        minWidth: 80,
+        maxWidth: 1200,
+      });
+    }
+    specs.push({ id: '__actions', defaultWidth: 44, resizable: false });
+    return specs;
+  }, [selectable, showRunColumn, visibleColumns]);
+  const colResize = useResizableColumns(colSpecs, `table:${entry.key}`);
+
   function renderDataRow(row: TableRowRecord) {
     const meta = runMetaMap.get(row.run_id) ?? { label: row.run_id, color: '#2563eb' };
     const checked = selectedRowIds?.has(row.id) ?? false;
@@ -368,7 +393,7 @@ export function CollapsibleTableSection({
         )}
       >
         {selectable && (
-          <td className="px-3 py-2.5">
+          <td className="overflow-hidden px-3 py-2.5">
             <input
               type="checkbox"
               checked={checked}
@@ -379,22 +404,22 @@ export function CollapsibleTableSection({
           </td>
         )}
         {showRunColumn && (
-          <td className="whitespace-nowrap px-3 py-2.5">
+          <td className="overflow-hidden whitespace-nowrap px-3 py-2.5" title={meta.label}>
             <button
               type="button"
               onClick={() => onInspectRun?.(row.run_id)}
-              className="inline-flex items-center gap-1.5 font-mono-num text-[11.5px] text-[var(--ink-secondary)] hover:text-[var(--accent)] cursor-pointer"
+              className="flex w-full min-w-0 items-center gap-1.5 font-mono-num text-[11.5px] text-[var(--ink-secondary)] hover:text-[var(--accent)] cursor-pointer"
             >
               <span className="h-2 w-2 shrink-0 rounded-full" style={{ background: meta.color }} />
-              <span className="max-w-[140px] truncate">{meta.label}</span>
+              <span className="min-w-0 truncate">{meta.label}</span>
             </button>
           </td>
         )}
-        <td className="whitespace-nowrap px-3 py-2.5 font-mono-num text-[var(--ink-secondary)]">
+        <td className="overflow-hidden truncate whitespace-nowrap px-3 py-2.5 font-mono-num text-[var(--ink-secondary)]">
           {row.step}
         </td>
         {visibleColumns.map(col => (
-          <td key={col} className="px-3 py-2.5">
+          <td key={col} className="overflow-hidden px-3 py-2.5">
             {renderCellContent(row.cells[col], {
               api,
               projectId,
@@ -403,7 +428,7 @@ export function CollapsibleTableSection({
             })}
           </td>
         ))}
-        <td className="px-2 py-2.5 text-right">
+        <td className="overflow-hidden px-2 py-2.5 text-right">
           <Button
             size="icon-sm"
             variant="ghost"
@@ -436,7 +461,7 @@ export function CollapsibleTableSection({
         draggable={draggableHeader}
         onDragStart={onHeaderDragStart}
         onDragEnd={onHeaderDragEnd}
-        className={cn('group flex items-center justify-between gap-2', asCard && 'relative min-h-[24px] cursor-grab active:cursor-grabbing')}
+        className={cn('group flex flex-wrap items-center justify-between gap-2', asCard && 'relative min-h-[24px] cursor-grab active:cursor-grabbing')}
       >
         <div className="flex min-w-0 items-center gap-1.5">
           <button
@@ -549,17 +574,28 @@ export function CollapsibleTableSection({
                 </Button>
               </PopoverTrigger>
               <PopoverContent align="end" className="w-56 space-y-1.5 text-xs">
-                <div className="flex items-center justify-between pb-1">
+                <div className="flex items-center justify-between gap-2 pb-1">
                   <span className="font-medium text-[var(--ink-secondary)]">{t('tables.columns')}</span>
-                  {hiddenCols.size > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => setHiddenCols(new Set())}
-                      className="text-[11px] text-[var(--accent)] cursor-pointer"
-                    >
-                      {t('runs.showAll')}
-                    </button>
-                  )}
+                  <div className="flex items-center gap-2">
+                    {colResize.hasCustomWidths && (
+                      <button
+                        type="button"
+                        onClick={colResize.resetAllWidths}
+                        className="text-[11px] text-[var(--ink-muted)] hover:text-[var(--ink-primary)] cursor-pointer"
+                      >
+                        {zh ? '重置列宽' : 'Reset widths'}
+                      </button>
+                    )}
+                    {hiddenCols.size > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setHiddenCols(new Set())}
+                        className="text-[11px] text-[var(--accent)] cursor-pointer"
+                      >
+                        {t('runs.showAll')}
+                      </button>
+                    )}
+                  </div>
                 </div>
                 <div className="max-h-56 space-y-1 overflow-y-auto pr-1">
                   {columns.map(col => (
@@ -607,11 +643,12 @@ export function CollapsibleTableSection({
             </div>
           ) : (
             <div className="overflow-x-auto">
-              <table className="w-full border-collapse text-left text-xs">
+              <table className="w-full table-fixed border-collapse text-left text-xs" style={colResize.tableStyle}>
+                <TableColGroup columns={colSpecs} widths={colResize.widths} />
                 <thead>
                   <tr className="border-b border-[var(--border-subtle)] bg-[var(--bg-subtle)]/55 text-[11px] font-medium text-[var(--ink-muted)]">
                     {selectable && (
-                      <th className="w-9 px-3 py-2">
+                      <th className="w-9 overflow-hidden px-3 py-2">
                         <input
                           type="checkbox"
                           checked={allVisibleSelected}
@@ -622,40 +659,46 @@ export function CollapsibleTableSection({
                       </th>
                     )}
                     {showRunColumn && (
-                      <th className="whitespace-nowrap px-3 py-2">
+                      <ResizableTableHead colId="run_id" resize={colResize} className="whitespace-nowrap">
                         <button
                           type="button"
                           onClick={() => handleSortHeader('run_id')}
-                          className="inline-flex items-center gap-1 hover:text-[var(--ink-primary)] cursor-pointer"
+                          className="inline-flex max-w-full items-center gap-1 truncate hover:text-[var(--ink-primary)] cursor-pointer"
                         >
-                          <span>{zh ? '实验' : 'Run'}</span>
-                          {querySortBy === 'run_id' && (effectiveDescending ? <ArrowDown className="h-3 w-3" /> : <ArrowUp className="h-3 w-3" />)}
+                          <span className="truncate">{zh ? '实验' : 'Run'}</span>
+                          {querySortBy === 'run_id' && (effectiveDescending ? <ArrowDown className="h-3 w-3 shrink-0" /> : <ArrowUp className="h-3 w-3 shrink-0" />)}
                         </button>
-                      </th>
+                      </ResizableTableHead>
                     )}
-                    <th className="whitespace-nowrap px-3 py-2">
+                    <ResizableTableHead colId="step" resize={colResize} className="whitespace-nowrap">
                       <button
                         type="button"
                         onClick={() => handleSortHeader('step')}
-                        className="inline-flex items-center gap-1 hover:text-[var(--ink-primary)] cursor-pointer"
+                        className="inline-flex max-w-full items-center gap-1 truncate hover:text-[var(--ink-primary)] cursor-pointer"
                       >
-                        <span>{zh ? '步数' : 'Step'}</span>
-                        {querySortBy === 'step' && (effectiveDescending ? <ArrowDown className="h-3 w-3" /> : <ArrowUp className="h-3 w-3" />)}
+                        <span className="truncate">{zh ? '步数' : 'Step'}</span>
+                        {querySortBy === 'step' && (effectiveDescending ? <ArrowDown className="h-3 w-3 shrink-0" /> : <ArrowUp className="h-3 w-3 shrink-0" />)}
                       </button>
-                    </th>
+                    </ResizableTableHead>
                     {visibleColumns.map(col => (
-                      <th key={col} className="whitespace-nowrap px-3 py-2 font-mono-num">
+                      <ResizableTableHead
+                        key={col}
+                        colId={`col:${col}`}
+                        resize={colResize}
+                        className="whitespace-nowrap font-mono-num"
+                        title={col}
+                      >
                         <button
                           type="button"
                           onClick={() => handleSortHeader(col)}
-                          className="inline-flex items-center gap-1 hover:text-[var(--ink-primary)] cursor-pointer"
+                          className="inline-flex max-w-full items-center gap-1 truncate hover:text-[var(--ink-primary)] cursor-pointer"
                         >
-                          <span>{col}</span>
-                          {querySortBy === col && (effectiveDescending ? <ArrowDown className="h-3 w-3" /> : <ArrowUp className="h-3 w-3" />)}
+                          <span className="truncate">{col}</span>
+                          {querySortBy === col && (effectiveDescending ? <ArrowDown className="h-3 w-3 shrink-0" /> : <ArrowUp className="h-3 w-3 shrink-0" />)}
                         </button>
-                      </th>
+                      </ResizableTableHead>
                     ))}
-                    <th className="w-10 px-2 py-2" />
+                    <th className="w-10 overflow-hidden px-2 py-2" />
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[var(--border-subtle)]">
@@ -709,19 +752,12 @@ export function CollapsibleTableSection({
           )}
 
           {(total ?? 0) > PAGE_SIZE && (
-            <div className="flex items-center justify-between border-t border-[var(--border-subtle)] bg-[var(--bg-subtle)]/40 px-4 py-2 text-xs">
-              <span className="font-mono-num text-[var(--ink-muted)]">
-                {zh ? `第 ${currentPage} / ${pageCount} 页 · 共 ${total} 行` : `Page ${currentPage} of ${pageCount} · ${total} total`}
-              </span>
-              <div className="flex items-center gap-1.5">
-                <Button size="sm" variant="outline" disabled={offset === 0} onClick={() => setOffset(o => Math.max(0, o - PAGE_SIZE))}>
-                  {zh ? '上一页' : 'Previous'}
-                </Button>
-                <Button size="sm" variant="outline" disabled={offset + PAGE_SIZE >= (total ?? 0)} onClick={() => setOffset(o => o + PAGE_SIZE)}>
-                  {zh ? '下一页' : 'Next'}
-                </Button>
-              </div>
-            </div>
+            <TablePagination
+              currentPage={currentPage}
+              pageCount={pageCount}
+              total={total ?? 0}
+              onPageChange={p => setOffset((p - 1) * PAGE_SIZE)}
+            />
           )}
         </div>
       )}

@@ -25,6 +25,7 @@ import { cn } from '../../lib/cn';
 import { useI18n } from '../../lib/i18n';
 import { Button } from '../../components/ui/button';
 import { Popover, PopoverContent, PopoverTrigger } from '../../components/ui/popover';
+import { CompactPageJumper } from '../../components/ui/table';
 import type { PanelEditorMode } from '../../components/notebook/PanelEditorDialog';
 import { CollapsibleTableSection } from '../../components/notebook/DataTablePanel';
 import type { PanelQuery } from './useWorkspaceMetrics';
@@ -636,6 +637,18 @@ export function RunsSectionList({
                         >
                           <ChevronLeft className="h-3.5 w-3.5" />
                         </button>
+                        <CompactPageJumper
+                          compact
+                          showLabel={false}
+                          currentPage={slice.safePage + 1}
+                          pageCount={slice.totalPages}
+                          onPageChange={p =>
+                            onSetSectionPages(prev => ({
+                              ...prev,
+                              [sectionName]: p - 1,
+                            }))
+                          }
+                        />
                         <button
                           type="button"
                           disabled={slice.safePage >= slice.totalPages - 1}

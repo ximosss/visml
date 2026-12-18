@@ -18,7 +18,17 @@ import { useActivityState } from '../../lib/useActivity';
 import { useProjectResource } from '../../lib/useResourceStore';
 import { Badge } from '../../components/ui/badge';
 import { Button } from '../../components/ui/button';
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '../../components/ui/table';
+import {
+  ResizableTableHead,
+  Table,
+  TableBody,
+  TableCell,
+  TableColGroup,
+  TableHeader,
+  TableRow,
+  useResizableColumns,
+  type ColumnSpec,
+} from '../../components/ui/table';
 import { RunStatusDot } from '../../components/notebook/StatusGlyph';
 
 interface ArtifactsViewProps {
@@ -197,10 +207,35 @@ export function ArtifactsView({
     { id: 'lineage', label: t('artifacts.lineage'), icon: GitBranch, count: lineage.edges.length > 0 ? lineage.edges.length : undefined },
   ];
 
+  const catalogColSpecs = useMemo<ColumnSpec[]>(
+    () => [
+      { id: 'name', defaultWidth: 240, minWidth: 120, maxWidth: 800 },
+      { id: 'type', defaultWidth: 110, minWidth: 76, maxWidth: 260 },
+      { id: 'versions', defaultWidth: 110, minWidth: 76, maxWidth: 260 },
+      { id: 'aliases', defaultWidth: 150, minWidth: 84, maxWidth: 420 },
+      { id: 'size', defaultWidth: 110, minWidth: 76, maxWidth: 260 },
+      { id: 'lineage', defaultWidth: 180, minWidth: 100, maxWidth: 520 },
+    ],
+    [],
+  );
+  const catalogResize = useResizableColumns(catalogColSpecs, 'artifacts:catalog');
+
+  const lineageColSpecs = useMemo<ColumnSpec[]>(
+    () => [
+      { id: 'dir', defaultWidth: 100, minWidth: 72, maxWidth: 220 },
+      { id: 'art', defaultWidth: 230, minWidth: 110, maxWidth: 720 },
+      { id: 'ver', defaultWidth: 96, minWidth: 68, maxWidth: 220 },
+      { id: 'run', defaultWidth: 220, minWidth: 110, maxWidth: 720 },
+      { id: 'size', defaultWidth: 110, minWidth: 76, maxWidth: 260 },
+    ],
+    [],
+  );
+  const lineageResize = useResizableColumns(lineageColSpecs, 'artifacts:lineage');
+
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-[var(--bg-canvas)]">
       {/* Top Horizontal Sub-Tab Bar: model | dataset | lineage */}
-      <div className="flex h-11 shrink-0 items-center justify-between gap-3 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4">
+      <div className="flex min-h-11 shrink-0 flex-wrap items-center justify-between gap-x-3 gap-y-1.5 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-1.5">
         <div className="flex items-center gap-1.5 overflow-x-auto">
           {subTabs.map(tab => {
             const Icon = tab.icon;
@@ -294,15 +329,16 @@ export function ArtifactsView({
                 </div>
               ) : (
                 <div className="overflow-x-auto rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]" style={{ boxShadow: 'var(--shadow-card)' }}>
-                  <Table>
+                  <Table className="table-fixed" style={catalogResize.tableStyle}>
+                    <TableColGroup columns={catalogColSpecs} widths={catalogResize.widths} />
                     <TableHeader>
                       <TableRow>
-                        <TableHead>{zh ? '名称' : 'Name'}</TableHead>
-                        <TableHead>{zh ? '类型' : 'Type'}</TableHead>
-                        <TableHead>{zh ? '版本' : 'Versions'}</TableHead>
-                        <TableHead>{zh ? '别名' : 'Aliases'}</TableHead>
-                        <TableHead>{zh ? '大小' : 'Size'}</TableHead>
-                        <TableHead>{zh ? '来源 / 血缘' : 'Source / Lineage'}</TableHead>
+                        <ResizableTableHead colId="name" resize={catalogResize}>{zh ? '名称' : 'Name'}</ResizableTableHead>
+                        <ResizableTableHead colId="type" resize={catalogResize}>{zh ? '类型' : 'Type'}</ResizableTableHead>
+                        <ResizableTableHead colId="versions" resize={catalogResize}>{zh ? '版本' : 'Versions'}</ResizableTableHead>
+                        <ResizableTableHead colId="aliases" resize={catalogResize}>{zh ? '别名' : 'Aliases'}</ResizableTableHead>
+                        <ResizableTableHead colId="size" resize={catalogResize}>{zh ? '大小' : 'Size'}</ResizableTableHead>
+                        <ResizableTableHead colId="lineage" resize={catalogResize}>{zh ? '来源 / 血缘' : 'Source / Lineage'}</ResizableTableHead>
                       </TableRow>
                     </TableHeader>
                     <TableBody>
@@ -314,9 +350,9 @@ export function ArtifactsView({
                             onClick={() => setSelectedArtifactName(prev => (prev === art.name ? null : art.name))}
                             className={cn('cursor-pointer', selected && 'bg-[var(--bg-subtle)]/75')}
                           >
-                            <TableCell>
-                              <div className="font-mono-num text-xs font-medium text-[var(--ink-primary)]">{art.name}</div>
-                              {art.description && <div className="text-[11px] text-[var(--ink-muted)]">{art.description}</div>}
+                            <TableCell title={art.name}>
+                              <div className="truncate font-mono-num text-xs font-medium text-[var(--ink-primary)]">{art.name}</div>
+                              {art.description && <div className="truncate text-[11px] text-[var(--ink-muted)]">{art.description}</div>}
                             </TableCell>
                             <TableCell><Badge variant="neutral">{art.type}</Badge></TableCell>
                             <TableCell className="font-mono-num text-xs">
@@ -739,14 +775,15 @@ export function ArtifactsView({
                         </button>
                       </div>
                     )}
-                    <Table>
+                    <Table className="table-fixed" style={lineageResize.tableStyle}>
+                      <TableColGroup columns={lineageColSpecs} widths={lineageResize.widths} />
                       <TableHeader>
                         <TableRow>
-                          <TableHead>{zh ? '方向' : 'Direction'}</TableHead>
-                          <TableHead>{zh ? '产物' : 'Artifact'}</TableHead>
-                          <TableHead>{zh ? '版本' : 'Version'}</TableHead>
-                          <TableHead>{zh ? '实验' : 'Run'}</TableHead>
-                          <TableHead>{zh ? '大小' : 'Size'}</TableHead>
+                          <ResizableTableHead colId="dir" resize={lineageResize}>{zh ? '方向' : 'Direction'}</ResizableTableHead>
+                          <ResizableTableHead colId="art" resize={lineageResize}>{zh ? '产物' : 'Artifact'}</ResizableTableHead>
+                          <ResizableTableHead colId="ver" resize={lineageResize}>{zh ? '版本' : 'Version'}</ResizableTableHead>
+                          <ResizableTableHead colId="run" resize={lineageResize}>{zh ? '实验' : 'Run'}</ResizableTableHead>
+                          <ResizableTableHead colId="size" resize={lineageResize}>{zh ? '大小' : 'Size'}</ResizableTableHead>
                         </TableRow>
                       </TableHeader>
                       <TableBody>
@@ -757,20 +794,20 @@ export function ArtifactsView({
                                 {zh ? (edge.direction === 'output' ? '产出' : '输入') : edge.direction}
                               </Badge>
                             </TableCell>
-                            <TableCell className="font-mono-num text-xs">
+                            <TableCell className="truncate font-mono-num text-xs" title={`${edge.artifactName} (${edge.artifactType})`}>
                               {edge.artifactName} <span className="text-[var(--ink-muted)]">({edge.artifactType})</span>
                             </TableCell>
-                            <TableCell className="font-mono-num text-xs">v{edge.version}</TableCell>
-                            <TableCell>
+                            <TableCell className="truncate font-mono-num text-xs">v{edge.version}</TableCell>
+                            <TableCell title={shortRunLabel(edge.runName, edge.runId)}>
                               <button
                                 type="button"
                                 onClick={() => onInspectRun(edge.runId)}
-                                className="font-mono-num text-xs text-[var(--accent)] hover:underline cursor-pointer"
+                                className="block max-w-full truncate font-mono-num text-xs text-[var(--accent)] hover:underline cursor-pointer"
                               >
                                 {shortRunLabel(edge.runName, edge.runId)}
                               </button>
                             </TableCell>
-                            <TableCell className="font-mono-num text-xs text-[var(--ink-muted)]">
+                            <TableCell className="truncate font-mono-num text-xs text-[var(--ink-muted)]">
                               {formatArtifactBytes(edge.sizeBytes)}
                             </TableCell>
                           </TableRow>

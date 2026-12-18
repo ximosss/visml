@@ -26,6 +26,7 @@
     "src/lib/markdownOutline.ts",
     "src/lib/runExplorer.ts",
     "src/lib/tables.ts",
+    "src/lib/tableLayout.ts",
     "src/lib/lineChart.ts",
     "src/lib/sectionPages.ts",
     "src/lib/metricScheduler.ts",

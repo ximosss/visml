@@ -18,6 +18,13 @@ import { Badge } from '../../components/ui/badge';
 import { Button } from '../../components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '../../components/ui/dialog';
 import { Popover, PopoverContent, PopoverTrigger } from '../../components/ui/popover';
+import {
+  ResizableTableHead,
+  TableColGroup,
+  TablePagination,
+  useResizableColumns,
+  type ColumnSpec,
+} from '../../components/ui/table';
 import { CollapsibleTableSection } from '../../components/notebook/DataTablePanel';
 import {
   ActiveFilterChips, UniversalFilterPopover, UniversalSortPopover, type FieldOption,
@@ -471,6 +478,28 @@ export function RolloutsView({
     () => traceAllColumns.filter(c => !hiddenTraceCols.has(c.id)),
     [traceAllColumns, hiddenTraceCols],
   );
+  const traceColSpecs = useMemo<ColumnSpec[]>(
+    () => [
+      { id: '__select', defaultWidth: 38, resizable: false },
+      { id: 'sample_id', defaultWidth: 230, minWidth: 110, maxWidth: 960 },
+      ...visibleTraceCols.map((col): ColumnSpec => {
+        if (col.id === 'run_id') return { id: col.id, defaultWidth: 200, minWidth: 100, maxWidth: 800 };
+        if (col.id === 'step') return { id: col.id, defaultWidth: 84, minWidth: 60, maxWidth: 240 };
+        if (col.id === 'reward') return { id: col.id, defaultWidth: 92, minWidth: 68, maxWidth: 240 };
+        if (col.id === 'status') return { id: col.id, defaultWidth: 96, minWidth: 72, maxWidth: 240 };
+        if (col.id === 'turns') return { id: col.id, defaultWidth: 126, minWidth: 84, maxWidth: 320 };
+        if (col.id === 'split') return { id: col.id, defaultWidth: 84, minWidth: 60, maxWidth: 240 };
+        return {
+          id: col.id,
+          defaultWidth: Math.min(220, Math.max(116, col.label.length * 7 + 36)),
+          minWidth: 76,
+          maxWidth: 640,
+        };
+      }),
+    ],
+    [visibleTraceCols],
+  );
+  const traceColResize = useResizableColumns(traceColSpecs, 'rollouts:traces');
 
   function toggleRunSelection(runId: string) {
     setOffset(0);
@@ -686,9 +715,9 @@ export function RolloutsView({
       {/* Right Main Area */}
       {viewMode !== 'full-table' && (
         <section className="flex min-w-0 flex-1 flex-col overflow-hidden bg-[var(--bg-canvas)]">
-          {/* Unified Top Toolbar — Fixed Structure across Traces & Samples */}
-          <div className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 text-xs">
-            <div className="flex min-w-0 flex-1 items-center gap-1.5">
+          {/* Unified Top Toolbar — Responsive Flex-Wrap Structure across Traces & Samples */}
+          <div className="flex min-h-11 shrink-0 flex-wrap items-center justify-between gap-x-2 gap-y-1.5 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-1.5 text-xs">
+            <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
               {/* Entity Switcher: Traces | Samples */}
               <div className="inline-flex shrink-0 rounded-lg bg-[var(--bg-subtle)] p-0.5 text-xs">
                 <button
@@ -725,10 +754,10 @@ export function RolloutsView({
                 </button>
               </div>
 
-              <span className="mx-0.5 h-4 w-px shrink-0 bg-[var(--border-subtle)]" />
+              <span className="mx-0.5 hidden h-4 w-px shrink-0 bg-[var(--border-subtle)] sm:inline-block" />
 
               {/* Compact Search Input */}
-              <div className="flex w-44 shrink-0 items-center gap-1.5 rounded-lg border border-[var(--border-default)] bg-[var(--bg-canvas)] px-2.5 py-1 sm:w-52">
+              <div className="flex min-w-[8.5rem] max-w-52 flex-1 items-center gap-1.5 rounded-lg border border-[var(--border-default)] bg-[var(--bg-canvas)] px-2.5 py-1 sm:w-48 sm:flex-initial">
                 <Search className="h-3.5 w-3.5 shrink-0 text-[var(--ink-muted)]" />
                 <input
                   type="text"
@@ -872,17 +901,28 @@ export function RolloutsView({
                     </Button>
                   </PopoverTrigger>
                   <PopoverContent align="start" className="w-56 space-y-1.5 text-xs">
-                    <div className="flex items-center justify-between pb-1">
+                    <div className="flex items-center justify-between gap-2 pb-1">
                       <span className="font-medium text-[var(--ink-secondary)]">{t('tables.columns')}</span>
-                      {hiddenTraceCols.size > 0 && (
-                        <button
-                          type="button"
-                          onClick={() => setHiddenTraceCols(new Set())}
-                          className="text-[11px] text-[var(--accent)] cursor-pointer"
-                        >
-                          {t('runs.showAll')}
-                        </button>
-                      )}
+                      <div className="flex items-center gap-2">
+                        {traceColResize.hasCustomWidths && (
+                          <button
+                            type="button"
+                            onClick={traceColResize.resetAllWidths}
+                            className="text-[11px] text-[var(--ink-muted)] hover:text-[var(--ink-primary)] cursor-pointer"
+                          >
+                            {zh ? '重置列宽' : 'Reset widths'}
+                          </button>
+                        )}
+                        {hiddenTraceCols.size > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => setHiddenTraceCols(new Set())}
+                            className="text-[11px] text-[var(--accent)] cursor-pointer"
+                          >
+                            {t('runs.showAll')}
+                          </button>
+                        )}
+                      </div>
                     </div>
                     <div className="max-h-56 space-y-1 overflow-y-auto pr-1">
                       {traceAllColumns.map(col => (
@@ -902,13 +942,13 @@ export function RolloutsView({
               )}
             </div>
 
-            <div className="flex shrink-0 items-center gap-2">
+            <div className="ml-auto flex shrink-0 flex-wrap items-center gap-2">
               {rolloutTab === 'traces' && tracePage.pinned && (
-                <Button size="sm" variant="outline" onClick={tracePage.jumpToLatest}>
+                <Button size="sm" variant="outline" className="h-7 px-2.5 text-xs" onClick={tracePage.jumpToLatest}>
                   {zh ? '回到最新' : 'Jump to latest'}
                 </Button>
               )}
-              <span className="font-mono-num text-[11px] text-[var(--ink-muted)]">
+              <span className="whitespace-nowrap font-mono-num text-[11px] text-[var(--ink-muted)]">
                 {rolloutTab === 'traces'
                   ? (zh ? `共 ${total} 条轨迹` : `${total} traces`)
                   : (zh ? `共 ${matchingTableEntries.length} 张表` : `${matchingTableEntries.length} tables`)}
@@ -1083,10 +1123,14 @@ export function RolloutsView({
               ) : (
                 <div className="overflow-hidden rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]" style={{ boxShadow: 'var(--shadow-card)' }}>
                   <div className="overflow-x-auto">
-                    <table className="w-full border-collapse text-left text-xs">
+                    <table
+                      className="w-full table-fixed border-collapse text-left text-xs"
+                      style={traceColResize.tableStyle}
+                    >
+                      <TableColGroup columns={traceColSpecs} widths={traceColResize.widths} />
                       <thead>
                         <tr className="border-b border-[var(--border-subtle)] bg-[var(--bg-subtle)]/55 text-[11px] font-medium text-[var(--ink-muted)]">
-                          <th className="w-9 px-3 py-2">
+                          <th className="w-9 overflow-hidden px-3 py-2">
                             <input
                               type="checkbox"
                               checked={allVisibleTracesPicked}
@@ -1095,30 +1139,41 @@ export function RolloutsView({
                               className="accent-[var(--accent)] cursor-pointer"
                             />
                           </th>
-                          <th className="whitespace-nowrap px-3 py-2">
+                          <ResizableTableHead
+                            colId="sample_id"
+                            resize={traceColResize}
+                            className="whitespace-nowrap"
+                          >
                             <button
                               type="button"
                               onClick={() => handleTraceSortHeader('sample_id')}
-                              className="inline-flex items-center gap-1 hover:text-[var(--ink-primary)] cursor-pointer"
+                              className="inline-flex max-w-full items-center gap-1 truncate hover:text-[var(--ink-primary)] cursor-pointer"
                             >
-                              <span>{zh ? '样本 / 任务' : 'Sample / Task'}</span>
-                              {traceSortBy === 'sample_id' && (traceDescending ? <ArrowDown className="h-3 w-3" /> : <ArrowUp className="h-3 w-3" />)}
+                              <span className="truncate">{zh ? '样本 / 任务' : 'Sample / Task'}</span>
+                              {traceSortBy === 'sample_id' && (traceDescending ? <ArrowDown className="h-3 w-3 shrink-0" /> : <ArrowUp className="h-3 w-3 shrink-0" />)}
                             </button>
-                          </th>
+                          </ResizableTableHead>
                           {visibleTraceCols.map(col => {
                             const sortKey = col.id === 'turns' ? 'num_turns' : col.id;
                             const isRight = col.id === 'step' || col.id === 'reward' || col.id === 'turns' || col.id.startsWith('reward_components.') || col.id.startsWith('scores.');
                             return (
-                              <th key={col.id} className={cn('whitespace-nowrap px-3 py-2', isRight && 'text-right')}>
+                              <ResizableTableHead
+                                key={col.id}
+                                colId={col.id}
+                                resize={traceColResize}
+                                align={isRight ? 'right' : 'left'}
+                                className="whitespace-nowrap"
+                                title={col.label}
+                              >
                                 <button
                                   type="button"
                                   onClick={() => handleTraceSortHeader(col.id)}
-                                  className="inline-flex items-center gap-1 font-mono-num hover:text-[var(--ink-primary)] cursor-pointer"
+                                  className="inline-flex max-w-full items-center gap-1 truncate font-mono-num hover:text-[var(--ink-primary)] cursor-pointer"
                                 >
-                                  <span>{col.label}</span>
-                                  {traceSortBy === sortKey && (traceDescending ? <ArrowDown className="h-3 w-3" /> : <ArrowUp className="h-3 w-3" />)}
+                                  <span className="truncate">{col.label}</span>
+                                  {traceSortBy === sortKey && (traceDescending ? <ArrowDown className="h-3 w-3 shrink-0" /> : <ArrowUp className="h-3 w-3 shrink-0" />)}
                                 </button>
-                              </th>
+                              </ResizableTableHead>
                             );
                           })}
                         </tr>
@@ -1144,7 +1199,7 @@ export function RolloutsView({
                                 dimmed && 'opacity-35',
                               )}
                             >
-                              <td className="px-3 py-2.5" onClick={e => e.stopPropagation()}>
+                              <td className="overflow-hidden px-3 py-2.5" onClick={e => e.stopPropagation()}>
                                 <input
                                   type="checkbox"
                                   checked={isPicked}
@@ -1153,11 +1208,14 @@ export function RolloutsView({
                                   className="accent-[var(--accent)] cursor-pointer"
                                 />
                               </td>
-                              <td className="max-w-[260px] px-3 py-2.5">
-                                <div className="flex items-center gap-1.5">
-                                  <span className="truncate font-mono-num font-medium text-[var(--ink-primary)]">{ep.sample_id}</span>
+                              <td
+                                className="overflow-hidden px-3 py-2.5"
+                                title={ep.sampling_group ? `${ep.sample_id} · ${ep.sampling_group}` : ep.sample_id}
+                              >
+                                <div className="flex min-w-0 items-center gap-1.5 overflow-hidden">
+                                  <span className="min-w-0 truncate font-mono-num font-medium text-[var(--ink-primary)]">{ep.sample_id}</span>
                                   {ep.sampling_group && (
-                                    <span className="shrink-0 rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono-num text-[10px] text-[var(--ink-muted)]">
+                                    <span className="min-w-0 max-w-[60%] truncate rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono-num text-[10px] text-[var(--ink-muted)]">
                                       {ep.sampling_group}
                                     </span>
                                   )}
@@ -1166,27 +1224,27 @@ export function RolloutsView({
                               {visibleTraceCols.map(col => {
                                 if (col.id === 'run_id') {
                                   return (
-                                    <td key={col.id} className="whitespace-nowrap px-3 py-2.5">
-                                      <div className="flex items-center gap-1.5">
+                                    <td key={col.id} className="overflow-hidden whitespace-nowrap px-3 py-2.5" title={meta.label}>
+                                      <div className="flex min-w-0 items-center gap-1.5 overflow-hidden">
                                         <span className="h-2 w-2 shrink-0 rounded-full" style={{ background: meta.color }} />
-                                        <span className="max-w-[150px] truncate font-mono-num text-[11.5px] text-[var(--ink-secondary)]">{meta.label}</span>
+                                        <span className="min-w-0 flex-1 truncate font-mono-num text-[11.5px] text-[var(--ink-secondary)]">{meta.label}</span>
                                       </div>
                                     </td>
                                   );
                                 }
                                 if (col.id === 'step') {
-                                  return <td key={col.id} className="whitespace-nowrap px-3 py-2.5 text-right font-mono-num text-[var(--ink-secondary)]">{ep.step}</td>;
+                                  return <td key={col.id} className="overflow-hidden truncate whitespace-nowrap px-3 py-2.5 text-right font-mono-num text-[var(--ink-secondary)]">{ep.step}</td>;
                                 }
                                 if (col.id === 'reward') {
                                   return (
-                                    <td key={col.id} className="whitespace-nowrap px-3 py-2.5 text-right font-mono-num font-semibold text-[var(--ink-primary)]">
+                                    <td key={col.id} className="overflow-hidden truncate whitespace-nowrap px-3 py-2.5 text-right font-mono-num font-semibold text-[var(--ink-primary)]">
                                       {ep.reward !== null ? formatCompactNumber(ep.reward, 3) : '—'}
                                     </td>
                                   );
                                 }
                                 if (col.id === 'status') {
                                   return (
-                                    <td key={col.id} className="whitespace-nowrap px-3 py-2.5">
+                                    <td key={col.id} className="overflow-hidden whitespace-nowrap px-3 py-2.5">
                                       <Badge variant={ep.status === 'normal' ? 'ok' : ep.status === 'error' ? 'err' : 'warn'}>
                                         {statusLabel(ep.status)}
                                       </Badge>
@@ -1195,18 +1253,23 @@ export function RolloutsView({
                                 }
                                 if (col.id === 'turns') {
                                   return (
-                                    <td key={col.id} className="whitespace-nowrap px-3 py-2.5 text-right font-mono-num text-[11px] text-[var(--ink-muted)]">
+                                    <td key={col.id} className="overflow-hidden truncate whitespace-nowrap px-3 py-2.5 text-right font-mono-num text-[11px] text-[var(--ink-muted)]">
                                       {zh ? `${ep.num_turns} 轮 · ${formatCompactNumber(ep.num_tokens, 0)}` : `${ep.num_turns}t · ${formatCompactNumber(ep.num_tokens, 0)}`}
                                     </td>
                                   );
                                 }
                                 if (col.id === 'split') {
-                                  return <td key={col.id} className="whitespace-nowrap px-3 py-2.5 font-mono-num text-[var(--ink-secondary)]">{ep.split || '—'}</td>;
+                                  return <td key={col.id} className="overflow-hidden truncate whitespace-nowrap px-3 py-2.5 font-mono-num text-[var(--ink-secondary)]">{ep.split || '—'}</td>;
                                 }
                                 const dynVal = readTraceCellValue(ep, col.id);
+                                const dynText = dynVal === null ? '—' : typeof dynVal === 'number' ? formatCompactNumber(dynVal, 3) : String(dynVal);
                                 return (
-                                  <td key={col.id} className="whitespace-nowrap px-3 py-2.5 text-right font-mono-num text-[var(--ink-primary)]">
-                                    {dynVal === null ? '—' : typeof dynVal === 'number' ? formatCompactNumber(dynVal, 3) : String(dynVal)}
+                                  <td
+                                    key={col.id}
+                                    className="overflow-hidden truncate whitespace-nowrap px-3 py-2.5 text-right font-mono-num text-[var(--ink-primary)]"
+                                    title={dynVal !== null ? String(dynVal) : undefined}
+                                  >
+                                    {dynText}
                                   </td>
                                 );
                               })}
@@ -1218,19 +1281,12 @@ export function RolloutsView({
                   </div>
 
                   {total > PAGE_SIZE && (
-                    <div className="flex items-center justify-between border-t border-[var(--border-subtle)] bg-[var(--bg-subtle)]/40 px-4 py-2 text-xs">
-                      <span className="font-mono-num text-[var(--ink-muted)]">
-                        {zh ? `第 ${currentPage} / ${pageCount} 页 · 共 ${total} 条` : `Page ${currentPage} of ${pageCount} · ${total} total`}
-                      </span>
-                      <div className="flex items-center gap-1.5">
-                        <Button size="sm" variant="outline" disabled={offset === 0} onClick={() => setOffset(o => Math.max(0, o - PAGE_SIZE))}>
-                          {zh ? '上一页' : 'Previous'}
-                        </Button>
-                        <Button size="sm" variant="outline" disabled={offset + PAGE_SIZE >= total} onClick={() => setOffset(o => o + PAGE_SIZE)}>
-                          {zh ? '下一页' : 'Next'}
-                        </Button>
-                      </div>
-                    </div>
+                    <TablePagination
+                      currentPage={currentPage}
+                      pageCount={pageCount}
+                      total={total}
+                      onPageChange={p => setOffset((p - 1) * PAGE_SIZE)}
+                    />
                   )}
                 </div>
               )}

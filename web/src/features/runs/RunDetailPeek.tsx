@@ -15,7 +15,17 @@ import { Button } from '../../components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '../../components/ui/dialog';
 import { Input } from '../../components/ui/input';
 import { Select } from '../../components/ui/select';
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '../../components/ui/table';
+import {
+  ResizableTableHead,
+  Table,
+  TableBody,
+  TableCell,
+  TableColGroup,
+  TableHeader,
+  TableRow,
+  useResizableColumns,
+  type ColumnSpec,
+} from '../../components/ui/table';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '../../components/ui/tabs';
 import { DiffView } from '../../components/notebook/DiffView';
 import { NotebookChart } from '../../components/notebook/NotebookChart';
@@ -101,6 +111,17 @@ function RunDetailBody({
   const mediaUrls = useRef(new Map<string, string>());
   const mediaAbort = useRef<AbortController | null>(null);
   const [subError, setSubError] = useState<string | null>(null);
+  const producerColSpecs = useMemo<ColumnSpec[]>(
+    () => [
+      { id: 'label', defaultWidth: 190, minWidth: 100, maxWidth: 600 },
+      { id: 'role', defaultWidth: 150, minWidth: 90, maxWidth: 360 },
+      { id: 'pid', defaultWidth: 96, minWidth: 68, maxWidth: 220 },
+      { id: 'status', defaultWidth: 110, minWidth: 76, maxWidth: 260 },
+      { id: 'errors', defaultWidth: 100, minWidth: 72, maxWidth: 240 },
+    ],
+    [],
+  );
+  const producerResize = useResizableColumns(producerColSpecs, 'run:producers');
 
   useEffect(() => {
     const ctrl = new AbortController();
@@ -360,20 +381,21 @@ function RunDetailBody({
             )}
           </div>
           <div className="overflow-x-auto">
-            <Table>
+            <Table className="table-fixed" style={producerResize.tableStyle}>
+              <TableColGroup columns={producerColSpecs} widths={producerResize.widths} />
               <TableHeader>
                 <TableRow>
-                  <TableHead>{zh ? '名称' : 'Name'}</TableHead>
-                  <TableHead>{zh ? '角色' : 'Role'}</TableHead>
-                  <TableHead>PID</TableHead>
-                  <TableHead>{zh ? '状态' : 'Status'}</TableHead>
-                  <TableHead>{zh ? '写入错误' : 'Errors'}</TableHead>
+                  <ResizableTableHead colId="label" resize={producerResize}>{zh ? '名称' : 'Name'}</ResizableTableHead>
+                  <ResizableTableHead colId="role" resize={producerResize}>{zh ? '角色' : 'Role'}</ResizableTableHead>
+                  <ResizableTableHead colId="pid" resize={producerResize}>PID</ResizableTableHead>
+                  <ResizableTableHead colId="status" resize={producerResize}>{zh ? '状态' : 'Status'}</ResizableTableHead>
+                  <ResizableTableHead colId="errors" resize={producerResize}>{zh ? '写入错误' : 'Errors'}</ResizableTableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
                 {detail.shared.producers.map(p => (
                   <TableRow key={p.id}>
-                    <TableCell className="font-mono-num font-medium">{p.label}</TableCell>
+                    <TableCell className="truncate font-mono-num font-medium" title={p.label}>{p.label}</TableCell>
                     <TableCell className="space-x-1">
                       {p.is_primary ? <Badge variant="accent">{zh ? '主进程' : 'Primary'}</Badge> : null}
                       {p.is_finisher ? <Badge variant="neutral">{zh ? '收尾进程' : 'Finisher'}</Badge> : null}

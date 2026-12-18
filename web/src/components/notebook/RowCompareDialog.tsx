@@ -9,6 +9,12 @@ import { Badge } from '../ui/badge';
 import { Button } from '../ui/button';
 import { DialogDescription, DialogHeader, DialogOrPage, DialogTitle } from '../ui/dialog';
 import { Popover, PopoverContent, PopoverTrigger } from '../ui/popover';
+import {
+  ResizableTableHead,
+  TableColGroup,
+  useResizableColumns,
+  type ColumnSpec,
+} from '../ui/table';
 import { MediaAsset } from './MediaAsset';
 import { TraceStreamPanel } from './TraceViewer';
 import { OpenInTabButton } from './OpenInTabButton';
@@ -117,6 +123,14 @@ export function SampleRowsCompareDialog({
       }),
     [allColumns, hiddenCols, diffOnly, diffCols, rows.length],
   );
+  const compareColSpecs = useMemo<ColumnSpec[]>(
+    () => [
+      { id: '__field', defaultWidth: 170, minWidth: 110, maxWidth: 520 },
+      ...rows.map((r): ColumnSpec => ({ id: `row:${r.id}`, defaultWidth: 300, minWidth: 160, maxWidth: 1200 })),
+    ],
+    [rows],
+  );
+  const compareResize = useResizableColumns(compareColSpecs);
 
   function toggleCol(col: string) {
     setHiddenCols(prev => {
@@ -191,26 +205,33 @@ export function SampleRowsCompareDialog({
       </DialogHeader>
 
       <div className="min-h-0 flex-1 overflow-auto">
-        <table className="w-full border-collapse text-left text-xs">
+        <table className="w-full table-fixed border-collapse text-left text-xs" style={compareResize.tableStyle}>
+          <TableColGroup columns={compareColSpecs} widths={compareResize.widths} />
           <thead className="sticky top-0 z-10 bg-[var(--bg-subtle)]">
             <tr className="border-b border-[var(--border-subtle)]">
-              <th className="sticky left-0 z-20 w-40 min-w-[140px] border-r border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3.5 py-2.5 font-mono-num text-[11px] font-semibold text-[var(--ink-muted)]">
+              <ResizableTableHead
+                colId="__field"
+                resize={compareResize}
+                className="sticky left-0 z-20 border-r border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-3.5 py-2.5 font-mono-num text-[11px] font-semibold text-[var(--ink-muted)]"
+              >
                 {zh ? '字段' : 'Field'}
-              </th>
+              </ResizableTableHead>
               {rows.map(row => {
                 const meta = runMetaMap.get(row.run_id) ?? { label: row.run_id, color: '#2563eb' };
                 return (
-                  <th
+                  <ResizableTableHead
                     key={row.id}
-                    className="min-w-[260px] max-w-[360px] border-r border-[var(--border-subtle)] px-3.5 py-2.5 align-top last:border-r-0"
+                    colId={`row:${row.id}`}
+                    resize={compareResize}
+                    className="h-auto border-r border-[var(--border-subtle)] px-3.5 py-2.5 align-top last:border-r-0"
                   >
                     <div className="flex items-start justify-between gap-2">
                       <div className="min-w-0 space-y-0.5 font-mono-num">
                         <div className="flex items-center gap-1.5">
                           <span className="h-2 w-2 shrink-0 rounded-full" style={{ background: meta.color }} />
-                          <span className="truncate text-xs font-semibold text-[var(--ink-primary)]">{meta.label}</span>
+                          <span className="truncate text-xs font-semibold text-[var(--ink-primary)]" title={meta.label}>{meta.label}</span>
                         </div>
-                        <div className="text-[10.5px] font-normal text-[var(--ink-muted)]">
+                        <div className="truncate text-[10.5px] font-normal text-[var(--ink-muted)]">
                           {zh ? `第 ${row.step} 步` : `step ${row.step}`} · #{row.row_index}
                           {rows.some(r => r.key !== row.key) ? ` · ${row.key}` : ''}
                         </div>
@@ -227,7 +248,7 @@ export function SampleRowsCompareDialog({
                         </button>
                       )}
                     </div>
-                  </th>
+                  </ResizableTableHead>
                 );
               })}
             </tr>
@@ -244,9 +265,9 @@ export function SampleRowsCompareDialog({
                 const hasDiff = diffCols.has(col);
                 return (
                   <tr key={col} className={cn('align-top', hasDiff && 'bg-[var(--accent-soft)]/25')}>
-                    <td className="sticky left-0 z-10 border-r border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-3 font-mono-num text-[11.5px] font-medium text-[var(--ink-secondary)]">
-                      <div className="flex items-center gap-1.5">
-                        <span className="truncate" title={col}>{col}</span>
+                    <td className="sticky left-0 z-10 overflow-hidden border-r border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-3 font-mono-num text-[11.5px] font-medium text-[var(--ink-secondary)]">
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        <span className="min-w-0 truncate" title={col}>{col}</span>
                         {hasDiff && (
                           <span
                             className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--accent)]"
@@ -258,7 +279,7 @@ export function SampleRowsCompareDialog({
                     {rows.map(row => (
                       <td
                         key={`${row.id}-${col}`}
-                        className="max-w-[360px] border-r border-[var(--border-subtle)] px-3.5 py-3 last:border-r-0"
+                        className="overflow-hidden border-r border-[var(--border-subtle)] px-3.5 py-3 last:border-r-0"
                       >
                         {renderCompareCell(row.cells[col], {
                           api,

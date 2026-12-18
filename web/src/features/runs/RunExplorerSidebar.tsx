@@ -20,6 +20,7 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { Input } from '../../components/ui/input';
 import { Popover, PopoverContent, PopoverTrigger } from '../../components/ui/popover';
 import { Select } from '../../components/ui/select';
+import { CompactPageJumper } from '../../components/ui/table';
 import { RunTable } from './RunTable';
 
 const INNER_GROUP_PAGE_SIZE = 10;
@@ -2353,19 +2354,30 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
                 <span className="font-mono-num text-[11.5px]">/ {outerTotal}</span>
               </div>
 
-              <div className="flex items-center gap-0.5">
+              <div className="flex items-center gap-1">
                 <button
                   type="button"
                   disabled={safeOuterPage === 0}
                   onClick={() => setOuterPage(p => Math.max(0, p - 1))}
+                  title={t('metrics.prevPage')}
+                  aria-label={t('metrics.prevPage')}
                   className="inline-flex h-6 w-6 items-center justify-center rounded hover:bg-[var(--bg-hover)] disabled:opacity-35 cursor-pointer"
                 >
                   <ChevronLeft className="h-3.5 w-3.5" />
                 </button>
+                <CompactPageJumper
+                  compact
+                  showLabel={false}
+                  currentPage={safeOuterPage + 1}
+                  pageCount={totalOuterPages}
+                  onPageChange={p => setOuterPage(p - 1)}
+                />
                 <button
                   type="button"
                   disabled={safeOuterPage >= totalOuterPages - 1}
                   onClick={() => setOuterPage(p => Math.min(totalOuterPages - 1, p + 1))}
+                  title={t('metrics.nextPage')}
+                  aria-label={t('metrics.nextPage')}
                   className="inline-flex h-6 w-6 items-center justify-center rounded hover:bg-[var(--bg-hover)] disabled:opacity-35 cursor-pointer"
                 >
                   <ChevronRight className="h-3.5 w-3.5" />

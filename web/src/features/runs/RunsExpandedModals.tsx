@@ -1,4 +1,4 @@
-import type { MutableRefObject } from 'react';
+import { useMemo, type MutableRefObject } from 'react';
 import { ArrowUpRight, EyeOff, X } from 'lucide-react';
 import type { Run, XAxis } from '../../lib/api';
 import type { TooltipMode } from '../../lib/extendedTypes';
@@ -9,7 +9,17 @@ import { seriesToCsv, vizPanelToCsv, type CustomVizPanel } from '../../lib/panel
 import { Button } from '../../components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '../../components/ui/dialog';
 import { Input } from '../../components/ui/input';
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '../../components/ui/table';
+import {
+  ResizableTableHead,
+  Table,
+  TableBody,
+  TableCell,
+  TableColGroup,
+  TableHeader,
+  TableRow,
+  useResizableColumns,
+  type ColumnSpec,
+} from '../../components/ui/table';
 import { NotebookChart, type NotebookChartHandle } from '../../components/notebook/NotebookChart';
 import { ScalarBarChart, type PanelChartHandle } from '../../components/notebook/PanelCharts';
 import { OpenInTabButton } from '../../components/notebook/OpenInTabButton';
@@ -78,6 +88,18 @@ export function ExpandedMetricPanelBody({
 }: ExpandedMetricPanelBodyProps) {
   const { locale, t } = useI18n();
   const zh = locale === 'zh-CN';
+  const summaryColSpecs = useMemo<ColumnSpec[]>(
+    () => [
+      { id: 'run', defaultWidth: 240, minWidth: 110, maxWidth: 800 },
+      { id: 'axis', defaultWidth: 110, minWidth: 72, maxWidth: 320 },
+      { id: 'points', defaultWidth: 120, minWidth: 80, maxWidth: 320 },
+      { id: 'min', defaultWidth: 110, minWidth: 76, maxWidth: 320 },
+      { id: 'mean', defaultWidth: 120, minWidth: 76, maxWidth: 320 },
+      { id: 'max', defaultWidth: 110, minWidth: 76, maxWidth: 320 },
+    ],
+    [],
+  );
+  const summaryResize = useResizableColumns(summaryColSpecs, 'metrics:expanded-summary');
 
   return (
     <>
@@ -187,15 +209,16 @@ export function ExpandedMetricPanelBody({
         )}
 
         <div className="overflow-x-auto rounded-xl border border-[var(--border-subtle)]">
-          <Table>
+          <Table className="table-fixed" style={summaryResize.tableStyle}>
+            <TableColGroup columns={summaryColSpecs} widths={summaryResize.widths} />
             <TableHeader>
               <TableRow>
-                <TableHead>{zh ? '实验' : 'Run'}</TableHead>
-                <TableHead>{zh ? '横轴' : 'Axis'}</TableHead>
-                <TableHead>{zh ? '点数' : 'Points'}</TableHead>
-                <TableHead>{t('metrics.agg.min')}</TableHead>
-                <TableHead>{t('metrics.agg.mean')}</TableHead>
-                <TableHead>{t('metrics.agg.max')}</TableHead>
+                <ResizableTableHead colId="run" resize={summaryResize}>{zh ? '实验' : 'Run'}</ResizableTableHead>
+                <ResizableTableHead colId="axis" resize={summaryResize}>{zh ? '横轴' : 'Axis'}</ResizableTableHead>
+                <ResizableTableHead colId="points" resize={summaryResize}>{zh ? '点数' : 'Points'}</ResizableTableHead>
+                <ResizableTableHead colId="min" resize={summaryResize}>{t('metrics.agg.min')}</ResizableTableHead>
+                <ResizableTableHead colId="mean" resize={summaryResize}>{t('metrics.agg.mean')}</ResizableTableHead>
+                <ResizableTableHead colId="max" resize={summaryResize}>{t('metrics.agg.max')}</ResizableTableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -210,21 +233,22 @@ export function ExpandedMetricPanelBody({
                           if (onOpenRunPage) onOpenRunPage(s.run_id);
                           else onInspectRun(s.run_id);
                         }}
-                        className="inline-flex items-center gap-1.5 cursor-pointer"
+                        title={runLabelMap.get(s.run_id) ?? s.run_id}
+                        className="flex w-full min-w-0 items-center gap-1.5 cursor-pointer"
                       >
-                        <span className="h-2 w-2 rounded-full" style={{ background: runColorMap.get(s.run_id) ?? '#2563eb' }} />
-                        <span>{runLabelMap.get(s.run_id) ?? s.run_id}</span>
+                        <span className="h-2 w-2 shrink-0 rounded-full" style={{ background: runColorMap.get(s.run_id) ?? '#2563eb' }} />
+                        <span className="min-w-0 truncate">{runLabelMap.get(s.run_id) ?? s.run_id}</span>
                       </button>
                     </TableCell>
-                    <TableCell className="font-mono-num text-xs text-[var(--ink-secondary)]">
+                    <TableCell className="truncate font-mono-num text-xs text-[var(--ink-secondary)]">
                       {expandedMetric.spec.axis === 'defined'
                         ? (expandedScope?.axes[s.run_id]?.[mk]?.replace(/^_step$/, t('metrics.axis.step')) || t('metrics.axis.step'))
                         : t(`metrics.axis.${expandedMetric.spec.axis}` as const)}
                     </TableCell>
-                    <TableCell className="font-mono-num text-xs">{s.points.length} / {s.original_count}</TableCell>
-                    <TableCell className="font-mono-num text-xs">{formatCompactNumber(s.statistics.min, 5)}</TableCell>
-                    <TableCell className="font-mono-num text-xs font-medium">{formatCompactNumber(s.statistics.mean, 6)}</TableCell>
-                    <TableCell className="font-mono-num text-xs">{formatCompactNumber(s.statistics.max, 5)}</TableCell>
+                    <TableCell className="truncate font-mono-num text-xs">{s.points.length} / {s.original_count}</TableCell>
+                    <TableCell className="truncate font-mono-num text-xs">{formatCompactNumber(s.statistics.min, 5)}</TableCell>
+                    <TableCell className="truncate font-mono-num text-xs font-medium">{formatCompactNumber(s.statistics.mean, 6)}</TableCell>
+                    <TableCell className="truncate font-mono-num text-xs">{formatCompactNumber(s.statistics.max, 5)}</TableCell>
                   </TableRow>
                 )),
               )}
