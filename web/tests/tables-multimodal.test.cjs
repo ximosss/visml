@@ -2,7 +2,9 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const {
   computeRowCompareDiffs,
+  formatSampleColumnDisplay,
   formatTableFieldDisplay,
+  formatVisibleColumnName,
   isMediaRef,
   isMediaRefList,
   isSummaryTableEntry,
@@ -10,6 +12,8 @@ const {
   resolveTableSortField,
   sampleCellField,
   serializeFilterRules,
+  toTableQueryFilter,
+  toTableQuerySort,
 } = require('../.test-build/lib/tables.js');
 const { buildRawTraceEntries } = require('../.test-build/lib/rollouts.js');
 
@@ -158,7 +162,54 @@ test('scoped cell field helpers disambiguate reserved column names and report un
   assert.equal(resolveTableSortField(sampleCellField('key'), tableWithKeyCol), 'cell:key');
   assert.equal(resolveTableSortField(sampleCellField('key'), tableWithoutKeyCol), 'step');
   assert.equal(resolveTableSortField('step', tableWithoutKeyCol), 'step');
-  assert.equal(formatTableFieldDisplay('cell:key', false), 'key');
+  assert.equal(formatTableFieldDisplay('cell:key', false), 'key (col)');
+  assert.equal(formatTableFieldDisplay('cell:key', true), 'key（列）');
   assert.equal(formatTableFieldDisplay('key', false), 'Table');
   assert.equal(formatTableFieldDisplay('key', true), '表名');
+});
+
+test('trailing whitespace, localized system display collisions, and explicit scope query payloads', () => {
+  // Trailing/leading spaces remain intact through serializeFilterRules, partitionTableFilters, and API payloads
+  const cols = new Set(['category ', 'category', 'cell:price', 'meta:step', 'Step', 'Run', 'Table', '步数', '实验', '表名']);
+  const rules = [
+    { id: '1', field: sampleCellField('category '), op: 'eq', value: 'A' },
+    { id: '2', field: sampleCellField('category'), op: 'eq', value: 'B' },
+    { id: '3', field: sampleCellField('cell:price'), op: 'eq', value: '2' },
+    { id: '4', field: sampleCellField('meta:step'), op: 'eq', value: '2' },
+    { id: '5', field: 'step', op: 'eq', value: '8' },
+  ];
+  const partitioned = partitionTableFilters(rules, cols);
+  assert.equal(partitioned.unapplied.length, 0);
+  assert.deepEqual(
+    partitioned.applicable.map(toTableQueryFilter),
+    [
+      { field: 'category ', scope: 'cell', op: 'eq', value: 'A' },
+      { field: 'category', scope: 'cell', op: 'eq', value: 'B' },
+      { field: 'cell:price', scope: 'cell', op: 'eq', value: '2' },
+      { field: 'meta:step', scope: 'cell', op: 'eq', value: '2' },
+      { field: 'step', scope: 'meta', op: 'eq', value: '8' },
+    ],
+  );
+  assert.deepEqual(toTableQuerySort(sampleCellField('category ')), { sort_by: 'category ', sort_scope: 'cell' });
+  assert.deepEqual(toTableQuerySort(sampleCellField('meta:step')), { sort_by: 'meta:step', sort_scope: 'cell' });
+  assert.deepEqual(toTableQuerySort('step'), { sort_by: 'step', sort_scope: 'meta' });
+
+  // Visible whitespace markers distinguish `category ` from `category`
+  assert.equal(formatVisibleColumnName('category '), 'category␣');
+  assert.equal(formatVisibleColumnName(' category'), '␣category');
+  assert.equal(formatVisibleColumnName('category'), 'category');
+  assert.equal(formatTableFieldDisplay(sampleCellField('category '), false), 'category␣');
+
+  // Localized system display name collisions (EN & ZH)
+  assert.equal(formatSampleColumnDisplay('Step', false), 'Step (col)');
+  assert.equal(formatSampleColumnDisplay('Run', false), 'Run (col)');
+  assert.equal(formatSampleColumnDisplay('Table', false), 'Table (col)');
+  assert.equal(formatSampleColumnDisplay('Row #', false), 'Row # (col)');
+  assert.equal(formatSampleColumnDisplay('步数', true), '步数（列）');
+  assert.equal(formatSampleColumnDisplay('实验', true), '实验（列）');
+  assert.equal(formatSampleColumnDisplay('表名', true), '表名（列）');
+  assert.equal(formatSampleColumnDisplay('行号', true), '行号（列）');
+  assert.equal(formatSampleColumnDisplay('prompt', false), 'prompt');
+  assert.equal(formatTableFieldDisplay(sampleCellField('Step'), false), 'Step (col)');
+  assert.equal(formatTableFieldDisplay(sampleCellField('步数'), true), '步数（列）');
 });

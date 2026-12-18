@@ -372,7 +372,7 @@ def test_duplicate_step_row_id_lookup_and_reserved_column_names():
         run_ids=["r1"],
         keys=["samples"],
         step=7,
-        filters=[{"field": "meta:row_index", "op": "eq", "value": "0"}],
+        filters=[{"field": "row_index", "scope": "meta", "op": "eq", "value": "0"}],
         limit=10,
     )
     assert all_rows["total"] == 2
@@ -407,11 +407,11 @@ def test_duplicate_step_row_id_lookup_and_reserved_column_names():
     assert exact_rec["total"] == 1
     assert exact_rec["items"][0]["id"] == retry_id
 
-    # User columns named key / step / run_id / row_index filter & sort cleanly via cell:<name>
+    # User columns named key / step / run_id / row_index filter & sort cleanly via scope="cell"
     blue_only = tables.query_tables(
         "dup-and-reserved-proj",
         keys=["samples"],
-        filters=[{"field": "cell:key", "op": "eq", "value": "blue"}],
+        filters=[{"field": "key", "scope": "cell", "op": "eq", "value": "blue"}],
     )
     assert blue_only["total"] == 1
     assert blue_only["items"][0]["cells"]["uid"] == "retry"
@@ -419,7 +419,7 @@ def test_duplicate_step_row_id_lookup_and_reserved_column_names():
     cell_step = tables.query_tables(
         "dup-and-reserved-proj",
         keys=["samples"],
-        filters=[{"field": "cell:step", "op": "gt", "value": "500"}],
+        filters=[{"field": "step", "scope": "cell", "op": "gt", "value": "500"}],
     )
     assert cell_step["total"] == 1
     assert cell_step["items"][0]["cells"]["uid"] == "original"
@@ -427,7 +427,9 @@ def test_duplicate_step_row_id_lookup_and_reserved_column_names():
     cell_run_id = tables.query_tables(
         "dup-and-reserved-proj",
         keys=["samples"],
-        filters=[{"field": "cell:run_id", "op": "eq", "value": "custom-run-b"}],
+        filters=[
+            {"field": "run_id", "scope": "cell", "op": "eq", "value": "custom-run-b"}
+        ],
     )
     assert cell_run_id["total"] == 1
     assert cell_run_id["items"][0]["cells"]["uid"] == "retry"
@@ -435,16 +437,17 @@ def test_duplicate_step_row_id_lookup_and_reserved_column_names():
     cell_row_index = tables.query_tables(
         "dup-and-reserved-proj",
         keys=["samples"],
-        filters=[{"field": "cell:row_index", "op": "eq", "value": "42"}],
+        filters=[{"field": "row_index", "scope": "cell", "op": "eq", "value": "42"}],
     )
     assert cell_row_index["total"] == 1
     assert cell_row_index["items"][0]["cells"]["uid"] == "original"
 
-    # Sorting by cell:step sorts by user column (111 vs 999), not system step (both 7)
+    # Sorting by user column `step` via sort_scope="cell" sorts by 111 vs 999, not system step (both 7)
     sorted_asc = tables.query_tables(
         "dup-and-reserved-proj",
         keys=["samples"],
-        sort_by="cell:step",
+        sort_by="step",
+        sort_scope="cell",
         descending=False,
     )
     assert [r["cells"]["uid"] for r in sorted_asc["items"]] == ["retry", "original"]
@@ -457,11 +460,11 @@ def test_duplicate_step_row_id_lookup_and_reserved_column_names():
     assert sys_key["total"] == 2
     sys_key_miss = tables.query_tables(
         "dup-and-reserved-proj",
-        filters=[{"field": "meta:key", "op": "eq", "value": "blue"}],
+        filters=[{"field": "key", "scope": "meta", "op": "eq", "value": "blue"}],
     )
     assert sys_key_miss["total"] == 0
 
-    # HTTP API contract accepts row_ids and cell: filters
+    # HTTP API contract accepts row_ids, scope="cell", and sort_scope="cell"
     with TestClient(create_app(lock=False, allowed_hosts=["testserver"])) as client:
         resp = client.post(
             "/api/vis/v1/projects/dup-and-reserved-proj/tables/query",
@@ -474,8 +477,191 @@ def test_duplicate_step_row_id_lookup_and_reserved_column_names():
             "/api/vis/v1/projects/dup-and-reserved-proj/tables/query",
             json={
                 "keys": ["samples"],
-                "filters": [{"field": "cell:key", "op": "eq", "value": "blue"}],
+                "filters": [
+                    {"field": "key", "scope": "cell", "op": "eq", "value": "blue"}
+                ],
+                "sort_by": "step",
+                "sort_scope": "cell",
+                "descending": False,
             },
         )
         assert resp_cell.status_code == 200
         assert [r["cells"]["uid"] for r in resp_cell.json()["items"]] == ["retry"]
+
+
+def test_table_field_legacy_compat_long_names_and_trailing_spaces():
+    """Verify legacy prefix compatibility, 251/252/256/257 column length bounds, and trailing-space columns."""
+    col_251 = "feature_" + ("a" * 243)
+    col_252 = "feature_" + ("b" * 244)
+    col_256 = "feature_" + ("c" * 248)
+    col_257 = "feature_" + ("d" * 249)
+    assert (len(col_251), len(col_252), len(col_256), len(col_257)) == (
+        251,
+        252,
+        256,
+        257,
+    )
+
+    run = trackio.init(
+        project="field-edge-proj",
+        id="r1",
+        name="r1",
+        auto_log_cpu=False,
+        auto_log_gpu=False,
+    )
+    run.log(
+        {
+            "edge": trackio.Table(
+                columns=[
+                    "uid",
+                    "price",
+                    "cell:price",
+                    "meta:step",
+                    "category ",
+                    "category",
+                    col_251,
+                    col_252,
+                    col_256,
+                    col_257,
+                ],
+                data=[
+                    [1, 10, 2, 2, "A", "B", "blue", "blue", "blue", "blue"],
+                    [2, 2, 99, 99, "B", "A", "red", "red", "red", "red"],
+                    [3, 30, 2, 2, "C", "C", "green", "green", "green", "green"],
+                ],
+            )
+        },
+        step=5,
+    )
+    run.finish()
+
+    for live_mode in (False, True):
+        # 1. Legacy unscoped queries preserve literal `cell:price` and `meta:step` column names
+        legacy_cell_prefix = tables.query_tables(
+            "field-edge-proj",
+            keys=["edge"],
+            filters=[{"field": "cell:price", "op": "eq", "value": "2"}],
+            live=live_mode,
+        )
+        assert [r["cells"]["uid"] for r in legacy_cell_prefix["items"]] == [1, 3]
+
+        legacy_meta_prefix = tables.query_tables(
+            "field-edge-proj",
+            keys=["edge"],
+            filters=[{"field": "meta:step", "op": "eq", "value": "2"}],
+            live=live_mode,
+        )
+        assert [r["cells"]["uid"] for r in legacy_meta_prefix["items"]] == [1, 3]
+
+        legacy_price = tables.query_tables(
+            "field-edge-proj",
+            keys=["edge"],
+            filters=[{"field": "price", "op": "eq", "value": "2"}],
+            live=live_mode,
+        )
+        assert [r["cells"]["uid"] for r in legacy_price["items"]] == [2]
+
+        # Scoped queries also address literal `cell:price`, `meta:step`, and `price` unambiguously
+        scoped_cell_prefix = tables.query_tables(
+            "field-edge-proj",
+            keys=["edge"],
+            filters=[
+                {"field": "cell:price", "scope": "cell", "op": "eq", "value": "2"}
+            ],
+            live=live_mode,
+        )
+        assert [r["cells"]["uid"] for r in scoped_cell_prefix["items"]] == [1, 3]
+
+        scoped_meta_step = tables.query_tables(
+            "field-edge-proj",
+            keys=["edge"],
+            filters=[{"field": "step", "scope": "meta", "op": "eq", "value": "5"}],
+            live=live_mode,
+        )
+        assert scoped_meta_step["total"] == 3
+
+        # 2. Trailing-space columns (`category ` vs `category`) filter & sort independently
+        trailing_eq = tables.query_tables(
+            "field-edge-proj",
+            keys=["edge"],
+            filters=[{"field": "category ", "scope": "cell", "op": "eq", "value": "A"}],
+            live=live_mode,
+        )
+        assert [r["cells"]["uid"] for r in trailing_eq["items"]] == [1]
+
+        plain_eq = tables.query_tables(
+            "field-edge-proj",
+            keys=["edge"],
+            filters=[{"field": "category", "scope": "cell", "op": "eq", "value": "A"}],
+            live=live_mode,
+        )
+        assert [r["cells"]["uid"] for r in plain_eq["items"]] == [2]
+
+        sort_trailing_asc = tables.query_tables(
+            "field-edge-proj",
+            keys=["edge"],
+            sort_by="category ",
+            sort_scope="cell",
+            descending=False,
+            live=live_mode,
+        )
+        assert [r["cells"]["uid"] for r in sort_trailing_asc["items"]] == [1, 2, 3]
+
+        sort_plain_asc = tables.query_tables(
+            "field-edge-proj",
+            keys=["edge"],
+            sort_by="category",
+            sort_scope="cell",
+            descending=False,
+            live=live_mode,
+        )
+        assert [r["cells"]["uid"] for r in sort_plain_asc["items"]] == [2, 1, 3]
+
+        sort_trailing_desc = tables.query_tables(
+            "field-edge-proj",
+            keys=["edge"],
+            sort_by="category ",
+            sort_scope="cell",
+            descending=True,
+            live=live_mode,
+        )
+        assert [r["cells"]["uid"] for r in sort_trailing_desc["items"]] == [3, 2, 1]
+
+    # 3. Raw column length bounds: 251, 252, 256 succeed; 257 is rejected with HTTP 400
+    with TestClient(create_app(lock=False, allowed_hosts=["testserver"])) as client:
+        for col_ok in (col_251, col_252, col_256):
+            resp = client.post(
+                "/api/vis/v1/projects/field-edge-proj/tables/query",
+                json={
+                    "keys": ["edge"],
+                    "filters": [
+                        {"field": col_ok, "scope": "cell", "op": "eq", "value": "blue"}
+                    ],
+                    "sort_by": col_ok,
+                    "sort_scope": "cell",
+                    "descending": False,
+                },
+            )
+            assert resp.status_code == 200, f"Expected 200 for len={len(col_ok)}"
+            assert [r["cells"]["uid"] for r in resp.json()["items"]] == [1]
+
+        resp_257 = client.post(
+            "/api/vis/v1/projects/field-edge-proj/tables/query",
+            json={
+                "keys": ["edge"],
+                "filters": [
+                    {"field": col_257, "scope": "cell", "op": "eq", "value": "blue"}
+                ],
+            },
+        )
+        assert resp_257.status_code == 400
+
+        resp_sort_257 = client.post(
+            "/api/vis/v1/projects/field-edge-proj/tables/query",
+            json={
+                "keys": ["edge"],
+                "sort_by": col_257,
+                "sort_scope": "cell",
+            },
+        )
+        assert resp_sort_257.status_code == 400

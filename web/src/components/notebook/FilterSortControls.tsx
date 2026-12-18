@@ -18,6 +18,7 @@ export interface UniversalFilterPopoverProps {
   fields: FieldOption[];
   filters: StructuredFilterRule[];
   onChangeFilters: (next: StructuredFilterRule[]) => void;
+  formatField?: (field: string) => string;
   labelClassName?: string;
   triggerClassName?: string;
 }
@@ -26,6 +27,7 @@ export function UniversalFilterPopover({
   fields,
   filters,
   onChangeFilters,
+  formatField,
   labelClassName,
   triggerClassName,
 }: UniversalFilterPopoverProps) {
@@ -120,7 +122,9 @@ export function UniversalFilterPopover({
                 className="flex items-center justify-between gap-2 rounded-lg bg-[var(--bg-subtle)] px-2 py-1 font-mono-num text-[11px]"
               >
                 <span className="truncate text-[var(--ink-primary)]">
-                  <span className="text-[var(--ink-secondary)]">{fieldLabelMap.get(rule.field) ?? rule.field}</span>{' '}
+                  <span className="whitespace-pre text-[var(--ink-secondary)]">
+                    {fieldLabelMap.get(rule.field) ?? (formatField ? formatField(rule.field) : rule.field)}
+                  </span>{' '}
                   <span className="text-[var(--accent)]">{formatFilterOp(rule.op)}</span>{' '}
                   <span>{rule.value}</span>
                 </span>
@@ -191,6 +195,7 @@ export interface UniversalSortPopoverProps {
   sortBy: string;
   descending: boolean;
   onChangeSort: (field: string, descending: boolean) => void;
+  formatField?: (field: string) => string;
   labelClassName?: string;
   triggerClassName?: string;
 }
@@ -200,12 +205,13 @@ export function UniversalSortPopover({
   sortBy,
   descending,
   onChangeSort,
+  formatField,
   labelClassName,
   triggerClassName,
 }: UniversalSortPopoverProps) {
   const { locale } = useI18n();
   const zh = locale === 'zh-CN';
-  const activeLabel = fields.find(f => f.value === sortBy)?.label ?? sortBy;
+  const activeLabel = fields.find(f => f.value === sortBy)?.label ?? (formatField ? formatField(sortBy) : sortBy);
   const sortTitle = zh
     ? `排序：${activeLabel}（${descending ? '降序' : '升序'}）`
     : `Sort: ${activeLabel} (${descending ? 'desc' : 'asc'})`;
@@ -221,7 +227,7 @@ export function UniversalSortPopover({
           aria-label={sortTitle}
         >
           <ArrowUpDown className="h-3.5 w-3.5 shrink-0" strokeWidth={1.65} />
-          <span className={cn('max-w-[110px] truncate font-mono-num', labelClassName)}>{activeLabel}</span>
+          <span className={cn('max-w-[110px] truncate whitespace-pre font-mono-num', labelClassName)}>{activeLabel}</span>
           {descending ? <ArrowDown className="h-3 w-3 shrink-0 text-[var(--ink-muted)]" /> : <ArrowUp className="h-3 w-3 shrink-0 text-[var(--ink-muted)]" />}
         </Button>
       </PopoverTrigger>
@@ -276,6 +282,7 @@ export interface ActiveFilterChipsProps {
   filters: StructuredFilterRule[];
   onRemove: (id: string) => void;
   onClearAll: () => void;
+  formatField?: (field: string) => string;
   className?: string;
 }
 
@@ -284,6 +291,7 @@ export function ActiveFilterChips({
   filters,
   onRemove,
   onClearAll,
+  formatField,
   className,
 }: ActiveFilterChipsProps) {
   const { locale } = useI18n();
@@ -303,7 +311,9 @@ export function ActiveFilterChips({
           key={rule.id}
           className="inline-flex max-w-full items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 font-mono-num"
         >
-          <span className="max-w-[160px] truncate text-[var(--ink-secondary)]">{fieldLabelMap?.get(rule.field) ?? rule.field}</span>
+          <span className="max-w-[160px] truncate whitespace-pre text-[var(--ink-secondary)]">
+            {fieldLabelMap?.get(rule.field) ?? (formatField ? formatField(rule.field) : rule.field)}
+          </span>
           <span className="shrink-0 text-[var(--accent)]">{formatFilterOp(rule.op)}</span>
           <span className="max-w-[200px] truncate text-[var(--ink-primary)]" title={rule.value}>{rule.value}</span>
           <button

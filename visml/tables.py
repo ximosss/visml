@@ -422,24 +422,82 @@ _SAMPLE_COLUMN_HINTS = frozenset(
 )
 
 
+_FIELD_SCOPES = frozenset({"cell", "meta"})
+_META_FIELD_ALIASES: dict[str, str] = {
+    "run": "run_id",
+    "run_id": "run_id",
+    "__run__": "run_id",
+    "step": "step",
+    "__step__": "step",
+    "row_index": "row_index",
+    "#row": "row_index",
+    "key": "key",
+    "record_id": "record_id",
+    "id": "id",
+    "row_id": "id",
+}
+_LEGACY_META_FIELDS = frozenset(
+    {"run", "run_id", "__run__", "step", "__step__", "row_index", "#row", "key"}
+)
+
+
+def _resolve_table_field_ref(
+    field: str,
+    scope: str | None = None,
+    *,
+    error_label: str = "Invalid filter field",
+) -> tuple[str, str]:
+    """Resolve a table field reference into `(kind, name)`.
+
+    When `scope` is omitted (`None`), preserve legacy raw-column semantics so
+    literal column names such as `cell:price` or `meta:step` are never
+    reinterpreted as prefixes. Explicit `scope="cell"` preserves exact column
+    characters (including trailing spaces) and checks raw column length <= 256.
+    """
+    if scope is not None and (not isinstance(scope, str) or scope not in _FIELD_SCOPES):
+        raise ValueError(f"Invalid field scope: {scope}")
+    if not isinstance(field, str):
+        raise ValueError(error_label)
+    if scope == "cell":
+        if not field or len(field) > 256:
+            raise ValueError(error_label)
+        return ("cell", field)
+    if scope == "meta":
+        stripped = field.strip()
+        meta_name = _META_FIELD_ALIASES.get(stripped)
+        if meta_name is None:
+            raise ValueError(error_label)
+        return ("meta", meta_name)
+    stripped = field.strip()
+    if not stripped or len(field) > 256:
+        raise ValueError(error_label)
+    if stripped in _LEGACY_META_FIELDS:
+        return ("meta", _META_FIELD_ALIASES[stripped])
+    return ("cell", stripped)
+
+
 def _normalize_filter_rules(
     filters: list[dict[str, Any]] | None,
-) -> list[tuple[str, str, Any]]:
+) -> list[tuple[str, str, str, Any]]:
     if not filters:
         return []
     if not isinstance(filters, list) or len(filters) > 30:
         raise ValueError("filters must be a list of at most 30 rules")
-    normalized: list[tuple[str, str, Any]] = []
+    normalized: list[tuple[str, str, str, Any]] = []
     for rule in filters:
         if not isinstance(rule, dict):
             raise ValueError("Each filter rule must be an object")
         field = rule.get("field")
+        scope = rule.get("scope")
         op = rule.get("op")
-        if not isinstance(field, str) or not field.strip() or len(field) > 256:
-            raise ValueError("Invalid filter field")
+        kind, name = _resolve_table_field_ref(
+            field,  # type: ignore[arg-type]
+            scope,
+            error_label="Invalid filter field",
+        )
         if not isinstance(op, str) or op not in _FILTER_OPS:
             raise ValueError(f"Invalid filter op: {op}")
-        normalized.append((field.strip(), op, rule.get("value")))
+        normalized.append((kind, name, op, rule.get("value")))
     return normalized
 
 
@@ -500,40 +558,10 @@ def _matches_filter_value(raw: Any, op: str, target: Any) -> bool:
     return raw_num <= tgt_num
 
 
-_META_FIELD_ALIASES: dict[str, str] = {
-    "run": "run_id",
-    "run_id": "run_id",
-    "__run__": "run_id",
-    "step": "step",
-    "__step__": "step",
-    "row_index": "row_index",
-    "#row": "row_index",
-    "key": "key",
-    "record_id": "record_id",
-    "id": "id",
-    "row_id": "id",
-}
-
-
-def _resolve_table_field_ref(field: str) -> tuple[str, str]:
-    """Disambiguate explicit user cell columns (`cell:<name>`) from system metadata (`meta:<name>`)."""
-    if field.startswith("cell:") and len(field) > 5:
-        return ("cell", field[5:])
-    if field.startswith("meta:") and len(field) > 5:
-        meta_name = _META_FIELD_ALIASES.get(field[5:])
-        if meta_name is not None:
-            return ("meta", meta_name)
-    bare_meta = _META_FIELD_ALIASES.get(field)
-    if bare_meta in ("run_id", "step", "row_index", "key"):
-        return ("meta", bare_meta)
-    return ("cell", field)
-
-
-def _table_row_field(item: dict[str, Any], field: str) -> Any:
-    kind, name = _resolve_table_field_ref(field)
-    if kind == "meta":
-        return item.get(name)
-    return item["cells"].get(name)
+def _table_row_field(item: dict[str, Any], field_kind: str, field_name: str) -> Any:
+    if field_kind == "meta":
+        return item.get(field_name)
+    return item["cells"].get(field_name)
 
 
 def _sort_key_for_value(val: Any) -> tuple[int, float, str]:
@@ -816,8 +844,9 @@ def _query_tables_indexed(
     step_min: int | None,
     step_max: int | None,
     needle: str | None,
-    rules: list[tuple[str, str, Any]],
-    sort_field: str,
+    rules: list[tuple[str, str, str, Any]],
+    sort_kind: str,
+    sort_name: str,
     descending: bool,
     limit: int,
     offset: int,
@@ -869,12 +898,11 @@ def _query_tables_indexed(
 
     sql_clauses = list(base_clauses)
     sql_args = list(base_args)
-    remaining_rules: list[tuple[str, str, Any]] = []
-    for field, op, target in rules:
+    remaining_rules: list[tuple[str, str, str, Any]] = []
+    for field_kind, field_name, op, target in rules:
         target_str = "" if target is None else str(target).strip()
         if not target_str:
             continue
-        field_kind, field_name = _resolve_table_field_ref(field)
         if field_kind == "meta" and field_name in ("step", "row_index", "record_id"):
             col = "metric_id" if field_name == "record_id" else field_name
             num = _to_float(target)
@@ -908,7 +936,7 @@ def _query_tables_indexed(
                 sql_clauses.append(f"lower({col}) != ?")
                 sql_args.append(target_str.lower())
                 continue
-        remaining_rules.append((field, op, target))
+        remaining_rules.append((field_kind, field_name, op, target))
 
     if needle is not None:
         sql_clauses.append("instr(search_text, ?) > 0")
@@ -917,7 +945,6 @@ def _query_tables_indexed(
     base_where = " WHERE " + " AND ".join(base_clauses) if base_clauses else ""
     full_where = " WHERE " + " AND ".join(sql_clauses) if sql_clauses else ""
 
-    sort_kind, sort_name = _resolve_table_field_ref(sort_field)
     sql_sort_map = {
         "step": f"step {'DESC' if descending else 'ASC'}, run_id ASC, metric_id ASC, row_index ASC",
         "run_id": f"lower(run_id) {'DESC' if descending else 'ASC'}, step DESC, metric_id ASC, row_index ASC",
@@ -1029,20 +1056,20 @@ def _query_tables_indexed(
             read_guard.check_cancelled()
             item = _row_to_item(row)
             if all(
-                _matches_filter_value(_table_row_field(item, f), op, target)
-                for f, op, target in remaining_rules
+                _matches_filter_value(_table_row_field(item, fk, fn), op, target)
+                for fk, fn, op, target in remaining_rules
             ):
                 yield item
 
     page, total = rollout_index.ranked_page(
         matches,
-        lambda item: _table_row_field(item, sort_field),
+        lambda item: _table_row_field(item, sort_kind, sort_name),
         _sort_key_for_value,
         descending,
         offset,
         limit,
         token=rank_token,
-        query=[full_where, sql_args, remaining_rules, sort_field],
+        query=[full_where, sql_args, remaining_rules, sort_kind, sort_name],
         tie=lambda item: (
             -item["step"],
             item["run_id"],
@@ -1074,6 +1101,7 @@ def query_tables(
     search: str | None = None,
     filters: list[dict[str, Any]] | None = None,
     sort_by: str = "step",
+    sort_scope: str | None = None,
     descending: bool = True,
     limit: int = 200,
     offset: int = 0,
@@ -1107,7 +1135,14 @@ def query_tables(
     needle = (
         search.strip().lower() if isinstance(search, str) and search.strip() else None
     )
-    sort_field = (sort_by or "step").strip()
+    if sort_scope is None and (not isinstance(sort_by, str) or not sort_by.strip()):
+        sort_kind, sort_name = ("meta", "step")
+    else:
+        sort_kind, sort_name = _resolve_table_field_ref(
+            sort_by,
+            sort_scope,
+            error_label="Invalid sort_by",
+        )
 
     with rollout_index.snapshot(project, "samples", db, _sync_table_rows) as conn:
         high, token = rollout_index.window(
@@ -1128,7 +1163,8 @@ def query_tables(
             step_max=step_max,
             needle=needle,
             rules=rules,
-            sort_field=sort_field,
+            sort_kind=sort_kind,
+            sort_name=sort_name,
             descending=descending,
             limit=limit,
             offset=offset,

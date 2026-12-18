@@ -65,7 +65,7 @@ async function fetchSampleRow(api: Api, projectId: string, ref: SampleRowRef, si
     keys: [ref.key],
     ...(ref.recordId !== undefined ? { record_id: ref.recordId } : {}),
     step: ref.step,
-    filters: [{ field: 'meta:row_index', op: 'eq', value: String(ref.rowIndex) }],
+    filters: [{ field: 'row_index', scope: 'meta', op: 'eq', value: String(ref.rowIndex) }],
     limit: 2,
   }, signal);
   if (result.total > 1 || result.items.length > 1) {

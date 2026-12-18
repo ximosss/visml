@@ -1,5 +1,5 @@
 import { useRolloutPage } from '../../lib/useRolloutPage';
-import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDown, ArrowUp, ChevronDown, ChevronRight, Columns3, GitCompare, GripVertical, Layers, Maximize2, MoreHorizontal, RotateCcw,
 } from 'lucide-react';
@@ -9,11 +9,14 @@ import type {
 import {
   formatFilterOp,
   formatTableFieldDisplay,
+  formatVisibleColumnName,
   isMediaRef,
   isMediaRefList,
   partitionTableFilters,
   resolveTableSortField,
   sampleCellField,
+  toTableQueryFilter,
+  toTableQuerySort,
 } from '../../lib/tables';
 import { formatCompactNumber, runColor, shortRunLabel } from '../../lib/colors';
 import { cn } from '../../lib/cn';
@@ -49,33 +52,41 @@ export interface TableRowsSnapshotPayload {
   querySig: string;
 }
 
-function TriStateCheckbox({
+export function TriStateCheckbox({
   checked,
   indeterminate = false,
   onChange,
   ariaLabel,
   title,
+  disabled = false,
 }: {
   checked: boolean;
   indeterminate?: boolean;
   onChange: () => void;
   ariaLabel: string;
   title?: string;
+  disabled?: boolean;
 }) {
   const ref = useRef<HTMLInputElement | null>(null);
-  useEffect(() => {
-    if (ref.current) ref.current.indeterminate = indeterminate && !checked;
-  }, [indeterminate, checked]);
+  const shouldBeIndeterminate = indeterminate && !checked;
+
+  useLayoutEffect(() => {
+    if (ref.current) ref.current.indeterminate = shouldBeIndeterminate;
+  });
 
   return (
     <input
       ref={ref}
       type="checkbox"
       checked={checked}
-      onChange={onChange}
+      disabled={disabled}
+      onChange={e => {
+        e.currentTarget.indeterminate = shouldBeIndeterminate;
+        onChange();
+      }}
       aria-label={ariaLabel}
       title={title}
-      className="accent-[var(--accent)] cursor-pointer"
+      className="accent-[var(--accent)] cursor-pointer disabled:cursor-not-allowed disabled:opacity-45"
     />
   );
 }
@@ -102,6 +113,7 @@ export interface CollapsibleTableSectionProps {
   /** When grouped by Run, expand only the first run group by default (used for Metrics summary tables). */
   defaultExpandOnlyFirstRunGroup?: boolean;
   search?: string;
+  searchPending?: boolean;
   filters?: StructuredFilterRule[];
   sortBy?: string;
   descending?: boolean;
@@ -216,6 +228,7 @@ export function CollapsibleTableSection({
   defaultGroupByRun = false,
   defaultExpandOnlyFirstRunGroup = false,
   search = '',
+  searchPending = false,
   filters = [],
   sortBy,
   descending,
@@ -259,14 +272,21 @@ export function CollapsibleTableSection({
   const [hiddenCols, setHiddenCols] = useState<Set<string>>(() => new Set());
   const [offset, setOffset] = useState(0);
 
-  const [rows, setRows] = useState<TableRowRecord[]>([]);
-  const [total, setTotal] = useState<number | null>(null);
+  const [loadedData, setLoadedData] = useState<{
+    rows: TableRowRecord[];
+    total: number;
+    identity: string;
+    pageKey: string;
+    offset: number;
+  } | null>(null);
   const [columns, setColumns] = useState<string[]>(() => entry.columns);
 
 
   const [inspectRow, setInspectRow] = useState<TableRowRecord | null>(null);
   const [limitNotice, setLimitNotice] = useState(false);
   const sectionRef = useRef<HTMLElement | null>(null);
+  const tableWrapRef = useRef<HTMLDivElement | null>(null);
+  const lastTableHeightRef = useRef<number>(0);
   const [isNearViewport, setIsNearViewport] = useState(() => typeof IntersectionObserver === 'undefined');
 
 
@@ -326,19 +346,44 @@ export function CollapsibleTableSection({
     querySortBy,
     effectiveDescending,
   ]);
+  const targetPageKey = JSON.stringify([queryIdentity, offset]);
   const snapshotKey = JSON.stringify([queryIdentity, offset, offset > 0 ? 'pinned' : effectiveRevision]);
   const snapshotKeyRef = useRef(snapshotKey);
   snapshotKeyRef.current = snapshotKey;
+  const expandedRef = useRef(expanded);
+  expandedRef.current = expanded;
+  const searchPendingRef = useRef(searchPending);
+  searchPendingRef.current = searchPending;
+  const loadedDataRef = useRef(loadedData);
+  loadedDataRef.current = loadedData;
+  const loadedSnapshotKeyRef = useRef<string | null>(null);
 
   useEffect(() => {
     if (noRuns) {
-      setRows([]);
-      setTotal(0);
+      loadedSnapshotKeyRef.current = snapshotKey;
+      setLoadedData({ rows: [], total: 0, identity: queryIdentity, pageKey: targetPageKey, offset });
       onRowsSnapshotRef.current?.(entry.key, { rows: [], total: 0, querySig: snapshotKey });
       return;
     }
+    if (!expanded || searchPending) {
+      onRowsSnapshotRef.current?.(entry.key, null);
+      return;
+    }
+    const currentLoaded = loadedDataRef.current;
+    if (
+      loadedSnapshotKeyRef.current === snapshotKey
+      && currentLoaded
+      && currentLoaded.pageKey === targetPageKey
+    ) {
+      onRowsSnapshotRef.current?.(entry.key, {
+        rows: currentLoaded.rows,
+        total: currentLoaded.total,
+        querySig: snapshotKey,
+      });
+      return;
+    }
     onRowsSnapshotRef.current?.(entry.key, null);
-  }, [entry.key, snapshotKey, expanded, isNearViewport, noRuns]);
+  }, [entry.key, queryIdentity, targetPageKey, offset, snapshotKey, expanded, noRuns, searchPending]);
 
   useEffect(() => () => {
     onRowsSnapshotRef.current?.(entry.key, null);
@@ -346,27 +391,62 @@ export function CollapsibleTableSection({
 
   const page = useRolloutPage({
     identity: queryIdentity,
-    enabled: expanded && isNearViewport && !noRuns,
-    revision: effectiveRevision, offset,
+    enabled: expanded && isNearViewport && !noRuns && !searchPending,
+    revision: effectiveRevision,
+    offset,
     first: () => setOffset(0),
-    load: (signal, snapshot) => api.queryTables(projectId, {
-      run_ids: tableRunIds, keys: [entry.key], search: search.trim() || null,
-      filters: applicableFilters, sort_by: querySortBy, descending: effectiveDescending,
-      limit: PAGE_SIZE, offset, snapshot, live: true, compact: true,
-    }, signal),
-    anchor: result => result.snapshot,
-    accept: result => {
-      setRows(result.items);
-      setTotal(result.total);
-      if (result.columns.length > 0) setColumns(result.columns);
-      onRowsSnapshotRef.current?.(entry.key, {
+    load: async (signal, snapshot) => {
+      const reqIdentity = queryIdentity;
+      const reqPageKey = targetPageKey;
+      const reqSnapshotKey = snapshotKey;
+      const reqOffset = offset;
+      const result = await api.queryTables(projectId, {
+        run_ids: tableRunIds,
+        keys: [entry.key],
+        search: search.trim() || null,
+        filters: applicableFilters.map(toTableQueryFilter),
+        ...toTableQuerySort(querySortBy),
+        descending: effectiveDescending,
+        limit: PAGE_SIZE,
+        offset: reqOffset,
+        snapshot,
+        live: true,
+        compact: true,
+      }, signal);
+      return { result, reqIdentity, reqPageKey, reqSnapshotKey, reqOffset };
+    },
+    anchor: payload => payload.result.snapshot,
+    accept: ({ result, reqIdentity, reqPageKey, reqSnapshotKey, reqOffset }) => {
+      loadedSnapshotKeyRef.current = reqSnapshotKey;
+      setLoadedData({
         rows: result.items,
         total: result.total,
-        querySig: snapshotKeyRef.current,
+        identity: reqIdentity,
+        pageKey: reqPageKey,
+        offset: reqOffset,
       });
+      if (result.columns.length > 0) setColumns(result.columns);
+      if (expandedRef.current && !searchPendingRef.current && reqSnapshotKey === snapshotKeyRef.current) {
+        onRowsSnapshotRef.current?.(entry.key, {
+          rows: result.items,
+          total: result.total,
+          querySig: reqSnapshotKey,
+        });
+      }
     },
   });
   const { loading, error } = page;
+  const isStale = !noRuns && (searchPending || loadedData?.pageKey !== targetPageKey);
+  const rows = useMemo(() => (isStale ? [] : (loadedData?.rows ?? [])), [isStale, loadedData]);
+  const sameQueryLoaded = !searchPending && loadedData?.identity === queryIdentity;
+  const total = sameQueryLoaded ? (loadedData?.total ?? null) : (noRuns ? 0 : null);
+
+  useLayoutEffect(() => {
+    if (!isStale && rows.length > 0 && tableWrapRef.current) {
+      const h = tableWrapRef.current.getBoundingClientRect().height;
+      if (h > 0) lastTableHeightRef.current = Math.round(h);
+    }
+  }, [isStale, rows]);
 
   const runMetaMap = useMemo(() => {
     const map = new Map<string, { label: string; color: string }>();
@@ -420,7 +500,7 @@ export function CollapsibleTableSection({
   }, [groupedByRun, defaultExpandOnlyFirstRunGroup]);
 
   function handleSortHeader(col: string) {
-    const nextDesc = effectiveSortBy === col ? !effectiveDescending : true;
+    const nextDesc = querySortBy === col ? !effectiveDescending : true;
     if (onSortChange) {
       onSortChange(col, nextDesc);
     } else {
@@ -444,16 +524,19 @@ export function CollapsibleTableSection({
     [rows, selectedRowIds],
   );
   const totalSelectedCount = selectedRowIds?.size ?? 0;
+  const pickedElsewhereCount = Math.max(0, totalSelectedCount - pickedRowsHere.length);
   const atSelectionLimit = typeof maxSelectedRows === 'number' && totalSelectedCount >= maxSelectedRows;
   const allVisibleSelected = selectable && rows.length > 0 && pickedRowsHere.length === rows.length;
   const someVisibleSelected = selectable && pickedRowsHere.length > 0 && !allVisibleSelected;
   const headerWillClear = allVisibleSelected || (pickedRowsHere.length > 0 && atSelectionLimit);
+  const headerBlockedByOtherPages = atSelectionLimit && pickedRowsHere.length === 0;
 
   useEffect(() => {
     if (!atSelectionLimit) setLimitNotice(false);
   }, [atSelectionLimit]);
 
   function handleSelectRow(row: TableRowRecord) {
+    if (isStale) return;
     const alreadySelected = selectedRowIds?.has(row.id) ?? false;
     if (!alreadySelected && atSelectionLimit) {
       setLimitNotice(true);
@@ -463,6 +546,7 @@ export function CollapsibleTableSection({
   }
 
   function handleToggleBulkSelection(targetRows: TableRowRecord[], currentPickedCount: number) {
+    if (isStale) return;
     const allPicked = targetRows.length > 0 && currentPickedCount === targetRows.length;
     const shouldClear = allPicked || (currentPickedCount > 0 && atSelectionLimit);
     if (shouldClear) {
@@ -487,7 +571,7 @@ export function CollapsibleTableSection({
   const showRunColumn = availableRunIds.length !== 1 && !isGroupedView;
   // +1 for the trailing auto-width spacer column (before __actions)
   const totalCols = (selectable ? 1 : 0) + (showRunColumn ? 1 : 0) + 1 + visibleColumns.length + 2;
-  const displayCount = total !== null ? total : entry.count;
+  const displayCount = total !== null ? total : (!expanded ? entry.count : null);
   const pageCount = Math.max(1, Math.ceil((total ?? 0) / PAGE_SIZE));
   const currentPage = Math.floor(offset / PAGE_SIZE) + 1;
 
@@ -629,7 +713,9 @@ export function CollapsibleTableSection({
               {displayTitle ?? entry.key}
             </span>
             <span className="hidden shrink-0 font-mono-num text-xs opacity-70 @[22rem]:inline">
-              {zh ? `${displayCount} 行` : `${displayCount} rows`}
+              {displayCount === null
+                ? (error ? '—' : '…')
+                : (zh ? `${displayCount} 行` : `${displayCount} rows`)}
             </span>
             {entry.media_kinds.length > 0 && (
               <span className="hidden shrink-0 rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono-num text-[10px] text-[var(--ink-muted)] @[30rem]:inline-flex">
@@ -796,7 +882,7 @@ export function CollapsibleTableSection({
                         onChange={() => toggleColumnVisible(col)}
                         className="accent-[var(--accent)]"
                       />
-                      <span className="truncate font-mono-num">{col}</span>
+                      <span className="truncate whitespace-pre font-mono-num" title={col}>{formatVisibleColumnName(col)}</span>
                     </label>
                   ))}
                 </div>
@@ -827,7 +913,9 @@ export function CollapsibleTableSection({
                     {displayTitle ?? entry.key}
                   </span>
                   <span className="shrink-0 font-mono-num text-[11px] text-[var(--ink-muted)]">
-                    {zh ? `${displayCount} 行` : `${displayCount} rows`}
+                    {displayCount === null
+                      ? (error ? '—' : '…')
+                      : (zh ? `${displayCount} 行` : `${displayCount} rows`)}
                   </span>
                 </div>
                 {entry.media_kinds.length > 0 && (
@@ -922,7 +1010,7 @@ export function CollapsibleTableSection({
                             onChange={() => toggleColumnVisible(col)}
                             className="accent-[var(--accent)]"
                           />
-                          <span className="truncate font-mono-num">{col}</span>
+                          <span className="truncate whitespace-pre font-mono-num" title={col}>{formatVisibleColumnName(col)}</span>
                         </label>
                       ))}
                     </div>
@@ -949,26 +1037,47 @@ export function CollapsibleTableSection({
               className="flex flex-wrap items-center gap-1.5 border-b border-[var(--border-subtle)] px-4 py-1.5 text-[11px]"
               style={{ background: 'var(--status-warn-soft)', color: 'var(--status-warn)' }}
             >
-              <span className="font-medium">
+              <span className="shrink-0 font-medium">
                 {zh ? '以下筛选条件未应用到此表（无对应列）：' : 'Filters not applied to this table (column absent):'}
               </span>
-              <span className="font-mono-num">
-                {unappliedFilters
-                  .map(r => `${formatTableFieldDisplay(r.field, zh)} ${formatFilterOp(r.op)} ${r.value}`)
-                  .join(' · ')}
+              <span className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 font-mono-num">
+                {unappliedFilters.map((r, idx) => {
+                  const fieldLabel = formatTableFieldDisplay(r.field, zh);
+                  return (
+                    <span
+                      key={`${r.field}:${r.op}:${r.value}:${idx}`}
+                      className="inline-flex max-w-full items-center gap-1"
+                    >
+                      {idx > 0 && <span aria-hidden="true">·</span>}
+                      <span className="max-w-[200px] truncate whitespace-pre" title={fieldLabel}>
+                        {fieldLabel}
+                      </span>
+                      <span className="shrink-0">{formatFilterOp(r.op)}</span>
+                      <span className="max-w-[160px] truncate" title={r.value}>{r.value}</span>
+                    </span>
+                  );
+                })}
               </span>
             </div>
           )}
 
-          {selectable && typeof maxSelectedRows === 'number' && (limitNotice || (atSelectionLimit && pickedRowsHere.length > 0)) && (
+          {!isStale && selectable && typeof maxSelectedRows === 'number' && (limitNotice || (atSelectionLimit && pickedRowsHere.length > 0)) && (
             <div
               role="status"
               className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--accent-soft)]/50 px-4 py-1.5 text-[11px] text-[var(--ink-secondary)]"
             >
               <span>
-                {zh
-                  ? `已达对比上限（${totalSelectedCount} / ${maxSelectedRows} 行），再次点击表头复选框可取消本页选择。`
-                  : `Compare limit reached (${totalSelectedCount} / ${maxSelectedRows} rows). Click the header checkbox again to clear selections on this page.`}
+                {pickedRowsHere.length === 0
+                  ? (zh
+                    ? `已达对比上限（${totalSelectedCount} / ${maxSelectedRows} 行：当前页 0 行，其他页/表 ${pickedElsewhereCount} 行）。请先清空全部已选，或取消其他页/表的选择。`
+                    : `Compare limit reached (${totalSelectedCount} / ${maxSelectedRows} rows: 0 on this page, ${pickedElsewhereCount} on other pages/tables). Clear all selections or deselect rows elsewhere first.`)
+                  : pickedElsewhereCount > 0
+                    ? (zh
+                      ? `已达对比上限（${totalSelectedCount} / ${maxSelectedRows} 行：当前页 ${pickedRowsHere.length} 行，其他页/表 ${pickedElsewhereCount} 行）。再次点击表头复选框可取消本页选择，或清空全部已选。`
+                      : `Compare limit reached (${totalSelectedCount} / ${maxSelectedRows} rows: ${pickedRowsHere.length} on this page, ${pickedElsewhereCount} on other pages/tables). Click the header checkbox to clear this page, or clear all selections.`)
+                    : (zh
+                      ? `已达对比上限（${totalSelectedCount} / ${maxSelectedRows} 行，均在当前页）。再次点击表头复选框可取消本页选择。`
+                      : `Compare limit reached (${totalSelectedCount} / ${maxSelectedRows} rows, all on this page). Click the header checkbox again to clear selections on this page.`)}
               </span>
               <div className="flex shrink-0 items-center gap-2">
                 {pickedRowsHere.length > 0 && onToggleSelectMany && (
@@ -1004,18 +1113,44 @@ export function CollapsibleTableSection({
             </div>
           )}
 
-          {loading && rows.length === 0 ? (
-            <div className="space-y-2 p-4">
-              {[1, 2, 3].map(i => (
-                <div key={i} className="h-12 animate-pulse rounded-xl bg-[var(--bg-subtle)]" />
-              ))}
+          {isStale && error ? (
+            <div className="px-6 py-8 text-center text-xs text-[var(--ink-muted)]">
+              {zh ? '当前查询加载失败，请调整筛选条件或重试。' : 'Failed to load rows for this query. Adjust filters or retry.'}
             </div>
-          ) : rows.length === 0 ? (
+          ) : (isStale || (loading && rows.length === 0)) ? (() => {
+            const loadingMinHeight = isStale ? lastTableHeightRef.current : 0;
+            const loadingLabel = sameQueryLoaded && offset > 0
+              ? (zh ? `正在加载第 ${currentPage} 页…` : `Loading page ${currentPage}…`)
+              : (zh ? '正在加载匹配行…' : 'Loading matching rows…');
+            return (
+              <div
+                className="flex flex-col justify-between gap-4 p-4"
+                style={loadingMinHeight > 0 ? { minHeight: `${loadingMinHeight}px` } : undefined}
+                role="status"
+                aria-busy="true"
+              >
+                <div className="space-y-2">
+                  <div className="text-[11px] text-[var(--ink-muted)]">{loadingLabel}</div>
+                  {[1, 2, 3].map(i => (
+                    <div key={i} className="h-12 animate-pulse rounded-xl bg-[var(--bg-subtle)]" />
+                  ))}
+                </div>
+                {loadingMinHeight > 320 && (
+                  <div className="space-y-2">
+                    {[1, 2].map(i => (
+                      <div key={i} className="h-12 animate-pulse rounded-xl bg-[var(--bg-subtle)]" />
+                    ))}
+                    <div className="text-[11px] text-[var(--ink-muted)]">{loadingLabel}</div>
+                  </div>
+                )}
+              </div>
+            );
+          })() : rows.length === 0 ? (
             <div className="px-6 py-8 text-center text-xs text-[var(--ink-muted)]">
               {t('tables.noMatchingRows')}
             </div>
           ) : (
-            <div className="overflow-x-auto">
+            <div ref={tableWrapRef} className="overflow-x-auto">
               <table className="w-full table-fixed border-collapse text-left text-xs" style={colResize.tableStyle}>
                 <TableColGroup columns={colSpecs} widths={colResize.widths} spacerBeforeColId="__actions" />
                 <thead>
@@ -1028,10 +1163,14 @@ export function CollapsibleTableSection({
                           onChange={() => handleToggleBulkSelection(rows, pickedRowsHere.length)}
                           ariaLabel={headerWillClear
                             ? (zh ? '取消本页已选行' : 'Clear selected rows on this page')
-                            : (zh ? '全选本页行' : 'Select visible rows')}
+                            : headerBlockedByOtherPages
+                              ? (zh ? '已达对比上限，请先清空其他页已选行' : 'Compare limit reached; clear selections elsewhere first')
+                              : (zh ? '全选本页行' : 'Select visible rows')}
                           title={headerWillClear
                             ? (zh ? '取消本页已选行' : 'Clear selected rows on this page')
-                            : (zh ? '全选本页行' : 'Select visible rows')}
+                            : headerBlockedByOtherPages
+                              ? (zh ? '已达对比上限，请先清空其他页已选行' : 'Compare limit reached; clear selections elsewhere first')
+                              : (zh ? '全选本页行' : 'Select visible rows')}
                         />
                       </th>
                     )}
@@ -1059,6 +1198,7 @@ export function CollapsibleTableSection({
                     </ResizableTableHead>
                     {visibleColumns.map(col => {
                       const colField = sampleCellField(col);
+                      const colLabel = formatVisibleColumnName(col);
                       return (
                         <ResizableTableHead
                           key={col}
@@ -1072,7 +1212,7 @@ export function CollapsibleTableSection({
                             onClick={() => handleSortHeader(colField)}
                             className="inline-flex max-w-full items-center gap-1 truncate hover:text-[var(--ink-primary)] cursor-pointer"
                           >
-                            <span className="truncate">{col}</span>
+                            <span className="truncate whitespace-pre">{colLabel}</span>
                             {querySortBy === colField && (effectiveDescending ? <ArrowDown className="h-3 w-3 shrink-0" /> : <ArrowUp className="h-3 w-3 shrink-0" />)}
                           </button>
                         </ResizableTableHead>
@@ -1135,7 +1275,7 @@ export function CollapsibleTableSection({
             </div>
           )}
 
-          {(total ?? 0) > PAGE_SIZE && (
+          {sameQueryLoaded && (total ?? 0) > PAGE_SIZE && (
             <TablePagination
               currentPage={currentPage}
               pageCount={pageCount}
@@ -1208,7 +1348,9 @@ export function SampleRowDetail({
       <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-6 py-5 text-xs">
         {Object.entries(row.cells).map(([col, val]) => (
           <div key={col} className="space-y-1.5 border-b border-[var(--border-subtle)] pb-3 last:border-b-0 last:pb-0">
-            <div className="font-mono-num text-[11px] font-semibold text-[var(--ink-muted)]">{col}</div>
+            <div className="whitespace-pre font-mono-num text-[11px] font-semibold text-[var(--ink-muted)]" title={col}>
+              {formatVisibleColumnName(col)}
+            </div>
             <div>
               {renderCellContent(val, {
                 api,

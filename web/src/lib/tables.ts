@@ -1,5 +1,6 @@
 import type {
-  MediaRef, StructuredFilterOp, StructuredFilterRule, TableCatalogEntry, TableCellValue, TableRowRecord,
+  MediaRef, StructuredFilterOp, StructuredFilterRule, TableCatalogEntry, TableCellValue,
+  TableFieldScope, TableFilterRulePayload, TableRowRecord,
 } from './extendedTypes';
 
 const SAMPLE_COL_HINTS = new Set([
@@ -50,6 +51,16 @@ const SYSTEM_TABLE_FIELDS = new Set([
   '#row',
 ]);
 
+const SYSTEM_TABLE_FIELDS_LOWER = new Set(
+  [...SYSTEM_TABLE_FIELDS].map(s => s.toLowerCase()),
+);
+
+function getLocalizedSystemLabels(zh: boolean): Set<string> {
+  return new Set(
+    zh ? ['步数', '实验', '表名', '行号'] : ['step', 'run', 'table', 'row #'],
+  );
+}
+
 export function sampleCellField(colName: string): string {
   return `${SAMPLE_CELL_FIELD_PREFIX}${colName}`;
 }
@@ -68,9 +79,41 @@ export function isReservedSystemColumnName(colName: string): boolean {
   return SYSTEM_TABLE_FIELDS.has(colName);
 }
 
+function visualizeWhitespaceChars(text: string): string {
+  return text
+    .replace(/ /g, '␣')
+    .replace(/\t/g, '⇥')
+    .replace(/\r\n|\r|\n/g, '↵');
+}
+
+/** Make leading/trailing whitespace and control whitespace visible in column labels. */
+export function formatVisibleColumnName(colName: string): string {
+  if (!colName) return colName;
+  const withVisibleEdges = colName
+    .replace(/^[\t \r\n]+/, m => visualizeWhitespaceChars(m))
+    .replace(/[\t \r\n]+$/, m => visualizeWhitespaceChars(m));
+  return withVisibleEdges
+    .replace(/\t/g, '⇥')
+    .replace(/\r\n|\r|\n/g, '↵');
+}
+
+export function isSystemDisplayNameCollision(colName: string, zh: boolean): boolean {
+  const normalized = colName.trim().toLowerCase();
+  if (!normalized) return false;
+  return SYSTEM_TABLE_FIELDS_LOWER.has(normalized) || getLocalizedSystemLabels(zh).has(normalized);
+}
+
+export function formatSampleColumnDisplay(colName: string, zh: boolean): string {
+  const visible = formatVisibleColumnName(colName);
+  if (isSystemDisplayNameCollision(colName, zh)) {
+    return zh ? `${visible}（列）` : `${visible} (col)`;
+  }
+  return visible;
+}
+
 export function formatTableFieldDisplay(field: string, zh: boolean): string {
   const cellCol = parseSampleCellField(field);
-  if (cellCol !== null) return cellCol;
+  if (cellCol !== null) return formatSampleColumnDisplay(cellCol, zh);
   const bare = field.startsWith(SAMPLE_META_FIELD_PREFIX)
     ? field.slice(SAMPLE_META_FIELD_PREFIX.length)
     : field;
@@ -78,7 +121,39 @@ export function formatTableFieldDisplay(field: string, zh: boolean): string {
   if (bare === 'run' || bare === 'run_id' || bare === '__run__') return zh ? '实验' : 'Run';
   if (bare === 'key') return zh ? '表名' : 'Table';
   if (bare === 'row_index' || bare === '#row') return zh ? '行号' : 'Row #';
-  return bare;
+  return formatVisibleColumnName(bare);
+}
+
+export function toTableQueryFilter(
+  rule: { field: string; op: StructuredFilterOp; value: string },
+): TableFilterRulePayload {
+  const cellCol = parseSampleCellField(rule.field);
+  if (cellCol !== null) {
+    return { field: cellCol, scope: 'cell', op: rule.op, value: rule.value };
+  }
+  if (isSystemTableField(rule.field)) {
+    const metaField = rule.field.startsWith(SAMPLE_META_FIELD_PREFIX)
+      ? rule.field.slice(SAMPLE_META_FIELD_PREFIX.length)
+      : rule.field;
+    return { field: metaField, scope: 'meta', op: rule.op, value: rule.value };
+  }
+  return { field: rule.field, scope: 'cell', op: rule.op, value: rule.value };
+}
+
+export function toTableQuerySort(
+  sortField: string,
+): { sort_by: string; sort_scope: TableFieldScope } {
+  const cellCol = parseSampleCellField(sortField);
+  if (cellCol !== null) {
+    return { sort_by: cellCol, sort_scope: 'cell' };
+  }
+  if (isSystemTableField(sortField)) {
+    const metaField = sortField.startsWith(SAMPLE_META_FIELD_PREFIX)
+      ? sortField.slice(SAMPLE_META_FIELD_PREFIX.length)
+      : sortField;
+    return { sort_by: metaField, sort_scope: 'meta' };
+  }
+  return { sort_by: sortField, sort_scope: 'cell' };
 }
 
 export function partitionTableFilters(
@@ -122,9 +197,20 @@ export function resolveTableSortField(
 export function serializeFilterRules(
   rules: readonly StructuredFilterRule[],
 ): Array<{ field: string; op: StructuredFilterOp; value: string }> {
-  return rules
-    .filter(r => r.field.trim() && r.value.trim())
-    .map(r => ({ field: r.field.trim(), op: r.op, value: r.value.trim() }));
+  const out: Array<{ field: string; op: StructuredFilterOp; value: string }> = [];
+  for (const r of rules) {
+    const value = r.value.trim();
+    if (!value) continue;
+    const cellCol = parseSampleCellField(r.field);
+    if (cellCol !== null) {
+      out.push({ field: r.field, op: r.op, value });
+      continue;
+    }
+    const trimmedField = r.field.trim();
+    if (!trimmedField) continue;
+    out.push({ field: trimmedField, op: r.op, value });
+  }
+  return out;
 }
 
 export function cellDiffSignature(value: TableCellValue | undefined): string {

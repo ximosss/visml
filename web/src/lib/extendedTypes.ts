@@ -454,6 +454,15 @@ export interface TableRowRecord {
   cells: Record<string, TableCellValue>;
 }
 
+export type TableFieldScope = 'cell' | 'meta';
+
+export interface TableFilterRulePayload {
+  field: string;
+  scope?: TableFieldScope;
+  op: StructuredFilterOp;
+  value: string;
+}
+
 export interface TableQueryRequest {
   live?: boolean;
   snapshot?: string;
@@ -466,8 +475,9 @@ export interface TableQueryRequest {
   step_min?: number | null;
   step_max?: number | null;
   search?: string | null;
-  filters?: Array<{ field: string; op: StructuredFilterOp; value: string }> | null;
+  filters?: TableFilterRulePayload[] | null;
   sort_by?: string;
+  sort_scope?: TableFieldScope;
   descending?: boolean;
   limit?: number;
   offset?: number;

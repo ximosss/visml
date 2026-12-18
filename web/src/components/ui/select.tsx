@@ -59,7 +59,7 @@ export function Select({
             className,
           )}
         >
-          <span className={cn('min-w-0 flex-1 truncate', !selected && 'text-[var(--ink-muted)]')}>
+          <span className={cn('min-w-0 flex-1 truncate whitespace-pre', !selected && 'text-[var(--ink-muted)]')}>
             {displayLabel}
           </span>
           <ChevronDown
@@ -109,7 +109,7 @@ export function Select({
                         : 'text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]',
                     )}
                   >
-                    <span className="min-w-0 flex-1 truncate">{opt.label}</span>
+                    <span className="min-w-0 flex-1 truncate whitespace-pre">{opt.label}</span>
                     {isSelected && <Check className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" strokeWidth={2} />}
                   </button>
                 );

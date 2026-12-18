@@ -210,6 +210,7 @@ class TableQuery(RequestModel):
     search: str | None = Field(default=None, max_length=500)
     filters: list[dict[str, Any]] | None = Field(default=None, max_length=30)
     sort_by: str = "step"
+    sort_scope: Literal["cell", "meta"] | None = None
     descending: bool = True
     limit: int = Field(default=200, ge=1, le=500)
     offset: int = Field(default=0, ge=0)

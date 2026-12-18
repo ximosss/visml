@@ -26,16 +26,24 @@ export function useRolloutPage<T>(options: PageOptions<T>) {
   const cursor = useRef<{ identity: string; token?: string }>({ identity });
   const request = useRef<() => void>(() => {});
   const lastRevision = useRef(revision);
+  const prevOffset = useRef(offset);
+  const prevRestart = useRef(restart);
 
   useEffect(() => {
     if (cursor.current.identity !== identity) {
       cursor.current = { identity };
       setError(null);
       if (offset) {
+        prevOffset.current = offset;
+        prevRestart.current = restart;
         latest.current.first();
         return;
       }
+    } else if (prevOffset.current !== offset || prevRestart.current !== restart) {
+      setError(null);
     }
+    prevOffset.current = offset;
+    prevRestart.current = restart;
     if (!enabled || !visible) {
       setLoading(false);
       return;
@@ -99,5 +107,14 @@ export function useRolloutPage<T>(options: PageOptions<T>) {
   const jumpToLatest = () => {
     latest.current.first();
   };
-  return { loading, error, pinned, jumpToLatest, retry: () => request.current() };
+  return {
+    loading,
+    error,
+    pinned,
+    jumpToLatest,
+    retry: () => {
+      setError(null);
+      request.current();
+    },
+  };
 }
