@@ -571,7 +571,7 @@ function NotebookAppShell({ api }: { api: Api }) {
   }, []);
 
   return (
-    <I18nProvider locale={locale} onChangeLocale={setLocale}>
+    <I18nProvider locale={locale} onChangeLocale={setLocale} fontScale={fontScale}>
       <OpenTabContext.Provider value={openTabApi}>
         <div className="flex h-screen flex-col overflow-hidden bg-[var(--bg-canvas)] text-[var(--ink-primary)]">
           <TopBar

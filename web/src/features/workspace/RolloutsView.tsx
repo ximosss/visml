@@ -27,6 +27,10 @@ import {
   useResizableColumns,
   type ColumnSpec,
 } from '../../components/ui/table';
+import {
+  resolveCheckboxColumnWidth,
+  resolveTraceStatusColumnSpec,
+} from '../../lib/tableLayout';
 import { CollapsibleTableSection } from '../../components/notebook/DataTablePanel';
 import {
   ActiveFilterChips, UniversalFilterPopover, UniversalSortPopover, type FieldOption,
@@ -130,19 +134,19 @@ export function RolloutsView({
   onGroupsChanged,
   onInspectRun,
 }: RolloutsViewProps) {
-  const { locale, t } = useI18n();
+  const { locale, rootFontPx, t } = useI18n();
   const zh = locale === 'zh-CN';
   const zhRef = useRef(zh);
   zhRef.current = zh;
 
-  const statusLabel = (status: string) => {
+  const statusLabel = useCallback((status: string) => {
     if (status === 'unknown') return zh ? '未记录' : 'Unknown';
     if (status === 'normal') return zh ? '正常' : 'Normal';
     if (status === 'error') return zh ? '错误' : 'Error';
     if (status === 'timeout') return zh ? '超时' : 'Timeout';
     if (status === 'truncated') return zh ? '截断' : 'Truncated';
     return status;
-  };
+  }, [zh]);
 
   // Shared Metrics-style Run Explorer state
   const [viewMode, setViewMode] = useState<'explorer' | 'full-table'>('explorer');
@@ -480,15 +484,23 @@ export function RolloutsView({
     () => traceAllColumns.filter(c => !hiddenTraceCols.has(c.id)),
     [traceAllColumns, hiddenTraceCols],
   );
+  const observedStatusLabels = useMemo(() => {
+    const seen = new Set<string>();
+    for (const ep of items) {
+      seen.add(statusLabel(ep.status));
+    }
+    return [...seen];
+  }, [items, statusLabel]);
+
   const traceColSpecs = useMemo<ColumnSpec[]>(
     () => [
-      { id: '__select', defaultWidth: 38, resizable: false },
+      { id: '__select', defaultWidth: resolveCheckboxColumnWidth(rootFontPx), resizable: false },
       { id: 'sample_id', defaultWidth: 230, minWidth: 110, maxWidth: 960 },
       ...visibleTraceCols.map((col): ColumnSpec => {
         if (col.id === 'run_id') return { id: col.id, defaultWidth: 200, minWidth: 100, maxWidth: 800 };
         if (col.id === 'step') return { id: col.id, defaultWidth: 84, minWidth: 60, maxWidth: 240 };
         if (col.id === 'reward') return { id: col.id, defaultWidth: 92, minWidth: 68, maxWidth: 240 };
-        if (col.id === 'status') return { id: col.id, defaultWidth: 96, minWidth: 72, maxWidth: 240 };
+        if (col.id === 'status') return resolveTraceStatusColumnSpec(locale, rootFontPx, observedStatusLabels);
         if (col.id === 'turns') return { id: col.id, defaultWidth: 126, minWidth: 84, maxWidth: 320 };
         if (col.id === 'split') return { id: col.id, defaultWidth: 84, minWidth: 60, maxWidth: 240 };
         return {
@@ -499,9 +511,25 @@ export function RolloutsView({
         };
       }),
     ],
-    [visibleTraceCols],
+    [visibleTraceCols, locale, rootFontPx, observedStatusLabels],
   );
   const traceColResize = useResizableColumns(traceColSpecs, 'rollouts:traces');
+
+  // CSS @container rem evaluates against 16px while child rem scales with rootFontPx (15..24px).
+  const toolbarLabelClass = rootFontPx >= 24
+    ? 'hidden @[86rem]:inline'
+    : rootFontPx >= 21
+      ? 'hidden @[76rem]:inline'
+      : rootFontPx >= 18
+        ? 'hidden @[68rem]:inline'
+        : 'hidden @[62rem]:inline';
+  const toolbarBtnPadClass = rootFontPx >= 24
+    ? '@[86rem]:px-2'
+    : rootFontPx >= 21
+      ? '@[76rem]:px-2'
+      : rootFontPx >= 18
+        ? '@[68rem]:px-2'
+        : '@[62rem]:px-2';
 
   function toggleRunSelection(runId: string) {
     setOffset(0);
@@ -719,8 +747,8 @@ export function RolloutsView({
         <section className="flex min-w-0 flex-1 flex-col overflow-hidden bg-[var(--bg-canvas)]">
           {/* Unified Single-Row Adaptive Toolbar (@container progressive density, never wraps or overlaps) */}
           <div className="@container shrink-0 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]">
-            <div className="flex h-11 items-center justify-between gap-1.5 overflow-x-auto px-3 text-xs [scrollbar-width:none] [&::-webkit-scrollbar]:hidden @[48rem]:gap-2 @[48rem]:px-4">
-              <div className="flex flex-1 items-center gap-1 @[48rem]:gap-1.5">
+            <div className="flex h-11 items-center justify-between gap-1.5 px-3 text-xs @[48rem]:gap-2 @[48rem]:px-4">
+              <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden @[48rem]:gap-1.5">
                 {/* Entity Switcher: Traces | Samples */}
                 <div className="inline-flex shrink-0 rounded-lg bg-[var(--bg-subtle)] p-0.5 text-xs">
                   <button
@@ -791,7 +819,8 @@ export function RolloutsView({
                   fields={activeFilterFields}
                   filters={activeFilters}
                   onChangeFilters={setActiveFilters}
-                  labelClassName="hidden @[62rem]:inline"
+                  labelClassName={toolbarLabelClass}
+                  triggerClassName={toolbarBtnPadClass}
                 />
 
                 {/* Universal Sort Popover */}
@@ -800,7 +829,8 @@ export function RolloutsView({
                   sortBy={activeSortBy}
                   descending={activeDescending}
                   onChangeSort={handleGlobalSortChange}
-                  labelClassName="hidden @[62rem]:inline"
+                  labelClassName={toolbarLabelClass}
+                  triggerClassName={toolbarBtnPadClass}
                 />
 
                 {/* Simplified Row-Centric Compare Popover */}
@@ -809,12 +839,12 @@ export function RolloutsView({
                     <Button
                       size="sm"
                       variant={pickedCount >= 2 ? 'secondary' : 'ghost'}
-                      className={cn('h-7 shrink-0 gap-1 px-1.5 text-xs @[62rem]:px-2', pickedCount >= 2 && 'text-[var(--accent)]')}
+                      className={cn('h-7 shrink-0 gap-1 px-1.5 text-xs', toolbarBtnPadClass, pickedCount >= 2 && 'text-[var(--accent)]')}
                       title={t('rollouts.compareTitle')}
                       aria-label={t('rollouts.compareTitle')}
                     >
                       <Layers className="h-3.5 w-3.5 shrink-0" strokeWidth={1.65} />
-                      <span className="hidden @[62rem]:inline">{t('rollouts.compare')}</span>
+                      <span className={toolbarLabelClass}>{t('rollouts.compare')}</span>
                       {pickedCount > 0 && (
                         <span className="rounded bg-[var(--accent-soft)] px-1 font-mono-num text-[10px] font-semibold text-[var(--accent)]">
                           {pickedCount}
@@ -909,12 +939,12 @@ export function RolloutsView({
                       <Button
                         size="sm"
                         variant="ghost"
-                        className="h-7 shrink-0 gap-1 px-1.5 text-xs @[62rem]:px-2"
+                        className={cn('h-7 shrink-0 gap-1 px-1.5 text-xs', toolbarBtnPadClass)}
                         title={t('tables.columns')}
                         aria-label={t('tables.columns')}
                       >
                         <Columns3 className="h-3.5 w-3.5 shrink-0" strokeWidth={1.65} />
-                        <span className="hidden @[62rem]:inline">{t('tables.columns')}</span>
+                        <span className={toolbarLabelClass}>{t('tables.columns')}</span>
                       </Button>
                     </PopoverTrigger>
                   <PopoverContent align="start" className="w-56 space-y-1.5 text-xs">
@@ -964,13 +994,13 @@ export function RolloutsView({
                   <Button
                     size="sm"
                     variant="outline"
-                    className="h-7 shrink-0 gap-1 px-1.5 text-xs @[62rem]:px-2"
+                    className={cn('h-7 shrink-0 gap-1 px-1.5 text-xs', toolbarBtnPadClass)}
                     onClick={tracePage.jumpToLatest}
                     title={zh ? '回到最新' : 'Jump to latest'}
                     aria-label={zh ? '回到最新' : 'Jump to latest'}
                   >
                     <RotateCcw className="h-3.5 w-3.5 shrink-0" strokeWidth={1.65} />
-                    <span className="hidden @[62rem]:inline">{zh ? '回到最新' : 'Jump to latest'}</span>
+                    <span className={toolbarLabelClass}>{zh ? '回到最新' : 'Jump to latest'}</span>
                   </Button>
                 )}
                 <span className="hidden whitespace-nowrap font-mono-num text-[11px] text-[var(--ink-muted)] @[44rem]:inline">

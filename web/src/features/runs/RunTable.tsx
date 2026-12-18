@@ -84,7 +84,7 @@ export function RunTable({
   const [filterValue, setFilterValue] = useState<string>('');
 
   const [page, setPage] = useState({ key: '', index: 0 });
-  const [result, setResult] = useState<{ key: string; rows: Run[]; groups: Record<string, string[]> | null; total: number }>();
+  const [result, setResult] = useState<{ key: string; queryKey: string; rows: Run[]; groups: Record<string, string[]> | null; total: number }>();
   const [queryError, setQueryError] = useState<string | null>(null);
   const [retry, setRetry] = useState(0);
 
@@ -144,7 +144,7 @@ export function RunTable({
   const visible = result?.key === requestKey ? result : undefined;
   const sortedRuns = useMemo(() => visible?.rows ?? [], [visible]);
   const groupedMap = visible?.groups ?? null;
-  const total = visible?.total ?? 0;
+  const total = visible?.total ?? (result?.queryKey === queryKey ? result.total : 0);
 
   useEffect(() => {
     const ctrl = new AbortController();
@@ -154,7 +154,7 @@ export function RunTable({
         if (ctrl.signal.aborted) return;
         const last = Math.max(0, Math.ceil(response.total / PAGE_SIZE) - 1);
         if (pageIndex > last) setPage({ key: queryKey, index: last });
-        else setResult({ key: requestKey, rows: response.items, groups: response.groups, total: response.total });
+        else setResult({ key: requestKey, queryKey, rows: response.items, groups: response.groups, total: response.total });
       })
       .catch(err => {
         if (!ctrl.signal.aborted) setQueryError(err instanceof Error ? err.message : (zhRef.current ? '查询实验失败' : 'Failed to query runs'));

@@ -86,9 +86,14 @@ export function useResizableColumns(
   const [overrides, setOverrides] = React.useState<Record<string, number>>(() => readStoredOverrides(storageKey));
   const [activeColId, setActiveColId] = React.useState<string | null>(null);
   const cleanupDragRef = React.useRef<(() => void) | null>(null);
+  const overridesRef = React.useRef<Record<string, number>>(overrides);
+  overridesRef.current = overrides;
 
   React.useEffect(() => {
-    setOverrides(readStoredOverrides(storageKey));
+    cleanupDragRef.current?.();
+    const loaded = readStoredOverrides(storageKey);
+    overridesRef.current = loaded;
+    setOverrides(loaded);
   }, [storageKey]);
 
   React.useEffect(() => () => {
@@ -102,19 +107,9 @@ export function useResizableColumns(
     [totalMinWidth],
   );
 
-  const updateOverrides = React.useCallback(
-    (updater: (prev: Record<string, number>) => Record<string, number>) => {
-      setOverrides(prev => {
-        const next = updater(prev);
-        writeStoredOverrides(storageKey, next);
-        return next;
-      });
-    },
-    [storageKey],
-  );
-
   const startResize = React.useCallback(
     (colId: string, event: React.MouseEvent) => {
+      if (event.button !== 0) return;
       const spec = columns.find(c => c.id === colId);
       if (!spec || spec.resizable === false) return;
       event.preventDefault();
@@ -131,42 +126,58 @@ export function useResizableColumns(
       document.body.style.userSelect = 'none';
       setActiveColId(colId);
 
+      let dirty = false;
+      let latestOverrides = overridesRef.current;
+
       const handleMove = (ev: MouseEvent) => {
         const nextWidth = applyColumnDragDelta(startWidth, ev.clientX - startX, spec);
-        updateOverrides(prev => (prev[colId] === nextWidth ? prev : { ...prev, [colId]: nextWidth }));
+        if (latestOverrides[colId] === nextWidth) return;
+        dirty = true;
+        latestOverrides = { ...latestOverrides, [colId]: nextWidth };
+        overridesRef.current = latestOverrides;
+        setOverrides(latestOverrides);
       };
 
       const finish = () => {
         window.removeEventListener('mousemove', handleMove);
         window.removeEventListener('mouseup', finish);
+        window.removeEventListener('blur', finish);
         document.body.style.cursor = prevCursor;
         document.body.style.userSelect = prevSelect;
         setActiveColId(curr => (curr === colId ? null : curr));
         cleanupDragRef.current = null;
+        if (dirty) {
+          writeStoredOverrides(storageKey, latestOverrides);
+        }
       };
 
       cleanupDragRef.current = finish;
       window.addEventListener('mousemove', handleMove);
       window.addEventListener('mouseup', finish);
+      window.addEventListener('blur', finish);
     },
-    [columns, widths, updateOverrides],
+    [columns, widths, storageKey],
   );
 
   const resetColumnWidth = React.useCallback(
     (colId: string) => {
-      updateOverrides(prev => {
-        if (!Object.hasOwn(prev, colId)) return prev;
-        const next = { ...prev };
-        delete next[colId];
-        return next;
-      });
+      const prev = overridesRef.current;
+      if (!Object.hasOwn(prev, colId)) return;
+      const next = { ...prev };
+      delete next[colId];
+      overridesRef.current = next;
+      setOverrides(next);
+      writeStoredOverrides(storageKey, next);
     },
-    [updateOverrides],
+    [storageKey],
   );
 
   const resetAllWidths = React.useCallback(() => {
-    updateOverrides(() => ({}));
-  }, [updateOverrides]);
+    const empty: Record<string, number> = {};
+    overridesRef.current = empty;
+    setOverrides(empty);
+    writeStoredOverrides(storageKey, empty);
+  }, [storageKey]);
 
   const hasCustomWidths = React.useMemo(
     () => columns.some(c => c.resizable !== false && Object.hasOwn(overrides, c.id)),
@@ -287,6 +298,14 @@ export function ResizableTableHead({
   );
 }
 
+export function cancelPageJumpBlurOnNavMouseDown(): void {
+  if (typeof document === 'undefined') return;
+  const active = document.activeElement;
+  if (active instanceof HTMLInputElement && active.dataset.pageJumperInput === 'true') {
+    active.dataset.skipBlur = '1';
+  }
+}
+
 export interface CompactPageJumperProps {
   currentPage: number;
   pageCount: number;
@@ -348,11 +367,17 @@ export function CompactPageJumper({
   return (
     <form
       noValidate
+      draggable={false}
+      onDragStart={e => {
+        e.preventDefault();
+        e.stopPropagation();
+      }}
+      onMouseDown={e => e.stopPropagation()}
       onSubmit={e => {
         e.preventDefault();
         commitDraft('submit');
       }}
-      className="inline-flex items-center gap-1 font-mono-num text-xs text-[var(--ink-muted)]"
+      className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap font-mono-num text-xs text-[var(--ink-muted)]"
     >
       {showLabel && (
         <span className="select-none text-[11px]">{zh ? '跳至' : 'Go to'}</span>
@@ -360,7 +385,13 @@ export function CompactPageJumper({
       <input
         type="text"
         inputMode="numeric"
+        draggable={false}
+        data-page-jumper-input="true"
         value={draft}
+        onDragStart={e => {
+          e.preventDefault();
+          e.stopPropagation();
+        }}
         onChange={e => {
           skipNextBlurRef.current = false;
           lastSubmittedRef.current = null;
@@ -368,6 +399,7 @@ export function CompactPageJumper({
         }}
         onFocus={e => {
           skipNextBlurRef.current = false;
+          delete e.currentTarget.dataset.skipBlur;
           lastSubmittedRef.current = null;
           e.currentTarget.select();
         }}
@@ -381,12 +413,24 @@ export function CompactPageJumper({
             e.currentTarget.blur();
           }
         }}
-        onBlur={() => commitDraft('blur')}
-        style={{ width: `${inputChars + (compact ? 1.5 : 2)}ch` }}
+        onBlur={e => {
+          const cancelledByNav =
+            e.currentTarget.dataset.skipBlur === '1'
+            || (e.relatedTarget instanceof HTMLElement && Boolean(e.relatedTarget.closest('[data-page-nav="true"]')));
+          delete e.currentTarget.dataset.skipBlur;
+          if (cancelledByNav) {
+            skipNextBlurRef.current = false;
+            lastSubmittedRef.current = null;
+            setDraft(String(safeCurrent));
+            return;
+          }
+          commitDraft('blur');
+        }}
+        style={{ width: `calc(${inputChars + 1}ch + ${compact ? '0.75rem' : '1rem'} + 4px)` }}
         aria-label={zh ? '跳转到页码' : 'Jump to page'}
         title={zh ? `输入页码 (1–${safePageCount}) 并按回车跳转` : `Type page (1–${safePageCount}) and press Enter`}
         className={cn(
-          'rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] text-center font-mono-num text-[var(--ink-primary)] transition-colors focus:border-[var(--accent)] focus:outline-none',
+          'select-text rounded-md border border-[var(--border-default)] bg-[var(--bg-surface)] text-center font-mono-num text-[var(--ink-primary)] transition-colors focus:border-[var(--accent)] focus:outline-none',
           compact ? 'h-5 min-w-[2rem] px-1 text-[11px]' : 'h-7 min-w-[2.5rem] rounded-lg px-1.5 text-xs',
         )}
       />
@@ -436,35 +480,41 @@ export function TablePagination({
             : `Page ${safeCurrent} of ${safePageCount} · ${total} total`)}
       </span>
 
-      <div className="flex shrink-0 items-center gap-1.5">
-        <Button
-          size="icon-sm"
-          variant="outline"
-          disabled={safeCurrent <= 1}
-          onClick={() => onPageChange(Math.max(1, safeCurrent - 1))}
-          title={zh ? '上一页' : 'Previous page'}
-          aria-label={zh ? '上一页' : 'Previous page'}
-        >
-          <ChevronLeft className="h-3.5 w-3.5" />
-        </Button>
+      {safePageCount > 1 && (
+        <div className="flex shrink-0 items-center gap-1.5">
+          <Button
+            size="icon-sm"
+            variant="outline"
+            data-page-nav="true"
+            disabled={safeCurrent <= 1}
+            onMouseDown={cancelPageJumpBlurOnNavMouseDown}
+            onClick={() => onPageChange(Math.max(1, safeCurrent - 1))}
+            title={zh ? '上一页' : 'Previous page'}
+            aria-label={zh ? '上一页' : 'Previous page'}
+          >
+            <ChevronLeft className="h-3.5 w-3.5" />
+          </Button>
 
-        <CompactPageJumper
-          currentPage={safeCurrent}
-          pageCount={safePageCount}
-          onPageChange={onPageChange}
-        />
+          <CompactPageJumper
+            currentPage={safeCurrent}
+            pageCount={safePageCount}
+            onPageChange={onPageChange}
+          />
 
-        <Button
-          size="icon-sm"
-          variant="outline"
-          disabled={safeCurrent >= safePageCount}
-          onClick={() => onPageChange(Math.min(safePageCount, safeCurrent + 1))}
-          title={zh ? '下一页' : 'Next page'}
-          aria-label={zh ? '下一页' : 'Next page'}
-        >
-          <ChevronRight className="h-3.5 w-3.5" />
-        </Button>
-      </div>
+          <Button
+            size="icon-sm"
+            variant="outline"
+            data-page-nav="true"
+            disabled={safeCurrent >= safePageCount}
+            onMouseDown={cancelPageJumpBlurOnNavMouseDown}
+            onClick={() => onPageChange(Math.min(safePageCount, safeCurrent + 1))}
+            title={zh ? '下一页' : 'Next page'}
+            aria-label={zh ? '下一页' : 'Next page'}
+          >
+            <ChevronRight className="h-3.5 w-3.5" />
+          </Button>
+        </div>
+      )}
     </div>
   );
 }

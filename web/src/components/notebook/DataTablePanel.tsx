@@ -23,7 +23,12 @@ import {
   useResizableColumns,
   type ColumnSpec,
 } from '../ui/table';
-import { resolveDataTableColumnSpec, type TableMediaKind } from '../../lib/tableLayout';
+import {
+  resolveCheckboxColumnWidth,
+  resolveDataTableColumnSpec,
+  resolveIconActionColumnWidth,
+  type TableMediaKind,
+} from '../../lib/tableLayout';
 import { MediaAsset } from './MediaAsset';
 import { OpenInTabButton } from './OpenInTabButton';
 import type { TabTarget } from '../../lib/openTab';
@@ -186,7 +191,7 @@ export function CollapsibleTableSection({
   variant = 'section',
   className,
 }: CollapsibleTableSectionProps) {
-  const { locale, t } = useI18n();
+  const { locale, rootFontPx, t } = useI18n();
   const zh = locale === 'zh-CN';
   const asCard = variant === 'card';
 
@@ -392,15 +397,15 @@ export function CollapsibleTableSection({
 
   const colSpecs = useMemo<ColumnSpec[]>(() => {
     const specs: ColumnSpec[] = [];
-    if (selectable) specs.push({ id: '__select', defaultWidth: 38, resizable: false });
+    if (selectable) specs.push({ id: '__select', defaultWidth: resolveCheckboxColumnWidth(rootFontPx), resizable: false });
     if (showRunColumn) specs.push({ id: 'run_id', defaultWidth: 180, minWidth: 96, maxWidth: 800 });
     specs.push({ id: 'step', defaultWidth: 84, minWidth: 60, maxWidth: 240 });
     for (const col of visibleColumns) {
-      specs.push(resolveDataTableColumnSpec(col, mediaKindsByCol.get(col), entry.media_kinds));
+      specs.push(resolveDataTableColumnSpec(col, mediaKindsByCol.get(col), entry.media_kinds, rootFontPx));
     }
-    specs.push({ id: '__actions', defaultWidth: 44, resizable: false });
+    specs.push({ id: '__actions', defaultWidth: resolveIconActionColumnWidth(rootFontPx), resizable: false });
     return specs;
-  }, [selectable, showRunColumn, visibleColumns, mediaKindsByCol, entry.media_kinds]);
+  }, [selectable, showRunColumn, visibleColumns, mediaKindsByCol, entry.media_kinds, rootFontPx]);
   const colResize = useResizableColumns(colSpecs, `table:${entry.key}`);
 
   function renderDataRow(row: TableRowRecord) {

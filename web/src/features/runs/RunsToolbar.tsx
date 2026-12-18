@@ -114,11 +114,26 @@ export function RunsToolbar({
   onChangeRangeDraft,
   onApplyRange,
 }: RunsToolbarProps) {
-  const { t } = useI18n();
+  const { rootFontPx, t } = useI18n();
+  const actionLabelClass = rootFontPx >= 24
+    ? 'hidden @[58rem]:inline'
+    : rootFontPx >= 21
+      ? 'hidden @[50rem]:inline'
+      : rootFontPx >= 18
+        ? 'hidden @[44rem]:inline'
+        : 'hidden @[40rem]:inline';
+  const aggregateLabelClass = rootFontPx >= 24
+    ? 'hidden @[62rem]:inline'
+    : rootFontPx >= 21
+      ? 'hidden @[54rem]:inline'
+      : rootFontPx >= 18
+        ? 'hidden @[48rem]:inline'
+        : 'hidden @[44rem]:inline';
 
   return (
     <div className="@container shrink-0 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]">
-      <div className="flex h-10 items-center justify-between gap-3 overflow-x-auto px-5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+      <div className="flex h-10 items-center justify-between gap-2 px-5">
+        <div className="flex min-w-0 flex-1 items-center justify-between gap-3 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
         <div className="flex w-[7rem] min-w-[7rem] max-w-sm flex-1 items-center gap-2 text-[var(--ink-muted)]">
           <Search className="h-3.5 w-3.5 shrink-0" strokeWidth={1.6} />
           <input
@@ -147,18 +162,18 @@ export function RunsToolbar({
               className="shrink-0"
             >
               <Layers className="h-3.5 w-3.5 shrink-0" />
-              <span className="hidden @[44rem]:inline">{t('metrics.seedAggregate')}</span>
+              <span className={aggregateLabelClass}>{t('metrics.seedAggregate')}</span>
             </Button>
           )}
 
           <Button size="sm" variant="ghost" onClick={onOpenNewSection} title={t('metrics.newSection')} aria-label={t('metrics.newSection')} className="shrink-0">
             <FolderPlus className="h-3.5 w-3.5 shrink-0" />
-            <span className="hidden @[40rem]:inline">{t('metrics.newSection')}</span>
+            <span className={actionLabelClass}>{t('metrics.newSection')}</span>
           </Button>
 
           <Button size="sm" variant="ghost" onClick={onOpenAddPanel} title={t('metrics.addPanel')} aria-label={t('metrics.addPanel')} className="shrink-0">
             <Plus className="h-3.5 w-3.5 shrink-0" />
-            <span className="hidden @[40rem]:inline">{t('metrics.addPanel')}</span>
+            <span className={actionLabelClass}>{t('metrics.addPanel')}</span>
           </Button>
 
         {showSavingIndicator && (
@@ -206,9 +221,12 @@ export function RunsToolbar({
           </span>
         )}
 
+        </div>
+        </div>
+
         <Popover>
           <PopoverTrigger asChild>
-            <Button variant="ghost" size="icon-sm" aria-label={t('metrics.settings')} title={t('metrics.settings')}>
+            <Button variant="ghost" size="icon-sm" className="shrink-0" aria-label={t('metrics.settings')} title={t('metrics.settings')}>
               <MoreHorizontal className="h-4 w-4" strokeWidth={1.65} />
             </Button>
           </PopoverTrigger>
@@ -478,7 +496,6 @@ export function RunsToolbar({
             </div>
           </PopoverContent>
         </Popover>
-        </div>
       </div>
     </div>
   );

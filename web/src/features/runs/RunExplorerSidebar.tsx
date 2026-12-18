@@ -20,7 +20,7 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { Input } from '../../components/ui/input';
 import { Popover, PopoverContent, PopoverTrigger } from '../../components/ui/popover';
 import { Select } from '../../components/ui/select';
-import { CompactPageJumper } from '../../components/ui/table';
+import { cancelPageJumpBlurOnNavMouseDown, CompactPageJumper } from '../../components/ui/table';
 import { RunTable } from './RunTable';
 
 const INNER_GROUP_PAGE_SIZE = 10;
@@ -2317,14 +2317,14 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
 
           {/* Footer Pagination Bar with Page Size Selector (10 / 20 / 50 / 100) */}
           {outerTotal > 0 && (
-            <div className="flex h-9 shrink-0 items-center justify-between border-t border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 text-xs text-[var(--ink-muted)]">
-              <div className="flex items-center gap-1">
+            <div className="flex h-9 shrink-0 items-center justify-between gap-1 overflow-hidden border-t border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 text-xs text-[var(--ink-muted)]">
+              <div className="flex min-w-0 shrink items-center gap-0.5 overflow-hidden whitespace-nowrap">
                 <Popover>
                   <PopoverTrigger asChild>
                     <button
                       type="button"
                       title={t('runs.pageSize')}
-                      className="inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 font-mono-num text-xs text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] cursor-pointer"
+                      className="inline-flex shrink-0 items-center gap-0.5 rounded px-1 py-0.5 font-mono-num text-[11px] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] cursor-pointer"
                     >
                       <span>
                         {safeOuterPage * outerPageSize + 1}–{Math.min((safeOuterPage + 1) * outerPageSize, outerTotal)}
@@ -2351,38 +2351,44 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
                     ))}
                   </PopoverContent>
                 </Popover>
-                <span className="font-mono-num text-[11.5px]">/ {outerTotal}</span>
+                <span className="truncate font-mono-num text-[11px]">/ {outerTotal}</span>
               </div>
 
-              <div className="flex items-center gap-1">
-                <button
-                  type="button"
-                  disabled={safeOuterPage === 0}
-                  onClick={() => setOuterPage(p => Math.max(0, p - 1))}
-                  title={t('metrics.prevPage')}
-                  aria-label={t('metrics.prevPage')}
-                  className="inline-flex h-6 w-6 items-center justify-center rounded hover:bg-[var(--bg-hover)] disabled:opacity-35 cursor-pointer"
-                >
-                  <ChevronLeft className="h-3.5 w-3.5" />
-                </button>
-                <CompactPageJumper
-                  compact
-                  showLabel={false}
-                  currentPage={safeOuterPage + 1}
-                  pageCount={totalOuterPages}
-                  onPageChange={p => setOuterPage(p - 1)}
-                />
-                <button
-                  type="button"
-                  disabled={safeOuterPage >= totalOuterPages - 1}
-                  onClick={() => setOuterPage(p => Math.min(totalOuterPages - 1, p + 1))}
-                  title={t('metrics.nextPage')}
-                  aria-label={t('metrics.nextPage')}
-                  className="inline-flex h-6 w-6 items-center justify-center rounded hover:bg-[var(--bg-hover)] disabled:opacity-35 cursor-pointer"
-                >
-                  <ChevronRight className="h-3.5 w-3.5" />
-                </button>
-              </div>
+              {totalOuterPages > 1 && (
+                <div className="flex shrink-0 items-center gap-0.5">
+                  <button
+                    type="button"
+                    data-page-nav="true"
+                    disabled={safeOuterPage === 0}
+                    onMouseDown={cancelPageJumpBlurOnNavMouseDown}
+                    onClick={() => setOuterPage(p => Math.max(0, p - 1))}
+                    title={t('metrics.prevPage')}
+                    aria-label={t('metrics.prevPage')}
+                    className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded hover:bg-[var(--bg-hover)] disabled:opacity-35 cursor-pointer"
+                  >
+                    <ChevronLeft className="h-3.5 w-3.5" />
+                  </button>
+                  <CompactPageJumper
+                    compact
+                    showLabel={false}
+                    currentPage={safeOuterPage + 1}
+                    pageCount={totalOuterPages}
+                    onPageChange={p => setOuterPage(p - 1)}
+                  />
+                  <button
+                    type="button"
+                    data-page-nav="true"
+                    disabled={safeOuterPage >= totalOuterPages - 1}
+                    onMouseDown={cancelPageJumpBlurOnNavMouseDown}
+                    onClick={() => setOuterPage(p => Math.min(totalOuterPages - 1, p + 1))}
+                    title={t('metrics.nextPage')}
+                    aria-label={t('metrics.nextPage')}
+                    className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded hover:bg-[var(--bg-hover)] disabled:opacity-35 cursor-pointer"
+                  >
+                    <ChevronRight className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              )}
             </div>
           )}
 

@@ -10,9 +10,7 @@ export type TableMediaKind = 'image' | 'audio' | 'video';
 
 export const DEFAULT_MIN_COL_WIDTH = 56;
 export const DEFAULT_MAX_COL_WIDTH = 1400;
-
-/** Horizontal cell padding (px-3 = 12px each side) + tiny rounding buffer. */
-const DATA_TABLE_CELL_HPAD = 28;
+export const DEFAULT_ROOT_FONT_PX = 18;
 
 const MEDIA_CONTROL_WIDTHS: Record<TableMediaKind, { min: number; preferred: number }> = {
   // Chromium native <audio controls> needs >= 244px so play, time, scrubber, volume & overflow menu all remain usable.
@@ -26,6 +24,33 @@ const MEDIA_CONTROL_WIDTHS: Record<TableMediaKind, { min: number; preferred: num
 const AUDIO_NAME_RE = /(?:^|[_./-])(audio|voice|speech|sound|wav|mp3|flac|ogg)(?:$|[_./-])/i;
 const VIDEO_NAME_RE = /(?:^|[_./-])(video|clip|movie|mp4|webm|gif)(?:$|[_./-])/i;
 const IMAGE_NAME_RE = /(?:^|[_./-])(image|img|photo|frame|figure|plot|png|jpg|jpeg|webp)(?:$|[_./-])/i;
+const CJK_CHAR_RE = /[\u2e80-\u9fff\uf900-\ufaff\ufe30-\ufe4f\uff00-\uffef]/;
+const WIDE_ASCII_RE = /[A-ZWMmw@%#&]/;
+
+export function normalizeRootFontPx(rootFontPx?: number): number {
+  return typeof rootFontPx === 'number' && Number.isFinite(rootFontPx) && rootFontPx >= 10
+    ? rootFontPx
+    : DEFAULT_ROOT_FONT_PX;
+}
+
+/** Compute horizontal cell padding in px from Tailwind rem padding (e.g. px-3 = 1.5rem, px-3.5 = 1.75rem). */
+export function computeCellHorizontalPadding(
+  rootFontPx: number = DEFAULT_ROOT_FONT_PX,
+  paddingRem: number = 1.5,
+  extraPx: number = 4,
+): number {
+  return Math.ceil(normalizeRootFontPx(rootFontPx) * paddingRem) + extraPx;
+}
+
+/** Fixed checkbox column width accounting for px-3 cell padding + native checkbox box across all font scales. */
+export function resolveCheckboxColumnWidth(rootFontPx: number = DEFAULT_ROOT_FONT_PX): number {
+  return Math.max(42, computeCellHorizontalPadding(rootFontPx, 1.5, 20));
+}
+
+/** Fixed icon-sm action button column width accounting for px-2 padding + w-7 button across all font scales. */
+export function resolveIconActionColumnWidth(rootFontPx: number = DEFAULT_ROOT_FONT_PX): number {
+  return Math.max(44, Math.ceil(normalizeRootFontPx(rootFontPx) * 2.75) + 4);
+}
 
 export function inferFallbackMediaKinds(
   colName: string,
@@ -44,9 +69,11 @@ export function resolveDataTableColumnSpec(
   colName: string,
   observedMediaKinds?: ReadonlySet<TableMediaKind>,
   tableMediaKinds?: readonly string[],
+  rootFontPx: number = DEFAULT_ROOT_FONT_PX,
 ): ColumnSpec {
   let defaultWidth = Math.min(280, Math.max(140, colName.length * 7 + 44));
   let minWidth = 80;
+  const cellHPad = Math.max(28, computeCellHorizontalPadding(rootFontPx, 1.5, 4));
 
   const effectiveKinds = new Set<TableMediaKind>(observedMediaKinds ?? []);
   if (effectiveKinds.size === 0) {
@@ -57,8 +84,8 @@ export function resolveDataTableColumnSpec(
 
   for (const kind of effectiveKinds) {
     const req = MEDIA_CONTROL_WIDTHS[kind];
-    minWidth = Math.max(minWidth, req.min + DATA_TABLE_CELL_HPAD);
-    defaultWidth = Math.max(defaultWidth, req.preferred + DATA_TABLE_CELL_HPAD);
+    minWidth = Math.max(minWidth, req.min + cellHPad);
+    defaultWidth = Math.max(defaultWidth, req.preferred + cellHPad);
   }
 
   return {
@@ -66,6 +93,87 @@ export function resolveDataTableColumnSpec(
     defaultWidth,
     minWidth,
     maxWidth: 1200,
+  };
+}
+
+export function resolveCompareRowColumnSpec(
+  rowId: string,
+  observedMediaKinds?: ReadonlySet<TableMediaKind>,
+  rowCount: number = 2,
+  rootFontPx: number = DEFAULT_ROOT_FONT_PX,
+): ColumnSpec {
+  // SampleRowsCompareDialog cells use px-3.5 (1.75rem total) + 1px border-r + rounding buffer.
+  const cellHPad = computeCellHorizontalPadding(rootFontPx, 1.75, 6);
+  let defaultWidth = rowCount <= 2 ? 420 : rowCount === 3 ? 340 : 300;
+  let minWidth = 160;
+
+  if (observedMediaKinds) {
+    for (const kind of observedMediaKinds) {
+      const req = MEDIA_CONTROL_WIDTHS[kind];
+      minWidth = Math.max(minWidth, req.min + cellHPad);
+      defaultWidth = Math.max(defaultWidth, req.preferred + cellHPad);
+    }
+  }
+
+  return {
+    id: `row:${rowId}`,
+    defaultWidth,
+    minWidth,
+    maxWidth: 1200,
+  };
+}
+
+function estimateBadgeLabelPx(label: string, fontPx: number): number {
+  let units = 0;
+  const capped = label.slice(0, 24);
+  for (const ch of capped) {
+    if (CJK_CHAR_RE.test(ch)) units += 1.05;
+    else if (WIDE_ASCII_RE.test(ch)) units += 0.76;
+    else if (ch === 'i' || ch === 'l' || ch === 'I' || ch === 't' || ch === 'j' || ch === 'f' || ch === 'r') units += 0.48;
+    else units += 0.66;
+  }
+  return Math.ceil(units * fontPx);
+}
+
+/**
+ * Resolve Traces Status column spec for current locale, root font scale, and observed status labels.
+ * Ensures Badge labels like "Truncated", "Timeout", "Normal", "Error", and Chinese labels never clip.
+ */
+export function resolveTraceStatusColumnSpec(
+  locale: 'en' | 'zh-CN',
+  rootFontPx: number = DEFAULT_ROOT_FONT_PX,
+  observedLabels?: readonly string[],
+): ColumnSpec {
+  const safeRoot = normalizeRootFontPx(rootFontPx);
+  // Badge uses text-xs (0.75rem), px-2 (1.0rem total); td uses px-3 (1.5rem total) => 2.5rem padding total.
+  const badgeFontPx = safeRoot * 0.75;
+  const totalHPad = Math.ceil(safeRoot * 2.5) + 8;
+
+  const builtInLabels = locale === 'zh-CN'
+    ? ['未记录', '正常', '错误', '超时', '截断', '状态']
+    : ['Truncated', 'Timeout', 'Unknown', 'Normal', 'Error', 'Status'];
+
+  let maxLabelPx = 0;
+  for (const label of builtInLabels) {
+    maxLabelPx = Math.max(maxLabelPx, estimateBadgeLabelPx(label, badgeFontPx));
+  }
+  if (observedLabels) {
+    for (const raw of observedLabels) {
+      if (raw) {
+        maxLabelPx = Math.max(maxLabelPx, estimateBadgeLabelPx(raw, badgeFontPx));
+      }
+    }
+  }
+
+  const requiredWidth = Math.max(locale === 'zh-CN' ? 84 : 96, maxLabelPx + totalHPad);
+  const minWidth = Math.min(280, requiredWidth);
+  const defaultWidth = Math.min(300, Math.max(96, requiredWidth + 6));
+
+  return {
+    id: 'status',
+    defaultWidth,
+    minWidth,
+    maxWidth: 360,
   };
 }
 

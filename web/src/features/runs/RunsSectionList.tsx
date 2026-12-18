@@ -25,7 +25,7 @@ import { cn } from '../../lib/cn';
 import { useI18n } from '../../lib/i18n';
 import { Button } from '../../components/ui/button';
 import { Popover, PopoverContent, PopoverTrigger } from '../../components/ui/popover';
-import { CompactPageJumper } from '../../components/ui/table';
+import { cancelPageJumpBlurOnNavMouseDown, CompactPageJumper } from '../../components/ui/table';
 import type { PanelEditorMode } from '../../components/notebook/PanelEditorDialog';
 import { CollapsibleTableSection } from '../../components/notebook/DataTablePanel';
 import type { PanelQuery } from './useWorkspaceMetrics';
@@ -614,7 +614,15 @@ export function RunsSectionList({
 
                     {/* Always-visible Left/Right Pagination for sections with > 6/8 charts */}
                     {!collapsed && slice.totalPages > 1 && (
-                      <div className="flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-xs text-[var(--ink-secondary)]">
+                      <div
+                        draggable={false}
+                        onDragStart={e => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                        }}
+                        onMouseDown={e => e.stopPropagation()}
+                        className="flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-xs text-[var(--ink-secondary)]"
+                      >
                         <span className="px-1 font-mono-num text-[11px] text-[var(--ink-muted)]">
                           {t('metrics.sectionPageRange', {
                             from: slice.pageStart + 1,
@@ -624,7 +632,9 @@ export function RunsSectionList({
                         </span>
                         <button
                           type="button"
+                          data-page-nav="true"
                           disabled={slice.safePage === 0}
+                          onMouseDown={cancelPageJumpBlurOnNavMouseDown}
                           onClick={() =>
                             onSetSectionPages(prev => ({
                               ...prev,
@@ -651,7 +661,9 @@ export function RunsSectionList({
                         />
                         <button
                           type="button"
+                          data-page-nav="true"
                           disabled={slice.safePage >= slice.totalPages - 1}
+                          onMouseDown={cancelPageJumpBlurOnNavMouseDown}
                           onClick={() =>
                             onSetSectionPages(prev => ({
                               ...prev,

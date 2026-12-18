@@ -17,6 +17,7 @@ import {
   useResizableColumns,
   type ColumnSpec,
 } from '../ui/table';
+import { resolveCompareRowColumnSpec, type TableMediaKind } from '../../lib/tableLayout';
 import { MediaAsset } from './MediaAsset';
 import { TraceStreamPanel } from './TraceViewer';
 import { OpenInTabButton } from './OpenInTabButton';
@@ -95,7 +96,7 @@ export function SampleRowsCompareDialog({
   onRemoveRow,
   asPage = false,
 }: SampleRowsCompareDialogProps) {
-  const { locale } = useI18n();
+  const { locale, rootFontPx } = useI18n();
   const zh = locale === 'zh-CN';
   const [diffOnly, setDiffOnly] = useState(false);
   const [hiddenCols, setHiddenCols] = useState<Set<string>>(() => new Set());
@@ -125,12 +126,37 @@ export function SampleRowsCompareDialog({
       }),
     [allColumns, hiddenCols, diffOnly, diffCols, rows.length],
   );
+  const mediaKindsByRowId = useMemo(() => {
+    const map = new Map<string, Set<TableMediaKind>>();
+    for (const row of rows) {
+      let set: Set<TableMediaKind> | undefined;
+      for (const val of Object.values(row.cells)) {
+        if (isMediaRef(val)) {
+          if (!set) {
+            set = new Set<TableMediaKind>();
+            map.set(row.id, set);
+          }
+          set.add(val.kind);
+        } else if (isMediaRefList(val)) {
+          if (!set) {
+            set = new Set<TableMediaKind>();
+            map.set(row.id, set);
+          }
+          for (const item of val) set.add(item.kind);
+        }
+      }
+    }
+    return map;
+  }, [rows]);
+
   const compareColSpecs = useMemo<ColumnSpec[]>(
     () => [
       { id: '__field', defaultWidth: 170, minWidth: 110, maxWidth: 520 },
-      ...rows.map((r): ColumnSpec => ({ id: `row:${r.id}`, defaultWidth: 300, minWidth: 160, maxWidth: 1200 })),
+      ...rows.map((r): ColumnSpec =>
+        resolveCompareRowColumnSpec(r.id, mediaKindsByRowId.get(r.id), rows.length, rootFontPx),
+      ),
     ],
-    [rows],
+    [rows, mediaKindsByRowId, rootFontPx],
   );
   const compareResize = useResizableColumns(compareColSpecs);
 
@@ -225,7 +251,7 @@ export function SampleRowsCompareDialog({
                     key={row.id}
                     colId={`row:${row.id}`}
                     resize={compareResize}
-                    className="h-auto border-r border-[var(--border-subtle)] px-3.5 py-2.5 align-top last:border-r-0"
+                    className="h-auto border-r border-[var(--border-subtle)] px-3.5 py-2.5 align-top"
                   >
                     <div className="flex items-start justify-between gap-2">
                       <div className="min-w-0 space-y-0.5 font-mono-num">
@@ -282,7 +308,7 @@ export function SampleRowsCompareDialog({
                     {rows.map(row => (
                       <td
                         key={`${row.id}-${col}`}
-                        className="overflow-hidden border-r border-[var(--border-subtle)] px-3.5 py-3 last:border-r-0"
+                        className="overflow-hidden border-r border-[var(--border-subtle)] px-3.5 py-3"
                       >
                         {renderCompareCell(row.cells[col], {
                           api,

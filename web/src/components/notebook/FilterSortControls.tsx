@@ -19,6 +19,7 @@ export interface UniversalFilterPopoverProps {
   filters: StructuredFilterRule[];
   onChangeFilters: (next: StructuredFilterRule[]) => void;
   labelClassName?: string;
+  triggerClassName?: string;
 }
 
 export function UniversalFilterPopover({
@@ -26,6 +27,7 @@ export function UniversalFilterPopover({
   filters,
   onChangeFilters,
   labelClassName,
+  triggerClassName,
 }: UniversalFilterPopoverProps) {
   const { locale } = useI18n();
   const zh = locale === 'zh-CN';
@@ -77,7 +79,11 @@ export function UniversalFilterPopover({
         <Button
           size="sm"
           variant={filters.length > 0 ? 'secondary' : 'ghost'}
-          className={cn('h-7 shrink-0 gap-1 px-1.5 text-xs @[62rem]:px-2', filters.length > 0 && 'text-[var(--accent)]')}
+          className={cn(
+            'h-7 shrink-0 gap-1 px-1.5 text-xs',
+            triggerClassName ?? '@[62rem]:px-2',
+            filters.length > 0 && 'text-[var(--accent)]',
+          )}
           title={zh ? '筛选' : 'Filter'}
           aria-label={zh ? '筛选' : 'Filter'}
         >
@@ -186,6 +192,7 @@ export interface UniversalSortPopoverProps {
   descending: boolean;
   onChangeSort: (field: string, descending: boolean) => void;
   labelClassName?: string;
+  triggerClassName?: string;
 }
 
 export function UniversalSortPopover({
@@ -194,6 +201,7 @@ export function UniversalSortPopover({
   descending,
   onChangeSort,
   labelClassName,
+  triggerClassName,
 }: UniversalSortPopoverProps) {
   const { locale } = useI18n();
   const zh = locale === 'zh-CN';
@@ -208,7 +216,7 @@ export function UniversalSortPopover({
         <Button
           size="sm"
           variant="ghost"
-          className="h-7 shrink-0 gap-1 px-1.5 text-xs @[62rem]:px-2"
+          className={cn('h-7 shrink-0 gap-1 px-1.5 text-xs', triggerClassName ?? '@[62rem]:px-2')}
           title={sortTitle}
           aria-label={sortTitle}
         >
