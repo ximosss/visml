@@ -7,11 +7,14 @@ import type {
   Api, Run, StructuredFilterRule, TableCatalogEntry, TableCellValue, TableRowRecord,
 } from '../../lib/api';
 import {
+  buildSampleFieldLabels,
   formatFilterOp,
   formatTableFieldDisplay,
   formatVisibleColumnName,
   isMediaRef,
   isMediaRefList,
+  isQueryableTableColumn,
+  MAX_TABLE_FIELD_LENGTH,
   partitionTableFilters,
   resolveTableSortField,
   sampleCellField,
@@ -118,6 +121,8 @@ export interface CollapsibleTableSectionProps {
   sortBy?: string;
   descending?: boolean;
   onSortChange?: (field: string, descending: boolean) => void;
+  onResetSort?: () => void;
+  fieldLabels?: ReadonlyMap<string, string>;
   selectedRowIds?: ReadonlySet<string>;
   maxSelectedRows?: number;
   onToggleSelectRow?: (row: TableRowRecord) => void;
@@ -233,6 +238,8 @@ export function CollapsibleTableSection({
   sortBy,
   descending,
   onSortChange,
+  onResetSort,
+  fieldLabels,
   selectedRowIds,
   maxSelectedRows,
   onToggleSelectRow,
@@ -286,7 +293,8 @@ export function CollapsibleTableSection({
   const [limitNotice, setLimitNotice] = useState(false);
   const sectionRef = useRef<HTMLElement | null>(null);
   const tableWrapRef = useRef<HTMLDivElement | null>(null);
-  const lastTableHeightRef = useRef<number>(0);
+  const tbodyRef = useRef<HTMLTableSectionElement | null>(null);
+  const lastTbodyHeightRef = useRef<number>(0);
   const [isNearViewport, setIsNearViewport] = useState(() => typeof IntersectionObserver === 'undefined');
 
 
@@ -442,11 +450,20 @@ export function CollapsibleTableSection({
   const total = sameQueryLoaded ? (loadedData?.total ?? null) : (noRuns ? 0 : null);
 
   useLayoutEffect(() => {
-    if (!isStale && rows.length > 0 && tableWrapRef.current) {
-      const h = tableWrapRef.current.getBoundingClientRect().height;
-      if (h > 0) lastTableHeightRef.current = Math.round(h);
+    if (!isStale && rows.length > 0 && tbodyRef.current) {
+      const h = tbodyRef.current.getBoundingClientRect().height;
+      if (h > 0) lastTbodyHeightRef.current = Math.round(h);
     }
   }, [isStale, rows]);
+
+  const localFieldLabels = useMemo(
+    () => buildSampleFieldLabels(columns, zh),
+    [columns, zh],
+  );
+  const displayColumnLabel = (col: string) =>
+    fieldLabels?.get(sampleCellField(col)) ?? localFieldLabels.byColumn.get(col) ?? formatVisibleColumnName(col);
+  const displayFilterFieldLabel = (field: string) =>
+    fieldLabels?.get(field) ?? localFieldLabels.byField.get(field) ?? formatTableFieldDisplay(field, zh);
 
   const runMetaMap = useMemo(() => {
     const map = new Map<string, { label: string; color: string }>();
@@ -500,12 +517,25 @@ export function CollapsibleTableSection({
   }, [groupedByRun, defaultExpandOnlyFirstRunGroup]);
 
   function handleSortHeader(col: string) {
+    const cellCol = col.startsWith('cell:') ? col.slice(5) : null;
+    if (cellCol !== null && !isQueryableTableColumn(cellCol)) return;
     const nextDesc = querySortBy === col ? !effectiveDescending : true;
     if (onSortChange) {
       onSortChange(col, nextDesc);
     } else {
       setLocalSortBy(col);
       setLocalDescending(nextDesc);
+    }
+  }
+
+  function handleResetSort() {
+    if (onResetSort) {
+      onResetSort();
+    } else if (onSortChange) {
+      onSortChange('step', true);
+    } else {
+      setLocalSortBy('step');
+      setLocalDescending(true);
     }
   }
 
@@ -518,18 +548,47 @@ export function CollapsibleTableSection({
     });
   }
 
+  const pageRowsInRenderOrder = useMemo<TableRowRecord[]>(() => {
+    if (isStale) return [];
+    if (!isGroupedView) return rows;
+    const out: TableRowRecord[] = [];
+    for (const [, groupRows] of groupedByRun) {
+      out.push(...groupRows);
+    }
+    return out;
+  }, [isStale, isGroupedView, rows, groupedByRun]);
+
+  const visibleSelectableRows = useMemo<TableRowRecord[]>(() => {
+    if (isStale) return [];
+    if (!isGroupedView) return rows;
+    const out: TableRowRecord[] = [];
+    for (const [rid, groupRows] of groupedByRun) {
+      if (expandedRunGroups[rid] ?? true) {
+        out.push(...groupRows);
+      }
+    }
+    return out;
+  }, [isStale, isGroupedView, rows, groupedByRun, expandedRunGroups]);
+
   const selectable = Boolean(selectedRowIds && onToggleSelectRow);
-  const pickedRowsHere = useMemo(
-    () => (selectedRowIds ? rows.filter(r => selectedRowIds.has(r.id)) : []),
-    [rows, selectedRowIds],
+  const pickedPageRows = useMemo(
+    () => (selectedRowIds ? pageRowsInRenderOrder.filter(r => selectedRowIds.has(r.id)) : []),
+    [pageRowsInRenderOrder, selectedRowIds],
+  );
+  const pickedVisibleRows = useMemo(
+    () => (selectedRowIds ? visibleSelectableRows.filter(r => selectedRowIds.has(r.id)) : []),
+    [visibleSelectableRows, selectedRowIds],
   );
   const totalSelectedCount = selectedRowIds?.size ?? 0;
-  const pickedElsewhereCount = Math.max(0, totalSelectedCount - pickedRowsHere.length);
+  const pickedCollapsedOnPageCount = Math.max(0, pickedPageRows.length - pickedVisibleRows.length);
+  const pickedElsewhereCount = Math.max(0, totalSelectedCount - pickedPageRows.length);
   const atSelectionLimit = typeof maxSelectedRows === 'number' && totalSelectedCount >= maxSelectedRows;
-  const allVisibleSelected = selectable && rows.length > 0 && pickedRowsHere.length === rows.length;
-  const someVisibleSelected = selectable && pickedRowsHere.length > 0 && !allVisibleSelected;
-  const headerWillClear = allVisibleSelected || (pickedRowsHere.length > 0 && atSelectionLimit);
-  const headerBlockedByOtherPages = atSelectionLimit && pickedRowsHere.length === 0;
+  const allVisibleSelected = selectable && visibleSelectableRows.length > 0 && pickedVisibleRows.length === visibleSelectableRows.length;
+  const someVisibleSelected = selectable && pickedVisibleRows.length > 0 && !allVisibleSelected;
+  const headerWillClear = allVisibleSelected || (pickedVisibleRows.length > 0 && atSelectionLimit);
+  const headerBlockedByOtherPages = atSelectionLimit && pickedVisibleRows.length === 0;
+  const headerCheckboxDisabled = isStale || visibleSelectableRows.length === 0;
+  const hasNonDefaultSort = querySortBy !== 'step' || !effectiveDescending;
 
   useEffect(() => {
     if (!atSelectionLimit) setLimitNotice(false);
@@ -799,18 +858,18 @@ export function CollapsibleTableSection({
             </div>
           )}
 
-          {expanded && onCompareRows && pickedRowsHere.length >= 2 && (
+          {expanded && onCompareRows && pickedPageRows.length >= 2 && (
             <Button
               size="sm"
               variant="secondary"
               className="h-6 shrink-0 gap-1 px-1.5 text-[11px] @[36rem]:px-2"
-              onClick={() => onCompareRows(entry.key, pickedRowsHere)}
-              title={zh ? `对比 (${pickedRowsHere.length})` : `Compare (${pickedRowsHere.length})`}
-              aria-label={zh ? `对比 (${pickedRowsHere.length})` : `Compare (${pickedRowsHere.length})`}
+              onClick={() => onCompareRows(entry.key, pickedPageRows)}
+              title={zh ? `对比 (${pickedPageRows.length})` : `Compare (${pickedPageRows.length})`}
+              aria-label={zh ? `对比 (${pickedPageRows.length})` : `Compare (${pickedPageRows.length})`}
             >
               <GitCompare className="h-3 w-3 shrink-0" />
               <span className="hidden @[30rem]:inline">{zh ? '对比' : 'Compare'}</span>
-              <span className="font-mono-num">({pickedRowsHere.length})</span>
+              <span className="font-mono-num">({pickedPageRows.length})</span>
             </Button>
           )}
 
@@ -882,7 +941,7 @@ export function CollapsibleTableSection({
                         onChange={() => toggleColumnVisible(col)}
                         className="accent-[var(--accent)]"
                       />
-                      <span className="truncate whitespace-pre font-mono-num" title={col}>{formatVisibleColumnName(col)}</span>
+                      <span className="truncate whitespace-pre font-mono-num" title={col}>{displayColumnLabel(col)}</span>
                     </label>
                   ))}
                 </div>
@@ -1010,7 +1069,7 @@ export function CollapsibleTableSection({
                             onChange={() => toggleColumnVisible(col)}
                             className="accent-[var(--accent)]"
                           />
-                          <span className="truncate whitespace-pre font-mono-num" title={col}>{formatVisibleColumnName(col)}</span>
+                          <span className="truncate whitespace-pre font-mono-num" title={col}>{displayColumnLabel(col)}</span>
                         </label>
                       ))}
                     </div>
@@ -1038,11 +1097,11 @@ export function CollapsibleTableSection({
               style={{ background: 'var(--status-warn-soft)', color: 'var(--status-warn)' }}
             >
               <span className="shrink-0 font-medium">
-                {zh ? '以下筛选条件未应用到此表（无对应列）：' : 'Filters not applied to this table (column absent):'}
+                {zh ? '以下筛选条件未应用到此表（无对应列或超长）：' : 'Filters not applied to this table (column absent or unsupported):'}
               </span>
               <span className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 font-mono-num">
                 {unappliedFilters.map((r, idx) => {
-                  const fieldLabel = formatTableFieldDisplay(r.field, zh);
+                  const fieldLabel = displayFilterFieldLabel(r.field);
                   return (
                     <span
                       key={`${r.field}:${r.op}:${r.value}:${idx}`}
@@ -1061,31 +1120,47 @@ export function CollapsibleTableSection({
             </div>
           )}
 
-          {!isStale && selectable && typeof maxSelectedRows === 'number' && (limitNotice || (atSelectionLimit && pickedRowsHere.length > 0)) && (
+          {!isStale && selectable && typeof maxSelectedRows === 'number' && (limitNotice || (atSelectionLimit && pickedPageRows.length > 0)) && (
             <div
               role="status"
               className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--accent-soft)]/50 px-4 py-1.5 text-[11px] text-[var(--ink-secondary)]"
             >
               <span>
-                {pickedRowsHere.length === 0
-                  ? (zh
-                    ? `已达对比上限（${totalSelectedCount} / ${maxSelectedRows} 行：当前页 0 行，其他页/表 ${pickedElsewhereCount} 行）。请先清空全部已选，或取消其他页/表的选择。`
-                    : `Compare limit reached (${totalSelectedCount} / ${maxSelectedRows} rows: 0 on this page, ${pickedElsewhereCount} on other pages/tables). Clear all selections or deselect rows elsewhere first.`)
-                  : pickedElsewhereCount > 0
+                {pickedVisibleRows.length === 0
+                  ? (pickedCollapsedOnPageCount > 0
                     ? (zh
-                      ? `已达对比上限（${totalSelectedCount} / ${maxSelectedRows} 行：当前页 ${pickedRowsHere.length} 行，其他页/表 ${pickedElsewhereCount} 行）。再次点击表头复选框可取消本页选择，或清空全部已选。`
-                      : `Compare limit reached (${totalSelectedCount} / ${maxSelectedRows} rows: ${pickedRowsHere.length} on this page, ${pickedElsewhereCount} on other pages/tables). Click the header checkbox to clear this page, or clear all selections.`)
+                      ? `已达对比上限（${totalSelectedCount} / ${maxSelectedRows} 行：可见行 0 行，折叠分组 ${pickedCollapsedOnPageCount} 行${pickedElsewhereCount > 0 ? `，其他页/表 ${pickedElsewhereCount} 行` : ''}）。可取消本页选择或清空全部已选。`
+                      : `Compare limit reached (${totalSelectedCount} / ${maxSelectedRows} rows: 0 visible, ${pickedCollapsedOnPageCount} in collapsed groups${pickedElsewhereCount > 0 ? `, ${pickedElsewhereCount} on other pages/tables` : ''}). Clear page or clear all selections first.`)
                     : (zh
-                      ? `已达对比上限（${totalSelectedCount} / ${maxSelectedRows} 行，均在当前页）。再次点击表头复选框可取消本页选择。`
-                      : `Compare limit reached (${totalSelectedCount} / ${maxSelectedRows} rows, all on this page). Click the header checkbox again to clear selections on this page.`)}
+                      ? `已达对比上限（${totalSelectedCount} / ${maxSelectedRows} 行：当前页 0 行，其他页/表 ${pickedElsewhereCount} 行）。请先清空全部已选，或取消其他页/表的选择。`
+                      : `Compare limit reached (${totalSelectedCount} / ${maxSelectedRows} rows: 0 on this page, ${pickedElsewhereCount} on other pages/tables). Clear all selections or deselect rows elsewhere first.`))
+                  : (pickedCollapsedOnPageCount > 0 || pickedElsewhereCount > 0)
+                    ? (zh
+                      ? `已达对比上限（${totalSelectedCount} / ${maxSelectedRows} 行：可见行 ${pickedVisibleRows.length} 行${pickedCollapsedOnPageCount > 0 ? `，折叠分组 ${pickedCollapsedOnPageCount} 行` : ''}${pickedElsewhereCount > 0 ? `，其他页/表 ${pickedElsewhereCount} 行` : ''}）。再次点击表头复选框可取消可见行选择，或清空全部已选。`
+                      : `Compare limit reached (${totalSelectedCount} / ${maxSelectedRows} rows: ${pickedVisibleRows.length} visible${pickedCollapsedOnPageCount > 0 ? `, ${pickedCollapsedOnPageCount} in collapsed groups` : ''}${pickedElsewhereCount > 0 ? `, ${pickedElsewhereCount} on other pages/tables` : ''}). Click the header checkbox to clear visible rows, or clear all selections.`)
+                    : (zh
+                      ? `已达对比上限（${totalSelectedCount} / ${maxSelectedRows} 行，均在当前可见行）。再次点击表头复选框可取消可见行选择。`
+                      : `Compare limit reached (${totalSelectedCount} / ${maxSelectedRows} rows, all on this page). Click the header checkbox again to clear visible selections.`)}
               </span>
               <div className="flex shrink-0 items-center gap-2">
-                {pickedRowsHere.length > 0 && onToggleSelectMany && (
+                {pickedVisibleRows.length > 0 && pickedCollapsedOnPageCount > 0 && onToggleSelectMany && (
                   <button
                     type="button"
                     onClick={() => {
                       setLimitNotice(false);
-                      onToggleSelectMany(rows, false);
+                      onToggleSelectMany(visibleSelectableRows, false);
+                    }}
+                    className="font-medium text-[var(--accent)] hover:underline cursor-pointer"
+                  >
+                    {zh ? '取消可见行' : 'Clear visible'}
+                  </button>
+                )}
+                {pickedPageRows.length > 0 && onToggleSelectMany && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLimitNotice(false);
+                      onToggleSelectMany(pageRowsInRenderOrder, false);
                     }}
                     className="font-medium text-[var(--accent)] hover:underline cursor-pointer"
                   >
@@ -1108,105 +1183,94 @@ export function CollapsibleTableSection({
             </div>
           )}
           {error && (
-            <div className="px-4 py-2.5 text-xs" style={{ background: 'var(--status-err-soft)', color: 'var(--status-err)' }}>
-              {error}<Button size="sm" variant="ghost" onClick={page.retry}>{zh ? '重试' : 'Retry'}</Button>
+            <div className="flex flex-wrap items-center gap-2 px-4 py-2 text-xs" style={{ background: 'var(--status-err-soft)', color: 'var(--status-err)' }}>
+              <span className="min-w-0 flex-1 break-words">{error}</span>
+              <div className="flex shrink-0 items-center gap-1">
+                {hasNonDefaultSort && (
+                  <Button size="sm" variant="ghost" onClick={handleResetSort}>
+                    {zh ? '重置排序' : 'Reset sort'}
+                  </Button>
+                )}
+                <Button size="sm" variant="ghost" onClick={page.retry}>
+                  {zh ? '重试' : 'Retry'}
+                </Button>
+              </div>
             </div>
           )}
 
-          {isStale && error ? (
-            <div className="px-6 py-8 text-center text-xs text-[var(--ink-muted)]">
-              {zh ? '当前查询加载失败，请调整筛选条件或重试。' : 'Failed to load rows for this query. Adjust filters or retry.'}
-            </div>
-          ) : (isStale || (loading && rows.length === 0)) ? (() => {
-            const loadingMinHeight = isStale ? lastTableHeightRef.current : 0;
-            const loadingLabel = sameQueryLoaded && offset > 0
-              ? (zh ? `正在加载第 ${currentPage} 页…` : `Loading page ${currentPage}…`)
-              : (zh ? '正在加载匹配行…' : 'Loading matching rows…');
-            return (
-              <div
-                className="flex flex-col justify-between gap-4 p-4"
-                style={loadingMinHeight > 0 ? { minHeight: `${loadingMinHeight}px` } : undefined}
-                role="status"
-                aria-busy="true"
-              >
-                <div className="space-y-2">
-                  <div className="text-[11px] text-[var(--ink-muted)]">{loadingLabel}</div>
-                  {[1, 2, 3].map(i => (
-                    <div key={i} className="h-12 animate-pulse rounded-xl bg-[var(--bg-subtle)]" />
-                  ))}
-                </div>
-                {loadingMinHeight > 320 && (
-                  <div className="space-y-2">
-                    {[1, 2].map(i => (
-                      <div key={i} className="h-12 animate-pulse rounded-xl bg-[var(--bg-subtle)]" />
-                    ))}
-                    <div className="text-[11px] text-[var(--ink-muted)]">{loadingLabel}</div>
-                  </div>
-                )}
-              </div>
-            );
-          })() : rows.length === 0 ? (
-            <div className="px-6 py-8 text-center text-xs text-[var(--ink-muted)]">
-              {t('tables.noMatchingRows')}
-            </div>
-          ) : (
-            <div ref={tableWrapRef} className="overflow-x-auto">
-              <table className="w-full table-fixed border-collapse text-left text-xs" style={colResize.tableStyle}>
-                <TableColGroup columns={colSpecs} widths={colResize.widths} spacerBeforeColId="__actions" />
-                <thead>
-                  <tr className="border-b border-[var(--border-subtle)] bg-[var(--bg-subtle)]/55 text-[11px] font-medium text-[var(--ink-muted)]">
-                    {selectable && (
-                      <th className="overflow-hidden px-3 py-2">
-                        <TriStateCheckbox
-                          checked={allVisibleSelected}
-                          indeterminate={someVisibleSelected}
-                          onChange={() => handleToggleBulkSelection(rows, pickedRowsHere.length)}
-                          ariaLabel={headerWillClear
-                            ? (zh ? '取消本页已选行' : 'Clear selected rows on this page')
-                            : headerBlockedByOtherPages
-                              ? (zh ? '已达对比上限，请先清空其他页已选行' : 'Compare limit reached; clear selections elsewhere first')
-                              : (zh ? '全选本页行' : 'Select visible rows')}
-                          title={headerWillClear
-                            ? (zh ? '取消本页已选行' : 'Clear selected rows on this page')
-                            : headerBlockedByOtherPages
-                              ? (zh ? '已达对比上限，请先清空其他页已选行' : 'Compare limit reached; clear selections elsewhere first')
-                              : (zh ? '全选本页行' : 'Select visible rows')}
-                        />
-                      </th>
-                    )}
-                    {showRunColumn && (
-                      <ResizableTableHead colId="run_id" resize={colResize} className="whitespace-nowrap">
-                        <button
-                          type="button"
-                          onClick={() => handleSortHeader('run_id')}
-                          className="inline-flex max-w-full items-center gap-1 truncate hover:text-[var(--ink-primary)] cursor-pointer"
-                        >
-                          <span className="truncate">{zh ? '实验' : 'Run'}</span>
-                          {querySortBy === 'run_id' && (effectiveDescending ? <ArrowDown className="h-3 w-3 shrink-0" /> : <ArrowUp className="h-3 w-3 shrink-0" />)}
-                        </button>
-                      </ResizableTableHead>
-                    )}
-                    <ResizableTableHead colId="step" resize={colResize} className="whitespace-nowrap">
+          <div ref={tableWrapRef} className="overflow-x-auto">
+            <table className="w-full table-fixed border-collapse text-left text-xs" style={colResize.tableStyle}>
+              <TableColGroup columns={colSpecs} widths={colResize.widths} spacerBeforeColId="__actions" />
+              <thead>
+                <tr className="border-b border-[var(--border-subtle)] bg-[var(--bg-subtle)]/55 text-[11px] font-medium text-[var(--ink-muted)]">
+                  {selectable && (
+                    <th className="overflow-hidden px-3 py-2">
+                      <TriStateCheckbox
+                        checked={!isStale && allVisibleSelected}
+                        indeterminate={!isStale && someVisibleSelected}
+                        disabled={headerCheckboxDisabled}
+                        onChange={() => handleToggleBulkSelection(visibleSelectableRows, pickedVisibleRows.length)}
+                        ariaLabel={isStale
+                          ? (zh ? '加载中，暂不可选' : 'Loading; selection paused')
+                          : visibleSelectableRows.length === 0
+                            ? (zh ? '当前无可见行可选' : 'No visible rows to select')
+                            : headerWillClear
+                              ? (zh ? '取消当前可见已选行' : 'Clear selected visible rows')
+                              : headerBlockedByOtherPages
+                                ? (zh ? '已达对比上限，请先清空其他已选行' : 'Compare limit reached; clear selections elsewhere first')
+                                : (zh ? '全选可见行' : 'Select visible rows')}
+                        title={isStale
+                          ? (zh ? '加载中，暂不可选' : 'Loading; selection paused')
+                          : visibleSelectableRows.length === 0
+                            ? (zh ? '当前无可见行可选' : 'No visible rows to select')
+                            : headerWillClear
+                              ? (zh ? '取消当前可见已选行' : 'Clear selected visible rows')
+                              : headerBlockedByOtherPages
+                                ? (zh ? '已达对比上限，请先清空其他已选行' : 'Compare limit reached; clear selections elsewhere first')
+                                : (zh ? '全选可见行' : 'Select visible rows')}
+                      />
+                    </th>
+                  )}
+                  {showRunColumn && (
+                    <ResizableTableHead colId="run_id" resize={colResize} className="whitespace-nowrap">
                       <button
                         type="button"
-                        onClick={() => handleSortHeader('step')}
+                        onClick={() => handleSortHeader('run_id')}
                         className="inline-flex max-w-full items-center gap-1 truncate hover:text-[var(--ink-primary)] cursor-pointer"
                       >
-                        <span className="truncate">{zh ? '步数' : 'Step'}</span>
-                        {querySortBy === 'step' && (effectiveDescending ? <ArrowDown className="h-3 w-3 shrink-0" /> : <ArrowUp className="h-3 w-3 shrink-0" />)}
+                        <span className="truncate">{zh ? '实验' : 'Run'}</span>
+                        {querySortBy === 'run_id' && (effectiveDescending ? <ArrowDown className="h-3 w-3 shrink-0" /> : <ArrowUp className="h-3 w-3 shrink-0" />)}
                       </button>
                     </ResizableTableHead>
-                    {visibleColumns.map(col => {
-                      const colField = sampleCellField(col);
-                      const colLabel = formatVisibleColumnName(col);
-                      return (
-                        <ResizableTableHead
-                          key={col}
-                          colId={`col:${col}`}
-                          resize={colResize}
-                          className="whitespace-nowrap font-mono-num"
-                          title={col}
-                        >
+                  )}
+                  <ResizableTableHead colId="step" resize={colResize} className="whitespace-nowrap">
+                    <button
+                      type="button"
+                      onClick={() => handleSortHeader('step')}
+                      className="inline-flex max-w-full items-center gap-1 truncate hover:text-[var(--ink-primary)] cursor-pointer"
+                    >
+                      <span className="truncate">{zh ? '步数' : 'Step'}</span>
+                      {querySortBy === 'step' && (effectiveDescending ? <ArrowDown className="h-3 w-3 shrink-0" /> : <ArrowUp className="h-3 w-3 shrink-0" />)}
+                    </button>
+                  </ResizableTableHead>
+                  {visibleColumns.map(col => {
+                    const colField = sampleCellField(col);
+                    const colLabel = displayColumnLabel(col);
+                    const queryable = isQueryableTableColumn(col);
+                    const headerTitle = queryable
+                      ? (colLabel !== col ? `${colLabel} (${col})` : col)
+                      : (zh
+                        ? `列名超过 ${MAX_TABLE_FIELD_LENGTH} 字符，暂不支持排序或筛选`
+                        : `Column name exceeds ${MAX_TABLE_FIELD_LENGTH} characters; sorting and filtering are disabled`);
+                    return (
+                      <ResizableTableHead
+                        key={col}
+                        colId={`col:${col}`}
+                        resize={colResize}
+                        className="whitespace-nowrap font-mono-num"
+                        title={headerTitle}
+                      >
+                        {queryable ? (
                           <button
                             type="button"
                             onClick={() => handleSortHeader(colField)}
@@ -1215,65 +1279,120 @@ export function CollapsibleTableSection({
                             <span className="truncate whitespace-pre">{colLabel}</span>
                             {querySortBy === colField && (effectiveDescending ? <ArrowDown className="h-3 w-3 shrink-0" /> : <ArrowUp className="h-3 w-3 shrink-0" />)}
                           </button>
-                        </ResizableTableHead>
-                      );
-                    })}
-                    <TableSpacerHead />
-                    <th className="overflow-hidden px-2 py-2" />
+                        ) : (
+                          <span
+                            className="inline-flex max-w-full cursor-not-allowed items-center gap-1 truncate opacity-70"
+                            aria-disabled="true"
+                          >
+                            <span className="truncate whitespace-pre">{colLabel}</span>
+                          </span>
+                        )}
+                      </ResizableTableHead>
+                    );
+                  })}
+                  <TableSpacerHead />
+                  <th className="overflow-hidden px-2 py-2" />
+                </tr>
+              </thead>
+              <tbody ref={tbodyRef} className="divide-y divide-[var(--border-subtle)]">
+                {isStale && error ? (
+                  <tr>
+                    <td colSpan={totalCols} className="p-0">
+                      <div className="sticky left-0 w-fit px-6 py-8 text-xs text-[var(--ink-muted)]">
+                        {zh ? '当前查询加载失败，请调整筛选条件、切换排序列或重试。' : 'Failed to load rows for this query. Adjust filters, change sort column, or retry.'}
+                      </div>
+                    </td>
                   </tr>
-                </thead>
-                <tbody className="divide-y divide-[var(--border-subtle)]">
-                  {isGroupedView
-                    ? groupedByRun.map(([rid, groupRows]) => {
-                        const meta = runMetaMap.get(rid) ?? { label: rid, color: '#2563eb' };
-                        const groupOpen = expandedRunGroups[rid] ?? true;
-                        const dimmed = hoverRunId !== null && hoverRunId !== rid;
-                        const groupPickedCount = selectable
-                          ? groupRows.reduce((acc, r) => acc + (selectedRowIds?.has(r.id) ? 1 : 0), 0)
-                          : 0;
-                        const groupAllSelected = selectable && groupRows.length > 0 && groupPickedCount === groupRows.length;
-                        const groupSomeSelected = selectable && groupPickedCount > 0 && !groupAllSelected;
-                        return (
-                          <Fragment key={rid}>
-                            <tr className={cn('bg-[var(--bg-canvas)]/75 transition-opacity', dimmed && 'opacity-35')}>
-                              <td colSpan={totalCols} className="px-3 py-2">
-                                <div className="flex items-center justify-between gap-2">
-                                  <div className="flex min-w-0 items-center gap-2">
-                                    {selectable && (
-                                      <TriStateCheckbox
-                                        checked={groupAllSelected}
-                                        indeterminate={groupSomeSelected}
-                                        onChange={() => handleToggleBulkSelection(groupRows, groupPickedCount)}
-                                        ariaLabel={zh ? `全选或取消 ${meta.label} 的行` : `Select or clear rows in ${meta.label}`}
-                                      />
-                                    )}
-                                    <button
-                                      type="button"
-                                      onClick={() =>
-                                        setExpandedRunGroups(prev => ({ ...prev, [rid]: !groupOpen }))
-                                      }
-                                      className="inline-flex min-w-0 items-center gap-1.5 text-xs font-medium text-[var(--ink-primary)] cursor-pointer"
-                                    >
-                                      {groupOpen ? <ChevronDown className="h-3.5 w-3.5 text-[var(--ink-muted)]" /> : <ChevronRight className="h-3.5 w-3.5 text-[var(--ink-muted)]" />}
-                                      <span className="h-2 w-2 shrink-0 rounded-full" style={{ background: meta.color }} />
-                                      <span className="truncate font-mono-num">{meta.label}</span>
-                                      <span className="shrink-0 font-mono-num text-[11px] font-normal text-[var(--ink-muted)]">
-                                        {zh ? `${groupRows.length} 行` : `${groupRows.length} rows`}
-                                      </span>
-                                    </button>
-                                  </div>
+                ) : (isStale || (loading && rows.length === 0)) ? (() => {
+                  const loadingMinHeight = isStale ? lastTbodyHeightRef.current : 0;
+                  const loadingLabel = sameQueryLoaded && offset > 0
+                    ? (zh ? `正在加载第 ${currentPage} 页…` : `Loading page ${currentPage}…`)
+                    : (zh ? '正在加载匹配行…' : 'Loading matching rows…');
+                  return (
+                    <tr>
+                      <td colSpan={totalCols} className="p-0">
+                        <div
+                          className="sticky left-0 flex w-full max-w-[min(100vw,64rem)] flex-col justify-between gap-4 p-4"
+                          style={loadingMinHeight > 0 ? { minHeight: `${loadingMinHeight}px` } : undefined}
+                          role="status"
+                          aria-busy="true"
+                        >
+                          <div className="space-y-2">
+                            <div className="text-[11px] text-[var(--ink-muted)]">{loadingLabel}</div>
+                            {[1, 2, 3].map(i => (
+                              <div key={i} className="h-12 animate-pulse rounded-xl bg-[var(--bg-subtle)]" />
+                            ))}
+                          </div>
+                          {loadingMinHeight > 320 && (
+                            <div className="space-y-2">
+                              {[1, 2].map(i => (
+                                <div key={i} className="h-12 animate-pulse rounded-xl bg-[var(--bg-subtle)]" />
+                              ))}
+                              <div className="text-[11px] text-[var(--ink-muted)]">{loadingLabel}</div>
+                            </div>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })() : rows.length === 0 ? (
+                  <tr>
+                    <td colSpan={totalCols} className="p-0">
+                      <div className="sticky left-0 w-fit px-6 py-8 text-xs text-[var(--ink-muted)]">
+                        {t('tables.noMatchingRows')}
+                      </div>
+                    </td>
+                  </tr>
+                ) : isGroupedView
+                  ? groupedByRun.map(([rid, groupRows]) => {
+                      const meta = runMetaMap.get(rid) ?? { label: rid, color: '#2563eb' };
+                      const groupOpen = expandedRunGroups[rid] ?? true;
+                      const dimmed = hoverRunId !== null && hoverRunId !== rid;
+                      const groupPickedCount = selectable
+                        ? groupRows.reduce((acc, r) => acc + (selectedRowIds?.has(r.id) ? 1 : 0), 0)
+                        : 0;
+                      const groupAllSelected = selectable && groupRows.length > 0 && groupPickedCount === groupRows.length;
+                      const groupSomeSelected = selectable && groupPickedCount > 0 && !groupAllSelected;
+                      return (
+                        <Fragment key={rid}>
+                          <tr className={cn('bg-[var(--bg-canvas)]/75 transition-opacity', dimmed && 'opacity-35')}>
+                            <td colSpan={totalCols} className="px-3 py-2">
+                              <div className="flex items-center justify-between gap-2">
+                                <div className="flex min-w-0 items-center gap-2">
+                                  {selectable && (
+                                    <TriStateCheckbox
+                                      checked={groupAllSelected}
+                                      indeterminate={groupSomeSelected}
+                                      onChange={() => handleToggleBulkSelection(groupRows, groupPickedCount)}
+                                      ariaLabel={zh ? `全选或取消 ${meta.label} 的行` : `Select or clear rows in ${meta.label}`}
+                                    />
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setExpandedRunGroups(prev => ({ ...prev, [rid]: !groupOpen }))
+                                    }
+                                    className="inline-flex min-w-0 items-center gap-1.5 text-xs font-medium text-[var(--ink-primary)] cursor-pointer"
+                                  >
+                                    {groupOpen ? <ChevronDown className="h-3.5 w-3.5 text-[var(--ink-muted)]" /> : <ChevronRight className="h-3.5 w-3.5 text-[var(--ink-muted)]" />}
+                                    <span className="h-2 w-2 shrink-0 rounded-full" style={{ background: meta.color }} />
+                                    <span className="truncate font-mono-num">{meta.label}</span>
+                                    <span className="shrink-0 font-mono-num text-[11px] font-normal text-[var(--ink-muted)]">
+                                      {zh ? `${groupRows.length} 行` : `${groupRows.length} rows`}
+                                    </span>
+                                  </button>
                                 </div>
-                              </td>
-                            </tr>
-                            {groupOpen && groupRows.map(renderDataRow)}
-                          </Fragment>
-                        );
-                      })
-                    : rows.map(renderDataRow)}
-                </tbody>
-              </table>
-            </div>
-          )}
+                              </div>
+                            </td>
+                          </tr>
+                          {groupOpen && groupRows.map(renderDataRow)}
+                        </Fragment>
+                      );
+                    })
+                  : rows.map(renderDataRow)}
+              </tbody>
+            </table>
+          </div>
 
           {sameQueryLoaded && (total ?? 0) > PAGE_SIZE && (
             <TablePagination
@@ -1318,6 +1437,12 @@ export function SampleRowDetail({
   runLabel: string;
   onOpenedInTab?: () => void;
 }) {
+  const { locale } = useI18n();
+  const zh = locale === 'zh-CN';
+  const detailLabels = useMemo(
+    () => buildSampleFieldLabels(Object.keys(row.cells), zh).byColumn,
+    [row.cells, zh],
+  );
   return (
     <>
       <DialogHeader>
@@ -1349,7 +1474,7 @@ export function SampleRowDetail({
         {Object.entries(row.cells).map(([col, val]) => (
           <div key={col} className="space-y-1.5 border-b border-[var(--border-subtle)] pb-3 last:border-b-0 last:pb-0">
             <div className="whitespace-pre font-mono-num text-[11px] font-semibold text-[var(--ink-muted)]" title={col}>
-              {formatVisibleColumnName(col)}
+              {detailLabels.get(col) ?? formatVisibleColumnName(col)}
             </div>
             <div>
               {renderCellContent(val, {

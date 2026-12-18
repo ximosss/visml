@@ -12,6 +12,8 @@ import { Select } from '../ui/select';
 export interface FieldOption {
   value: string;
   label: string;
+  disabled?: boolean;
+  title?: string;
 }
 
 export interface UniversalFilterPopoverProps {
@@ -34,7 +36,7 @@ export function UniversalFilterPopover({
   const { locale } = useI18n();
   const zh = locale === 'zh-CN';
   const [open, setOpen] = useState(false);
-  const [fieldDraft, setFieldDraft] = useState(() => fields[0]?.value ?? '');
+  const [fieldDraft, setFieldDraft] = useState(() => fields.find(f => !f.disabled)?.value ?? fields[0]?.value ?? '');
   const [opDraft, setOpDraft] = useState<StructuredFilterOp>('eq');
   const [valueDraft, setValueDraft] = useState('');
 
@@ -48,17 +50,24 @@ export function UniversalFilterPopover({
     { value: 'lt', label: '<' },
   ];
   const fieldLabelMap = new Map(fields.map(f => [f.value, f.label]));
+  const selectedFieldOption = fields.find(f => f.value === fieldDraft);
 
   useEffect(() => {
-    if (fields.length > 0 && !fields.some(f => f.value === fieldDraft)) {
-      setFieldDraft(fields[0].value);
+    if (fields.length === 0) return;
+    const current = fields.find(f => f.value === fieldDraft);
+    if (!current || current.disabled) {
+      const fallback = fields.find(f => !f.disabled) ?? fields[0];
+      if (fallback && fallback.value !== fieldDraft) {
+        setFieldDraft(fallback.value);
+      }
     }
   }, [fields, fieldDraft]);
 
   function handleAdd() {
-    const field = fieldDraft || fields[0]?.value || '';
+    const field = fieldDraft || fields.find(f => !f.disabled)?.value || '';
+    const opt = fields.find(f => f.value === field);
     const value = valueDraft.trim();
-    if (!field || !value) return;
+    if (!field || !value || opt?.disabled) return;
     onChangeFilters([
       ...filters,
       {
@@ -177,7 +186,7 @@ export function UniversalFilterPopover({
               type="submit"
               size="sm"
               variant="secondary"
-              disabled={!fieldDraft || !valueDraft.trim()}
+              disabled={!fieldDraft || Boolean(selectedFieldOption?.disabled) || !valueDraft.trim()}
               className="h-7 shrink-0 px-2"
             >
               <Plus className="h-3.5 w-3.5" />

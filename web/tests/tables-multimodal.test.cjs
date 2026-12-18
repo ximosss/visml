@@ -1,13 +1,16 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const {
+  buildSampleFieldLabels,
   computeRowCompareDiffs,
   formatSampleColumnDisplay,
   formatTableFieldDisplay,
   formatVisibleColumnName,
   isMediaRef,
   isMediaRefList,
+  isQueryableTableColumn,
   isSummaryTableEntry,
+  MAX_TABLE_FIELD_LENGTH,
   partitionTableFilters,
   resolveTableSortField,
   sampleCellField,
@@ -212,4 +215,54 @@ test('trailing whitespace, localized system display collisions, and explicit sco
   assert.equal(formatSampleColumnDisplay('prompt', false), 'prompt');
   assert.equal(formatTableFieldDisplay(sampleCellField('Step'), false), 'Step (col)');
   assert.equal(formatTableFieldDisplay(sampleCellField('步数'), true), '步数（列）');
+});
+
+test('bijective field label resolver guarantees zero collisions and enforces 256-char queryability guard', () => {
+  // Adversarial collision set: Step vs literal `Step (col)`, `foo ` vs literal `foo␣` vs literal `"foo "`
+  const cols = ['Step', 'Step (col)', 'Run', 'foo ', 'foo␣', '"foo "', 'prompt'];
+  const enLabels = buildSampleFieldLabels(cols, false);
+  const allEn = [
+    enLabels.byField.get('step'),
+    enLabels.byField.get('run_id'),
+    enLabels.byField.get('key'),
+    ...cols.map(c => enLabels.byColumn.get(c)),
+  ];
+  assert.equal(new Set(allEn).size, allEn.length, `Expected all EN labels unique, got ${JSON.stringify(allEn)}`);
+  assert.equal(enLabels.byColumn.get('prompt'), 'prompt');
+  assert.equal(enLabels.byColumn.get('Run'), 'Run (col)');
+  assert.notEqual(enLabels.byColumn.get('Step'), enLabels.byColumn.get('Step (col)'));
+  assert.notEqual(enLabels.byColumn.get('foo '), enLabels.byColumn.get('foo␣'));
+  assert.notEqual(enLabels.byColumn.get('foo '), enLabels.byColumn.get('"foo "'));
+
+  // Chinese collision set: 步数 vs 步数（列）, 实验 vs 实验（列）
+  const zhCols = ['步数', '步数（列）', '实验', 'category ', 'category'];
+  const zhLabels = buildSampleFieldLabels(zhCols, true);
+  const allZh = [
+    zhLabels.byField.get('step'),
+    zhLabels.byField.get('run_id'),
+    zhLabels.byField.get('key'),
+    ...zhCols.map(c => zhLabels.byColumn.get(c)),
+  ];
+  assert.equal(new Set(allZh).size, allZh.length, `Expected all ZH labels unique, got ${JSON.stringify(allZh)}`);
+  assert.equal(zhLabels.byColumn.get('category '), 'category␣');
+  assert.equal(zhLabels.byColumn.get('category'), 'category');
+  assert.notEqual(zhLabels.byColumn.get('步数'), zhLabels.byColumn.get('步数（列）'));
+
+  // Queryability boundary: <= 256 ok, 257 disabled / falls back to step
+  const col256 = 'a'.repeat(MAX_TABLE_FIELD_LENGTH);
+  const col257 = 'a'.repeat(MAX_TABLE_FIELD_LENGTH + 1);
+  assert.equal(isQueryableTableColumn(col256), true);
+  assert.equal(isQueryableTableColumn(col257), false);
+  const colSet = new Set([col256, col257]);
+  assert.equal(resolveTableSortField(sampleCellField(col256), colSet), sampleCellField(col256));
+  assert.equal(resolveTableSortField(sampleCellField(col257), colSet), 'step');
+  const part = partitionTableFilters(
+    [
+      { id: '1', field: sampleCellField(col256), op: 'eq', value: 'x' },
+      { id: '2', field: sampleCellField(col257), op: 'eq', value: 'x' },
+    ],
+    colSet,
+  );
+  assert.equal(part.applicable.length, 1);
+  assert.equal(part.unapplied.length, 1);
 });

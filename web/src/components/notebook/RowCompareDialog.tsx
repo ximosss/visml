@@ -1,7 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Columns3, X } from 'lucide-react';
 import type { Api, EpisodeDetail, EpisodeSummary, TableCellValue, TableRowRecord } from '../../lib/api';
-import { computeRowCompareDiffs, formatVisibleColumnName, isMediaRef, isMediaRefList } from '../../lib/tables';
+import {
+  buildSampleFieldLabels,
+  computeRowCompareDiffs,
+  formatVisibleColumnName,
+  isMediaRef,
+  isMediaRefList,
+} from '../../lib/tables';
 import { formatCompactNumber } from '../../lib/colors';
 import { cn } from '../../lib/cn';
 import { useI18n } from '../../lib/i18n';
@@ -123,6 +129,10 @@ export function SampleRowsCompareDialog({
   }, [rows]);
 
   const diffCols = useMemo(() => computeRowCompareDiffs(rows, allColumns), [rows, allColumns]);
+  const compareFieldLabels = useMemo(
+    () => buildSampleFieldLabels(allColumns, zh).byColumn,
+    [allColumns, zh],
+  );
 
   const displayColumns = useMemo(
     () =>
@@ -220,7 +230,7 @@ export function SampleRowsCompareDialog({
                         onChange={() => toggleCol(col)}
                         className="accent-[var(--accent)]"
                       />
-                      <span className="truncate whitespace-pre font-mono-num" title={col}>{formatVisibleColumnName(col)}</span>
+                      <span className="truncate whitespace-pre font-mono-num" title={col}>{compareFieldLabels.get(col) ?? formatVisibleColumnName(col)}</span>
                     </label>
                   ))}
                 </PopoverContent>
@@ -310,7 +320,7 @@ export function SampleRowsCompareDialog({
                   <tr key={col} className={cn('align-top', hasDiff && 'bg-[var(--accent-soft)]/25')}>
                     <td className="sticky left-0 z-10 overflow-hidden border-r border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-3 font-mono-num text-[11.5px] font-medium text-[var(--ink-secondary)]">
                       <div className="flex min-w-0 items-center gap-1.5">
-                        <span className="min-w-0 truncate whitespace-pre" title={col}>{formatVisibleColumnName(col)}</span>
+                        <span className="min-w-0 truncate whitespace-pre" title={col}>{compareFieldLabels.get(col) ?? formatVisibleColumnName(col)}</span>
                         {hasDiff && (
                           <span
                             className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--accent)]"

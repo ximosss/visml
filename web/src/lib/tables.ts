@@ -39,6 +39,12 @@ export function formatFilterOp(op: StructuredFilterOp): string {
 
 export const SAMPLE_CELL_FIELD_PREFIX = 'cell:';
 export const SAMPLE_META_FIELD_PREFIX = 'meta:';
+/** Must stay aligned with `MAX_TABLE_FIELD_LENGTH` in `visml/tables.py`. */
+export const MAX_TABLE_FIELD_LENGTH = 256;
+
+export function isQueryableTableColumn(colName: string): boolean {
+  return colName.length > 0 && colName.length <= MAX_TABLE_FIELD_LENGTH;
+}
 
 const SYSTEM_TABLE_FIELDS = new Set([
   'run',
@@ -111,6 +117,106 @@ export function formatSampleColumnDisplay(colName: string, zh: boolean): string 
   return visible;
 }
 
+export interface DisambiguatedFieldLabels {
+  /** Maps internal field token (`step`, `run_id`, `key`, `row_index`, `cell:<raw>`, etc.) -> unique display label. */
+  byField: Map<string, string>;
+  /** Maps raw user column name `<raw>` -> unique display label. */
+  byColumn: Map<string, string>;
+}
+
+/**
+ * Build mathematically collision-free display labels across system metadata fields
+ * and an arbitrary set of user column names.
+ *
+ * Phase 1 applies human-friendly whitespace visualization (`␣`) and localized
+ * system-name disambiguation (` (col)` / `（列）`).
+ * Phase 2 runs a fixpoint pass: any columns whose rendered labels still collide
+ * (with each other or with system labels, e.g. `foo ` vs literal `foo␣`, or
+ * `Step` vs literal `Step (col)`) are upgraded to `JSON.stringify(raw)` literals,
+ * which are strictly injective over all strings and guaranteed to converge with
+ * zero duplicate labels.
+ */
+export function buildSampleFieldLabels(
+  columns: readonly string[],
+  zh: boolean,
+): DisambiguatedFieldLabels {
+  const stepLabel = zh ? '步数' : 'Step';
+  const runLabel = zh ? '实验' : 'Run';
+  const tableLabel = zh ? '表名' : 'Table';
+  const rowIndexLabel = zh ? '行号' : 'Row #';
+
+  const byField = new Map<string, string>([
+    ['step', stepLabel],
+    ['__step__', stepLabel],
+    ['meta:step', stepLabel],
+    ['run', runLabel],
+    ['run_id', runLabel],
+    ['__run__', runLabel],
+    ['meta:run_id', runLabel],
+    ['key', tableLabel],
+    ['meta:key', tableLabel],
+    ['row_index', rowIndexLabel],
+    ['#row', rowIndexLabel],
+    ['meta:row_index', rowIndexLabel],
+  ]);
+
+  const systemLabelsLower = new Set(
+    [stepLabel, runLabel, tableLabel, rowIndexLabel].map(s => s.toLowerCase()),
+  );
+
+  const uniqueCols: string[] = [];
+  const seen = new Set<string>();
+  for (const col of columns) {
+    if (!seen.has(col)) {
+      seen.add(col);
+      uniqueCols.push(col);
+    }
+  }
+
+  const escaped = new Set<string>();
+  const renderCandidate = (col: string): string => {
+    if (escaped.has(col)) {
+      const literal = JSON.stringify(col);
+      return isSystemDisplayNameCollision(col, zh)
+        ? (zh ? `${literal}（列）` : `${literal} (col)`)
+        : literal;
+    }
+    return formatSampleColumnDisplay(col, zh);
+  };
+
+  for (let pass = 0; pass < uniqueCols.length + 2; pass += 1) {
+    const buckets = new Map<string, string[]>();
+    for (const col of uniqueCols) {
+      const label = renderCandidate(col);
+      const list = buckets.get(label);
+      if (list) list.push(col);
+      else buckets.set(label, [col]);
+    }
+    let changed = false;
+    for (const [label, members] of buckets) {
+      const collidesWithSystem = systemLabelsLower.has(label.trim().toLowerCase());
+      if (members.length > 1 || collidesWithSystem) {
+        for (const col of members) {
+          if (!escaped.has(col)) {
+            escaped.add(col);
+            changed = true;
+          }
+        }
+      }
+    }
+    if (!changed) break;
+  }
+
+  const byColumn = new Map<string, string>();
+  for (const col of uniqueCols) {
+    const label = renderCandidate(col);
+    byColumn.set(col, label);
+    byField.set(sampleCellField(col), label);
+  }
+
+  return { byField, byColumn };
+}
+
 export function formatTableFieldDisplay(field: string, zh: boolean): string {
   const cellCol = parseSampleCellField(field);
   if (cellCol !== null) return formatSampleColumnDisplay(cellCol, zh);
@@ -173,7 +279,7 @@ export function partitionTableFilters(
     }
     const cellCol = parseSampleCellField(rule.field);
     const colName = cellCol ?? rule.field;
-    if (tableColumns.has(colName)) {
+    if (tableColumns.has(colName) && isQueryableTableColumn(colName)) {
       applicable.push(rule);
     } else {
       unapplied.push(rule);
@@ -189,9 +295,9 @@ export function resolveTableSortField(
   if (isSystemTableField(sortBy)) return sortBy;
   const cellCol = parseSampleCellField(sortBy);
   if (cellCol !== null) {
-    return tableColumns.has(cellCol) ? sortBy : 'step';
+    return tableColumns.has(cellCol) && isQueryableTableColumn(cellCol) ? sortBy : 'step';
   }
-  return tableColumns.has(sortBy) ? sampleCellField(sortBy) : 'step';
+  return tableColumns.has(sortBy) && isQueryableTableColumn(sortBy) ? sampleCellField(sortBy) : 'step';
 }
 
 export function serializeFilterRules(

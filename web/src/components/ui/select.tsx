@@ -7,6 +7,7 @@ export interface SelectOption {
   value: string;
   label: string;
   disabled?: boolean;
+  title?: string;
 }
 
 export interface SelectProps {
@@ -96,6 +97,7 @@ export function Select({
                     role="option"
                     aria-selected={isSelected}
                     disabled={opt.disabled}
+                    title={opt.title ?? opt.label}
                     onClick={() => {
                       if (opt.disabled) return;
                       onValueChange(opt.value);

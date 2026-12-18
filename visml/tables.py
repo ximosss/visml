@@ -422,6 +422,7 @@ _SAMPLE_COLUMN_HINTS = frozenset(
 )
 
 
+MAX_TABLE_FIELD_LENGTH = 256
 _FIELD_SCOPES = frozenset({"cell", "meta"})
 _META_FIELD_ALIASES: dict[str, str] = {
     "run": "run_id",
@@ -459,7 +460,7 @@ def _resolve_table_field_ref(
     if not isinstance(field, str):
         raise ValueError(error_label)
     if scope == "cell":
-        if not field or len(field) > 256:
+        if not field or len(field) > MAX_TABLE_FIELD_LENGTH:
             raise ValueError(error_label)
         return ("cell", field)
     if scope == "meta":
@@ -469,7 +470,7 @@ def _resolve_table_field_ref(
             raise ValueError(error_label)
         return ("meta", meta_name)
     stripped = field.strip()
-    if not stripped or len(field) > 256:
+    if not stripped or len(field) > MAX_TABLE_FIELD_LENGTH:
         raise ValueError(error_label)
     if stripped in _LEGACY_META_FIELDS:
         return ("meta", _META_FIELD_ALIASES[stripped])

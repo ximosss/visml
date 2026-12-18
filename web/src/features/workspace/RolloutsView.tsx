@@ -1,6 +1,6 @@
 import { useRolloutPage } from '../../lib/useRolloutPage';
 import { useProjectResource } from '../../lib/useResourceStore';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDown, ArrowUp, Columns3, GalleryThumbnails, GitCompare,
   Layers, MessageSquareText, MoreHorizontal, RotateCcw, Search, X,
@@ -11,8 +11,10 @@ import type {
 } from '../../lib/api';
 import { reorderItems } from '../../lib/runExplorer';
 import {
-  formatSampleColumnDisplay,
+  buildSampleFieldLabels,
   formatTableFieldDisplay,
+  isQueryableTableColumn,
+  MAX_TABLE_FIELD_LENGTH,
   sampleCellField,
   serializeFilterRules,
 } from '../../lib/tables';
@@ -210,7 +212,15 @@ export function RolloutsView({
     pageKey: string;
     offset: number;
   } | null>(null);
-  const [traceReady, setTraceReady] = useState(false);
+  const [knownTraceDynamic, setKnownTraceDynamic] = useState<{
+    rc: string[];
+    sc: string[];
+    statuses: string[];
+  }>({ rc: [], sc: [], statuses: [] });
+  const [baselineEmptyTracesProject, setBaselineEmptyTracesProject] = useState<string | null>(null);
+  const autoTabResolvedProjectRef = useRef<string | null>(initialRolloutTab || initialEpisodeId ? projectId : null);
+  const traceTbodyRef = useRef<HTMLTableSectionElement | null>(null);
+  const lastTraceTbodyHeightRef = useRef<number>(0);
   const [traceLimitNotice, setTraceLimitNotice] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -225,7 +235,13 @@ export function RolloutsView({
     setTableRowSnapshots({});
     setCompareSampleState(null);
     setTraceCompareOpen(false);
-  }, [projectId]);
+    setKnownTraceDynamic({ rc: [], sc: [], statuses: [] });
+    setBaselineEmptyTracesProject(null);
+    lastTraceTbodyHeightRef.current = 0;
+    if (autoTabResolvedProjectRef.current !== projectId) {
+      autoTabResolvedProjectRef.current = userChoseTab.current || initialRolloutTab || initialEpisodeId ? projectId : null;
+    }
+  }, [projectId, initialRolloutTab, initialEpisodeId]);
 
   // Samples collapsible sections, ordering & row snapshots
   const [expandedTables, setExpandedTables] = useState<Record<string, boolean>>({});
@@ -298,7 +314,9 @@ export function RolloutsView({
   const effectiveRunIdSet = useMemo(() => new Set(selectedRunList), [selectedRunList]);
 
   const tableCatalogRes = useProjectResource(projectId, 'tableCatalog', {
-    enabled: rolloutTab === 'samples' || (traceReady && (loadedTraceData?.total ?? 0) === 0 && !userChoseTab.current),
+    enabled:
+      rolloutTab === 'samples'
+      || (baselineEmptyTracesProject === projectId && autoTabResolvedProjectRef.current !== projectId && !userChoseTab.current),
   });
   const tableCatalog = useMemo<TableCatalogEntry[]>(() => tableCatalogRes.data ?? [], [tableCatalogRes.data]);
   const tableCatalogLoading = tableCatalogRes.status === 'loading';
@@ -350,19 +368,23 @@ export function RolloutsView({
     setDragTableKey(null);
   }
 
-  // Auto-select Samples when a project only has vision/audio sample tables and 0 traces
-  const totalTraces = loadedTraceData?.total ?? 0;
+  // One-shot initial auto-switch to Samples ONLY when an unfiltered all-runs baseline load confirmed 0 traces
   useEffect(() => {
     if (
-      !userChoseTab.current
-      && !initialEpisodeId
-      && traceReady
-      && totalTraces === 0
-      && matchingTableEntries.length > 0
+      autoTabResolvedProjectRef.current === projectId
+      || userChoseTab.current
+      || initialEpisodeId
+      || baselineEmptyTracesProject !== projectId
+      || tableCatalogRes.status === 'loading'
+      || tableCatalogRes.status === 'idle'
     ) {
+      return;
+    }
+    autoTabResolvedProjectRef.current = projectId;
+    if (matchingTableEntries.length > 0) {
       setRolloutTab('samples');
     }
-  }, [initialEpisodeId, traceReady, totalTraces, matchingTableEntries.length]);
+  }, [projectId, initialEpisodeId, baselineEmptyTracesProject, tableCatalogRes.status, matchingTableEntries.length]);
 
   const cacheDetail = useCallback(
     (ep: EpisodeDetail) => {
@@ -379,6 +401,12 @@ export function RolloutsView({
   const noRuns = runs.length > 0 && selectedRunList.length === 0;
   const episodeRunIds = selectedRunList.length > 0 && selectedRunList.length < runs.length
     ? [...selectedRunList].sort() : null;
+  const isUnfilteredAllRunsTraceQuery =
+    !noRuns
+    && episodeRunIds === null
+    && debouncedSearch === ''
+    && serializedTraceFilters.length === 0
+    && offset === 0;
   const traceIdentity = JSON.stringify([projectId, episodeRunIds, noRuns, debouncedSearch, serializedTraceFilters, traceSortBy, traceDescending]);
   const traceTargetPageKey = JSON.stringify([traceIdentity, offset]);
   const tracePage = useRolloutPage({
@@ -391,6 +419,7 @@ export function RolloutsView({
       const reqIdentity = traceIdentity;
       const reqPageKey = traceTargetPageKey;
       const reqOffset = offset;
+      const reqWasBaseline = isUnfilteredAllRunsTraceQuery;
       const page = await api.queryEpisodes(projectId, {
         run_ids: episodeRunIds,
         search: debouncedSearch || null,
@@ -404,10 +433,10 @@ export function RolloutsView({
         include_native: true,
         search_content: true,
       }, signal);
-      return { page, reqIdentity, reqPageKey, reqOffset };
+      return { page, reqIdentity, reqPageKey, reqOffset, reqWasBaseline };
     },
     anchor: payload => payload.page.snapshot,
-    accept: ({ page, reqIdentity, reqPageKey, reqOffset }) => {
+    accept: ({ page, reqIdentity, reqPageKey, reqOffset, reqWasBaseline }) => {
       setLoadedTraceData({
         items: page.items,
         total: page.total,
@@ -415,7 +444,33 @@ export function RolloutsView({
         pageKey: reqPageKey,
         offset: reqOffset,
       });
-      setTraceReady(true);
+      if (page.items.length > 0) {
+        setKnownTraceDynamic(prev => {
+          const rcSet = new Set(prev.rc);
+          const scSet = new Set(prev.sc);
+          const stSet = new Set(prev.statuses);
+          let changed = false;
+          for (const item of page.items) {
+            for (const k of Object.keys(item.reward_components ?? {})) {
+              if (!rcSet.has(k)) { rcSet.add(k); changed = true; }
+            }
+            for (const k of Object.keys(item.scores ?? {})) {
+              if (!scSet.has(k)) { scSet.add(k); changed = true; }
+            }
+            if (!stSet.has(item.status)) { stSet.add(item.status); changed = true; }
+          }
+          return changed
+            ? { rc: [...rcSet].sort(), sc: [...scSet].sort(), statuses: [...stSet] }
+            : prev;
+        });
+      }
+      if (reqWasBaseline && autoTabResolvedProjectRef.current !== projectId) {
+        if (page.total > 0) {
+          autoTabResolvedProjectRef.current = projectId;
+        } else {
+          setBaselineEmptyTracesProject(projectId);
+        }
+      }
     },
   });
   const { loading } = tracePage;
@@ -434,6 +489,13 @@ export function RolloutsView({
   const traceSameQueryLoaded = !searchPending && loadedTraceData?.identity === traceIdentity;
   const items = useMemo(() => (traceDataStale ? [] : (loadedTraceData?.items ?? [])), [traceDataStale, loadedTraceData]);
   const total = traceSameQueryLoaded ? (loadedTraceData?.total ?? 0) : 0;
+
+  useLayoutEffect(() => {
+    if (!traceDataStale && items.length > 0 && traceTbodyRef.current) {
+      const h = traceTbodyRef.current.getBoundingClientRect().height;
+      if (h > 0) lastTraceTbodyHeightRef.current = Math.round(h);
+    }
+  }, [traceDataStale, items]);
 
   // Fetch opened trace detail on demand
   useEffect(() => {
@@ -457,14 +519,21 @@ export function RolloutsView({
     return () => ctrl.abort();
   }, [api, projectId, openTraceId, detailCache, cacheDetail]);
 
-  // Dynamic fields for Traces Filter / Sort / Columns
+  // Dynamic fields for Traces Filter / Sort / Columns (monotonic across loads & empty filtered results)
   const { dynamicTraceKeys, duplicateDynamicKeys, traceFilterFields, traceSortFields } = useMemo(() => {
-    const rcKeys = new Set<string>();
-    const scKeys = new Set<string>();
+    const rcKeys = new Set<string>(knownTraceDynamic.rc);
+    const scKeys = new Set<string>(knownTraceDynamic.sc);
     for (const item of items) {
       for (const k of Object.keys(item.reward_components ?? {})) rcKeys.add(k);
       for (const k of Object.keys(item.scores ?? {})) scKeys.add(k);
     }
+    for (const rule of traceFilters) {
+      if (rule.field.startsWith('reward_components.')) rcKeys.add(rule.field.slice('reward_components.'.length));
+      if (rule.field.startsWith('scores.')) scKeys.add(rule.field.slice('scores.'.length));
+    }
+    if (traceSortBy.startsWith('reward_components.')) rcKeys.add(traceSortBy.slice('reward_components.'.length));
+    if (traceSortBy.startsWith('scores.')) scKeys.add(traceSortBy.slice('scores.'.length));
+
     const extra: string[] = [
       ...[...rcKeys].sort().map(k => `reward_components.${k}`),
       ...[...scKeys].sort().map(k => `scores.${k}`),
@@ -493,29 +562,51 @@ export function RolloutsView({
       traceFilterFields: base,
       traceSortFields: sortable,
     };
-  }, [items, zh]);
+  }, [knownTraceDynamic, items, traceFilters, traceSortBy, zh]);
 
-  // Dynamic fields for Samples Filter / Sort (user columns are cell-scoped so names like key/step/Step never collide with metadata)
-  const sampleFieldOptions = useMemo<FieldOption[]>(() => {
-    const seenCols = new Set<string>();
-    const out: FieldOption[] = [
-      { value: 'step', label: zh ? '步数' : 'Step' },
-      { value: 'run_id', label: zh ? '实验' : 'Run' },
-      { value: 'key', label: zh ? '表名' : 'Table' },
-    ];
+  // Unified collision-free labels & queryability constraints for all Samples columns
+  const allSampleColumns = useMemo(() => {
+    const seen = new Set<string>();
+    const out: string[] = [];
     for (const entry of matchingTableEntries) {
       for (const col of entry.columns) {
-        if (!seenCols.has(col)) {
-          seenCols.add(col);
-          out.push({
-            value: sampleCellField(col),
-            label: formatSampleColumnDisplay(col, zh),
-          });
+        if (!seen.has(col)) {
+          seen.add(col);
+          out.push(col);
         }
       }
     }
     return out;
-  }, [matchingTableEntries, zh]);
+  }, [matchingTableEntries]);
+
+  const sampleFieldLabels = useMemo(
+    () => buildSampleFieldLabels(allSampleColumns, zh),
+    [allSampleColumns, zh],
+  );
+
+  // Dynamic fields for Samples Filter / Sort (guaranteed unique labels, disabling >256-char columns)
+  const sampleFieldOptions = useMemo<FieldOption[]>(() => {
+    const out: FieldOption[] = [
+      { value: 'step', label: sampleFieldLabels.byField.get('step') ?? (zh ? '步数' : 'Step') },
+      { value: 'run_id', label: sampleFieldLabels.byField.get('run_id') ?? (zh ? '实验' : 'Run') },
+      { value: 'key', label: sampleFieldLabels.byField.get('key') ?? (zh ? '表名' : 'Table') },
+    ];
+    for (const col of allSampleColumns) {
+      const label = sampleFieldLabels.byColumn.get(col) ?? col;
+      const queryable = isQueryableTableColumn(col);
+      out.push({
+        value: sampleCellField(col),
+        label,
+        disabled: !queryable,
+        title: queryable
+          ? (label !== col ? `${label} (${col})` : col)
+          : (zh
+            ? `列名超过 ${MAX_TABLE_FIELD_LENGTH} 字符，暂不支持筛选或排序`
+            : `Column name exceeds ${MAX_TABLE_FIELD_LENGTH} characters; filtering and sorting are disabled`),
+      });
+    }
+    return out;
+  }, [allSampleColumns, sampleFieldLabels, zh]);
 
   // Trace column definitions
   const traceAllColumns = useMemo(
@@ -539,11 +630,14 @@ export function RolloutsView({
   );
   const observedStatusLabels = useMemo(() => {
     const seen = new Set<string>();
+    for (const st of knownTraceDynamic.statuses) {
+      seen.add(statusLabel(st));
+    }
     for (const ep of items) {
       seen.add(statusLabel(ep.status));
     }
     return [...seen];
-  }, [items, statusLabel]);
+  }, [knownTraceDynamic.statuses, items, statusLabel]);
 
   const traceColSpecs = useMemo<ColumnSpec[]>(
     () => [
@@ -585,6 +679,7 @@ export function RolloutsView({
         : '@[62rem]:px-2';
 
   function toggleRunSelection(runId: string) {
+    autoTabResolvedProjectRef.current = projectId;
     setOffset(0);
     onToggleRun(runId);
   }
@@ -753,7 +848,11 @@ export function RolloutsView({
   // Active tab aliases for the unified toolbar
   const activeFilters = rolloutTab === 'traces' ? traceFilters : sampleFilters;
   const setActiveFilters = rolloutTab === 'traces'
-    ? (next: StructuredFilterRule[]) => { setTraceFilters(next); setOffset(0); }
+    ? (next: StructuredFilterRule[]) => {
+        autoTabResolvedProjectRef.current = projectId;
+        setTraceFilters(next);
+        setOffset(0);
+      }
     : setSampleFilters;
   const activeFilterFields = rolloutTab === 'traces' ? traceFilterFields : sampleFieldOptions;
   const activeSortFields = rolloutTab === 'traces' ? traceSortFields : sampleFieldOptions;
@@ -822,6 +921,7 @@ export function RolloutsView({
         onSelectGroup={onSelectGroup}
         onToggleRun={toggleRunSelection}
         onSetSelectedRunIds={ids => {
+          autoTabResolvedProjectRef.current = projectId;
           onSetSelectedRunIds(ids);
           setOffset(0);
         }}
@@ -900,7 +1000,11 @@ export function RolloutsView({
                     type="text"
                     size={1}
                     value={search}
-                    onChange={e => { setSearch(e.target.value); setOffset(0); }}
+                    onChange={e => {
+                      autoTabResolvedProjectRef.current = projectId;
+                      setSearch(e.target.value);
+                      setOffset(0);
+                    }}
                     placeholder={rolloutTab === 'traces' ? t('rollouts.searchTraces') : t('rollouts.searchSamples')}
                     className="w-full min-w-0 bg-transparent font-mono-num text-xs focus:outline-none"
                   />
@@ -921,7 +1025,7 @@ export function RolloutsView({
                   fields={activeFilterFields}
                   filters={activeFilters}
                   onChangeFilters={setActiveFilters}
-                  formatField={rolloutTab === 'samples' ? (f => formatTableFieldDisplay(f, zh)) : undefined}
+                  formatField={rolloutTab === 'samples' ? (f => sampleFieldLabels.byField.get(f) ?? formatTableFieldDisplay(f, zh)) : undefined}
                   labelClassName={toolbarLabelClass}
                   triggerClassName={toolbarBtnPadClass}
                 />
@@ -932,7 +1036,7 @@ export function RolloutsView({
                   sortBy={activeSortBy}
                   descending={activeDescending}
                   onChangeSort={handleGlobalSortChange}
-                  formatField={rolloutTab === 'samples' ? (f => formatTableFieldDisplay(f, zh)) : undefined}
+                  formatField={rolloutTab === 'samples' ? (f => sampleFieldLabels.byField.get(f) ?? formatTableFieldDisplay(f, zh)) : undefined}
                   labelClassName={toolbarLabelClass}
                   triggerClassName={toolbarBtnPadClass}
                 />
@@ -1148,9 +1252,26 @@ export function RolloutsView({
           </div>
 
           {(tableCatalogRes.error || (rolloutTab === 'traces' && tracePage.error)) && (
-            <div role="alert" className="px-4 text-xs text-[var(--status-err)]">
-              {tableCatalogRes.error || tracePage.error}
-              <Button size="sm" variant="ghost" onClick={tableCatalogRes.error ? tableCatalogRes.retry : tracePage.retry}>{zh ? '重试' : 'Retry'}</Button>
+            <div role="alert" className="flex flex-wrap items-center gap-2 px-4 py-1.5 text-xs text-[var(--status-err)]">
+              <span className="min-w-0 flex-1 break-words">{tableCatalogRes.error || tracePage.error}</span>
+              <div className="flex shrink-0 items-center gap-1">
+                {rolloutTab === 'traces' && tracePage.error && (traceSortBy !== 'step' || !traceDescending) && (
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => {
+                      setTraceSortBy('step');
+                      setTraceDescending(true);
+                      setOffset(0);
+                    }}
+                  >
+                    {zh ? '重置排序' : 'Reset sort'}
+                  </Button>
+                )}
+                <Button size="sm" variant="ghost" onClick={tableCatalogRes.error ? tableCatalogRes.retry : tracePage.retry}>
+                  {zh ? '重试' : 'Retry'}
+                </Button>
+              </div>
             </div>
           )}
           {/* Active Universal Filter Chips Strip */}
@@ -1159,7 +1280,7 @@ export function RolloutsView({
             filters={activeFilters}
             onRemove={id => setActiveFilters(activeFilters.filter(r => r.id !== id))}
             onClearAll={() => setActiveFilters([])}
-            formatField={rolloutTab === 'samples' ? (f => formatTableFieldDisplay(f, zh)) : undefined}
+            formatField={rolloutTab === 'samples' ? (f => sampleFieldLabels.byField.get(f) ?? formatTableFieldDisplay(f, zh)) : undefined}
           />
 
           {/* Main Content: Samples (Vertically Stacked Reorderable Collapsible Tables) OR Traces (Click -> Modal) */}
@@ -1236,6 +1357,10 @@ export function RolloutsView({
                         onSortChange={(field, desc) => {
                           setPerTableSorts(prev => ({ ...prev, [entry.key]: { field, descending: desc } }));
                         }}
+                        onResetSort={() => {
+                          setPerTableSorts(prev => ({ ...prev, [entry.key]: { field: 'step', descending: true } }));
+                        }}
+                        fieldLabels={sampleFieldLabels.byField}
                         selectedRowIds={pickedSampleRowIdSet}
                         maxSelectedRows={MAX_COMPARE_SAMPLES}
                         onToggleSelectRow={handleToggleSampleRow}
@@ -1270,60 +1395,21 @@ export function RolloutsView({
                 <div className="mx-auto mt-14 max-w-md px-6 py-8 text-center text-sm text-[var(--ink-muted)]">
                   {t('rollouts.selectRunHint')}
                 </div>
-              ) : traceDataStale && tracePage.error ? (
-                <div className="overflow-hidden rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]" style={{ boxShadow: 'var(--shadow-card)' }}>
-                  <div className="px-6 py-8 text-center text-xs text-[var(--ink-muted)]">
-                    {zh ? '当前轨迹查询加载失败，请调整筛选条件或重试。' : 'Failed to load traces for this query. Adjust filters or retry.'}
-                  </div>
-                  {traceSameQueryLoaded && total > PAGE_SIZE && (
-                    <TablePagination
-                      currentPage={currentPage}
-                      pageCount={pageCount}
-                      total={total}
-                      onPageChange={p => setOffset((p - 1) * PAGE_SIZE)}
-                    />
-                  )}
-                </div>
-              ) : (traceDataStale || (loading && items.length === 0)) ? (
-                <div className="overflow-hidden rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]" style={{ boxShadow: 'var(--shadow-card)' }}>
-                  <div className="space-y-2 p-4" role="status" aria-busy="true">
-                    <div className="text-[11px] text-[var(--ink-muted)]">
-                      {traceSameQueryLoaded && offset > 0
-                        ? (zh ? `正在加载第 ${currentPage} 页…` : `Loading page ${currentPage}…`)
-                        : (zh ? '正在加载轨迹…' : 'Loading traces…')}
-                    </div>
-                    {[1, 2, 3, 4, 5].map(i => (
-                      <div key={i} className="h-12 animate-pulse rounded-xl bg-[var(--bg-subtle)]" />
-                    ))}
-                  </div>
-                  {traceSameQueryLoaded && total > PAGE_SIZE && (
-                    <TablePagination
-                      currentPage={currentPage}
-                      pageCount={pageCount}
-                      total={total}
-                      onPageChange={p => setOffset((p - 1) * PAGE_SIZE)}
-                    />
-                  )}
-                </div>
-              ) : items.length === 0 ? (
+              ) : !traceDataStale && !tracePage.error && items.length === 0 && !debouncedSearch && activeFilters.length === 0 && dynamicTraceKeys.length === 0 ? (
                 <div className="mx-auto mt-14 max-w-md px-6 py-8 text-center space-y-2">
                   <MessageSquareText className="mx-auto h-6 w-6 text-[var(--ink-muted)]" strokeWidth={1.5} />
                   <div className="text-sm font-medium text-[var(--ink-primary)]">
-                    {debouncedSearch || activeFilters.length > 0
-                      ? (zh ? '没有匹配的轨迹' : 'No matching traces')
-                      : (zh ? '暂无轨迹记录' : 'No traces yet')}
+                    {zh ? '暂无轨迹记录' : 'No traces yet'}
                   </div>
-                  {!debouncedSearch && activeFilters.length === 0 && (
-                    <p className="text-xs leading-relaxed text-[var(--ink-muted)]">
-                      {zh
-                        ? '在训练或评测脚本中记录对话与工具调用轨迹后，将显示在此处。'
-                        : 'Conversation and tool-call traces logged from your runs will appear here.'}
-                    </p>
-                  )}
+                  <p className="text-xs leading-relaxed text-[var(--ink-muted)]">
+                    {zh
+                      ? '在训练或评测脚本中记录对话与工具调用轨迹后，将显示在此处。'
+                      : 'Conversation and tool-call traces logged from your runs will appear here.'}
+                  </p>
                 </div>
               ) : (
                 <div className="overflow-hidden rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]" style={{ boxShadow: 'var(--shadow-card)' }}>
-                  {(traceLimitNotice || (atTraceLimit && pickedTracesHereCount > 0)) && (
+                  {!traceDataStale && (traceLimitNotice || (atTraceLimit && pickedTracesHereCount > 0)) && (
                     <div
                       role="status"
                       className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--accent-soft)]/50 px-4 py-1.5 text-[11px] text-[var(--ink-secondary)]"
@@ -1383,19 +1469,24 @@ export function RolloutsView({
                         <tr className="border-b border-[var(--border-subtle)] bg-[var(--bg-subtle)]/55 text-[11px] font-medium text-[var(--ink-muted)]">
                           <th className="overflow-hidden px-3 py-2">
                             <TriStateCheckbox
-                              checked={allVisibleTracesPicked}
-                              indeterminate={someVisibleTracesPicked}
+                              checked={!traceDataStale && allVisibleTracesPicked}
+                              indeterminate={!traceDataStale && someVisibleTracesPicked}
+                              disabled={traceDataStale || items.length === 0}
                               onChange={togglePickAllVisibleTraces}
-                              ariaLabel={traceHeaderWillClear
-                                ? (zh ? '取消本页已选轨迹' : 'Clear selected traces on this page')
-                                : traceHeaderBlockedByOtherPages
-                                  ? (zh ? '已达对比上限，请先清空其他页已选轨迹' : 'Compare limit reached; clear selections elsewhere first')
-                                  : (zh ? '勾选本页轨迹' : 'Select visible traces')}
-                              title={traceHeaderWillClear
-                                ? (zh ? '取消本页已选轨迹' : 'Clear selected traces on this page')
-                                : traceHeaderBlockedByOtherPages
-                                  ? (zh ? '已达对比上限，请先清空其他页已选轨迹' : 'Compare limit reached; clear selections elsewhere first')
-                                  : (zh ? '勾选本页轨迹' : 'Select visible traces')}
+                              ariaLabel={traceDataStale
+                                ? (zh ? '加载中，暂不可选' : 'Loading; selection paused')
+                                : traceHeaderWillClear
+                                  ? (zh ? '取消本页已选轨迹' : 'Clear selected traces on this page')
+                                  : traceHeaderBlockedByOtherPages
+                                    ? (zh ? '已达对比上限，请先清空其他页已选轨迹' : 'Compare limit reached; clear selections elsewhere first')
+                                    : (zh ? '勾选本页轨迹' : 'Select visible traces')}
+                              title={traceDataStale
+                                ? (zh ? '加载中，暂不可选' : 'Loading; selection paused')
+                                : traceHeaderWillClear
+                                  ? (zh ? '取消本页已选轨迹' : 'Clear selected traces on this page')
+                                  : traceHeaderBlockedByOtherPages
+                                    ? (zh ? '已达对比上限，请先清空其他页已选轨迹' : 'Compare limit reached; clear selections elsewhere first')
+                                    : (zh ? '勾选本页轨迹' : 'Select visible traces')}
                             />
                           </th>
                           <ResizableTableHead
@@ -1438,8 +1529,56 @@ export function RolloutsView({
                           <TableSpacerHead />
                         </tr>
                       </thead>
-                      <tbody className="divide-y divide-[var(--border-subtle)]">
-                        {items.map(ep => {
+                      <tbody ref={traceTbodyRef} className="divide-y divide-[var(--border-subtle)]">
+                        {traceDataStale && tracePage.error ? (
+                          <tr>
+                            <td colSpan={visibleTraceCols.length + 3} className="p-0">
+                              <div className="sticky left-0 w-fit px-6 py-8 text-xs text-[var(--ink-muted)]">
+                                {zh ? '当前轨迹查询加载失败，请调整筛选条件、切换排序列或重试。' : 'Failed to load traces for this query. Adjust filters, change sort column, or retry.'}
+                              </div>
+                            </td>
+                          </tr>
+                        ) : (traceDataStale || (loading && items.length === 0)) ? (() => {
+                          const traceMinHeight = traceDataStale ? lastTraceTbodyHeightRef.current : 0;
+                          const traceLoadingLabel = traceSameQueryLoaded && offset > 0
+                            ? (zh ? `正在加载第 ${currentPage} 页…` : `Loading page ${currentPage}…`)
+                            : (zh ? '正在加载轨迹…' : 'Loading traces…');
+                          return (
+                            <tr>
+                              <td colSpan={visibleTraceCols.length + 3} className="p-0">
+                                <div
+                                  className="sticky left-0 flex w-full max-w-[min(100vw,64rem)] flex-col justify-between gap-4 p-4"
+                                  style={traceMinHeight > 0 ? { minHeight: `${traceMinHeight}px` } : undefined}
+                                  role="status"
+                                  aria-busy="true"
+                                >
+                                  <div className="space-y-2">
+                                    <div className="text-[11px] text-[var(--ink-muted)]">{traceLoadingLabel}</div>
+                                    {[1, 2, 3, 4, 5].map(i => (
+                                      <div key={i} className="h-12 animate-pulse rounded-xl bg-[var(--bg-subtle)]" />
+                                    ))}
+                                  </div>
+                                  {traceMinHeight > 320 && (
+                                    <div className="space-y-2">
+                                      {[1, 2].map(i => (
+                                        <div key={i} className="h-12 animate-pulse rounded-xl bg-[var(--bg-subtle)]" />
+                                      ))}
+                                      <div className="text-[11px] text-[var(--ink-muted)]">{traceLoadingLabel}</div>
+                                    </div>
+                                  )}
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        })() : items.length === 0 ? (
+                          <tr>
+                            <td colSpan={visibleTraceCols.length + 3} className="p-0">
+                              <div className="sticky left-0 w-fit px-6 py-8 text-xs text-[var(--ink-muted)]">
+                                {zh ? '没有匹配的轨迹' : 'No matching traces'}
+                              </div>
+                            </td>
+                          </tr>
+                        ) : items.map(ep => {
                           const isOpened = openTraceId === ep.id;
                           const isPicked = pickedTraceIdSet.has(ep.id);
                           const dimmed = hoverRunId !== null && hoverRunId !== ep.run_id;
@@ -1541,7 +1680,7 @@ export function RolloutsView({
                     </table>
                   </div>
 
-                  {total > PAGE_SIZE && (
+                  {traceSameQueryLoaded && total > PAGE_SIZE && (
                     <TablePagination
                       currentPage={currentPage}
                       pageCount={pageCount}
