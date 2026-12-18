@@ -4,12 +4,17 @@ const {
   applyColumnDragDelta,
   clampColumnWidth,
   clampPageNumber,
+  clampSplitPaneHeight,
   computeCellHorizontalPadding,
   computeColumnResizeStartWidth,
+  computeMaxSplitPaneHeight,
   computeTableMinWidth,
+  DEFAULT_TRACE_METRICS_PANE_HEIGHT,
+  MIN_OPEN_SPLIT_PANE_HEIGHT,
   pageToOffset,
   parseJumpPageInput,
   parseStoredColumnWidths,
+  parseStoredPaneHeight,
   resolveCheckboxColumnWidth,
   resolveColumnWidths,
   resolveCompareRowColumnSpec,
@@ -181,4 +186,29 @@ test('trace status column scales with locale and font size so Truncated never cl
   const custom = resolveTraceStatusColumnSpec('en', 18, ['rate_limit_exceeded']);
   assert.ok(custom.defaultWidth > enMd.defaultWidth);
   assert.ok(custom.defaultWidth <= 300);
+});
+
+test('vertical split pane helpers clamp, snap-close to 0, reserve lower content height, and parse stored heights', () => {
+  // Reserves enough space for lower trace stream content
+  const maxFor700 = computeMaxSplitPaneHeight(700, 180, 0.65);
+  assert.equal(maxFor700, 455); // min(455, 520)
+  const maxFor300 = computeMaxSplitPaneHeight(300, 180, 0.65);
+  assert.equal(maxFor300, 120); // min(195, 120)
+  assert.equal(computeMaxSplitPaneHeight(0), 360);
+
+  // Snap-close below 20px allows dragging all the way shut; above threshold clamps to [MIN_OPEN, max]
+  assert.equal(clampSplitPaneHeight(-10, 400), 0);
+  assert.equal(clampSplitPaneHeight(0, 400), 0);
+  assert.equal(clampSplitPaneHeight(19, 400), 0);
+  assert.equal(clampSplitPaneHeight(20, 400), MIN_OPEN_SPLIT_PANE_HEIGHT);
+  assert.equal(clampSplitPaneHeight(DEFAULT_TRACE_METRICS_PANE_HEIGHT, 400), DEFAULT_TRACE_METRICS_PANE_HEIGHT);
+  assert.equal(clampSplitPaneHeight(999, 400), 400);
+
+  // Stored height parser accepts 0 (collapsed) and valid integers, rejects malformed values
+  assert.equal(parseStoredPaneHeight('0'), 0);
+  assert.equal(parseStoredPaneHeight('140'), 140);
+  assert.equal(parseStoredPaneHeight('  80 '), 80);
+  assert.equal(parseStoredPaneHeight('-5'), null);
+  assert.equal(parseStoredPaneHeight('abc'), null);
+  assert.equal(parseStoredPaneHeight(null), null);
 });

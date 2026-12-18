@@ -296,3 +296,38 @@ export function pageToOffset(page: number, pageSize: number, total: number): num
   const pageCount = Math.max(1, Math.ceil(safeTotal / safeSize));
   return (clampPageNumber(page, pageCount) - 1) * safeSize;
 }
+
+export const DEFAULT_TRACE_METRICS_PANE_HEIGHT = 80;
+export const MIN_OPEN_SPLIT_PANE_HEIGHT = 36;
+
+export function computeMaxSplitPaneHeight(
+  containerHeight: number,
+  reservedBottomPx: number = 180,
+  maxRatio: number = 0.65,
+): number {
+  if (!Number.isFinite(containerHeight) || containerHeight <= 0) return 360;
+  const byRatio = Math.floor(containerHeight * maxRatio);
+  const byReserve = Math.floor(containerHeight - reservedBottomPx);
+  return Math.max(MIN_OPEN_SPLIT_PANE_HEIGHT, Math.min(byRatio, byReserve));
+}
+
+export function clampSplitPaneHeight(
+  height: number,
+  maxHeight: number,
+  snapCloseThreshold: number = 20,
+): number {
+  if (!Number.isFinite(height) || height < snapCloseThreshold) return 0;
+  const safeMax = Number.isFinite(maxHeight) && maxHeight >= MIN_OPEN_SPLIT_PANE_HEIGHT
+    ? Math.floor(maxHeight)
+    : MIN_OPEN_SPLIT_PANE_HEIGHT;
+  return Math.min(safeMax, Math.max(MIN_OPEN_SPLIT_PANE_HEIGHT, Math.round(height)));
+}
+
+export function parseStoredPaneHeight(raw: string | null): number | null {
+  if (raw === null) return null;
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const parsed = Number.parseInt(trimmed, 10);
+  if (!Number.isFinite(parsed) || parsed < 0 || parsed > 2000) return null;
+  return parsed;
+}

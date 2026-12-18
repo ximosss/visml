@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useState } from 'react';
-import { ChevronDown, ChevronRight, Columns3, X } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Columns3, X } from 'lucide-react';
 import type { Api, EpisodeDetail, EpisodeSummary, TableCellValue, TableRowRecord } from '../../lib/api';
 import { computeRowCompareDiffs, isMediaRef, isMediaRefList } from '../../lib/tables';
 import { formatCompactNumber } from '../../lib/colors';
@@ -17,7 +17,14 @@ import {
   useResizableColumns,
   type ColumnSpec,
 } from '../ui/table';
-import { resolveCompareRowColumnSpec, type TableMediaKind } from '../../lib/tableLayout';
+import {
+  clampSplitPaneHeight,
+  computeMaxSplitPaneHeight,
+  DEFAULT_TRACE_METRICS_PANE_HEIGHT,
+  parseStoredPaneHeight,
+  resolveCompareRowColumnSpec,
+  type TableMediaKind,
+} from '../../lib/tableLayout';
 import { MediaAsset } from './MediaAsset';
 import { TraceStreamPanel } from './TraceViewer';
 import { OpenInTabButton } from './OpenInTabButton';
@@ -347,6 +354,27 @@ export interface TraceRowsCompareDialogProps {
  * Row-centric side-by-side comparison for Traces.
  * Each selected trajectory row renders as one column with aligned Info + raw Prime-RL TraceStreamPanel.
  */
+const TRACE_METRICS_HEIGHT_KEY = 'visml:trace-compare:metrics-height';
+
+function readStoredTraceMetricsHeight(): number {
+  if (typeof window === 'undefined') return DEFAULT_TRACE_METRICS_PANE_HEIGHT;
+  try {
+    const parsed = parseStoredPaneHeight(window.localStorage.getItem(TRACE_METRICS_HEIGHT_KEY));
+    return parsed !== null ? parsed : DEFAULT_TRACE_METRICS_PANE_HEIGHT;
+  } catch {
+    return DEFAULT_TRACE_METRICS_PANE_HEIGHT;
+  }
+}
+
+function writeStoredTraceMetricsHeight(height: number): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(TRACE_METRICS_HEIGHT_KEY, String(Math.max(0, Math.round(height))));
+  } catch {
+    // Ignore storage quota or privacy-mode errors
+  }
+}
+
 export function TraceRowsCompareDialog({
   api,
   projectId,
@@ -363,7 +391,32 @@ export function TraceRowsCompareDialog({
   const zh = locale === 'zh-CN';
   const [collapseSignal, setCollapseSignal] = useState(0);
   const [expandSignal, setExpandSignal] = useState(0);
-  const [expandedMetricsById, setExpandedMetricsById] = useState<Record<string, boolean>>({});
+  const [metricsPaneHeight, setMetricsPaneHeight] = useState<number>(() => readStoredTraceMetricsHeight());
+  const [resizingMetrics, setResizingMetrics] = useState(false);
+  const [containerHeight, setContainerHeight] = useState(0);
+  const columnsRef = useRef<HTMLDivElement | null>(null);
+  const cleanupResizeRef = useRef<(() => void) | null>(null);
+  const lastOpenHeightRef = useRef<number>(
+    metricsPaneHeight > 0 ? metricsPaneHeight : DEFAULT_TRACE_METRICS_PANE_HEIGHT,
+  );
+  if (metricsPaneHeight > 0) {
+    lastOpenHeightRef.current = metricsPaneHeight;
+  }
+
+  useEffect(() => () => {
+    cleanupResizeRef.current?.();
+  }, []);
+
+  useEffect(() => {
+    const el = columnsRef.current;
+    if (!el) return;
+    const syncHeight = () => setContainerHeight(el.clientHeight);
+    syncHeight();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(syncHeight);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [open, episodes.length, asPage]);
 
   const metricsByEpisodeId = useMemo(() => {
     const map = new Map<string, { rcEntries: Array<[string, number]>; scoreEntries: Array<[string, unknown]> }>();
@@ -385,32 +438,104 @@ export function TraceRowsCompareDialog({
     [episodes, metricsByEpisodeId],
   );
 
-  const isEpisodeMetricsOpen = (epId: string, count: number): boolean => {
-    const explicit = expandedMetricsById[epId];
-    return explicit !== undefined ? explicit : count <= 4;
-  };
+  const maxMetricsHeight = useMemo(
+    () => computeMaxSplitPaneHeight(containerHeight, 180, 0.65),
+    [containerHeight],
+  );
+  const effectiveMetricsHeight = metricsPaneHeight === 0
+    ? 0
+    : Math.min(metricsPaneHeight, maxMetricsHeight);
 
-  const allMetricsOpen = useMemo(
-    () =>
-      anyMetricsPresent
-      && episodes.every(ep => {
-        const m = metricsByEpisodeId.get(ep.id);
-        const count = (m?.rcEntries.length ?? 0) + (m?.scoreEntries.length ?? 0);
-        if (count === 0) return true;
-        const explicit = expandedMetricsById[ep.id];
-        return explicit !== undefined ? explicit : count <= 4;
-      }),
-    [anyMetricsPresent, episodes, metricsByEpisodeId, expandedMetricsById],
+  const commitMetricsHeight = useCallback((nextHeight: number) => {
+    setMetricsPaneHeight(nextHeight);
+    writeStoredTraceMetricsHeight(nextHeight);
+  }, []);
+
+  const toggleAllMetrics = useCallback(() => {
+    if (effectiveMetricsHeight > 0) {
+      commitMetricsHeight(0);
+    } else {
+      const restored = clampSplitPaneHeight(
+        lastOpenHeightRef.current || DEFAULT_TRACE_METRICS_PANE_HEIGHT,
+        maxMetricsHeight,
+      );
+      commitMetricsHeight(restored > 0 ? restored : DEFAULT_TRACE_METRICS_PANE_HEIGHT);
+    }
+  }, [effectiveMetricsHeight, maxMetricsHeight, commitMetricsHeight]);
+
+  const startMetricsResize = useCallback(
+    (event: React.MouseEvent) => {
+      if (event.button !== 0) return;
+      event.preventDefault();
+      event.stopPropagation();
+
+      cleanupResizeRef.current?.();
+      const startY = event.clientY;
+      const startHeight = effectiveMetricsHeight;
+      const liveMaxHeight = computeMaxSplitPaneHeight(
+        columnsRef.current?.clientHeight ?? containerHeight,
+        180,
+        0.65,
+      );
+      const prevCursor = document.body.style.cursor;
+      const prevSelect = document.body.style.userSelect;
+      document.body.style.cursor = 'row-resize';
+      document.body.style.userSelect = 'none';
+      setResizingMetrics(true);
+
+      let latestHeight = startHeight;
+      let dirty = false;
+
+      const handleMove = (ev: MouseEvent) => {
+        const next = clampSplitPaneHeight(startHeight + (ev.clientY - startY), liveMaxHeight);
+        if (next === latestHeight) return;
+        latestHeight = next;
+        dirty = true;
+        setMetricsPaneHeight(next);
+      };
+
+      const finish = () => {
+        window.removeEventListener('mousemove', handleMove);
+        window.removeEventListener('mouseup', finish);
+        window.removeEventListener('blur', finish);
+        document.body.style.cursor = prevCursor;
+        document.body.style.userSelect = prevSelect;
+        setResizingMetrics(false);
+        cleanupResizeRef.current = null;
+        if (dirty) {
+          writeStoredTraceMetricsHeight(latestHeight);
+        }
+      };
+
+      cleanupResizeRef.current = finish;
+      window.addEventListener('mousemove', handleMove);
+      window.addEventListener('mouseup', finish);
+      window.addEventListener('blur', finish);
+    },
+    [effectiveMetricsHeight, containerHeight],
   );
 
-  function toggleAllMetrics() {
-    const nextOpen = !allMetricsOpen;
-    setExpandedMetricsById(() => {
-      const next: Record<string, boolean> = {};
-      for (const ep of episodes) next[ep.id] = nextOpen;
-      return next;
-    });
-  }
+  const handleMetricsSeparatorKeyDown = useCallback(
+    (event: React.KeyboardEvent) => {
+      if (event.key === 'ArrowUp') {
+        event.preventDefault();
+        const next = clampSplitPaneHeight(effectiveMetricsHeight - 24, maxMetricsHeight);
+        commitMetricsHeight(next);
+      } else if (event.key === 'ArrowDown') {
+        event.preventDefault();
+        const base = effectiveMetricsHeight === 0 ? 24 : effectiveMetricsHeight + 24;
+        const next = clampSplitPaneHeight(base, maxMetricsHeight);
+        commitMetricsHeight(next);
+      } else if (event.key === 'Home') {
+        event.preventDefault();
+        commitMetricsHeight(0);
+      } else if (event.key === 'Enter' || event.key === ' ') {
+        event.preventDefault();
+        commitMetricsHeight(clampSplitPaneHeight(DEFAULT_TRACE_METRICS_PANE_HEIGHT, maxMetricsHeight));
+      }
+    },
+    [effectiveMetricsHeight, maxMetricsHeight, commitMetricsHeight],
+  );
 
   const missingIds = useMemo(
     () => (open ? episodes.map(e => e.id).filter(id => !detailCache[id]) : []),
@@ -455,11 +580,11 @@ export function TraceRowsCompareDialog({
             {anyMetricsPresent && (
               <Button
                 size="sm"
-                variant={allMetricsOpen ? 'secondary' : 'ghost'}
+                variant={effectiveMetricsHeight > 0 ? 'secondary' : 'ghost'}
                 className="h-6 px-2 text-[11px]"
                 onClick={toggleAllMetrics}
               >
-                {allMetricsOpen
+                {effectiveMetricsHeight > 0
                   ? (zh ? '收起指标' : 'Hide scores')
                   : (zh ? '展开指标' : 'Show scores')}
               </Button>
@@ -490,7 +615,7 @@ export function TraceRowsCompareDialog({
         </div>
       </DialogHeader>
 
-      <div className="flex min-h-0 flex-1 divide-x divide-[var(--border-subtle)] overflow-x-auto bg-[var(--bg-surface)]">
+      <div ref={columnsRef} className="flex min-h-0 flex-1 divide-x divide-[var(--border-subtle)] overflow-x-auto bg-[var(--bg-surface)]">
         {episodes.map(ep => {
           const meta = runMetaMap.get(ep.run_id) ?? { label: ep.run_id, color: '#2563eb' };
           const detail = detailCache[ep.id];
@@ -498,12 +623,19 @@ export function TraceRowsCompareDialog({
           const rcEntries = metrics?.rcEntries ?? [];
           const scoreEntries = metrics?.scoreEntries ?? [];
           const totalMetricCount = rcEntries.length + scoreEntries.length;
-          const metricsOpen = isEpisodeMetricsOpen(ep.id, totalMetricCount);
+          const resizeHint = zh
+            ? '上下拖动调整指标区高度（拖至顶部收起，双击重置）'
+            : 'Drag up/down to resize scores pane (drag to top to collapse, double-click to reset)';
 
           return (
             <div key={ep.id} className="flex min-w-[420px] flex-1 flex-col overflow-hidden">
-              {/* Compact Fixed Column Header (never grows unboundedly to crowd out the trace body) */}
-              <div className="shrink-0 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 px-3.5 py-2.5 text-xs">
+              {/* Compact Fixed Column Identity Header */}
+              <div
+                className={cn(
+                  'shrink-0 bg-[var(--bg-canvas)]/70 px-3.5 py-2.5 text-xs',
+                  (!anyMetricsPresent || effectiveMetricsHeight > 0) && 'border-b border-[var(--border-subtle)]',
+                )}
+              >
                 <div className="flex items-start justify-between gap-2">
                   <div className="min-w-0 font-mono-num">
                     <div className="flex items-center gap-1.5">
@@ -540,54 +672,88 @@ export function TraceRowsCompareDialog({
                 </div>
               </div>
 
-              {/* Scrollable Column Body: Collapsible Scores/Rewards + Raw Trace Stream */}
-              <div className="min-h-0 flex-1 space-y-2.5 overflow-y-auto p-3">
-                {totalMetricCount > 0 && (
-                  <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/60">
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setExpandedMetricsById(prev => ({
-                          ...prev,
-                          [ep.id]: !metricsOpen,
-                        }))
-                      }
-                      aria-expanded={metricsOpen}
-                      className="flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left text-[11px] font-medium text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] cursor-pointer"
+              {/* Resizable Upper Pane: Rewards & Scores (synchronized across columns) */}
+              {anyMetricsPresent && (
+                <>
+                  {effectiveMetricsHeight > 0 && (
+                    <div
+                      style={{ height: `${effectiveMetricsHeight}px` }}
+                      className="shrink-0 overflow-y-auto bg-[var(--bg-canvas)]/55 px-3.5 py-2"
                     >
-                      <span className="inline-flex items-center gap-1">
-                        {metricsOpen
-                          ? <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[var(--ink-muted)]" />
-                          : <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[var(--ink-muted)]" />}
-                        <span>{zh ? '奖励与指标' : 'Rewards & Scores'}</span>
-                      </span>
-                      <span className="font-mono-num text-[10.5px] text-[var(--ink-muted)]">
-                        {totalMetricCount}
-                      </span>
-                    </button>
-                    {metricsOpen && (
-                      <div className="flex flex-wrap gap-1.5 border-t border-[var(--border-subtle)] px-2.5 py-2 font-mono-num text-[10.5px]">
-                        {rcEntries.map(([k, v]) => (
-                          <span
-                            key={`rc-${k}`}
-                            className="max-w-full break-all rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[var(--ink-secondary)]"
-                          >
-                            {k}={formatCompactNumber(v, 3)}
-                          </span>
-                        ))}
-                        {scoreEntries.map(([k, v]) => (
-                          <span
-                            key={`sc-${k}`}
-                            className="max-w-full break-all rounded bg-[var(--accent-soft)]/60 px-1.5 py-0.5 text-[var(--ink-primary)]"
-                          >
-                            {k}={typeof v === 'number' ? formatCompactNumber(v, 3) : String(v)}
-                          </span>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                )}
+                      {totalMetricCount > 0 ? (
+                        <div className="flex flex-wrap gap-1.5 font-mono-num text-[10.5px]">
+                          {rcEntries.map(([k, v]) => (
+                            <span
+                              key={`rc-${k}`}
+                              className="max-w-full break-all rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[var(--ink-secondary)]"
+                            >
+                              {k}={formatCompactNumber(v, 3)}
+                            </span>
+                          ))}
+                          {scoreEntries.map(([k, v]) => (
+                            <span
+                              key={`sc-${k}`}
+                              className="max-w-full break-all rounded bg-[var(--accent-soft)]/60 px-1.5 py-0.5 text-[var(--ink-primary)]"
+                            >
+                              {k}={typeof v === 'number' ? formatCompactNumber(v, 3) : String(v)}
+                            </span>
+                          ))}
+                        </div>
+                      ) : (
+                        <div className="text-[11px] text-[var(--ink-muted)]">
+                          {zh ? '无奖励分量或指标' : 'No rewards or scores'}
+                        </div>
+                      )}
+                    </div>
+                  )}
 
+                  {/* Vertical Resize Handle (drag up/down to grow trace body or expand scores) */}
+                  <div
+                    role="separator"
+                    tabIndex={0}
+                    aria-orientation="horizontal"
+                    aria-label={resizeHint}
+                    aria-valuenow={effectiveMetricsHeight}
+                    aria-valuemin={0}
+                    aria-valuemax={maxMetricsHeight}
+                    title={resizeHint}
+                    onMouseDown={startMetricsResize}
+                    onDoubleClick={e => {
+                      e.preventDefault();
+                      commitMetricsHeight(
+                        clampSplitPaneHeight(DEFAULT_TRACE_METRICS_PANE_HEIGHT, maxMetricsHeight),
+                      );
+                    }}
+                    onKeyDown={handleMetricsSeparatorKeyDown}
+                    className={cn(
+                      'group/split relative flex h-2 shrink-0 cursor-row-resize items-center justify-center bg-[var(--bg-canvas)]/40 select-none touch-none transition-colors focus-visible:outline-none',
+                      resizingMetrics
+                        ? 'bg-[var(--accent-soft)]'
+                        : 'hover:bg-[var(--accent-soft)]/70',
+                    )}
+                  >
+                    <span
+                      className={cn(
+                        'pointer-events-none absolute inset-x-0 top-1/2 h-px -translate-y-1/2 transition-colors',
+                        resizingMetrics
+                          ? 'bg-[var(--accent)]'
+                          : 'bg-[var(--border-subtle)] group-hover/split:bg-[var(--accent)]/60',
+                      )}
+                    />
+                    <span
+                      className={cn(
+                        'pointer-events-none relative z-10 h-[3px] w-9 rounded-full transition-colors',
+                        resizingMetrics
+                          ? 'bg-[var(--accent)]'
+                          : 'bg-[var(--border-strong)]/60 group-hover/split:bg-[var(--accent)]',
+                      )}
+                    />
+                  </div>
+                </>
+              )}
+
+              {/* Scrollable Lower Pane: Raw Trace Stream */}
+              <div className="min-h-0 flex-1 overflow-y-auto p-3">
                 {detail ? (
                   <TraceStreamPanel
                     api={api}
