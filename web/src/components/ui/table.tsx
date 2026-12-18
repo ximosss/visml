@@ -4,10 +4,11 @@ import { cn } from '../../lib/cn';
 import { useI18n } from '../../lib/i18n';
 import {
   applyColumnDragDelta,
+  computeColumnResizeStartWidth,
   computeTableMinWidth,
-  parseJumpPageInput,
   parseStoredColumnWidths,
   resolveColumnWidths,
+  resolvePageJumpDraft,
   type ColumnSpec,
 } from '../../lib/tableLayout';
 import { Button } from './button';
@@ -97,7 +98,7 @@ export function useResizableColumns(
   const widths = React.useMemo(() => resolveColumnWidths(columns, overrides), [columns, overrides]);
   const totalMinWidth = React.useMemo(() => computeTableMinWidth(columns, widths), [columns, widths]);
   const tableStyle = React.useMemo<React.CSSProperties>(
-    () => (totalMinWidth > 0 ? { minWidth: `${totalMinWidth}px` } : {}),
+    () => (totalMinWidth > 0 ? { width: '100%', minWidth: `${totalMinWidth}px` } : {}),
     [totalMinWidth],
   );
 
@@ -121,7 +122,9 @@ export function useResizableColumns(
 
       cleanupDragRef.current?.();
       const startX = event.clientX;
-      const startWidth = widths[colId] ?? spec.defaultWidth;
+      const thEl = (event.currentTarget as HTMLElement | null)?.closest('th') as HTMLElement | null;
+      const measuredWidth = thEl ? thEl.getBoundingClientRect().width : null;
+      const startWidth = computeColumnResizeStartWidth(measuredWidth, widths[colId] ?? spec.defaultWidth);
       const prevCursor = document.body.style.cursor;
       const prevSelect = document.body.style.userSelect;
       document.body.style.cursor = 'col-resize';
@@ -186,17 +189,39 @@ export function useResizableColumns(
 export function TableColGroup({
   columns,
   widths,
+  withSpacer = true,
+  spacerBeforeColId,
 }: {
   columns: ReadonlyArray<ColumnSpec>;
   widths: Readonly<Record<string, number>>;
+  /** Include a flexible auto-width spacer <col> so fixed-pixel columns never stretch on wide viewports. */
+  withSpacer?: boolean;
+  /** Optional column id to insert the spacer before (e.g. a right-pinned actions column). */
+  spacerBeforeColId?: string;
 }) {
+  const spacerIndex =
+    withSpacer && spacerBeforeColId
+      ? columns.findIndex(col => col.id === spacerBeforeColId)
+      : -1;
   return (
     <colgroup>
-      {columns.map(col => (
-        <col key={col.id} style={{ width: `${widths[col.id] ?? col.defaultWidth}px` }} />
+      {columns.map((col, idx) => (
+        <React.Fragment key={col.id}>
+          {withSpacer && spacerIndex === idx && <col aria-hidden="true" style={{ width: 'auto' }} />}
+          <col style={{ width: `${widths[col.id] ?? col.defaultWidth}px` }} />
+        </React.Fragment>
       ))}
+      {withSpacer && spacerIndex === -1 && <col aria-hidden="true" style={{ width: 'auto' }} />}
     </colgroup>
   );
+}
+
+export function TableSpacerHead({ className }: { className?: string }) {
+  return <th aria-hidden="true" className={cn('w-auto p-0', className)} />;
+}
+
+export function TableSpacerCell({ className }: { className?: string }) {
+  return <td aria-hidden="true" className={cn('w-auto p-0', className)} />;
 }
 
 export interface ResizableTableHeadProps extends React.ThHTMLAttributes<HTMLTableCellElement> {
@@ -282,22 +307,39 @@ export function CompactPageJumper({
   const safePageCount = Math.max(1, pageCount);
   const safeCurrent = Math.min(safePageCount, Math.max(1, currentPage));
   const [draft, setDraft] = React.useState(() => String(safeCurrent));
+  const skipNextBlurRef = React.useRef(false);
+  const lastSubmittedRef = React.useRef<{ raw: string; normalized: string } | null>(null);
 
   React.useEffect(() => {
     setDraft(String(safeCurrent));
+    lastSubmittedRef.current = null;
   }, [safeCurrent]);
 
   if (safePageCount <= 1) return null;
 
-  const commitDraft = () => {
-    const target = parseJumpPageInput(draft, safePageCount);
-    if (target !== null) {
-      setDraft(String(target));
-      if (target !== safeCurrent) {
-        onPageChange(target);
+  const commitDraft = (source: 'submit' | 'blur') => {
+    if (source === 'blur') {
+      if (skipNextBlurRef.current) {
+        skipNextBlurRef.current = false;
+        return;
       }
+      if (
+        lastSubmittedRef.current
+        && (draft === lastSubmittedRef.current.raw || draft === lastSubmittedRef.current.normalized)
+      ) {
+        lastSubmittedRef.current = null;
+        return;
+      }
+    }
+    const { targetPage, nextDraft } = resolvePageJumpDraft(draft, safeCurrent, safePageCount);
+    setDraft(nextDraft);
+    if (source === 'submit') {
+      lastSubmittedRef.current = { raw: draft, normalized: nextDraft };
     } else {
-      setDraft(String(safeCurrent));
+      lastSubmittedRef.current = null;
+    }
+    if (targetPage !== null) {
+      onPageChange(targetPage);
     }
   };
 
@@ -305,9 +347,10 @@ export function CompactPageJumper({
 
   return (
     <form
+      noValidate
       onSubmit={e => {
         e.preventDefault();
-        commitDraft();
+        commitDraft('submit');
       }}
       className="inline-flex items-center gap-1 font-mono-num text-xs text-[var(--ink-muted)]"
     >
@@ -317,17 +360,28 @@ export function CompactPageJumper({
       <input
         type="text"
         inputMode="numeric"
-        pattern="[0-9]*"
         value={draft}
-        onChange={e => setDraft(e.target.value.replace(/[^\d]/g, ''))}
-        onFocus={e => e.currentTarget.select()}
+        onChange={e => {
+          skipNextBlurRef.current = false;
+          lastSubmittedRef.current = null;
+          setDraft(e.target.value);
+        }}
+        onFocus={e => {
+          skipNextBlurRef.current = false;
+          lastSubmittedRef.current = null;
+          e.currentTarget.select();
+        }}
         onKeyDown={e => {
           if (e.key === 'Escape') {
+            e.preventDefault();
+            e.stopPropagation();
+            skipNextBlurRef.current = true;
+            lastSubmittedRef.current = null;
             setDraft(String(safeCurrent));
             e.currentTarget.blur();
           }
         }}
-        onBlur={commitDraft}
+        onBlur={() => commitDraft('blur')}
         style={{ width: `${inputChars + (compact ? 1.5 : 2)}ch` }}
         aria-label={zh ? '跳转到页码' : 'Jump to page'}
         title={zh ? `输入页码 (1–${safePageCount}) 并按回车跳转` : `Type page (1–${safePageCount}) and press Enter`}

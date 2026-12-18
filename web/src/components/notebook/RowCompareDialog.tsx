@@ -12,6 +12,8 @@ import { Popover, PopoverContent, PopoverTrigger } from '../ui/popover';
 import {
   ResizableTableHead,
   TableColGroup,
+  TableSpacerCell,
+  TableSpacerHead,
   useResizableColumns,
   type ColumnSpec,
 } from '../ui/table';
@@ -251,12 +253,13 @@ export function SampleRowsCompareDialog({
                   </ResizableTableHead>
                 );
               })}
+              <TableSpacerHead />
             </tr>
           </thead>
           <tbody className="divide-y divide-[var(--border-subtle)]">
             {displayColumns.length === 0 ? (
               <tr>
-                <td colSpan={rows.length + 1} className="px-6 py-10 text-center text-xs text-[var(--ink-muted)]">
+                <td colSpan={rows.length + 2} className="px-6 py-10 text-center text-xs text-[var(--ink-muted)]">
                   {zh ? '当前设置下无差异或可见字段。' : 'No differing or visible fields.'}
                 </td>
               </tr>
@@ -288,6 +291,7 @@ export function SampleRowsCompareDialog({
                         })}
                       </td>
                     ))}
+                    <TableSpacerCell />
                   </tr>
                 );
               })

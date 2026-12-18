@@ -23,6 +23,8 @@ import {
   TableColGroup,
   TableHeader,
   TableRow,
+  TableSpacerCell,
+  TableSpacerHead,
   useResizableColumns,
   type ColumnSpec,
 } from '../../components/ui/table';
@@ -390,6 +392,7 @@ function RunDetailBody({
                   <ResizableTableHead colId="pid" resize={producerResize}>PID</ResizableTableHead>
                   <ResizableTableHead colId="status" resize={producerResize}>{zh ? '状态' : 'Status'}</ResizableTableHead>
                   <ResizableTableHead colId="errors" resize={producerResize}>{zh ? '写入错误' : 'Errors'}</ResizableTableHead>
+                  <TableSpacerHead />
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -403,6 +406,7 @@ function RunDetailBody({
                     <TableCell className="font-mono-num text-xs">{p.pid}</TableCell>
                     <TableCell><Badge variant={p.status === 'running' ? 'ok' : 'neutral'}>{formatRunStatus(p.status, zh)}</Badge></TableCell>
                     <TableCell className="font-mono-num text-xs">{p.write_failures}</TableCell>
+                    <TableSpacerCell />
                   </TableRow>
                 ))}
               </TableBody>

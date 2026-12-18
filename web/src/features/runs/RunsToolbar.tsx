@@ -119,10 +119,11 @@ export function RunsToolbar({
   return (
     <div className="@container shrink-0 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]">
       <div className="flex h-10 items-center justify-between gap-3 overflow-x-auto px-5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
-        <div className="flex min-w-[7rem] max-w-sm flex-1 items-center gap-2 text-[var(--ink-muted)]">
+        <div className="flex w-[7rem] min-w-[7rem] max-w-sm flex-1 items-center gap-2 text-[var(--ink-muted)]">
           <Search className="h-3.5 w-3.5 shrink-0" strokeWidth={1.6} />
           <input
             type="text"
+            size={1}
             value={search}
             onChange={e => onChangeSearch(e.target.value)}
             placeholder={t('metrics.searchPlaceholder')}

@@ -20,6 +20,8 @@ import {
   TableHeader,
   TablePagination,
   TableRow,
+  TableSpacerCell,
+  TableSpacerHead,
   useResizableColumns,
   type ColumnSpec,
 } from '../../components/ui/table';
@@ -604,6 +606,7 @@ export function RunTable({
                   </button>
                 </ResizableTableHead>
               ))}
+              <TableSpacerHead />
             </TableRow>
           </TableHeader>
           <TableBody>
@@ -611,7 +614,7 @@ export function RunTable({
               <GroupRows
                 key={groupLabel ?? '__all__'}
                 groupLabel={groupLabel}
-                colSpan={extraCoreCols + activeConfigCols.length + activeSummaryCols.length}
+                colSpan={extraCoreCols + activeConfigCols.length + activeSummaryCols.length + 1}
                 runs={groupRuns}
                 colorMap={colorMap}
                 groupNameMap={groupNameMap}
@@ -754,6 +757,7 @@ function GroupRows({
                 </TableCell>
               );
             })}
+            <TableSpacerCell />
           </TableRow>
         );
       })}

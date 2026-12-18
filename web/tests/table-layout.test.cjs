@@ -4,11 +4,14 @@ const {
   applyColumnDragDelta,
   clampColumnWidth,
   clampPageNumber,
+  computeColumnResizeStartWidth,
   computeTableMinWidth,
   pageToOffset,
   parseJumpPageInput,
   parseStoredColumnWidths,
   resolveColumnWidths,
+  resolveDataTableColumnSpec,
+  resolvePageJumpDraft,
 } = require('../.test-build/lib/tableLayout.js');
 
 test('column resize helpers clamp widths, respect fixed columns, and grow total table minWidth', () => {
@@ -59,4 +62,51 @@ test('pagination jump helpers parse, clamp, and map page numbers to offsets clea
   assert.equal(pageToOffset(2, 40, 228357), 40);
   assert.equal(pageToOffset(5709, 40, 228357), 5708 * 40);
   assert.equal(pageToOffset(99999, 40, 228357), 5708 * 40);
+});
+
+test('page jump draft resolution rejects decimals/garbage and clamps out-of-range integers', () => {
+  assert.deepEqual(resolvePageJumpDraft('1.2', 1, 8), { targetPage: null, nextDraft: '1' });
+  assert.deepEqual(resolvePageJumpDraft('12abc', 3, 8), { targetPage: null, nextDraft: '3' });
+  assert.deepEqual(resolvePageJumpDraft('', 3, 8), { targetPage: null, nextDraft: '3' });
+  assert.deepEqual(resolvePageJumpDraft('   ', 3, 8), { targetPage: null, nextDraft: '3' });
+  assert.deepEqual(resolvePageJumpDraft('0', 3, 8), { targetPage: 1, nextDraft: '1' });
+  assert.deepEqual(resolvePageJumpDraft('0', 1, 8), { targetPage: null, nextDraft: '1' });
+  assert.deepEqual(resolvePageJumpDraft('99', 1, 8), { targetPage: 8, nextDraft: '8' });
+  assert.deepEqual(resolvePageJumpDraft('2', 1, 8), { targetPage: 2, nextDraft: '2' });
+  assert.deepEqual(resolvePageJumpDraft('2', 2, 8), { targetPage: null, nextDraft: '2' });
+});
+
+test('media-aware data table column specs protect audio/video/image controls and upgrade small saved widths', () => {
+  const plain = resolveDataTableColumnSpec('score', new Set(), []);
+  assert.equal(plain.minWidth, 80);
+  assert.equal(plain.defaultWidth, 140);
+
+  // Audio column gets enough default & min width for Chromium native controls + cell padding
+  const audioByCell = resolveDataTableColumnSpec('output_clip', new Set(['audio']), []);
+  assert.ok(audioByCell.minWidth >= 272);
+  assert.ok(audioByCell.defaultWidth >= audioByCell.minWidth);
+
+  // Fallback by table media_kinds + column name before rows load
+  const audioFallback = resolveDataTableColumnSpec('audio', new Set(), ['image', 'audio']);
+  assert.equal(audioFallback.minWidth, audioByCell.minWidth);
+
+  // Previously saved narrow width (e.g. 140px) is clamped up to media minWidth on restore
+  const resolved = resolveColumnWidths([audioByCell], { 'col:output_clip': 140 });
+  assert.equal(resolved['col:output_clip'], audioByCell.minWidth);
+
+  // Video and image columns also preserve control/preview widths
+  const video = resolveDataTableColumnSpec('clip', new Set(['video']), []);
+  assert.ok(video.minWidth >= 216);
+  const image = resolveDataTableColumnSpec('img', new Set(['image']), []);
+  assert.ok(image.defaultWidth >= 200);
+  assert.ok(image.minWidth >= 144);
+
+  // Mixed media column takes the largest requirement
+  const mixed = resolveDataTableColumnSpec('media', new Set(['image', 'audio']), []);
+  assert.equal(mixed.minWidth, audioByCell.minWidth);
+
+  // Drag start prefers actual measured DOM width over config fallback
+  assert.equal(computeColumnResizeStartWidth(327.6, 220), 328);
+  assert.equal(computeColumnResizeStartWidth(0, 220), 220);
+  assert.equal(computeColumnResizeStartWidth(Number.NaN, 220), 220);
 });

@@ -18,6 +18,8 @@ import {
   TableColGroup,
   TableHeader,
   TableRow,
+  TableSpacerCell,
+  TableSpacerHead,
   useResizableColumns,
   type ColumnSpec,
 } from '../../components/ui/table';
@@ -300,6 +302,7 @@ export function RunCompareDialog({
                         <ResizableTableHead colId="key" resize={configDiffResize}>{zh ? '配置键' : 'Config Key'}</ResizableTableHead>
                         <ResizableTableHead colId="left" resize={configDiffResize}>{zh ? '左侧' : 'Left'}</ResizableTableHead>
                         <ResizableTableHead colId="right" resize={configDiffResize}>{zh ? '右侧' : 'Right'}</ResizableTableHead>
+                        <TableSpacerHead />
                       </TableRow>
                     </TableHeader>
                     <TableBody>
@@ -312,6 +315,7 @@ export function RunCompareDialog({
                           <TableCell className="break-words font-mono-num" style={{ color: row.right_present ? 'var(--status-ok)' : 'var(--ink-muted)' }}>
                             {row.right_present ? JSON.stringify(row.right) : '—'}
                           </TableCell>
+                          <TableSpacerCell />
                         </TableRow>
                       ))}
                     </TableBody>
@@ -332,6 +336,7 @@ export function RunCompareDialog({
                       <ResizableTableHead colId="right" resize={metricDiffResize}>{zh ? '右侧均值' : 'Right Mean'}</ResizableTableHead>
                       <ResizableTableHead colId="delta" resize={metricDiffResize}>{zh ? '摘要差值（右−左）' : 'Summary Δ (R−L)'}</ResizableTableHead>
                       <ResizableTableHead colId="common" resize={metricDiffResize}>{zh ? '公共点数' : 'Shared Points'}</ResizableTableHead>
+                      <TableSpacerHead />
                     </TableRow>
                   </TableHeader>
                   <TableBody>
@@ -361,6 +366,7 @@ export function RunCompareDialog({
                             : '—'}
                         </TableCell>
                         <TableCell className="truncate font-mono-num text-[var(--ink-muted)]">{m.common_x_count ?? 0}</TableCell>
+                        <TableSpacerCell />
                       </TableRow>
                     ))}
                   </TableBody>

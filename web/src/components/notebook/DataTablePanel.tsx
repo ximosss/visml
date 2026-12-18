@@ -18,9 +18,12 @@ import {
   ResizableTableHead,
   TableColGroup,
   TablePagination,
+  TableSpacerCell,
+  TableSpacerHead,
   useResizableColumns,
   type ColumnSpec,
 } from '../ui/table';
+import { resolveDataTableColumnSpec, type TableMediaKind } from '../../lib/tableLayout';
 import { MediaAsset } from './MediaAsset';
 import { OpenInTabButton } from './OpenInTabButton';
 import type { TabTarget } from '../../lib/openTab';
@@ -356,10 +359,36 @@ export function CollapsibleTableSection({
   const allVisibleSelected = selectable && rows.length > 0 && pickedRowsHere.length === rows.length;
   // Hide redundant Run column when only 1 run is visible OR when rows are grouped under per-run headers
   const showRunColumn = availableRunIds.length !== 1 && !isGroupedView;
-  const totalCols = (selectable ? 1 : 0) + (showRunColumn ? 1 : 0) + 1 + visibleColumns.length + 1;
+  // +1 for the trailing auto-width spacer column (before __actions)
+  const totalCols = (selectable ? 1 : 0) + (showRunColumn ? 1 : 0) + 1 + visibleColumns.length + 2;
   const displayCount = total !== null ? total : entry.count;
   const pageCount = Math.max(1, Math.ceil((total ?? 0) / PAGE_SIZE));
   const currentPage = Math.floor(offset / PAGE_SIZE) + 1;
+
+  const mediaKindsByCol = useMemo(() => {
+    const map = new Map<string, Set<TableMediaKind>>();
+    for (const row of rows) {
+      for (const col of visibleColumns) {
+        const val = row.cells[col];
+        if (isMediaRef(val)) {
+          let set = map.get(col);
+          if (!set) {
+            set = new Set<TableMediaKind>();
+            map.set(col, set);
+          }
+          set.add(val.kind);
+        } else if (isMediaRefList(val)) {
+          let set = map.get(col);
+          if (!set) {
+            set = new Set<TableMediaKind>();
+            map.set(col, set);
+          }
+          for (const item of val) set.add(item.kind);
+        }
+      }
+    }
+    return map;
+  }, [rows, visibleColumns]);
 
   const colSpecs = useMemo<ColumnSpec[]>(() => {
     const specs: ColumnSpec[] = [];
@@ -367,16 +396,11 @@ export function CollapsibleTableSection({
     if (showRunColumn) specs.push({ id: 'run_id', defaultWidth: 180, minWidth: 96, maxWidth: 800 });
     specs.push({ id: 'step', defaultWidth: 84, minWidth: 60, maxWidth: 240 });
     for (const col of visibleColumns) {
-      specs.push({
-        id: `col:${col}`,
-        defaultWidth: Math.min(280, Math.max(140, col.length * 7 + 44)),
-        minWidth: 80,
-        maxWidth: 1200,
-      });
+      specs.push(resolveDataTableColumnSpec(col, mediaKindsByCol.get(col), entry.media_kinds));
     }
     specs.push({ id: '__actions', defaultWidth: 44, resizable: false });
     return specs;
-  }, [selectable, showRunColumn, visibleColumns]);
+  }, [selectable, showRunColumn, visibleColumns, mediaKindsByCol, entry.media_kinds]);
   const colResize = useResizableColumns(colSpecs, `table:${entry.key}`);
 
   function renderDataRow(row: TableRowRecord) {
@@ -428,6 +452,7 @@ export function CollapsibleTableSection({
             })}
           </td>
         ))}
+        <TableSpacerCell />
         <td className="overflow-hidden px-2 py-2.5 text-right">
           <Button
             size="icon-sm"
@@ -653,11 +678,11 @@ export function CollapsibleTableSection({
           ) : (
             <div className="overflow-x-auto">
               <table className="w-full table-fixed border-collapse text-left text-xs" style={colResize.tableStyle}>
-                <TableColGroup columns={colSpecs} widths={colResize.widths} />
+                <TableColGroup columns={colSpecs} widths={colResize.widths} spacerBeforeColId="__actions" />
                 <thead>
                   <tr className="border-b border-[var(--border-subtle)] bg-[var(--bg-subtle)]/55 text-[11px] font-medium text-[var(--ink-muted)]">
                     {selectable && (
-                      <th className="w-9 overflow-hidden px-3 py-2">
+                      <th className="overflow-hidden px-3 py-2">
                         <input
                           type="checkbox"
                           checked={allVisibleSelected}
@@ -707,7 +732,8 @@ export function CollapsibleTableSection({
                         </button>
                       </ResizableTableHead>
                     ))}
-                    <th className="w-10 overflow-hidden px-2 py-2" />
+                    <TableSpacerHead />
+                    <th className="overflow-hidden px-2 py-2" />
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[var(--border-subtle)]">

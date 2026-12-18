@@ -26,6 +26,8 @@ import {
   TableColGroup,
   TableHeader,
   TableRow,
+  TableSpacerCell,
+  TableSpacerHead,
   useResizableColumns,
   type ColumnSpec,
 } from '../../components/ui/table';
@@ -237,7 +239,7 @@ export function ArtifactsView({
       {/* Top Horizontal Sub-Tab Bar: model | dataset | lineage */}
       <div className="@container shrink-0 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]">
         <div className="flex h-11 items-center justify-between gap-3 overflow-x-auto px-4 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
-        <div className="flex items-center gap-1.5 overflow-x-auto">
+        <div className="flex shrink-0 items-center gap-1.5">
           {subTabs.map(tab => {
             const Icon = tab.icon;
             const active = activeTab === tab.id;
@@ -279,6 +281,7 @@ export function ArtifactsView({
               <Search className="h-3.5 w-3.5 shrink-0 text-[var(--ink-muted)]" />
               <input
                 type="text"
+                size={1}
                 value={search}
                 onChange={e => setSearch(e.target.value)}
                 placeholder={zh ? '筛选名称 / 别名…' : 'Filter by name or alias…'}
@@ -341,6 +344,7 @@ export function ArtifactsView({
                         <ResizableTableHead colId="aliases" resize={catalogResize}>{zh ? '别名' : 'Aliases'}</ResizableTableHead>
                         <ResizableTableHead colId="size" resize={catalogResize}>{zh ? '大小' : 'Size'}</ResizableTableHead>
                         <ResizableTableHead colId="lineage" resize={catalogResize}>{zh ? '来源 / 血缘' : 'Source / Lineage'}</ResizableTableHead>
+                        <TableSpacerHead />
                       </TableRow>
                     </TableHeader>
                     <TableBody>
@@ -394,6 +398,7 @@ export function ArtifactsView({
                                 </button>
                               )}
                             </TableCell>
+                            <TableSpacerCell />
                           </TableRow>
                         );
                       })}
@@ -786,6 +791,7 @@ export function ArtifactsView({
                           <ResizableTableHead colId="ver" resize={lineageResize}>{zh ? '版本' : 'Version'}</ResizableTableHead>
                           <ResizableTableHead colId="run" resize={lineageResize}>{zh ? '实验' : 'Run'}</ResizableTableHead>
                           <ResizableTableHead colId="size" resize={lineageResize}>{zh ? '大小' : 'Size'}</ResizableTableHead>
+                          <TableSpacerHead />
                         </TableRow>
                       </TableHeader>
                       <TableBody>
@@ -812,6 +818,7 @@ export function ArtifactsView({
                             <TableCell className="truncate font-mono-num text-xs text-[var(--ink-muted)]">
                               {formatArtifactBytes(edge.sizeBytes)}
                             </TableCell>
+                            <TableSpacerCell />
                           </TableRow>
                         ))}
                       </TableBody>

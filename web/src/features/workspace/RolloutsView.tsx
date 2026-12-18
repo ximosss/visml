@@ -22,6 +22,8 @@ import {
   ResizableTableHead,
   TableColGroup,
   TablePagination,
+  TableSpacerCell,
+  TableSpacerHead,
   useResizableColumns,
   type ColumnSpec,
 } from '../../components/ui/table';
@@ -717,8 +719,8 @@ export function RolloutsView({
         <section className="flex min-w-0 flex-1 flex-col overflow-hidden bg-[var(--bg-canvas)]">
           {/* Unified Single-Row Adaptive Toolbar (@container progressive density, never wraps or overlaps) */}
           <div className="@container shrink-0 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]">
-            <div className="flex h-11 items-center justify-between gap-2 overflow-x-auto px-4 text-xs [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
-              <div className="flex min-w-0 flex-1 items-center gap-1.5">
+            <div className="flex h-11 items-center justify-between gap-1.5 overflow-x-auto px-3 text-xs [scrollbar-width:none] [&::-webkit-scrollbar]:hidden @[48rem]:gap-2 @[48rem]:px-4">
+              <div className="flex flex-1 items-center gap-1 @[48rem]:gap-1.5">
                 {/* Entity Switcher: Traces | Samples */}
                 <div className="inline-flex shrink-0 rounded-lg bg-[var(--bg-subtle)] p-0.5 text-xs">
                   <button
@@ -762,10 +764,11 @@ export function RolloutsView({
                 <span className="mx-0.5 h-4 w-px shrink-0 bg-[var(--border-subtle)]" />
 
                 {/* Elastic Search Input */}
-                <div className="flex min-w-[6.5rem] max-w-[13rem] flex-1 items-center gap-1.5 rounded-lg border border-[var(--border-default)] bg-[var(--bg-canvas)] px-2.5 py-1">
+                <div className="flex w-[4.5rem] min-w-[4.5rem] max-w-[13rem] flex-1 items-center gap-1.5 rounded-lg border border-[var(--border-default)] bg-[var(--bg-canvas)] px-2 py-1 @[48rem]:px-2.5">
                   <Search className="h-3.5 w-3.5 shrink-0 text-[var(--ink-muted)]" />
                   <input
                     type="text"
+                    size={1}
                     value={search}
                     onChange={e => { setSearch(e.target.value); setOffset(0); }}
                     placeholder={rolloutTab === 'traces' ? t('rollouts.searchTraces') : t('rollouts.searchSamples')}
@@ -806,7 +809,7 @@ export function RolloutsView({
                     <Button
                       size="sm"
                       variant={pickedCount >= 2 ? 'secondary' : 'ghost'}
-                      className={cn('h-7 shrink-0 gap-1 px-2 text-xs', pickedCount >= 2 && 'text-[var(--accent)]')}
+                      className={cn('h-7 shrink-0 gap-1 px-1.5 text-xs @[62rem]:px-2', pickedCount >= 2 && 'text-[var(--accent)]')}
                       title={t('rollouts.compareTitle')}
                       aria-label={t('rollouts.compareTitle')}
                     >
@@ -906,7 +909,7 @@ export function RolloutsView({
                       <Button
                         size="sm"
                         variant="ghost"
-                        className="h-7 shrink-0 gap-1 px-2 text-xs"
+                        className="h-7 shrink-0 gap-1 px-1.5 text-xs @[62rem]:px-2"
                         title={t('tables.columns')}
                         aria-label={t('tables.columns')}
                       >
@@ -956,12 +959,12 @@ export function RolloutsView({
               )}
             </div>
 
-              <div className="flex shrink-0 items-center gap-1.5">
+              <div className="flex shrink-0 items-center gap-1 @[48rem]:gap-1.5">
                 {rolloutTab === 'traces' && tracePage.pinned && (
                   <Button
                     size="sm"
                     variant="outline"
-                    className="h-7 shrink-0 gap-1 px-2 text-xs"
+                    className="h-7 shrink-0 gap-1 px-1.5 text-xs @[62rem]:px-2"
                     onClick={tracePage.jumpToLatest}
                     title={zh ? '回到最新' : 'Jump to latest'}
                     aria-label={zh ? '回到最新' : 'Jump to latest'}
@@ -970,7 +973,7 @@ export function RolloutsView({
                     <span className="hidden @[62rem]:inline">{zh ? '回到最新' : 'Jump to latest'}</span>
                   </Button>
                 )}
-                <span className="hidden whitespace-nowrap font-mono-num text-[11px] text-[var(--ink-muted)] @[40rem]:inline">
+                <span className="hidden whitespace-nowrap font-mono-num text-[11px] text-[var(--ink-muted)] @[44rem]:inline">
                   {rolloutTab === 'traces' ? (
                     <>
                       {total}
@@ -1161,7 +1164,7 @@ export function RolloutsView({
                       <TableColGroup columns={traceColSpecs} widths={traceColResize.widths} />
                       <thead>
                         <tr className="border-b border-[var(--border-subtle)] bg-[var(--bg-subtle)]/55 text-[11px] font-medium text-[var(--ink-muted)]">
-                          <th className="w-9 overflow-hidden px-3 py-2">
+                          <th className="overflow-hidden px-3 py-2">
                             <input
                               type="checkbox"
                               checked={allVisibleTracesPicked}
@@ -1207,6 +1210,7 @@ export function RolloutsView({
                               </ResizableTableHead>
                             );
                           })}
+                          <TableSpacerHead />
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-[var(--border-subtle)]">
@@ -1304,6 +1308,7 @@ export function RolloutsView({
                                   </td>
                                 );
                               })}
+                              <TableSpacerCell />
                             </tr>
                           );
                         })}

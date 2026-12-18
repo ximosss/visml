@@ -17,6 +17,8 @@ import {
   TableColGroup,
   TableHeader,
   TableRow,
+  TableSpacerCell,
+  TableSpacerHead,
   useResizableColumns,
   type ColumnSpec,
 } from '../../components/ui/table';
@@ -219,6 +221,7 @@ export function ExpandedMetricPanelBody({
                 <ResizableTableHead colId="min" resize={summaryResize}>{t('metrics.agg.min')}</ResizableTableHead>
                 <ResizableTableHead colId="mean" resize={summaryResize}>{t('metrics.agg.mean')}</ResizableTableHead>
                 <ResizableTableHead colId="max" resize={summaryResize}>{t('metrics.agg.max')}</ResizableTableHead>
+                <TableSpacerHead />
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -249,6 +252,7 @@ export function ExpandedMetricPanelBody({
                     <TableCell className="truncate font-mono-num text-xs">{formatCompactNumber(s.statistics.min, 5)}</TableCell>
                     <TableCell className="truncate font-mono-num text-xs font-medium">{formatCompactNumber(s.statistics.mean, 6)}</TableCell>
                     <TableCell className="truncate font-mono-num text-xs">{formatCompactNumber(s.statistics.max, 5)}</TableCell>
+                    <TableSpacerCell />
                   </TableRow>
                 )),
               )}

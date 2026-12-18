@@ -70,7 +70,7 @@ export function MediaAsset({
 
   if (media.kind === 'audio') {
     return (
-      <div className={cn('space-y-1', compact ? 'min-w-[200px] max-w-[240px]' : 'min-w-[240px] max-w-md', className)}>
+      <div className={cn('w-full space-y-1', compact ? 'min-w-[244px] max-w-[300px]' : 'min-w-[244px] max-w-md', className)}>
         <audio
           controls
           preload="metadata"
@@ -90,12 +90,12 @@ export function MediaAsset({
   if (media.kind === 'video') {
     return (
       <>
-        <div className={cn('group relative inline-block overflow-hidden rounded-lg border border-[var(--border-subtle)] bg-black/5', className)}>
+        <div className={cn('group relative inline-block max-w-full overflow-hidden rounded-lg border border-[var(--border-subtle)] bg-black/5', className)}>
           {compact && !inlinePlaying ? (
             <button
               type="button"
               onClick={() => setInlinePlaying(true)}
-              className="relative flex h-24 w-40 items-center justify-center bg-black/85 text-white cursor-pointer"
+              className="relative flex h-24 w-40 max-w-full items-center justify-center bg-black/85 text-white cursor-pointer"
               title={zh ? '播放视频' : 'Play video'}
               aria-label={zh ? '播放视频' : 'Play video'}
             >
@@ -130,7 +130,7 @@ export function MediaAsset({
               playsInline
               preload="metadata"
               onError={() => setError(zh ? '无法加载视频' : 'Unable to load video')}
-              className={cn('block bg-black/80 object-contain', compact ? 'max-h-28 max-w-[190px]' : 'max-h-64 max-w-full')}
+              className={cn('block bg-black/80 object-contain', compact ? 'max-h-28 w-full max-w-[190px]' : 'max-h-64 max-w-full')}
             />
           )}
           <button
@@ -180,11 +180,11 @@ export function MediaAsset({
 
   return (
     <>
-      <div className={cn('group inline-flex flex-col gap-1', className)}>
+      <div className={cn('group inline-flex max-w-full flex-col gap-1', className)}>
         <button
           type="button"
           onClick={() => setLightboxOpen(true)}
-          className="relative overflow-hidden rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-left transition-colors hover:border-[var(--accent)] cursor-pointer"
+          className="relative max-w-full overflow-hidden rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] text-left transition-colors hover:border-[var(--accent)] cursor-pointer"
           title={media.caption || (zh ? '查看图片' : 'View image')}
         >
           <img
@@ -194,12 +194,12 @@ export function MediaAsset({
             onError={() => setError(zh ? '无法加载图片' : 'Unable to load image')}
             className={cn(
               'block object-contain',
-              compact ? 'max-h-24 max-w-[160px]' : 'max-h-72 max-w-full',
+              compact ? 'max-h-24 max-w-[min(100%,160px)]' : 'max-h-72 max-w-full',
             )}
           />
         </button>
         {media.caption && (
-          <div className={cn('truncate text-[11px] text-[var(--ink-muted)]', compact ? 'max-w-[160px]' : 'max-w-sm')} title={media.caption}>
+          <div className={cn('truncate text-[11px] text-[var(--ink-muted)]', compact ? 'max-w-[min(100%,160px)]' : 'max-w-sm')} title={media.caption}>
             {media.caption}
           </div>
         )}

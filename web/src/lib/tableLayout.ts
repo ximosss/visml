@@ -6,8 +6,100 @@ export interface ColumnSpec {
   resizable?: boolean;
 }
 
+export type TableMediaKind = 'image' | 'audio' | 'video';
+
 export const DEFAULT_MIN_COL_WIDTH = 56;
 export const DEFAULT_MAX_COL_WIDTH = 1400;
+
+/** Horizontal cell padding (px-3 = 12px each side) + tiny rounding buffer. */
+const DATA_TABLE_CELL_HPAD = 28;
+
+const MEDIA_CONTROL_WIDTHS: Record<TableMediaKind, { min: number; preferred: number }> = {
+  // Chromium native <audio controls> needs >= 244px so play, time, scrubber, volume & overflow menu all remain usable.
+  audio: { min: 248, preferred: 264 },
+  // Compact video preview is 160px poster / up to 190px inline player plus top-right expand button.
+  video: { min: 192, preferred: 212 },
+  // Compact image thumbnail maxes at 160px and scales with max-w-full when narrowed.
+  image: { min: 120, preferred: 176 },
+};
+
+const AUDIO_NAME_RE = /(?:^|[_./-])(audio|voice|speech|sound|wav|mp3|flac|ogg)(?:$|[_./-])/i;
+const VIDEO_NAME_RE = /(?:^|[_./-])(video|clip|movie|mp4|webm|gif)(?:$|[_./-])/i;
+const IMAGE_NAME_RE = /(?:^|[_./-])(image|img|photo|frame|figure|plot|png|jpg|jpeg|webp)(?:$|[_./-])/i;
+
+export function inferFallbackMediaKinds(
+  colName: string,
+  tableMediaKinds?: readonly string[],
+): Set<TableMediaKind> {
+  const kinds = new Set<TableMediaKind>();
+  if (!tableMediaKinds || tableMediaKinds.length === 0) return kinds;
+  const available = new Set(tableMediaKinds);
+  if (available.has('audio') && AUDIO_NAME_RE.test(colName)) kinds.add('audio');
+  if (available.has('video') && VIDEO_NAME_RE.test(colName)) kinds.add('video');
+  if (available.has('image') && IMAGE_NAME_RE.test(colName)) kinds.add('image');
+  return kinds;
+}
+
+export function resolveDataTableColumnSpec(
+  colName: string,
+  observedMediaKinds?: ReadonlySet<TableMediaKind>,
+  tableMediaKinds?: readonly string[],
+): ColumnSpec {
+  let defaultWidth = Math.min(280, Math.max(140, colName.length * 7 + 44));
+  let minWidth = 80;
+
+  const effectiveKinds = new Set<TableMediaKind>(observedMediaKinds ?? []);
+  if (effectiveKinds.size === 0) {
+    for (const k of inferFallbackMediaKinds(colName, tableMediaKinds)) {
+      effectiveKinds.add(k);
+    }
+  }
+
+  for (const kind of effectiveKinds) {
+    const req = MEDIA_CONTROL_WIDTHS[kind];
+    minWidth = Math.max(minWidth, req.min + DATA_TABLE_CELL_HPAD);
+    defaultWidth = Math.max(defaultWidth, req.preferred + DATA_TABLE_CELL_HPAD);
+  }
+
+  return {
+    id: `col:${colName}`,
+    defaultWidth,
+    minWidth,
+    maxWidth: 1200,
+  };
+}
+
+export function computeColumnResizeStartWidth(
+  measuredWidth: number | null | undefined,
+  fallbackWidth: number,
+): number {
+  if (typeof measuredWidth === 'number' && Number.isFinite(measuredWidth) && measuredWidth > 0) {
+    return Math.round(measuredWidth);
+  }
+  return Math.max(24, Math.round(fallbackWidth));
+}
+
+export interface PageJumpCommitResult {
+  targetPage: number | null;
+  nextDraft: string;
+}
+
+export function resolvePageJumpDraft(
+  draft: string,
+  currentPage: number,
+  pageCount: number,
+): PageJumpCommitResult {
+  const safeCount = Math.max(1, Number.isFinite(pageCount) ? Math.floor(pageCount) : 1);
+  const safeCurrent = clampPageNumber(currentPage, safeCount);
+  const parsed = parseJumpPageInput(draft, safeCount);
+  if (parsed === null) {
+    return { targetPage: null, nextDraft: String(safeCurrent) };
+  }
+  return {
+    targetPage: parsed !== safeCurrent ? parsed : null,
+    nextDraft: String(parsed),
+  };
+}
 
 export function clampColumnWidth(
   width: number,
