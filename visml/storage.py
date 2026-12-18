@@ -493,7 +493,7 @@ def migrate(conn: sqlite3.Connection):
 def data_root() -> Path:
     from trackio.utils import TRACKIO_DIR
 
-    return TRACKIO_DIR
+    return Path(TRACKIO_DIR).expanduser().resolve()
 
 
 def project_path(project: str, *, must_exist=True) -> Path:

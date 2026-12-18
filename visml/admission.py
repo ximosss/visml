@@ -59,7 +59,7 @@ class RunIdentityReserved(RunMoveError):
 def data_root() -> Path:
     from trackio.utils import TRACKIO_DIR
 
-    return TRACKIO_DIR
+    return Path(TRACKIO_DIR).expanduser().resolve()
 
 
 def safe_path(value) -> Path:

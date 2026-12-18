@@ -19,7 +19,16 @@ from visml import admission, columnar, sdk, storage
 
 
 def _admit_connection(db_path: Path):
-    return admission.admission(data_dir=Path(db_path).parent)
+    return admission.admission(data_dir=Path(db_path).parent.expanduser().resolve())
+
+
+def _assert_no_pending_run_moves(*args: Any, **kwargs: Any) -> None:
+    if kwargs.get("data_dir") is not None:
+        kwargs = {
+            **kwargs,
+            "data_dir": Path(kwargs["data_dir"]).expanduser().resolve(),
+        }
+    admission.assert_no_pending_run_moves(*args, **kwargs)
 
 
 def _project_deletion(project: str):
@@ -217,9 +226,7 @@ def build_visml_spi() -> TrackioSPI:
         supports_shared_mode=True,
         stale_write_cls=storage.StaleWrite,
         admit_connection=_admit_connection,
-        assert_no_pending_run_moves=lambda *a, **kw: (
-            admission.assert_no_pending_run_moves(*a, **kw)
-        ),
+        assert_no_pending_run_moves=_assert_no_pending_run_moves,
         migrate_db=lambda conn: storage.migrate(conn),
         validate_writer=lambda conn, run_id, token: storage.validate_writer(
             conn, run_id, token

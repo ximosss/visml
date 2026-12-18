@@ -93,7 +93,7 @@ with EpisodeWriter(run=run, max_pending=4) as writer:
                 sample_index=i,
                 reward=r.reward,
                 scores={"exact": r.exact},
-                messages=r.messages,       # str or [{"type": "text"|"media", ...}]
+                messages=r.messages,       # [{"turn": 0, "role": "user"|"assistant"|..., "content": str | [...]}]
                 tool_events=r.tool_events,
                 tokens=r.text_tokens,
                 streams={"advantage": r.advantages},
@@ -104,6 +104,7 @@ with EpisodeWriter(run=run, max_pending=4) as writer:
     writer.flush()
 ```
 
+- Each item in `messages` must have exact keys `{"turn", "role", "content"}` ordered by non-decreasing nonnegative integer `turn`, with `role` in `{"system", "user", "assistant", "tool"}` and `content` as either a string or a list of `{"type": "text", "text": ...}` / `{"type": "media", "kind": ..., "path"|"resource_id": ...}` parts.
 - Batches are validated on the calling thread, spooled atomically under `<data_root>/inbox/episodes/` (`durable=True` by default), and replayed idempotently on restart (`visml.replay_episode_spool()`).
 - Limits per batch: 256 episodes / 64 MiB encoded; per episode: 16 MB / 131,072 tokens / 64 numeric streams (streams ≥ 256 tokens are transparently compressed).
 - Existing `trackio.Trace` records appear automatically alongside episodes in Rollouts → `Traces`; `trackio.Table` and standalone media appear in Rollouts → `Samples` (compact summary tables also render inline in `Metrics`).

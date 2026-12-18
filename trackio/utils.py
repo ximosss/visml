@@ -200,8 +200,8 @@ def parse_trackio_server_url(url: str) -> tuple[str, str | None]:
 
 def _get_trackio_dir() -> Path:
     if os.environ.get("TRACKIO_DIR"):
-        return Path(os.environ.get("TRACKIO_DIR")).expanduser()
-    return Path(os.environ.get('VISML_DIR', '~/.vis-ml')).expanduser()
+        return Path(os.environ.get("TRACKIO_DIR")).expanduser().resolve()
+    return Path(os.environ.get('VISML_DIR', '~/.vis-ml')).expanduser().resolve()
 
 
 TRACKIO_DIR = _get_trackio_dir()
