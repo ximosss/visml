@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { Columns3, X } from 'lucide-react';
+import { ChevronDown, ChevronRight, Columns3, X } from 'lucide-react';
 import type { Api, EpisodeDetail, EpisodeSummary, TableCellValue, TableRowRecord } from '../../lib/api';
 import { computeRowCompareDiffs, isMediaRef, isMediaRefList } from '../../lib/tables';
 import { formatCompactNumber } from '../../lib/colors';
@@ -363,6 +363,54 @@ export function TraceRowsCompareDialog({
   const zh = locale === 'zh-CN';
   const [collapseSignal, setCollapseSignal] = useState(0);
   const [expandSignal, setExpandSignal] = useState(0);
+  const [expandedMetricsById, setExpandedMetricsById] = useState<Record<string, boolean>>({});
+
+  const metricsByEpisodeId = useMemo(() => {
+    const map = new Map<string, { rcEntries: Array<[string, number]>; scoreEntries: Array<[string, unknown]> }>();
+    for (const ep of episodes) {
+      const detail = detailCache[ep.id];
+      map.set(ep.id, {
+        rcEntries: Object.entries(ep.reward_components ?? {}),
+        scoreEntries: Object.entries(detail?.scores ?? ep.scores ?? {}),
+      });
+    }
+    return map;
+  }, [episodes, detailCache]);
+
+  const anyMetricsPresent = useMemo(
+    () => episodes.some(ep => {
+      const m = metricsByEpisodeId.get(ep.id);
+      return Boolean(m && (m.rcEntries.length > 0 || m.scoreEntries.length > 0));
+    }),
+    [episodes, metricsByEpisodeId],
+  );
+
+  const isEpisodeMetricsOpen = (epId: string, count: number): boolean => {
+    const explicit = expandedMetricsById[epId];
+    return explicit !== undefined ? explicit : count <= 4;
+  };
+
+  const allMetricsOpen = useMemo(
+    () =>
+      anyMetricsPresent
+      && episodes.every(ep => {
+        const m = metricsByEpisodeId.get(ep.id);
+        const count = (m?.rcEntries.length ?? 0) + (m?.scoreEntries.length ?? 0);
+        if (count === 0) return true;
+        const explicit = expandedMetricsById[ep.id];
+        return explicit !== undefined ? explicit : count <= 4;
+      }),
+    [anyMetricsPresent, episodes, metricsByEpisodeId, expandedMetricsById],
+  );
+
+  function toggleAllMetrics() {
+    const nextOpen = !allMetricsOpen;
+    setExpandedMetricsById(() => {
+      const next: Record<string, boolean> = {};
+      for (const ep of episodes) next[ep.id] = nextOpen;
+      return next;
+    });
+  }
 
   const missingIds = useMemo(
     () => (open ? episodes.map(e => e.id).filter(id => !detailCache[id]) : []),
@@ -404,6 +452,18 @@ export function TraceRowsCompareDialog({
             </DialogDescription>
           </div>
           <div className="flex items-center gap-1">
+            {anyMetricsPresent && (
+              <Button
+                size="sm"
+                variant={allMetricsOpen ? 'secondary' : 'ghost'}
+                className="h-6 px-2 text-[11px]"
+                onClick={toggleAllMetrics}
+              >
+                {allMetricsOpen
+                  ? (zh ? '收起指标' : 'Hide scores')
+                  : (zh ? '展开指标' : 'Show scores')}
+              </Button>
+            )}
             <Button
               size="sm"
               variant="ghost"
@@ -434,13 +494,16 @@ export function TraceRowsCompareDialog({
         {episodes.map(ep => {
           const meta = runMetaMap.get(ep.run_id) ?? { label: ep.run_id, color: '#2563eb' };
           const detail = detailCache[ep.id];
-          const scoreEntries = Object.entries(detail?.scores ?? ep.scores ?? {});
-          const rcEntries = Object.entries(ep.reward_components ?? {});
+          const metrics = metricsByEpisodeId.get(ep.id);
+          const rcEntries = metrics?.rcEntries ?? [];
+          const scoreEntries = metrics?.scoreEntries ?? [];
+          const totalMetricCount = rcEntries.length + scoreEntries.length;
+          const metricsOpen = isEpisodeMetricsOpen(ep.id, totalMetricCount);
 
           return (
             <div key={ep.id} className="flex min-w-[420px] flex-1 flex-col overflow-hidden">
-              {/* Column Header */}
-              <div className="shrink-0 space-y-2 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 px-3.5 py-2.5 text-xs">
+              {/* Compact Fixed Column Header (never grows unboundedly to crowd out the trace body) */}
+              <div className="shrink-0 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 px-3.5 py-2.5 text-xs">
                 <div className="flex items-start justify-between gap-2">
                   <div className="min-w-0 font-mono-num">
                     <div className="flex items-center gap-1.5">
@@ -475,25 +538,56 @@ export function TraceRowsCompareDialog({
                     </button>
                   )}
                 </div>
-
-                {(rcEntries.length > 0 || scoreEntries.length > 0) && (
-                  <div className="flex flex-wrap gap-1.5 font-mono-num text-[10.5px]">
-                    {rcEntries.map(([k, v]) => (
-                      <span key={`rc-${k}`} className="rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[var(--ink-secondary)]">
-                        {k}={formatCompactNumber(v, 3)}
-                      </span>
-                    ))}
-                    {scoreEntries.map(([k, v]) => (
-                      <span key={`sc-${k}`} className="rounded bg-[var(--accent-soft)]/60 px-1.5 py-0.5 text-[var(--ink-primary)]">
-                        {k}={typeof v === 'number' ? formatCompactNumber(v, 3) : String(v)}
-                      </span>
-                    ))}
-                  </div>
-                )}
               </div>
 
-              {/* Raw Trace Stream */}
-              <div className="min-h-0 flex-1 overflow-y-auto p-3">
+              {/* Scrollable Column Body: Collapsible Scores/Rewards + Raw Trace Stream */}
+              <div className="min-h-0 flex-1 space-y-2.5 overflow-y-auto p-3">
+                {totalMetricCount > 0 && (
+                  <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)]/60">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setExpandedMetricsById(prev => ({
+                          ...prev,
+                          [ep.id]: !metricsOpen,
+                        }))
+                      }
+                      aria-expanded={metricsOpen}
+                      className="flex w-full items-center justify-between gap-2 px-2.5 py-1.5 text-left text-[11px] font-medium text-[var(--ink-secondary)] hover:text-[var(--ink-primary)] cursor-pointer"
+                    >
+                      <span className="inline-flex items-center gap-1">
+                        {metricsOpen
+                          ? <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[var(--ink-muted)]" />
+                          : <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[var(--ink-muted)]" />}
+                        <span>{zh ? '奖励与指标' : 'Rewards & Scores'}</span>
+                      </span>
+                      <span className="font-mono-num text-[10.5px] text-[var(--ink-muted)]">
+                        {totalMetricCount}
+                      </span>
+                    </button>
+                    {metricsOpen && (
+                      <div className="flex flex-wrap gap-1.5 border-t border-[var(--border-subtle)] px-2.5 py-2 font-mono-num text-[10.5px]">
+                        {rcEntries.map(([k, v]) => (
+                          <span
+                            key={`rc-${k}`}
+                            className="max-w-full break-all rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[var(--ink-secondary)]"
+                          >
+                            {k}={formatCompactNumber(v, 3)}
+                          </span>
+                        ))}
+                        {scoreEntries.map(([k, v]) => (
+                          <span
+                            key={`sc-${k}`}
+                            className="max-w-full break-all rounded bg-[var(--accent-soft)]/60 px-1.5 py-0.5 text-[var(--ink-primary)]"
+                          >
+                            {k}={typeof v === 'number' ? formatCompactNumber(v, 3) : String(v)}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+
                 {detail ? (
                   <TraceStreamPanel
                     api={api}

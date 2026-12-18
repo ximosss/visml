@@ -218,7 +218,7 @@ export function RunCompareDialog({
 
           {/* Searchable Metric Picker (up to 30 metrics) */}
           <div className="space-y-1.5 border-t border-[var(--border-subtle)] pt-2.5">
-            <div className="flex flex-wrap items-center gap-1.5">
+            <div className="flex max-h-28 flex-wrap items-center gap-1.5 overflow-y-auto pr-0.5">
               <span className="text-[11px] text-[var(--ink-muted)]">
                 {zh ? `对比指标 (${selectedMetrics.length}/30)：` : `Metrics (${selectedMetrics.length}/30):`}
               </span>

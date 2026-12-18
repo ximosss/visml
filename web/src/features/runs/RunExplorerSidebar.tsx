@@ -1521,7 +1521,7 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
                       )}
                     </div>
                     {runFilters.length > 0 && (
-                      <div className="space-y-1">
+                      <div className="max-h-40 space-y-1 overflow-y-auto pr-0.5">
                         {runFilters.map(rule => (
                           <div key={rule.id} className="flex items-center justify-between gap-2 rounded-lg bg-[var(--bg-subtle)] px-2.5 py-1 font-mono-num text-xs">
                             <span className="truncate">{fieldLabelFor(rule.field)} {FILTER_OP_SYMBOL[rule.op] ?? rule.op} {rule.value}</span>
@@ -1620,7 +1620,7 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
                     </div>
 
                     {groupByFields.length > 0 && (
-                      <div className="flex flex-wrap gap-1.5 rounded-lg border border-[var(--border-default)] bg-[var(--bg-canvas)] p-1.5">
+                      <div className="flex max-h-28 flex-wrap gap-1.5 overflow-y-auto rounded-lg border border-[var(--border-default)] bg-[var(--bg-canvas)] p-1.5">
                         {groupByFields.map(field => (
                           <span
                             key={field}

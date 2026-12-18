@@ -428,8 +428,8 @@ export function TraceInspector({
       </div>
 
       {/* Two-Column Body: Left Info Column + Right Prime-RL Raw Trace Viewer */}
-      <div className="grid min-h-0 flex-1 grid-cols-1 divide-y divide-[var(--border-subtle)] overflow-hidden lg:grid-cols-[224px_1fr] lg:divide-x lg:divide-y-0">
-        <aside className="space-y-4 overflow-y-auto bg-[var(--bg-canvas)]/55 p-4 text-xs">
+      <div className="grid min-h-0 flex-1 grid-cols-1 grid-rows-[minmax(0,40%)_minmax(0,1fr)] divide-y divide-[var(--border-subtle)] overflow-hidden lg:grid-cols-[224px_1fr] lg:grid-rows-1 lg:divide-x lg:divide-y-0">
+        <aside className="min-h-0 space-y-4 overflow-y-auto bg-[var(--bg-canvas)]/55 p-4 text-xs">
           <div className="space-y-2">
             <div className="text-xs font-medium text-[var(--ink-secondary)]">
               {zh ? '基本信息' : 'Details'}
@@ -555,7 +555,7 @@ export function TraceInspector({
           </div>
         </aside>
 
-        <div className="overflow-y-auto bg-[var(--bg-surface)] p-3.5">
+        <div className="min-h-0 overflow-y-auto bg-[var(--bg-surface)] p-3.5">
           <TraceStreamPanel
             api={api}
             projectId={projectId}

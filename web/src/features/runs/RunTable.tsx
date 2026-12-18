@@ -438,16 +438,18 @@ export function RunTable({
             </div>
             {filters.length > 0 && (
               <div className="space-y-1 border-t border-[var(--border-subtle)] pt-2">
-                {filters.map((f, idx) => (
-                  <div key={`${f.field}-${idx}`} className="flex items-center justify-between gap-2 rounded bg-[var(--bg-subtle)] px-2 py-1 font-mono-num">
-                    <span className="truncate">
-                      {formatFilterField(f.field)} {({ eq: '=', ne: '!=', gt: '>', gte: '>=', lt: '<', lte: '<=', contains: zh ? '包含' : '~', exists: zh ? '存在' : 'exists' } as Record<string, string>)[f.op] ?? f.op} {String(f.value ?? '')}
-                    </span>
-                    <button type="button" onClick={() => setFilters(prev => prev.filter((_, i) => i !== idx))} className="cursor-pointer hover:text-[var(--status-err)]">
-                      <X className="h-3 w-3" />
-                    </button>
-                  </div>
-                ))}
+                <div className="max-h-40 space-y-1 overflow-y-auto pr-0.5">
+                  {filters.map((f, idx) => (
+                    <div key={`${f.field}-${idx}`} className="flex items-center justify-between gap-2 rounded bg-[var(--bg-subtle)] px-2 py-1 font-mono-num">
+                      <span className="truncate">
+                        {formatFilterField(f.field)} {({ eq: '=', ne: '!=', gt: '>', gte: '>=', lt: '<', lte: '<=', contains: zh ? '包含' : '~', exists: zh ? '存在' : 'exists' } as Record<string, string>)[f.op] ?? f.op} {String(f.value ?? '')}
+                      </span>
+                      <button type="button" onClick={() => setFilters(prev => prev.filter((_, i) => i !== idx))} className="shrink-0 cursor-pointer hover:text-[var(--status-err)]">
+                        <X className="h-3 w-3" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
                 <Button size="sm" variant="ghost" onClick={() => setFilters([])}>
                   {zh ? '清除全部条件' : 'Clear all filters'}
                 </Button>
@@ -507,16 +509,16 @@ export function RunTable({
 
       {/* Active Filter Chips */}
       {filters.length > 0 && (
-        <div className="flex flex-wrap items-center gap-1.5 px-1">
+        <div className="flex max-h-24 shrink-0 flex-wrap items-center gap-1.5 overflow-y-auto px-1">
           {filters.map((f, idx) => (
             <span
               key={`${f.field}-${idx}`}
-              className="inline-flex items-center gap-1 rounded-md border border-[var(--accent-border)] bg-[var(--accent-soft)] px-2 py-0.5 font-mono-num text-[11px] text-[var(--accent)]"
+              className="inline-flex max-w-full items-center gap-1 rounded-md border border-[var(--accent-border)] bg-[var(--accent-soft)] px-2 py-0.5 font-mono-num text-[11px] text-[var(--accent)]"
             >
-              <span>
+              <span className="max-w-[260px] truncate">
                 {formatFilterField(f.field)} {({ eq: '=', ne: '!=', gt: '>', gte: '>=', lt: '<', lte: '<=', contains: zh ? '包含' : '~', exists: zh ? '存在' : 'exists' } as Record<string, string>)[f.op] ?? f.op} {String(f.value ?? '')}
               </span>
-              <button type="button" onClick={() => setFilters(prev => prev.filter((_, i) => i !== idx))} className="cursor-pointer">
+              <button type="button" onClick={() => setFilters(prev => prev.filter((_, i) => i !== idx))} className="shrink-0 cursor-pointer">
                 <X className="h-3 w-3" />
               </button>
             </span>

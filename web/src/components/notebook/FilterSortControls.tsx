@@ -113,7 +113,7 @@ export function UniversalFilterPopover({
         </div>
 
         {filters.length > 0 && (
-          <div className="space-y-1">
+          <div className="max-h-40 space-y-1 overflow-y-auto pr-0.5">
             {filters.map(rule => (
               <div
                 key={rule.id}
@@ -294,18 +294,18 @@ export function ActiveFilterChips({
   return (
     <div
       className={cn(
-        'flex shrink-0 flex-wrap items-center gap-1.5 border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 px-4 py-1.5 text-[11px]',
+        'flex max-h-24 shrink-0 flex-wrap items-center gap-1.5 overflow-y-auto border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 px-4 py-1.5 text-[11px]',
         className,
       )}
     >
       {filters.map(rule => (
         <span
           key={rule.id}
-          className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 font-mono-num"
+          className="inline-flex max-w-full items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 font-mono-num"
         >
-          <span className="text-[var(--ink-secondary)]">{fieldLabelMap?.get(rule.field) ?? rule.field}</span>
-          <span className="text-[var(--accent)]">{formatFilterOp(rule.op)}</span>
-          <span className="text-[var(--ink-primary)]">{rule.value}</span>
+          <span className="max-w-[160px] truncate text-[var(--ink-secondary)]">{fieldLabelMap?.get(rule.field) ?? rule.field}</span>
+          <span className="shrink-0 text-[var(--accent)]">{formatFilterOp(rule.op)}</span>
+          <span className="max-w-[200px] truncate text-[var(--ink-primary)]" title={rule.value}>{rule.value}</span>
           <button
             type="button"
             onClick={() => onRemove(rule.id)}
