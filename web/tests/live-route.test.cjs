@@ -23,8 +23,16 @@ test('view tabs round-trip every target kind with its title', () => {
     { kind: 'table', key: 'eval/summary table' },
     { kind: 'trace', episodeId: 'ep/1?x' },
     { kind: 'sample', row: { runId: 'run a', key: 'samples', step: 40, rowIndex: 0 } },
+    { kind: 'sample', row: { runId: 'run a', key: 'samples', step: 7, rowIndex: 0, rowId: 'run a:12:samples:0', recordId: 12 } },
     { kind: 'compare-runs', left: 'run/1', right: 'run#2' },
     { kind: 'compare-samples', rows: [{ runId: 'r1', key: 'k', step: 1, rowIndex: 2 }, { runId: 'r2', key: 'k', step: 1, rowIndex: 3 }] },
+    {
+      kind: 'compare-samples',
+      rows: [
+        { runId: 'r1', key: 'samples', step: 7, rowIndex: 0, rowId: 'r1:10:samples:0', recordId: 10 },
+        { runId: 'r1', key: 'samples', step: 7, rowIndex: 0, rowId: 'r1:11:samples:0', recordId: 11 },
+      ],
+    },
     { kind: 'compare-traces', episodeIds: ['e1', 'e,2'] },
   ];
   for (const view of targets) {
@@ -37,6 +45,16 @@ test('view tabs round-trip every target kind with its title', () => {
     assert.deepEqual(parseLiveRoute(viewHref('p', view)), { project: 'p', page: 'view', view });
     assert.equal(viewTabKey('p', view), viewHref('p', view));
   }
+  // Duplicate-step rows with distinct rowIds produce distinct URLs and tab keys
+  const origHref = viewHref('p', {
+    kind: 'sample',
+    row: { runId: 'r1', key: 'samples', step: 7, rowIndex: 0, rowId: 'r1:10:samples:0', recordId: 10 },
+  });
+  const retryHref = viewHref('p', {
+    kind: 'sample',
+    row: { runId: 'r1', key: 'samples', step: 7, rowIndex: 0, rowId: 'r1:11:samples:0', recordId: 11 },
+  });
+  assert.notEqual(origHref, retryHref);
   assert.equal(isWorkspaceFocusView({ kind: 'table', key: 'k' }), true);
   assert.equal(isWorkspaceFocusView({ kind: 'trace', episodeId: 'e' }), false);
 });

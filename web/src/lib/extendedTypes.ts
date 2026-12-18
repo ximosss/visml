@@ -460,6 +460,8 @@ export interface TableQueryRequest {
   compact?: boolean;
   run_ids?: string[] | null;
   keys?: string[] | null;
+  row_ids?: string[] | null;
+  record_id?: number | null;
   step?: number | null;
   step_min?: number | null;
   step_max?: number | null;

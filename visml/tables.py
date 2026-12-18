@@ -500,16 +500,40 @@ def _matches_filter_value(raw: Any, op: str, target: Any) -> bool:
     return raw_num <= tgt_num
 
 
+_META_FIELD_ALIASES: dict[str, str] = {
+    "run": "run_id",
+    "run_id": "run_id",
+    "__run__": "run_id",
+    "step": "step",
+    "__step__": "step",
+    "row_index": "row_index",
+    "#row": "row_index",
+    "key": "key",
+    "record_id": "record_id",
+    "id": "id",
+    "row_id": "id",
+}
+
+
+def _resolve_table_field_ref(field: str) -> tuple[str, str]:
+    """Disambiguate explicit user cell columns (`cell:<name>`) from system metadata (`meta:<name>`)."""
+    if field.startswith("cell:") and len(field) > 5:
+        return ("cell", field[5:])
+    if field.startswith("meta:") and len(field) > 5:
+        meta_name = _META_FIELD_ALIASES.get(field[5:])
+        if meta_name is not None:
+            return ("meta", meta_name)
+    bare_meta = _META_FIELD_ALIASES.get(field)
+    if bare_meta in ("run_id", "step", "row_index", "key"):
+        return ("meta", bare_meta)
+    return ("cell", field)
+
+
 def _table_row_field(item: dict[str, Any], field: str) -> Any:
-    if field in ("run", "run_id", "__run__"):
-        return item["run_id"]
-    if field in ("step", "__step__"):
-        return item["step"]
-    if field in ("row_index", "#row"):
-        return item["row_index"]
-    if field == "key":
-        return item["key"]
-    return item["cells"].get(field)
+    kind, name = _resolve_table_field_ref(field)
+    if kind == "meta":
+        return item.get(name)
+    return item["cells"].get(name)
 
 
 def _sort_key_for_value(val: Any) -> tuple[int, float, str]:
@@ -786,6 +810,8 @@ def _query_tables_indexed(
     *,
     run_ids: list[str] | None,
     keys: list[str] | None,
+    row_ids: list[str] | None,
+    record_id: int | None,
     step: int | None,
     step_min: int | None,
     step_max: int | None,
@@ -816,6 +842,21 @@ def _query_tables_indexed(
             }
         base_clauses.append("metric_key IN (" + ",".join("?" for _ in keys) + ")")
         base_args.extend(keys)
+    if row_ids is not None:
+        if not row_ids:
+            return {
+                "items": [],
+                "total": 0,
+                "columns": [],
+                "steps": [],
+                "limit": limit,
+                "offset": offset,
+            }
+        base_clauses.append("row_id IN (" + ",".join("?" for _ in row_ids) + ")")
+        base_args.extend(row_ids)
+    if record_id is not None:
+        base_clauses.append("metric_id=?")
+        base_args.append(record_id)
     if step is not None:
         base_clauses.append("step=?")
         base_args.append(step)
@@ -833,8 +874,9 @@ def _query_tables_indexed(
         target_str = "" if target is None else str(target).strip()
         if not target_str:
             continue
-        if field in ("step", "__step__", "row_index", "#row"):
-            col = "step" if field in ("step", "__step__") else "row_index"
+        field_kind, field_name = _resolve_table_field_ref(field)
+        if field_kind == "meta" and field_name in ("step", "row_index", "record_id"):
+            col = "metric_id" if field_name == "record_id" else field_name
             num = _to_float(target)
             if num is not None and op in ("eq", "ne", "gt", "gte", "lt", "lte"):
                 op_sql = {
@@ -848,8 +890,12 @@ def _query_tables_indexed(
                 sql_clauses.append(f"{col} {op_sql} ?")
                 sql_args.append(num)
                 continue
-        elif field in ("run", "run_id", "__run__", "key"):
-            col = "metric_key" if field == "key" else "run_id"
+        elif field_kind == "meta" and field_name in ("run_id", "key", "id"):
+            col = (
+                "metric_key"
+                if field_name == "key"
+                else ("row_id" if field_name == "id" else "run_id")
+            )
             if op == "contains":
                 sql_clauses.append(f"instr(lower({col}), ?) > 0")
                 sql_args.append(target_str.lower())
@@ -871,21 +917,20 @@ def _query_tables_indexed(
     base_where = " WHERE " + " AND ".join(base_clauses) if base_clauses else ""
     full_where = " WHERE " + " AND ".join(sql_clauses) if sql_clauses else ""
 
+    sort_kind, sort_name = _resolve_table_field_ref(sort_field)
     sql_sort_map = {
         "step": f"step {'DESC' if descending else 'ASC'}, run_id ASC, metric_id ASC, row_index ASC",
-        "__step__": f"step {'DESC' if descending else 'ASC'}, run_id ASC, metric_id ASC, row_index ASC",
-        "run": f"lower(run_id) {'DESC' if descending else 'ASC'}, step DESC, metric_id ASC, row_index ASC",
         "run_id": f"lower(run_id) {'DESC' if descending else 'ASC'}, step DESC, metric_id ASC, row_index ASC",
-        "__run__": f"lower(run_id) {'DESC' if descending else 'ASC'}, step DESC, metric_id ASC, row_index ASC",
         "key": f"lower(metric_key) {'DESC' if descending else 'ASC'}, step DESC, run_id ASC, metric_id ASC, row_index ASC",
         "row_index": f"row_index {'DESC' if descending else 'ASC'}, step DESC, run_id ASC, metric_id ASC",
-        "#row": f"row_index {'DESC' if descending else 'ASC'}, step DESC, run_id ASC, metric_id ASC",
+        "record_id": f"metric_id {'DESC' if descending else 'ASC'}, row_index ASC",
+        "id": f"row_id {'DESC' if descending else 'ASC'}",
     }
     if live:
         sql_sort_map["step"] = (
             f"step {'DESC' if descending else 'ASC'},metric_id DESC,row_index ASC,metric_key ASC"
         )
-    order_sql = sql_sort_map.get(sort_field)
+    order_sql = sql_sort_map.get(sort_name) if sort_kind == "meta" else None
     use_sql_fast_path = not remaining_rules and order_sql is not None
 
     def _row_to_item(r: sqlite3.Row) -> dict[str, Any]:
@@ -1021,6 +1066,8 @@ def query_tables(
     *,
     run_ids: list[str] | None = None,
     keys: list[str] | None = None,
+    row_ids: list[str] | None = None,
+    record_id: int | None = None,
     step: int | None = None,
     step_min: int | None = None,
     step_max: int | None = None,
@@ -1048,6 +1095,14 @@ def query_tables(
         not isinstance(run_ids, list) or not 1 <= len(run_ids) <= 2000
     ):
         raise ValueError("run_ids must contain 1..2000 run IDs")
+    if row_ids is not None and (
+        not isinstance(row_ids, list)
+        or not 1 <= len(row_ids) <= 100
+        or any(not isinstance(rid, str) or not rid.strip() for rid in row_ids)
+    ):
+        raise ValueError("row_ids must contain 1..100 non-empty row IDs")
+    if record_id is not None and (type(record_id) is not int or record_id < 1):
+        raise ValueError("record_id must be a positive integer")
     rules = _normalize_filter_rules(filters)
     needle = (
         search.strip().lower() if isinstance(search, str) and search.strip() else None
@@ -1066,6 +1121,8 @@ def query_tables(
             live,
             run_ids=run_ids,
             keys=keys,
+            row_ids=row_ids,
+            record_id=record_id,
             step=step,
             step_min=step_min,
             step_max=step_max,

@@ -21,7 +21,14 @@ interface ViewTabPageProps {
   onInspectRun: (runId: string) => void;
 }
 
-type Loaded<T> = { status: 'loading' } | { status: 'error' } | { status: 'ready'; value: T };
+type Loaded<T> = { status: 'loading' } | { status: 'error'; reason?: 'ambiguous' } | { status: 'ready'; value: T };
+
+class AmbiguousSampleRowError extends Error {
+  readonly code = 'AMBIGUOUS_SAMPLE_ROW';
+  constructor() {
+    super('Ambiguous legacy sample row link');
+  }
+}
 
 /** Loads tab content from the ids in the URL, so the tab also works after a reload. */
 function useLoaded<T>(load: (signal: AbortSignal) => Promise<T>, deps: unknown[]): Loaded<T> {
@@ -31,27 +38,71 @@ function useLoaded<T>(load: (signal: AbortSignal) => Promise<T>, deps: unknown[]
     setState({ status: 'loading' });
     load(ctrl.signal)
       .then(value => { if (!ctrl.signal.aborted) setState({ status: 'ready', value }); })
-      .catch(() => { if (!ctrl.signal.aborted) setState({ status: 'error' }); });
+      .catch(err => {
+        if (ctrl.signal.aborted) return;
+        setState({
+          status: 'error',
+          reason: err instanceof AmbiguousSampleRowError ? 'ambiguous' : undefined,
+        });
+      });
     return () => ctrl.abort();
   }, deps);
   return state;
 }
 
 async function fetchSampleRow(api: Api, projectId: string, ref: SampleRowRef, signal: AbortSignal): Promise<TableRowRecord> {
+  if (ref.rowId) {
+    const exact = await api.queryTables(projectId, {
+      row_ids: [ref.rowId],
+      limit: 1,
+    }, signal);
+    const row = exact.items[0];
+    if (!row) throw new Error('Row not found');
+    return row;
+  }
   const result = await api.queryTables(projectId, {
     run_ids: [ref.runId],
     keys: [ref.key],
+    ...(ref.recordId !== undefined ? { record_id: ref.recordId } : {}),
     step: ref.step,
-    filters: [{ field: 'row_index', op: 'eq', value: String(ref.rowIndex) }],
-    limit: 1,
+    filters: [{ field: 'meta:row_index', op: 'eq', value: String(ref.rowIndex) }],
+    limit: 2,
   }, signal);
+  if (result.total > 1 || result.items.length > 1) {
+    throw new AmbiguousSampleRowError();
+  }
   const row = result.items[0];
   if (!row) throw new Error('Row not found');
   return row;
 }
 
+async function fetchCompareSampleRows(
+  api: Api,
+  projectId: string,
+  refs: readonly SampleRowRef[],
+  signal: AbortSignal,
+): Promise<TableRowRecord[]> {
+  if (refs.length > 0 && refs.every(ref => Boolean(ref.rowId))) {
+    const uniqueIds = [...new Set(refs.map(ref => ref.rowId!))];
+    const res = await api.queryTables(projectId, {
+      row_ids: uniqueIds,
+      limit: uniqueIds.length,
+    }, signal);
+    const byId = new Map(res.items.map(item => [item.id, item]));
+    const ordered: TableRowRecord[] = [];
+    for (const ref of refs) {
+      const hit = byId.get(ref.rowId!);
+      if (!hit) throw new Error('Row not found');
+      ordered.push(hit);
+    }
+    return ordered;
+  }
+  return Promise.all(refs.map(ref => fetchSampleRow(api, projectId, ref, signal)));
+}
+
 export function ViewTabPage({ api, projectId, target, title, runs, catalog, runColorMap, theme, onInspectRun }: ViewTabPageProps) {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
+  const zh = locale === 'zh-CN';
   const runMetaMap = useMemo(() => {
     const map = new Map<string, { label: string; color: string }>();
     for (const r of runs) map.set(r.id, { label: shortRunLabel(r.name, r.id), color: runColorMap.get(r.id) ?? runColor(r.id) });
@@ -59,10 +110,16 @@ export function ViewTabPage({ api, projectId, target, title, runs, catalog, runC
   }, [runs, runColorMap]);
 
   const page = (node: ReactNode) => <PageSurface>{node}</PageSurface>;
-  const placeholder = (status: 'loading' | 'error') =>
+  const placeholder = (status: 'loading' | 'error', reason?: 'ambiguous') =>
     page(
-      <div className="flex flex-1 items-center justify-center p-10 text-xs text-[var(--ink-muted)]" role="status">
-        {status === 'loading' ? t('common.loading') : t('tab.notFound')}
+      <div className="flex flex-1 items-center justify-center p-10 text-center text-xs text-[var(--ink-muted)]" role="status">
+        {status === 'loading'
+          ? t('common.loading')
+          : reason === 'ambiguous'
+            ? (zh
+              ? '该旧链接在同一步数下匹配到多条样本记录，无法唯一确定目标行，请从样本列表中重新打开以生成精确定位链接。'
+              : 'This legacy link matches multiple sample rows at the same step. Reopen from the Samples table for an exact link.')
+            : t('tab.notFound')}
       </div>,
     );
 
@@ -96,7 +153,7 @@ export function ViewTabPage({ api, projectId, target, title, runs, catalog, runC
 }
 
 type RunMetaMap = Map<string, { label: string; color: string }>;
-type Placeholder = (status: 'loading' | 'error') => ReactNode;
+type Placeholder = (status: 'loading' | 'error', reason?: 'ambiguous') => ReactNode;
 
 function TraceTab({ api, projectId, episodeId, runMetaMap, onInspectRun, placeholder }: {
   api: Api;
@@ -133,9 +190,9 @@ function SampleTab({ api, projectId, rowRef, runMetaMap, placeholder }: {
 }) {
   const row = useLoaded(
     signal => fetchSampleRow(api, projectId, rowRef, signal),
-    [api, projectId, rowRef.runId, rowRef.key, rowRef.step, rowRef.rowIndex],
+    [api, projectId, rowRef.rowId, rowRef.recordId, rowRef.runId, rowRef.key, rowRef.step, rowRef.rowIndex],
   );
-  if (row.status !== 'ready') return placeholder(row.status);
+  if (row.status !== 'ready') return placeholder(row.status, row.status === 'error' ? row.reason : undefined);
   return (
     <PageSurface>
       <SampleRowDetail
@@ -158,10 +215,10 @@ function CompareSamplesTab({ api, projectId, rowRefs, title, runMetaMap, placeho
 }) {
   const refsKey = JSON.stringify(rowRefs);
   const rows = useLoaded(
-    signal => Promise.all(rowRefs.map(ref => fetchSampleRow(api, projectId, ref, signal))),
+    signal => fetchCompareSampleRows(api, projectId, rowRefs, signal),
     [api, projectId, refsKey],
   );
-  if (rows.status !== 'ready') return placeholder(rows.status);
+  if (rows.status !== 'ready') return placeholder(rows.status, rows.status === 'error' ? rows.reason : undefined);
   return (
     <SampleRowsCompareDialog
       asPage

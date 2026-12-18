@@ -10,7 +10,7 @@ import type {
   StructuredFilterRule, TableCatalogEntry, TableRowRecord,
 } from '../../lib/api';
 import { reorderItems } from '../../lib/runExplorer';
-import { serializeFilterRules } from '../../lib/tables';
+import { isReservedSystemColumnName, sampleCellField, serializeFilterRules } from '../../lib/tables';
 import { formatCompactNumber, runColor, shortRunLabel } from '../../lib/colors';
 import { cn } from '../../lib/cn';
 import { useI18n } from '../../lib/i18n';
@@ -31,7 +31,7 @@ import {
   resolveCheckboxColumnWidth,
   resolveTraceStatusColumnSpec,
 } from '../../lib/tableLayout';
-import { CollapsibleTableSection } from '../../components/notebook/DataTablePanel';
+import { CollapsibleTableSection, type TableRowsSnapshotPayload } from '../../components/notebook/DataTablePanel';
 import {
   ActiveFilterChips, UniversalFilterPopover, UniversalSortPopover, type FieldOption,
 } from '../../components/notebook/FilterSortControls';
@@ -211,7 +211,7 @@ export function RolloutsView({
   const [expandedTables, setExpandedTables] = useState<Record<string, boolean>>({});
   const [tableOrder, setTableOrder] = useState<string[]>([]);
   const [dragTableKey, setDragTableKey] = useState<string | null>(null);
-  const [tableRowSnapshots, setTableRowSnapshots] = useState<Record<string, { rows: TableRowRecord[]; total: number }>>({});
+  const [tableRowSnapshots, setTableRowSnapshots] = useState<Record<string, TableRowsSnapshotPayload>>({});
 
   // Row-centric Compare State (Manual Pick + From Filter)
   const [compareMenuOpen, setCompareMenuOpen] = useState(false);
@@ -446,18 +446,24 @@ export function RolloutsView({
     };
   }, [items, zh]);
 
-  // Dynamic fields for Samples Filter / Sort
+  // Dynamic fields for Samples Filter / Sort (user columns are cell-scoped so names like key/step never collide with metadata)
   const sampleFieldOptions = useMemo<FieldOption[]>(() => {
-    const seen = new Set<string>(['step', 'run_id']);
+    const seenCols = new Set<string>();
     const out: FieldOption[] = [
       { value: 'step', label: zh ? '步数' : 'Step' },
       { value: 'run_id', label: zh ? '实验' : 'Run' },
+      { value: 'key', label: zh ? '表名' : 'Table' },
     ];
     for (const entry of matchingTableEntries) {
       for (const col of entry.columns) {
-        if (!seen.has(col)) {
-          seen.add(col);
-          out.push({ value: col, label: col });
+        if (!seenCols.has(col)) {
+          seenCols.add(col);
+          out.push({
+            value: sampleCellField(col),
+            label: isReservedSystemColumnName(col)
+              ? (zh ? `${col}（列）` : `${col} (col)`)
+              : col,
+          });
         }
       }
     }
@@ -559,7 +565,19 @@ export function RolloutsView({
   // Row selection helpers (Traces)
   const pickedTraceList = useMemo(() => Object.values(pickedTraceMap), [pickedTraceMap]);
   const pickedTraceIdSet = useMemo(() => new Set(Object.keys(pickedTraceMap)), [pickedTraceMap]);
-  const allVisibleTracesPicked = items.length > 0 && items.every(ep => pickedTraceIdSet.has(ep.id));
+  const pickedTracesHereCount = useMemo(
+    () => items.reduce((acc, ep) => acc + (pickedTraceIdSet.has(ep.id) ? 1 : 0), 0),
+    [items, pickedTraceIdSet],
+  );
+  const allVisibleTracesPicked = items.length > 0 && pickedTracesHereCount === items.length;
+  const someVisibleTracesPicked = pickedTracesHereCount > 0 && !allVisibleTracesPicked;
+  const atTraceLimit = pickedTraceList.length >= MAX_COMPARE_TRACES;
+  const traceHeaderCheckboxRef = useRef<HTMLInputElement | null>(null);
+  useEffect(() => {
+    if (traceHeaderCheckboxRef.current) {
+      traceHeaderCheckboxRef.current.indeterminate = someVisibleTracesPicked;
+    }
+  }, [someVisibleTracesPicked]);
 
   function togglePickTrace(ep: EpisodeSummary) {
     setPickedTraceMap(prev => {
@@ -571,9 +589,10 @@ export function RolloutsView({
   }
 
   function togglePickAllVisibleTraces() {
+    const shouldClear = allVisibleTracesPicked || (pickedTracesHereCount > 0 && atTraceLimit);
     setPickedTraceMap(prev => {
       const next = { ...prev };
-      if (allVisibleTracesPicked) {
+      if (shouldClear) {
         for (const ep of items) delete next[ep.id];
       } else {
         for (const ep of items) {
@@ -634,13 +653,25 @@ export function RolloutsView({
     });
   }, []);
 
-  const handleTableSnapshot = useCallback((key: string, rows: TableRowRecord[], snapTotal: number) => {
+  const handleTableSnapshot = useCallback((key: string, snapshot: TableRowsSnapshotPayload | null) => {
     setTableRowSnapshots(prev => {
       const curr = prev[key];
-      if (curr && curr.total === snapTotal && curr.rows.length === rows.length && curr.rows[0]?.id === rows[0]?.id) {
+      if (snapshot === null) {
+        if (!curr) return prev;
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      }
+      if (
+        curr
+        && curr.querySig === snapshot.querySig
+        && curr.total === snapshot.total
+        && curr.rows.length === snapshot.rows.length
+        && curr.rows.every((r, idx) => r.id === snapshot.rows[idx]?.id)
+      ) {
         return prev;
       }
-      return { ...prev, [key]: { rows, total: snapTotal } };
+      return { ...prev, [key]: snapshot };
     });
   }, []);
 
@@ -680,12 +711,15 @@ export function RolloutsView({
   const comparableSampleTables = useMemo(
     () =>
       matchingTableEntries
+        .filter(entry => expandedTables[entry.key] === true)
         .map(entry => {
           const snap = tableRowSnapshots[entry.key];
-          return { entry, rows: snap?.rows ?? [], total: snap?.total ?? entry.count };
+          return snap ? { entry, rows: snap.rows, total: snap.total } : null;
         })
-        .filter(item => item.rows.length >= 2),
-    [matchingTableEntries, tableRowSnapshots],
+        .filter((item): item is { entry: TableCatalogEntry; rows: TableRowRecord[]; total: number } =>
+          Boolean(item && item.rows.length >= 2),
+        ),
+    [matchingTableEntries, expandedTables, tableRowSnapshots],
   );
 
   function readTraceCellValue(ep: EpisodeSummary, colId: string): string | number | boolean | null {
@@ -1131,8 +1165,10 @@ export function RolloutsView({
                           setPerTableSorts(prev => ({ ...prev, [entry.key]: { field, descending: desc } }));
                         }}
                         selectedRowIds={pickedSampleRowIdSet}
+                        maxSelectedRows={MAX_COMPARE_SAMPLES}
                         onToggleSelectRow={handleToggleSampleRow}
                         onToggleSelectMany={handleToggleManySampleRows}
+                        onClearSelectedRows={() => setPickedSampleRows({})}
                         onCompareRows={openSampleCompare}
                         onRowsSnapshot={handleTableSnapshot}
                         onInspectRun={onInspectRun}
@@ -1196,10 +1232,11 @@ export function RolloutsView({
                         <tr className="border-b border-[var(--border-subtle)] bg-[var(--bg-subtle)]/55 text-[11px] font-medium text-[var(--ink-muted)]">
                           <th className="overflow-hidden px-3 py-2">
                             <input
+                              ref={traceHeaderCheckboxRef}
                               type="checkbox"
                               checked={allVisibleTracesPicked}
                               onChange={togglePickAllVisibleTraces}
-                              aria-label={zh ? '勾选本页轨迹' : 'Select visible traces'}
+                              aria-label={zh ? '勾选或取消本页轨迹' : 'Select or clear visible traces'}
                               className="accent-[var(--accent)] cursor-pointer"
                             />
                           </th>

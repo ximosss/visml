@@ -189,12 +189,23 @@ test('trace status column scales with locale and font size so Truncated never cl
 });
 
 test('vertical split pane helpers clamp, snap-close to 0, reserve lower content height, and parse stored heights', () => {
-  // Reserves enough space for lower trace stream content
+  // Reserves enough space for lower trace stream content after accounting for identity header + separator
   const maxFor700 = computeMaxSplitPaneHeight(700, 180, 0.65);
   assert.equal(maxFor700, 455); // min(455, 520)
   const maxFor300 = computeMaxSplitPaneHeight(300, 180, 0.65);
   assert.equal(maxFor300, 120); // min(195, 120)
-  assert.equal(computeMaxSplitPaneHeight(0), 360);
+  assert.equal(computeMaxSplitPaneHeight(0), 160);
+
+  // Compact resized trace compare window (368px column container, 82px XL header, 8px separator)
+  // keeps separator and >=140px of trace content inside viewport even if user saved 360px
+  const maxCompact = computeMaxSplitPaneHeight(368, 140, 0.6, 82, 8);
+  assert.equal(maxCompact, 138);
+  assert.equal(clampSplitPaneHeight(360, maxCompact), 138);
+  assert.ok(368 - 82 - 8 - clampSplitPaneHeight(360, maxCompact) >= 140);
+
+  // Extremely short window collapses metrics pane cleanly rather than pushing trace body offscreen
+  assert.equal(computeMaxSplitPaneHeight(120, 140, 0.6, 82, 8), 0);
+  assert.equal(clampSplitPaneHeight(360, 0), 0);
 
   // Snap-close below 20px allows dragging all the way shut; above threshold clamps to [MIN_OPEN, max]
   assert.equal(clampSplitPaneHeight(-10, 400), 0);

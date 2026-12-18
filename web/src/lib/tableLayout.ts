@@ -304,11 +304,21 @@ export function computeMaxSplitPaneHeight(
   containerHeight: number,
   reservedBottomPx: number = 180,
   maxRatio: number = 0.65,
+  headerHeightPx: number = 0,
+  separatorHeightPx: number = 0,
 ): number {
-  if (!Number.isFinite(containerHeight) || containerHeight <= 0) return 360;
-  const byRatio = Math.floor(containerHeight * maxRatio);
-  const byReserve = Math.floor(containerHeight - reservedBottomPx);
-  return Math.max(MIN_OPEN_SPLIT_PANE_HEIGHT, Math.min(byRatio, byReserve));
+  if (!Number.isFinite(containerHeight) || containerHeight <= 0) return 160;
+  const safeHeader = Number.isFinite(headerHeightPx) && headerHeightPx > 0 ? headerHeightPx : 0;
+  const safeSeparator = Number.isFinite(separatorHeightPx) && separatorHeightPx > 0 ? separatorHeightPx : 0;
+  const available = Math.max(0, Math.floor(containerHeight - safeHeader - safeSeparator));
+  if (available === 0) return 0;
+  const byRatio = Math.floor(available * maxRatio);
+  const byReserve = Math.floor(available - reservedBottomPx);
+  const rawMax = Math.min(byRatio, byReserve);
+  if (rawMax >= MIN_OPEN_SPLIT_PANE_HEIGHT) return rawMax;
+  // On very short viewports, shrink smoothly while keeping at least half the body for trace content
+  const emergencyMax = Math.floor(available * 0.45);
+  return emergencyMax >= MIN_OPEN_SPLIT_PANE_HEIGHT ? emergencyMax : 0;
 }
 
 export function clampSplitPaneHeight(
@@ -317,9 +327,8 @@ export function clampSplitPaneHeight(
   snapCloseThreshold: number = 20,
 ): number {
   if (!Number.isFinite(height) || height < snapCloseThreshold) return 0;
-  const safeMax = Number.isFinite(maxHeight) && maxHeight >= MIN_OPEN_SPLIT_PANE_HEIGHT
-    ? Math.floor(maxHeight)
-    : MIN_OPEN_SPLIT_PANE_HEIGHT;
+  if (!Number.isFinite(maxHeight) || maxHeight < MIN_OPEN_SPLIT_PANE_HEIGHT) return 0;
+  const safeMax = Math.floor(maxHeight);
   return Math.min(safeMax, Math.max(MIN_OPEN_SPLIT_PANE_HEIGHT, Math.round(height)));
 }
 

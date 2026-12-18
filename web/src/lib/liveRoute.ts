@@ -12,6 +12,8 @@ export type LiveSection =
 
 /** One table/sample row, addressable without in-memory state so a tab survives reloads. */
 export interface SampleRowRef {
+  rowId?: string;
+  recordId?: number;
   runId: string;
   key: string;
   step: number;
@@ -116,15 +118,50 @@ export function liveHref(project: string, page: LiveSection, idOrOpts?: string |
   return `#/p/${encodedProject}/${page}`;
 }
 
-function isSampleRowRef(value: unknown): value is [string, string, number, number] {
-  return (
-    Array.isArray(value)
-    && value.length === 4
-    && typeof value[0] === 'string' && value[0] !== ''
-    && typeof value[1] === 'string' && value[1] !== ''
-    && Number.isInteger(value[2])
-    && Number.isInteger(value[3])
-  );
+type RawSampleRowTuple =
+  | [string, string, number, number]
+  | [string, string, number, number, string]
+  | [string, string, number, number, string, number];
+
+function isSampleRowRef(value: unknown): value is RawSampleRowTuple {
+  if (!Array.isArray(value) || value.length < 4 || value.length > 6) return false;
+  if (
+    typeof value[0] !== 'string' || value[0] === ''
+    || typeof value[1] !== 'string' || value[1] === ''
+    || !Number.isInteger(value[2])
+    || !Number.isInteger(value[3])
+  ) {
+    return false;
+  }
+  if (value.length >= 5 && (typeof value[4] !== 'string' || value[4] === '')) {
+    return false;
+  }
+  if (value.length === 6 && (!Number.isInteger(value[5]) || (value[5] as number) < 1)) {
+    return false;
+  }
+  return true;
+}
+
+function parseSampleRowTuple(tuple: RawSampleRowTuple): SampleRowRef {
+  const ref: SampleRowRef = {
+    runId: tuple[0],
+    key: tuple[1],
+    step: tuple[2],
+    rowIndex: tuple[3],
+  };
+  if (tuple.length >= 5) ref.rowId = tuple[4];
+  if (tuple.length === 6) ref.recordId = tuple[5];
+  return ref;
+}
+
+function encodeSampleRowTuple(row: SampleRowRef): RawSampleRowTuple {
+  if (row.rowId) {
+    if (typeof row.recordId === 'number' && Number.isInteger(row.recordId) && row.recordId >= 1) {
+      return [row.runId, row.key, row.step, row.rowIndex, row.rowId, row.recordId];
+    }
+    return [row.runId, row.key, row.step, row.rowIndex, row.rowId];
+  }
+  return [row.runId, row.key, row.step, row.rowIndex];
 }
 
 function parseJsonList(raw: string | null): unknown[] | null {
@@ -154,8 +191,16 @@ function parseViewTarget(kind: string, params: URLSearchParams): ViewTarget | nu
       return episodeId ? { kind, episodeId } : null;
     }
     case 'sample': {
-      const ref = [req('run'), req('key'), Number(req('step') ?? NaN), Number(req('row') ?? NaN)];
-      return isSampleRowRef(ref) ? { kind, row: { runId: ref[0], key: ref[1], step: ref[2], rowIndex: ref[3] } } : null;
+      const ref: unknown[] = [req('run'), req('key'), Number(req('step') ?? NaN), Number(req('row') ?? NaN)];
+      const rid = req('rid');
+      const recRaw = req('rec');
+      if (rid) {
+        ref.push(rid);
+        if (recRaw !== null) ref.push(Number(recRaw));
+      } else if (recRaw !== null) {
+        return null;
+      }
+      return isSampleRowRef(ref) ? { kind, row: parseSampleRowTuple(ref) } : null;
     }
     case 'compare-runs': {
       const left = req('a');
@@ -165,7 +210,7 @@ function parseViewTarget(kind: string, params: URLSearchParams): ViewTarget | nu
     case 'compare-samples': {
       const list = parseJsonList(params.get('rows'));
       if (!list || !list.every(isSampleRowRef)) return null;
-      return { kind, rows: list.map(([runId, key, step, rowIndex]) => ({ runId, key, step, rowIndex })) };
+      return { kind, rows: list.map(parseSampleRowTuple) };
     }
     case 'compare-traces': {
       const list = parseJsonList(params.get('eps'));
@@ -185,12 +230,25 @@ function viewTargetParams(target: ViewTarget): Record<string, string> {
       return { key: target.key };
     case 'trace':
       return { ep: target.episodeId };
-    case 'sample':
-      return { run: target.row.runId, key: target.row.key, step: String(target.row.step), row: String(target.row.rowIndex) };
+    case 'sample': {
+      const out: Record<string, string> = {
+        run: target.row.runId,
+        key: target.row.key,
+        step: String(target.row.step),
+        row: String(target.row.rowIndex),
+      };
+      if (target.row.rowId) {
+        out.rid = target.row.rowId;
+        if (typeof target.row.recordId === 'number' && Number.isInteger(target.row.recordId) && target.row.recordId >= 1) {
+          out.rec = String(target.row.recordId);
+        }
+      }
+      return out;
+    }
     case 'compare-runs':
       return { a: target.left, b: target.right };
     case 'compare-samples':
-      return { rows: JSON.stringify(target.rows.map(r => [r.runId, r.key, r.step, r.rowIndex])) };
+      return { rows: JSON.stringify(target.rows.map(encodeSampleRowTuple)) };
     case 'compare-traces':
       return { eps: JSON.stringify(target.episodeIds) };
   }

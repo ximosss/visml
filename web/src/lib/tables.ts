@@ -36,6 +36,89 @@ export function formatFilterOp(op: StructuredFilterOp): string {
   return '~';
 }
 
+export const SAMPLE_CELL_FIELD_PREFIX = 'cell:';
+export const SAMPLE_META_FIELD_PREFIX = 'meta:';
+
+const SYSTEM_TABLE_FIELDS = new Set([
+  'run',
+  'run_id',
+  '__run__',
+  'step',
+  '__step__',
+  'key',
+  'row_index',
+  '#row',
+]);
+
+export function sampleCellField(colName: string): string {
+  return `${SAMPLE_CELL_FIELD_PREFIX}${colName}`;
+}
+
+export function parseSampleCellField(field: string): string | null {
+  return field.startsWith(SAMPLE_CELL_FIELD_PREFIX) && field.length > SAMPLE_CELL_FIELD_PREFIX.length
+    ? field.slice(SAMPLE_CELL_FIELD_PREFIX.length)
+    : null;
+}
+
+export function isSystemTableField(field: string): boolean {
+  return SYSTEM_TABLE_FIELDS.has(field) || field.startsWith(SAMPLE_META_FIELD_PREFIX);
+}
+
+export function isReservedSystemColumnName(colName: string): boolean {
+  return SYSTEM_TABLE_FIELDS.has(colName);
+}
+
+export function formatTableFieldDisplay(field: string, zh: boolean): string {
+  const cellCol = parseSampleCellField(field);
+  if (cellCol !== null) return cellCol;
+  const bare = field.startsWith(SAMPLE_META_FIELD_PREFIX)
+    ? field.slice(SAMPLE_META_FIELD_PREFIX.length)
+    : field;
+  if (bare === 'step' || bare === '__step__') return zh ? '步数' : 'Step';
+  if (bare === 'run' || bare === 'run_id' || bare === '__run__') return zh ? '实验' : 'Run';
+  if (bare === 'key') return zh ? '表名' : 'Table';
+  if (bare === 'row_index' || bare === '#row') return zh ? '行号' : 'Row #';
+  return bare;
+}
+
+export function partitionTableFilters(
+  rules: readonly StructuredFilterRule[],
+  tableColumns: ReadonlySet<string>,
+): {
+  applicable: Array<{ field: string; op: StructuredFilterOp; value: string }>;
+  unapplied: Array<{ field: string; op: StructuredFilterOp; value: string }>;
+} {
+  const serialized = serializeFilterRules(rules);
+  const applicable: Array<{ field: string; op: StructuredFilterOp; value: string }> = [];
+  const unapplied: Array<{ field: string; op: StructuredFilterOp; value: string }> = [];
+  for (const rule of serialized) {
+    if (isSystemTableField(rule.field)) {
+      applicable.push(rule);
+      continue;
+    }
+    const cellCol = parseSampleCellField(rule.field);
+    const colName = cellCol ?? rule.field;
+    if (tableColumns.has(colName)) {
+      applicable.push(rule);
+    } else {
+      unapplied.push(rule);
+    }
+  }
+  return { applicable, unapplied };
+}
+
+export function resolveTableSortField(
+  sortBy: string,
+  tableColumns: ReadonlySet<string>,
+): string {
+  if (isSystemTableField(sortBy)) return sortBy;
+  const cellCol = parseSampleCellField(sortBy);
+  if (cellCol !== null) {
+    return tableColumns.has(cellCol) ? sortBy : 'step';
+  }
+  return tableColumns.has(sortBy) ? sampleCellField(sortBy) : 'step';
+}
+
 export function serializeFilterRules(
   rules: readonly StructuredFilterRule[],
 ): Array<{ field: string; op: StructuredFilterOp; value: string }> {

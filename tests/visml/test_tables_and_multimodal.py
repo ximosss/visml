@@ -336,3 +336,146 @@ def test_multimodal_vlm_episodes_and_freeform_scores(multimodal_project):
             episodes.record_episode(
                 multimodal_project, "r1", step=25, sample_id="bad", **bad_kwargs
             )
+
+
+def test_duplicate_step_row_id_lookup_and_reserved_column_names():
+    run = trackio.init(
+        project="dup-and-reserved-proj",
+        id="r1",
+        name="run-1",
+        auto_log_cpu=False,
+        auto_log_gpu=False,
+    )
+    run.log(
+        {
+            "samples": trackio.Table(
+                columns=["uid", "key", "step", "run_id", "row_index"],
+                data=[["original", "red", 999, "custom-run-a", 42]],
+            )
+        },
+        step=7,
+    )
+    run.log(
+        {
+            "samples": trackio.Table(
+                columns=["uid", "key", "step", "run_id", "row_index"],
+                data=[["retry", "blue", 111, "custom-run-b", 5]],
+            )
+        },
+        step=7,
+    )
+    run.finish()
+
+    # Legacy query by (run_id, key, step, row_index) sees both duplicate-step rows (total=2)
+    all_rows = tables.query_tables(
+        "dup-and-reserved-proj",
+        run_ids=["r1"],
+        keys=["samples"],
+        step=7,
+        filters=[{"field": "meta:row_index", "op": "eq", "value": "0"}],
+        limit=10,
+    )
+    assert all_rows["total"] == 2
+    by_uid = {item["cells"]["uid"]: item for item in all_rows["items"]}
+    assert set(by_uid) == {"original", "retry"}
+    orig_id = by_uid["original"]["id"]
+    retry_id = by_uid["retry"]["id"]
+    assert orig_id != retry_id
+
+    # Exact lookup by row_ids returns the exact row even when step and row_index match
+    exact_retry = tables.query_tables(
+        "dup-and-reserved-proj", row_ids=[retry_id], limit=1
+    )
+    assert exact_retry["total"] == 1
+    assert exact_retry["items"][0]["cells"]["uid"] == "retry"
+
+    exact_both = tables.query_tables(
+        "dup-and-reserved-proj", row_ids=[retry_id, orig_id], limit=2
+    )
+    assert exact_both["total"] == 2
+    assert {item["id"] for item in exact_both["items"]} == {orig_id, retry_id}
+
+    # Exact lookup by record_id also disambiguates duplicate step
+    exact_rec = tables.query_tables(
+        "dup-and-reserved-proj",
+        run_ids=["r1"],
+        keys=["samples"],
+        record_id=by_uid["retry"]["record_id"],
+        step=7,
+        limit=2,
+    )
+    assert exact_rec["total"] == 1
+    assert exact_rec["items"][0]["id"] == retry_id
+
+    # User columns named key / step / run_id / row_index filter & sort cleanly via cell:<name>
+    blue_only = tables.query_tables(
+        "dup-and-reserved-proj",
+        keys=["samples"],
+        filters=[{"field": "cell:key", "op": "eq", "value": "blue"}],
+    )
+    assert blue_only["total"] == 1
+    assert blue_only["items"][0]["cells"]["uid"] == "retry"
+
+    cell_step = tables.query_tables(
+        "dup-and-reserved-proj",
+        keys=["samples"],
+        filters=[{"field": "cell:step", "op": "gt", "value": "500"}],
+    )
+    assert cell_step["total"] == 1
+    assert cell_step["items"][0]["cells"]["uid"] == "original"
+
+    cell_run_id = tables.query_tables(
+        "dup-and-reserved-proj",
+        keys=["samples"],
+        filters=[{"field": "cell:run_id", "op": "eq", "value": "custom-run-b"}],
+    )
+    assert cell_run_id["total"] == 1
+    assert cell_run_id["items"][0]["cells"]["uid"] == "retry"
+
+    cell_row_index = tables.query_tables(
+        "dup-and-reserved-proj",
+        keys=["samples"],
+        filters=[{"field": "cell:row_index", "op": "eq", "value": "42"}],
+    )
+    assert cell_row_index["total"] == 1
+    assert cell_row_index["items"][0]["cells"]["uid"] == "original"
+
+    # Sorting by cell:step sorts by user column (111 vs 999), not system step (both 7)
+    sorted_asc = tables.query_tables(
+        "dup-and-reserved-proj",
+        keys=["samples"],
+        sort_by="cell:step",
+        descending=False,
+    )
+    assert [r["cells"]["uid"] for r in sorted_asc["items"]] == ["retry", "original"]
+
+    # System metadata key filter still matches table name independently
+    sys_key = tables.query_tables(
+        "dup-and-reserved-proj",
+        filters=[{"field": "key", "op": "eq", "value": "samples"}],
+    )
+    assert sys_key["total"] == 2
+    sys_key_miss = tables.query_tables(
+        "dup-and-reserved-proj",
+        filters=[{"field": "meta:key", "op": "eq", "value": "blue"}],
+    )
+    assert sys_key_miss["total"] == 0
+
+    # HTTP API contract accepts row_ids and cell: filters
+    with TestClient(create_app(lock=False, allowed_hosts=["testserver"])) as client:
+        resp = client.post(
+            "/api/vis/v1/projects/dup-and-reserved-proj/tables/query",
+            json={"row_ids": [retry_id], "limit": 1},
+        )
+        assert resp.status_code == 200
+        assert resp.json()["items"][0]["cells"]["uid"] == "retry"
+
+        resp_cell = client.post(
+            "/api/vis/v1/projects/dup-and-reserved-proj/tables/query",
+            json={
+                "keys": ["samples"],
+                "filters": [{"field": "cell:key", "op": "eq", "value": "blue"}],
+            },
+        )
+        assert resp_cell.status_code == 200
+        assert [r["cells"]["uid"] for r in resp_cell.json()["items"]] == ["retry"]

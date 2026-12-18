@@ -230,7 +230,14 @@ export function SampleRowsCompareDialog({
               separated
               target={{
                 kind: 'compare-samples',
-                rows: rows.map(r => ({ runId: r.run_id, key: r.key, step: r.step, rowIndex: r.row_index })),
+                rows: rows.map(r => ({
+                  rowId: r.id,
+                  recordId: r.record_id,
+                  runId: r.run_id,
+                  key: r.key,
+                  step: r.step,
+                  rowIndex: r.row_index,
+                })),
               }}
               title={title}
               onOpened={() => onOpenChange(false)}
@@ -393,8 +400,12 @@ export function TraceRowsCompareDialog({
   const [expandSignal, setExpandSignal] = useState(0);
   const [metricsPaneHeight, setMetricsPaneHeight] = useState<number>(() => readStoredTraceMetricsHeight());
   const [resizingMetrics, setResizingMetrics] = useState(false);
-  const [containerHeight, setContainerHeight] = useState(0);
-  const columnsRef = useRef<HTMLDivElement | null>(null);
+  const [columnsEl, setColumnsEl] = useState<HTMLDivElement | null>(null);
+  const [firstHeaderEl, setFirstHeaderEl] = useState<HTMLDivElement | null>(null);
+  const [layoutHeights, setLayoutHeights] = useState<{ container: number; header: number }>({
+    container: 0,
+    header: 72,
+  });
   const cleanupResizeRef = useRef<(() => void) | null>(null);
   const lastOpenHeightRef = useRef<number>(
     metricsPaneHeight > 0 ? metricsPaneHeight : DEFAULT_TRACE_METRICS_PANE_HEIGHT,
@@ -407,16 +418,39 @@ export function TraceRowsCompareDialog({
     cleanupResizeRef.current?.();
   }, []);
 
+  // Re-read persisted user preference whenever dialog reopens and bind ResizeObserver via callback refs
+  // so Radix DialogPortal mount timing never misses initial measurement or window shrink.
   useEffect(() => {
-    const el = columnsRef.current;
-    if (!el) return;
-    const syncHeight = () => setContainerHeight(el.clientHeight);
-    syncHeight();
-    if (typeof ResizeObserver === 'undefined') return;
-    const observer = new ResizeObserver(syncHeight);
-    observer.observe(el);
-    return () => observer.disconnect();
-  }, [open, episodes.length, asPage]);
+    if (!open && !asPage) return;
+    setMetricsPaneHeight(readStoredTraceMetricsHeight());
+  }, [open, asPage]);
+
+  useEffect(() => {
+    if (!columnsEl) return;
+    const syncHeights = () => {
+      const nextContainer = columnsEl.clientHeight;
+      const nextHeader = firstHeaderEl ? Math.ceil(firstHeaderEl.getBoundingClientRect().height) : 72;
+      setLayoutHeights(prev =>
+        prev.container === nextContainer && prev.header === nextHeader
+          ? prev
+          : { container: nextContainer, header: nextHeader },
+      );
+    };
+    syncHeights();
+    const rafId = window.requestAnimationFrame(syncHeights);
+    window.addEventListener('resize', syncHeights);
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      observer = new ResizeObserver(syncHeights);
+      observer.observe(columnsEl);
+      if (firstHeaderEl) observer.observe(firstHeaderEl);
+    }
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      window.removeEventListener('resize', syncHeights);
+      observer?.disconnect();
+    };
+  }, [columnsEl, firstHeaderEl, episodes.length, open, asPage]);
 
   const metricsByEpisodeId = useMemo(() => {
     const map = new Map<string, { rcEntries: Array<[string, number]>; scoreEntries: Array<[string, unknown]> }>();
@@ -439,12 +473,12 @@ export function TraceRowsCompareDialog({
   );
 
   const maxMetricsHeight = useMemo(
-    () => computeMaxSplitPaneHeight(containerHeight, 180, 0.65),
-    [containerHeight],
+    () => computeMaxSplitPaneHeight(layoutHeights.container, 140, 0.6, layoutHeights.header, 8),
+    [layoutHeights.container, layoutHeights.header],
   );
   const effectiveMetricsHeight = metricsPaneHeight === 0
     ? 0
-    : Math.min(metricsPaneHeight, maxMetricsHeight);
+    : clampSplitPaneHeight(metricsPaneHeight, maxMetricsHeight);
 
   const commitMetricsHeight = useCallback((nextHeight: number) => {
     setMetricsPaneHeight(nextHeight);
@@ -459,7 +493,7 @@ export function TraceRowsCompareDialog({
         lastOpenHeightRef.current || DEFAULT_TRACE_METRICS_PANE_HEIGHT,
         maxMetricsHeight,
       );
-      commitMetricsHeight(restored > 0 ? restored : DEFAULT_TRACE_METRICS_PANE_HEIGHT);
+      commitMetricsHeight(restored > 0 ? restored : clampSplitPaneHeight(DEFAULT_TRACE_METRICS_PANE_HEIGHT, maxMetricsHeight));
     }
   }, [effectiveMetricsHeight, maxMetricsHeight, commitMetricsHeight]);
 
@@ -472,11 +506,11 @@ export function TraceRowsCompareDialog({
       cleanupResizeRef.current?.();
       const startY = event.clientY;
       const startHeight = effectiveMetricsHeight;
-      const liveMaxHeight = computeMaxSplitPaneHeight(
-        columnsRef.current?.clientHeight ?? containerHeight,
-        180,
-        0.65,
-      );
+      const liveContainer = columnsEl?.clientHeight ?? layoutHeights.container;
+      const liveHeader = firstHeaderEl
+        ? Math.ceil(firstHeaderEl.getBoundingClientRect().height)
+        : layoutHeights.header;
+      const liveMaxHeight = computeMaxSplitPaneHeight(liveContainer, 140, 0.6, liveHeader, 8);
       const prevCursor = document.body.style.cursor;
       const prevSelect = document.body.style.userSelect;
       document.body.style.cursor = 'row-resize';
@@ -512,7 +546,7 @@ export function TraceRowsCompareDialog({
       window.addEventListener('mouseup', finish);
       window.addEventListener('blur', finish);
     },
-    [effectiveMetricsHeight, containerHeight],
+    [effectiveMetricsHeight, columnsEl, firstHeaderEl, layoutHeights.container, layoutHeights.header],
   );
 
   const handleMetricsSeparatorKeyDown = useCallback(
@@ -615,8 +649,8 @@ export function TraceRowsCompareDialog({
         </div>
       </DialogHeader>
 
-      <div ref={columnsRef} className="flex min-h-0 flex-1 divide-x divide-[var(--border-subtle)] overflow-x-auto bg-[var(--bg-surface)]">
-        {episodes.map(ep => {
+      <div ref={setColumnsEl} className="flex min-h-0 flex-1 divide-x divide-[var(--border-subtle)] overflow-x-auto bg-[var(--bg-surface)]">
+        {episodes.map((ep, epIdx) => {
           const meta = runMetaMap.get(ep.run_id) ?? { label: ep.run_id, color: '#2563eb' };
           const detail = detailCache[ep.id];
           const metrics = metricsByEpisodeId.get(ep.id);
@@ -631,6 +665,7 @@ export function TraceRowsCompareDialog({
             <div key={ep.id} className="flex min-w-[420px] flex-1 flex-col overflow-hidden">
               {/* Compact Fixed Column Identity Header */}
               <div
+                ref={epIdx === 0 ? setFirstHeaderEl : undefined}
                 className={cn(
                   'shrink-0 bg-[var(--bg-canvas)]/70 px-3.5 py-2.5 text-xs',
                   (!anyMetricsPresent || effectiveMetricsHeight > 0) && 'border-b border-[var(--border-subtle)]',

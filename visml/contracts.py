@@ -202,6 +202,8 @@ class TableQuery(RequestModel):
     compact: bool = False
     run_ids: list[str] | None = Field(default=None, min_length=1, max_length=2000)
     keys: list[str] | None = Field(default=None, min_length=1, max_length=100)
+    row_ids: list[str] | None = Field(default=None, min_length=1, max_length=100)
+    record_id: int | None = Field(default=None, ge=1, strict=True)
     step: int | None = Field(default=None, ge=0, strict=True)
     step_min: int | None = Field(default=None, ge=0, strict=True)
     step_max: int | None = Field(default=None, ge=0, strict=True)

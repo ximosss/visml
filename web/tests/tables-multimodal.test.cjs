@@ -2,9 +2,13 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const {
   computeRowCompareDiffs,
+  formatTableFieldDisplay,
   isMediaRef,
   isMediaRefList,
   isSummaryTableEntry,
+  partitionTableFilters,
+  resolveTableSortField,
+  sampleCellField,
   serializeFilterRules,
 } = require('../.test-build/lib/tables.js');
 const { buildRawTraceEntries } = require('../.test-build/lib/rollouts.js');
@@ -130,4 +134,31 @@ test('summary table classification, filter serialization, row compare diffs, and
   assert.equal(vlmRaw[0].parts.length, 2);
   assert.equal(vlmRaw[0].parts[1].type, 'media');
   assert.equal(vlmRaw[1].parts[0].type, 'media');
+});
+
+test('scoped cell field helpers disambiguate reserved column names and report unapplied cross-table filters', () => {
+  const tableWithKeyCol = new Set(['uid', 'key', 'step']);
+  const tableWithoutKeyCol = new Set(['uid', 'text']);
+
+  const rules = [
+    { id: '1', field: sampleCellField('key'), op: 'eq', value: 'blue' },
+    { id: '2', field: 'step', op: 'gte', value: '7' },
+    { id: '3', field: 'key', op: 'eq', value: 'samples' },
+  ];
+
+  const p1 = partitionTableFilters(rules, tableWithKeyCol);
+  assert.equal(p1.applicable.length, 3);
+  assert.equal(p1.unapplied.length, 0);
+  assert.equal(p1.applicable[0].field, 'cell:key');
+
+  const p2 = partitionTableFilters(rules, tableWithoutKeyCol);
+  assert.deepEqual(p2.applicable.map(r => r.field), ['step', 'key']);
+  assert.deepEqual(p2.unapplied.map(r => r.field), ['cell:key']);
+
+  assert.equal(resolveTableSortField(sampleCellField('key'), tableWithKeyCol), 'cell:key');
+  assert.equal(resolveTableSortField(sampleCellField('key'), tableWithoutKeyCol), 'step');
+  assert.equal(resolveTableSortField('step', tableWithoutKeyCol), 'step');
+  assert.equal(formatTableFieldDisplay('cell:key', false), 'key');
+  assert.equal(formatTableFieldDisplay('key', false), 'Table');
+  assert.equal(formatTableFieldDisplay('key', true), '表名');
 });

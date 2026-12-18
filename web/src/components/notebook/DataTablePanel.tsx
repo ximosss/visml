@@ -1,12 +1,20 @@
 import { useRolloutPage } from '../../lib/useRolloutPage';
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ArrowDown, ArrowUp, ChevronDown, ChevronRight, Columns3, GitCompare, GripVertical, Layers, Maximize2, RotateCcw,
+  ArrowDown, ArrowUp, ChevronDown, ChevronRight, Columns3, GitCompare, GripVertical, Layers, Maximize2, MoreHorizontal, RotateCcw,
 } from 'lucide-react';
 import type {
   Api, Run, StructuredFilterRule, TableCatalogEntry, TableCellValue, TableRowRecord,
 } from '../../lib/api';
-import { isMediaRef, isMediaRefList, serializeFilterRules } from '../../lib/tables';
+import {
+  formatFilterOp,
+  formatTableFieldDisplay,
+  isMediaRef,
+  isMediaRefList,
+  partitionTableFilters,
+  resolveTableSortField,
+  sampleCellField,
+} from '../../lib/tables';
 import { formatCompactNumber, runColor, shortRunLabel } from '../../lib/colors';
 import { cn } from '../../lib/cn';
 import { useI18n } from '../../lib/i18n';
@@ -35,6 +43,43 @@ import type { TabTarget } from '../../lib/openTab';
 
 const PAGE_SIZE = 50;
 
+export interface TableRowsSnapshotPayload {
+  rows: TableRowRecord[];
+  total: number;
+  querySig: string;
+}
+
+function TriStateCheckbox({
+  checked,
+  indeterminate = false,
+  onChange,
+  ariaLabel,
+  title,
+}: {
+  checked: boolean;
+  indeterminate?: boolean;
+  onChange: () => void;
+  ariaLabel: string;
+  title?: string;
+}) {
+  const ref = useRef<HTMLInputElement | null>(null);
+  useEffect(() => {
+    if (ref.current) ref.current.indeterminate = indeterminate && !checked;
+  }, [indeterminate, checked]);
+
+  return (
+    <input
+      ref={ref}
+      type="checkbox"
+      checked={checked}
+      onChange={onChange}
+      aria-label={ariaLabel}
+      title={title}
+      className="accent-[var(--accent)] cursor-pointer"
+    />
+  );
+}
+
 export interface CollapsibleTableSectionProps {
   api: Api;
   projectId: string;
@@ -62,10 +107,12 @@ export interface CollapsibleTableSectionProps {
   descending?: boolean;
   onSortChange?: (field: string, descending: boolean) => void;
   selectedRowIds?: ReadonlySet<string>;
+  maxSelectedRows?: number;
   onToggleSelectRow?: (row: TableRowRecord) => void;
   onToggleSelectMany?: (rows: TableRowRecord[], select: boolean) => void;
+  onClearSelectedRows?: () => void;
   onCompareRows?: (title: string, rows: TableRowRecord[]) => void;
-  onRowsSnapshot?: (key: string, rows: TableRowRecord[], total: number) => void;
+  onRowsSnapshot?: (key: string, snapshot: TableRowsSnapshotPayload | null) => void;
   onInspectRun?: (runId: string) => void;
   canMoveUp?: boolean;
   canMoveDown?: boolean;
@@ -174,8 +221,10 @@ export function CollapsibleTableSection({
   descending,
   onSortChange,
   selectedRowIds,
+  maxSelectedRows,
   onToggleSelectRow,
   onToggleSelectMany,
+  onClearSelectedRows,
   onCompareRows,
   onRowsSnapshot,
   onInspectRun,
@@ -216,6 +265,7 @@ export function CollapsibleTableSection({
 
 
   const [inspectRow, setInspectRow] = useState<TableRowRecord | null>(null);
+  const [limitNotice, setLimitNotice] = useState(false);
   const sectionRef = useRef<HTMLElement | null>(null);
   const [isNearViewport, setIsNearViewport] = useState(() => typeof IntersectionObserver === 'undefined');
 
@@ -247,23 +297,57 @@ export function CollapsibleTableSection({
   const onRowsSnapshotRef = useRef(onRowsSnapshot);
   onRowsSnapshotRef.current = onRowsSnapshot;
 
-  const applicableFilters = useMemo(() => {
-    const allowed = new Set(['run', 'run_id', 'step', 'key', 'row_index', ...entry.columns, ...columns]);
-    return serializeFilterRules(filters).filter(rule => allowed.has(rule.field));
-  }, [filters, entry.columns, columns]);
+  const tableColumnSet = useMemo(
+    () => new Set<string>([...entry.columns, ...columns]),
+    [entry.columns, columns],
+  );
 
-  const querySortBy = useMemo(() => {
-    const allowed = new Set(['run', 'run_id', 'step', 'key', 'row_index', ...entry.columns, ...columns]);
-    return allowed.has(effectiveSortBy) ? effectiveSortBy : 'step';
-  }, [effectiveSortBy, entry.columns, columns]);
+  const { applicable: applicableFilters, unapplied: unappliedFilters } = useMemo(
+    () => partitionTableFilters(filters, tableColumnSet),
+    [filters, tableColumnSet],
+  );
+
+  const querySortBy = useMemo(
+    () => resolveTableSortField(effectiveSortBy, tableColumnSet),
+    [effectiveSortBy, tableColumnSet],
+  );
 
   const noRuns = runs.length > 0 && !availableRunIds.length;
   const tableRunIds = availableRunIds.length && availableRunIds.length < entry.runs.length
     ? [...availableRunIds].sort() : null;
+  const effectiveRevision = entry.revision ?? revision;
+  const queryIdentity = JSON.stringify([
+    projectId,
+    entry.key,
+    tableRunIds,
+    noRuns,
+    search.trim(),
+    applicableFilters,
+    querySortBy,
+    effectiveDescending,
+  ]);
+  const snapshotKey = JSON.stringify([queryIdentity, offset, offset > 0 ? 'pinned' : effectiveRevision]);
+  const snapshotKeyRef = useRef(snapshotKey);
+  snapshotKeyRef.current = snapshotKey;
+
+  useEffect(() => {
+    if (noRuns) {
+      setRows([]);
+      setTotal(0);
+      onRowsSnapshotRef.current?.(entry.key, { rows: [], total: 0, querySig: snapshotKey });
+      return;
+    }
+    onRowsSnapshotRef.current?.(entry.key, null);
+  }, [entry.key, snapshotKey, expanded, isNearViewport, noRuns]);
+
+  useEffect(() => () => {
+    onRowsSnapshotRef.current?.(entry.key, null);
+  }, [entry.key]);
+
   const page = useRolloutPage({
-    identity: JSON.stringify([projectId, entry.key, tableRunIds, noRuns, search.trim(), applicableFilters, querySortBy, effectiveDescending]),
+    identity: queryIdentity,
     enabled: expanded && isNearViewport && !noRuns,
-    revision: entry.revision ?? revision, offset,
+    revision: effectiveRevision, offset,
     first: () => setOffset(0),
     load: (signal, snapshot) => api.queryTables(projectId, {
       run_ids: tableRunIds, keys: [entry.key], search: search.trim() || null,
@@ -275,16 +359,14 @@ export function CollapsibleTableSection({
       setRows(result.items);
       setTotal(result.total);
       if (result.columns.length > 0) setColumns(result.columns);
-      onRowsSnapshotRef.current?.(entry.key, result.items, result.total);
+      onRowsSnapshotRef.current?.(entry.key, {
+        rows: result.items,
+        total: result.total,
+        querySig: snapshotKeyRef.current,
+      });
     },
   });
   const { loading, error } = page;
-  useEffect(() => {
-    if (!noRuns) return;
-    setRows([]);
-    setTotal(0);
-    onRowsSnapshotRef.current?.(entry.key, [], 0);
-  }, [entry.key, noRuns]);
 
   const runMetaMap = useMemo(() => {
     const map = new Map<string, { label: string; color: string }>();
@@ -361,7 +443,46 @@ export function CollapsibleTableSection({
     () => (selectedRowIds ? rows.filter(r => selectedRowIds.has(r.id)) : []),
     [rows, selectedRowIds],
   );
+  const totalSelectedCount = selectedRowIds?.size ?? 0;
+  const atSelectionLimit = typeof maxSelectedRows === 'number' && totalSelectedCount >= maxSelectedRows;
   const allVisibleSelected = selectable && rows.length > 0 && pickedRowsHere.length === rows.length;
+  const someVisibleSelected = selectable && pickedRowsHere.length > 0 && !allVisibleSelected;
+  const headerWillClear = allVisibleSelected || (pickedRowsHere.length > 0 && atSelectionLimit);
+
+  useEffect(() => {
+    if (!atSelectionLimit) setLimitNotice(false);
+  }, [atSelectionLimit]);
+
+  function handleSelectRow(row: TableRowRecord) {
+    const alreadySelected = selectedRowIds?.has(row.id) ?? false;
+    if (!alreadySelected && atSelectionLimit) {
+      setLimitNotice(true);
+      return;
+    }
+    onToggleSelectRow?.(row);
+  }
+
+  function handleToggleBulkSelection(targetRows: TableRowRecord[], currentPickedCount: number) {
+    const allPicked = targetRows.length > 0 && currentPickedCount === targetRows.length;
+    const shouldClear = allPicked || (currentPickedCount > 0 && atSelectionLimit);
+    if (shouldClear) {
+      setLimitNotice(false);
+      onToggleSelectMany?.(targetRows, false);
+      return;
+    }
+    if (typeof maxSelectedRows === 'number') {
+      const unpickedCount = targetRows.length - currentPickedCount;
+      const remaining = Math.max(0, maxSelectedRows - totalSelectedCount);
+      if (remaining === 0) {
+        setLimitNotice(true);
+        return;
+      }
+      if (unpickedCount > remaining) {
+        setLimitNotice(true);
+      }
+    }
+    onToggleSelectMany?.(targetRows, true);
+  }
   // Hide redundant Run column when only 1 run is visible OR when rows are grouped under per-run headers
   const showRunColumn = availableRunIds.length !== 1 && !isGroupedView;
   // +1 for the trailing auto-width spacer column (before __actions)
@@ -426,7 +547,7 @@ export function CollapsibleTableSection({
             <input
               type="checkbox"
               checked={checked}
-              onChange={() => onToggleSelectRow?.(row)}
+              onChange={() => handleSelectRow(row)}
               aria-label={zh ? '勾选此行用于对比' : 'Select row to compare'}
               className="accent-[var(--accent)] cursor-pointer"
             />
@@ -493,22 +614,25 @@ export function CollapsibleTableSection({
         onDragEnd={onHeaderDragEnd}
         className={cn('@container group flex items-center justify-between gap-2', asCard && 'relative min-h-[24px] cursor-grab active:cursor-grabbing')}
       >
-        <div className="flex min-w-0 items-center gap-1.5">
+        <div className="flex min-w-0 flex-1 items-center gap-1.5">
           <button
             type="button"
             onClick={asCard ? undefined : onToggleExpanded}
+            title={displayTitle ?? entry.key}
             className={cn(
-              'inline-flex min-w-0 items-center gap-1.5 text-sm font-medium text-[var(--ink-secondary)] transition-colors',
+              'inline-flex min-w-0 flex-1 items-center gap-1.5 text-left text-sm font-medium text-[var(--ink-secondary)] transition-colors',
               asCard ? 'cursor-[inherit]' : 'hover:text-[var(--ink-primary)] cursor-pointer',
             )}
           >
             {!asCard && (expanded ? <ChevronDown className="h-3.5 w-3.5 shrink-0" /> : <ChevronRight className="h-3.5 w-3.5 shrink-0" />)}
-            <span className="truncate text-sm font-medium text-[var(--ink-primary)]">{displayTitle ?? entry.key}</span>
-            <span className="shrink-0 font-mono-num text-xs opacity-70">
+            <span className="min-w-[4.5rem] truncate text-sm font-medium text-[var(--ink-primary)]">
+              {displayTitle ?? entry.key}
+            </span>
+            <span className="hidden shrink-0 font-mono-num text-xs opacity-70 @[22rem]:inline">
               {zh ? `${displayCount} 行` : `${displayCount} rows`}
             </span>
             {entry.media_kinds.length > 0 && (
-              <span className="shrink-0 rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono-num text-[10px] text-[var(--ink-muted)]">
+              <span className="hidden shrink-0 rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono-num text-[10px] text-[var(--ink-muted)] @[30rem]:inline-flex">
                 {entry.media_kinds.join(' · ')}
               </span>
             )}
@@ -519,7 +643,7 @@ export function CollapsibleTableSection({
                 'text-[var(--ink-muted)] opacity-0 transition-opacity',
                 asCard
                   ? 'absolute -left-3 top-1/2 h-3 w-3 -translate-y-1/2 group-hover:opacity-65'
-                  : 'h-3.5 w-3.5 shrink-0 cursor-grab group-hover:opacity-75',
+                  : 'hidden h-3.5 w-3.5 shrink-0 cursor-grab group-hover:opacity-75 @[34rem]:block',
               )}
             />
           )}
@@ -532,7 +656,10 @@ export function CollapsibleTableSection({
               variant="icon"
               target={tabTarget}
               title={displayTitle ?? entry.key}
-              className="h-6 w-6 opacity-0 transition-opacity group-hover:opacity-100 focus-visible:opacity-100"
+              className={cn(
+                'hidden h-6 w-6 opacity-0 transition-opacity group-hover:opacity-100 focus-visible:opacity-100',
+                rootFontPx >= 24 ? '@[44rem]:inline-flex' : '@[36rem]:inline-flex',
+              )}
             />
           )}
           {headerActionsExtra}
@@ -540,17 +667,25 @@ export function CollapsibleTableSection({
             <Button
               size="sm"
               variant="ghost"
-              className="h-6 gap-1 px-2 text-[11px]"
+              className={cn(
+                'hidden h-6 gap-1 px-2 text-[11px]',
+                rootFontPx >= 24 ? '@[44rem]:inline-flex' : '@[36rem]:inline-flex',
+              )}
               onClick={event => { event.stopPropagation(); page.jumpToLatest(); }}
               title={zh ? '回到最新' : 'Jump to latest'}
               aria-label={zh ? '回到最新' : 'Jump to latest'}
             >
               <RotateCcw className="h-3 w-3 shrink-0" />
-              <span className="hidden @[34rem]:inline">{zh ? '回到最新' : 'Jump to latest'}</span>
+              <span className="hidden @[48rem]:inline">{zh ? '回到最新' : 'Jump to latest'}</span>
             </Button>
           )}
           {(onMoveUp || onMoveDown) && (
-            <div className="flex items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100">
+            <div
+              className={cn(
+                'hidden items-center gap-0.5 opacity-0 transition-opacity group-hover:opacity-100',
+                rootFontPx >= 24 ? '@[44rem]:flex' : '@[36rem]:flex',
+              )}
+            >
               {onMoveUp && (
                 <button
                   type="button"
@@ -582,11 +717,14 @@ export function CollapsibleTableSection({
             <Button
               size="sm"
               variant="secondary"
-              className="h-6 gap-1 px-2 text-[11px]"
+              className="h-6 shrink-0 gap-1 px-1.5 text-[11px] @[36rem]:px-2"
               onClick={() => onCompareRows(entry.key, pickedRowsHere)}
+              title={zh ? `对比 (${pickedRowsHere.length})` : `Compare (${pickedRowsHere.length})`}
+              aria-label={zh ? `对比 (${pickedRowsHere.length})` : `Compare (${pickedRowsHere.length})`}
             >
-              <GitCompare className="h-3 w-3" />
-              <span>{zh ? `对比 (${pickedRowsHere.length})` : `Compare (${pickedRowsHere.length})`}</span>
+              <GitCompare className="h-3 w-3 shrink-0" />
+              <span className="hidden @[30rem]:inline">{zh ? '对比' : 'Compare'}</span>
+              <span className="font-mono-num">({pickedRowsHere.length})</span>
             </Button>
           )}
 
@@ -594,22 +732,35 @@ export function CollapsibleTableSection({
             <Button
               size="sm"
               variant={groupByRun ? 'secondary' : 'ghost'}
-              className={cn('h-6 gap-1 px-2 text-[11px]', groupByRun && 'text-[var(--accent)]')}
+              className={cn(
+                'hidden h-6 gap-1 px-2 text-[11px]',
+                rootFontPx >= 24 ? '@[44rem]:inline-flex' : '@[36rem]:inline-flex',
+                groupByRun && 'text-[var(--accent)]',
+              )}
               onClick={() => setGroupByRun(v => !v)}
               title={zh ? '按实验分组折叠显示' : 'Group rows by run'}
               aria-label={zh ? '按实验分组折叠显示' : 'Group rows by run'}
             >
               <Layers className="h-3 w-3 shrink-0" strokeWidth={1.65} />
-              <span className="hidden @[34rem]:inline">{zh ? '按实验分组' : 'Group by Run'}</span>
+              <span className="hidden @[48rem]:inline">{zh ? '按实验分组' : 'Group by Run'}</span>
             </Button>
           )}
 
           {expanded && columns.length > 0 && (
             <Popover>
               <PopoverTrigger asChild>
-                <Button size="sm" variant="ghost" className="h-6 gap-1 px-2 text-[11px]" title={t('tables.columns')} aria-label={t('tables.columns')}>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  className={cn(
+                    'hidden h-6 gap-1 px-2 text-[11px]',
+                    rootFontPx >= 24 ? '@[44rem]:inline-flex' : '@[36rem]:inline-flex',
+                  )}
+                  title={t('tables.columns')}
+                  aria-label={t('tables.columns')}
+                >
                   <Columns3 className="h-3.5 w-3.5 shrink-0" />
-                  <span className="hidden @[34rem]:inline">{t('tables.columns')}</span>
+                  <span className="hidden @[48rem]:inline">{t('tables.columns')}</span>
                 </Button>
               </PopoverTrigger>
               <PopoverContent align="end" className="w-56 space-y-1.5 text-xs">
@@ -652,6 +803,134 @@ export function CollapsibleTableSection({
               </PopoverContent>
             </Popover>
           )}
+
+          {/* Compact overflow menu on narrow headers so the table name always stays readable */}
+          {(expanded || onMoveUp || onMoveDown || tabTarget) && (
+            <Popover>
+              <PopoverTrigger asChild>
+                <Button
+                  size="icon-sm"
+                  variant="ghost"
+                  className={cn(
+                    'h-6 w-6 shrink-0',
+                    rootFontPx >= 24 ? '@[44rem]:hidden' : '@[36rem]:hidden',
+                  )}
+                  title={zh ? '表格操作' : 'Table actions'}
+                  aria-label={zh ? '表格操作' : 'Table actions'}
+                >
+                  <MoreHorizontal className="h-3.5 w-3.5" />
+                </Button>
+              </PopoverTrigger>
+              <PopoverContent align="end" className="w-60 space-y-2 p-2.5 text-xs">
+                <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-1.5">
+                  <span className="truncate font-medium text-[var(--ink-primary)]" title={displayTitle ?? entry.key}>
+                    {displayTitle ?? entry.key}
+                  </span>
+                  <span className="shrink-0 font-mono-num text-[11px] text-[var(--ink-muted)]">
+                    {zh ? `${displayCount} 行` : `${displayCount} rows`}
+                  </span>
+                </div>
+                {entry.media_kinds.length > 0 && (
+                  <div className="font-mono-num text-[10.5px] text-[var(--ink-muted)]">
+                    {entry.media_kinds.join(' · ')}
+                  </div>
+                )}
+                <div className="space-y-1">
+                  {expanded && !asCard && page.pinned && (
+                    <button
+                      type="button"
+                      onClick={() => page.jumpToLatest()}
+                      className="flex w-full items-center gap-2 rounded-md px-2 py-1 text-left text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
+                    >
+                      <RotateCcw className="h-3.5 w-3.5 shrink-0" />
+                      <span>{zh ? '回到最新' : 'Jump to latest'}</span>
+                    </button>
+                  )}
+                  {expanded && canGroupByRun && (
+                    <button
+                      type="button"
+                      onClick={() => setGroupByRun(v => !v)}
+                      className={cn(
+                        'flex w-full items-center justify-between gap-2 rounded-md px-2 py-1 text-left hover:bg-[var(--bg-hover)] cursor-pointer',
+                        groupByRun ? 'text-[var(--accent)] font-medium' : 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]',
+                      )}
+                    >
+                      <span className="inline-flex items-center gap-2">
+                        <Layers className="h-3.5 w-3.5 shrink-0" />
+                        <span>{zh ? '按实验分组' : 'Group by Run'}</span>
+                      </span>
+                      <span className="text-[10.5px]">{groupByRun ? (zh ? '已开启' : 'On') : (zh ? '已关闭' : 'Off')}</span>
+                    </button>
+                  )}
+                  {(onMoveUp || onMoveDown) && (
+                    <div className="flex items-center gap-1 pt-0.5">
+                      {onMoveUp && (
+                        <Button size="sm" variant="outline" disabled={!canMoveUp} onClick={onMoveUp} className="h-6 flex-1 text-[11px]">
+                          <ArrowUp className="h-3 w-3" />
+                          <span>{zh ? '上移' : 'Up'}</span>
+                        </Button>
+                      )}
+                      {onMoveDown && (
+                        <Button size="sm" variant="outline" disabled={!canMoveDown} onClick={onMoveDown} className="h-6 flex-1 text-[11px]">
+                          <ArrowDown className="h-3 w-3" />
+                          <span>{zh ? '下移' : 'Down'}</span>
+                        </Button>
+                      )}
+                    </div>
+                  )}
+                  {tabTarget && (
+                    <div className="pt-0.5">
+                      <OpenInTabButton
+                        target={tabTarget}
+                        title={displayTitle ?? entry.key}
+                        className="w-full justify-start"
+                      />
+                    </div>
+                  )}
+                </div>
+                {expanded && columns.length > 0 && (
+                  <div className="space-y-1.5 border-t border-[var(--border-subtle)] pt-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-medium text-[var(--ink-secondary)]">{t('tables.columns')}</span>
+                      <div className="flex items-center gap-2">
+                        {colResize.hasCustomWidths && (
+                          <button
+                            type="button"
+                            onClick={colResize.resetAllWidths}
+                            className="text-[11px] text-[var(--ink-muted)] hover:text-[var(--ink-primary)] cursor-pointer"
+                          >
+                            {zh ? '重置列宽' : 'Reset widths'}
+                          </button>
+                        )}
+                        {hiddenCols.size > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => setHiddenCols(new Set())}
+                            className="text-[11px] text-[var(--accent)] cursor-pointer"
+                          >
+                            {t('runs.showAll')}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    <div className="max-h-40 space-y-1 overflow-y-auto pr-1">
+                      {columns.map(col => (
+                        <label key={col} className="flex items-center gap-2 rounded px-1.5 py-0.5 hover:bg-[var(--bg-hover)] cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={!hiddenCols.has(col)}
+                            onChange={() => toggleColumnVisible(col)}
+                            className="accent-[var(--accent)]"
+                          />
+                          <span className="truncate font-mono-num">{col}</span>
+                        </label>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </PopoverContent>
+            </Popover>
+          )}
         </div>
       </div>
 
@@ -664,6 +943,61 @@ export function CollapsibleTableSection({
           )}
           style={asCard ? undefined : { boxShadow: 'var(--shadow-card)' }}
         >
+          {unappliedFilters.length > 0 && (
+            <div
+              role="status"
+              className="flex flex-wrap items-center gap-1.5 border-b border-[var(--border-subtle)] px-4 py-1.5 text-[11px]"
+              style={{ background: 'var(--status-warn-soft)', color: 'var(--status-warn)' }}
+            >
+              <span className="font-medium">
+                {zh ? '以下筛选条件未应用到此表（无对应列）：' : 'Filters not applied to this table (column absent):'}
+              </span>
+              <span className="font-mono-num">
+                {unappliedFilters
+                  .map(r => `${formatTableFieldDisplay(r.field, zh)} ${formatFilterOp(r.op)} ${r.value}`)
+                  .join(' · ')}
+              </span>
+            </div>
+          )}
+
+          {selectable && typeof maxSelectedRows === 'number' && (limitNotice || (atSelectionLimit && pickedRowsHere.length > 0)) && (
+            <div
+              role="status"
+              className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--accent-soft)]/50 px-4 py-1.5 text-[11px] text-[var(--ink-secondary)]"
+            >
+              <span>
+                {zh
+                  ? `已达对比上限（${totalSelectedCount} / ${maxSelectedRows} 行），再次点击表头复选框可取消本页选择。`
+                  : `Compare limit reached (${totalSelectedCount} / ${maxSelectedRows} rows). Click the header checkbox again to clear selections on this page.`}
+              </span>
+              <div className="flex shrink-0 items-center gap-2">
+                {pickedRowsHere.length > 0 && onToggleSelectMany && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLimitNotice(false);
+                      onToggleSelectMany(rows, false);
+                    }}
+                    className="font-medium text-[var(--accent)] hover:underline cursor-pointer"
+                  >
+                    {zh ? '取消本页选择' : 'Clear page'}
+                  </button>
+                )}
+                {onClearSelectedRows && totalSelectedCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setLimitNotice(false);
+                      onClearSelectedRows();
+                    }}
+                    className="text-[var(--ink-muted)] hover:text-[var(--ink-primary)] hover:underline cursor-pointer"
+                  >
+                    {zh ? '清空全部已选' : 'Clear all'}
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
           {error && (
             <div className="px-4 py-2.5 text-xs" style={{ background: 'var(--status-err-soft)', color: 'var(--status-err)' }}>
               {error}<Button size="sm" variant="ghost" onClick={page.retry}>{zh ? '重试' : 'Retry'}</Button>
@@ -688,12 +1022,16 @@ export function CollapsibleTableSection({
                   <tr className="border-b border-[var(--border-subtle)] bg-[var(--bg-subtle)]/55 text-[11px] font-medium text-[var(--ink-muted)]">
                     {selectable && (
                       <th className="overflow-hidden px-3 py-2">
-                        <input
-                          type="checkbox"
+                        <TriStateCheckbox
                           checked={allVisibleSelected}
-                          onChange={() => onToggleSelectMany?.(rows, !allVisibleSelected)}
-                          aria-label={zh ? '全选本页行' : 'Select all visible rows'}
-                          className="accent-[var(--accent)] cursor-pointer"
+                          indeterminate={someVisibleSelected}
+                          onChange={() => handleToggleBulkSelection(rows, pickedRowsHere.length)}
+                          ariaLabel={headerWillClear
+                            ? (zh ? '取消本页已选行' : 'Clear selected rows on this page')
+                            : (zh ? '全选本页行' : 'Select visible rows')}
+                          title={headerWillClear
+                            ? (zh ? '取消本页已选行' : 'Clear selected rows on this page')
+                            : (zh ? '全选本页行' : 'Select visible rows')}
                         />
                       </th>
                     )}
@@ -719,24 +1057,27 @@ export function CollapsibleTableSection({
                         {querySortBy === 'step' && (effectiveDescending ? <ArrowDown className="h-3 w-3 shrink-0" /> : <ArrowUp className="h-3 w-3 shrink-0" />)}
                       </button>
                     </ResizableTableHead>
-                    {visibleColumns.map(col => (
-                      <ResizableTableHead
-                        key={col}
-                        colId={`col:${col}`}
-                        resize={colResize}
-                        className="whitespace-nowrap font-mono-num"
-                        title={col}
-                      >
-                        <button
-                          type="button"
-                          onClick={() => handleSortHeader(col)}
-                          className="inline-flex max-w-full items-center gap-1 truncate hover:text-[var(--ink-primary)] cursor-pointer"
+                    {visibleColumns.map(col => {
+                      const colField = sampleCellField(col);
+                      return (
+                        <ResizableTableHead
+                          key={col}
+                          colId={`col:${col}`}
+                          resize={colResize}
+                          className="whitespace-nowrap font-mono-num"
+                          title={col}
                         >
-                          <span className="truncate">{col}</span>
-                          {querySortBy === col && (effectiveDescending ? <ArrowDown className="h-3 w-3 shrink-0" /> : <ArrowUp className="h-3 w-3 shrink-0" />)}
-                        </button>
-                      </ResizableTableHead>
-                    ))}
+                          <button
+                            type="button"
+                            onClick={() => handleSortHeader(colField)}
+                            className="inline-flex max-w-full items-center gap-1 truncate hover:text-[var(--ink-primary)] cursor-pointer"
+                          >
+                            <span className="truncate">{col}</span>
+                            {querySortBy === colField && (effectiveDescending ? <ArrowDown className="h-3 w-3 shrink-0" /> : <ArrowUp className="h-3 w-3 shrink-0" />)}
+                          </button>
+                        </ResizableTableHead>
+                      );
+                    })}
                     <TableSpacerHead />
                     <th className="overflow-hidden px-2 py-2" />
                   </tr>
@@ -747,7 +1088,11 @@ export function CollapsibleTableSection({
                         const meta = runMetaMap.get(rid) ?? { label: rid, color: '#2563eb' };
                         const groupOpen = expandedRunGroups[rid] ?? true;
                         const dimmed = hoverRunId !== null && hoverRunId !== rid;
-                        const groupAllSelected = selectable && groupRows.length > 0 && groupRows.every(r => selectedRowIds?.has(r.id));
+                        const groupPickedCount = selectable
+                          ? groupRows.reduce((acc, r) => acc + (selectedRowIds?.has(r.id) ? 1 : 0), 0)
+                          : 0;
+                        const groupAllSelected = selectable && groupRows.length > 0 && groupPickedCount === groupRows.length;
+                        const groupSomeSelected = selectable && groupPickedCount > 0 && !groupAllSelected;
                         return (
                           <Fragment key={rid}>
                             <tr className={cn('bg-[var(--bg-canvas)]/75 transition-opacity', dimmed && 'opacity-35')}>
@@ -755,12 +1100,11 @@ export function CollapsibleTableSection({
                                 <div className="flex items-center justify-between gap-2">
                                   <div className="flex min-w-0 items-center gap-2">
                                     {selectable && (
-                                      <input
-                                        type="checkbox"
+                                      <TriStateCheckbox
                                         checked={groupAllSelected}
-                                        onChange={() => onToggleSelectMany?.(groupRows, !groupAllSelected)}
-                                        aria-label={zh ? `全选 ${meta.label} 的行` : `Select rows in ${meta.label}`}
-                                        className="accent-[var(--accent)] cursor-pointer"
+                                        indeterminate={groupSomeSelected}
+                                        onChange={() => handleToggleBulkSelection(groupRows, groupPickedCount)}
+                                        ariaLabel={zh ? `全选或取消 ${meta.label} 的行` : `Select or clear rows in ${meta.label}`}
                                       />
                                     )}
                                     <button
@@ -845,7 +1189,17 @@ export function SampleRowDetail({
             <DialogDescription className="font-mono-num">{runLabel}</DialogDescription>
           </div>
           <OpenInTabButton
-            target={{ kind: 'sample', row: { runId: row.run_id, key: row.key, step: row.step, rowIndex: row.row_index } }}
+            target={{
+              kind: 'sample',
+              row: {
+                rowId: row.id,
+                recordId: row.record_id,
+                runId: row.run_id,
+                key: row.key,
+                step: row.step,
+                rowIndex: row.row_index,
+              },
+            }}
             title={`${row.key} #${row.row_index}`}
             onOpened={onOpenedInTab}
           />
