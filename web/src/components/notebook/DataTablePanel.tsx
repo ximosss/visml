@@ -16,6 +16,8 @@ import {
   isQueryableTableColumn,
   MAX_TABLE_FIELD_LENGTH,
   partitionTableFilters,
+  parseSampleCellField,
+  resolveSamplePageRows,
   resolveTableSortField,
   sampleCellField,
   toTableQueryFilter,
@@ -30,6 +32,7 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { Popover, PopoverContent, PopoverTrigger } from '../ui/popover';
 import {
   ResizableTableHead,
+  TriStateCheckbox,
   TableColGroup,
   TablePagination,
   TableSpacerCell,
@@ -52,46 +55,6 @@ const PAGE_SIZE = 50;
 export interface TableRowsSnapshotPayload {
   rows: TableRowRecord[];
   total: number;
-  querySig: string;
-}
-
-export function TriStateCheckbox({
-  checked,
-  indeterminate = false,
-  onChange,
-  ariaLabel,
-  title,
-  disabled = false,
-}: {
-  checked: boolean;
-  indeterminate?: boolean;
-  onChange: () => void;
-  ariaLabel: string;
-  title?: string;
-  disabled?: boolean;
-}) {
-  const ref = useRef<HTMLInputElement | null>(null);
-  const shouldBeIndeterminate = indeterminate && !checked;
-
-  useLayoutEffect(() => {
-    if (ref.current) ref.current.indeterminate = shouldBeIndeterminate;
-  });
-
-  return (
-    <input
-      ref={ref}
-      type="checkbox"
-      checked={checked}
-      disabled={disabled}
-      onChange={e => {
-        e.currentTarget.indeterminate = shouldBeIndeterminate;
-        onChange();
-      }}
-      aria-label={ariaLabel}
-      title={title}
-      className="accent-[var(--accent)] cursor-pointer disabled:cursor-not-allowed disabled:opacity-45"
-    />
-  );
 }
 
 export interface CollapsibleTableSectionProps {
@@ -279,20 +242,12 @@ export function CollapsibleTableSection({
   const [hiddenCols, setHiddenCols] = useState<Set<string>>(() => new Set());
   const [offset, setOffset] = useState(0);
 
-  const [loadedData, setLoadedData] = useState<{
-    rows: TableRowRecord[];
-    total: number;
-    identity: string;
-    pageKey: string;
-    offset: number;
-  } | null>(null);
   const [columns, setColumns] = useState<string[]>(() => entry.columns);
 
 
   const [inspectRow, setInspectRow] = useState<TableRowRecord | null>(null);
   const [limitNotice, setLimitNotice] = useState(false);
   const sectionRef = useRef<HTMLElement | null>(null);
-  const tableWrapRef = useRef<HTMLDivElement | null>(null);
   const tbodyRef = useRef<HTMLTableSectionElement | null>(null);
   const lastTbodyHeightRef = useRef<number>(0);
   const [isNearViewport, setIsNearViewport] = useState(() => typeof IntersectionObserver === 'undefined');
@@ -321,9 +276,6 @@ export function CollapsibleTableSection({
 
   const effectiveSortBy = sortBy ?? localSortBy;
   const effectiveDescending = descending ?? localDescending;
-
-  const onRowsSnapshotRef = useRef(onRowsSnapshot);
-  onRowsSnapshotRef.current = onRowsSnapshot;
 
   const tableColumnSet = useMemo(
     () => new Set<string>([...entry.columns, ...columns]),
@@ -354,100 +306,34 @@ export function CollapsibleTableSection({
     querySortBy,
     effectiveDescending,
   ]);
-  const targetPageKey = JSON.stringify([queryIdentity, offset]);
-  const snapshotKey = JSON.stringify([queryIdentity, offset, offset > 0 ? 'pinned' : effectiveRevision]);
-  const snapshotKeyRef = useRef(snapshotKey);
-  snapshotKeyRef.current = snapshotKey;
-  const expandedRef = useRef(expanded);
-  expandedRef.current = expanded;
-  const searchPendingRef = useRef(searchPending);
-  searchPendingRef.current = searchPending;
-  const loadedDataRef = useRef(loadedData);
-  loadedDataRef.current = loadedData;
-  const loadedSnapshotKeyRef = useRef<string | null>(null);
-
-  useEffect(() => {
-    if (noRuns) {
-      loadedSnapshotKeyRef.current = snapshotKey;
-      setLoadedData({ rows: [], total: 0, identity: queryIdentity, pageKey: targetPageKey, offset });
-      onRowsSnapshotRef.current?.(entry.key, { rows: [], total: 0, querySig: snapshotKey });
-      return;
-    }
-    if (!expanded || searchPending) {
-      onRowsSnapshotRef.current?.(entry.key, null);
-      return;
-    }
-    const currentLoaded = loadedDataRef.current;
-    if (
-      loadedSnapshotKeyRef.current === snapshotKey
-      && currentLoaded
-      && currentLoaded.pageKey === targetPageKey
-    ) {
-      onRowsSnapshotRef.current?.(entry.key, {
-        rows: currentLoaded.rows,
-        total: currentLoaded.total,
-        querySig: snapshotKey,
-      });
-      return;
-    }
-    onRowsSnapshotRef.current?.(entry.key, null);
-  }, [entry.key, queryIdentity, targetPageKey, offset, snapshotKey, expanded, noRuns, searchPending]);
-
-  useEffect(() => () => {
-    onRowsSnapshotRef.current?.(entry.key, null);
-  }, [entry.key]);
-
   const page = useRolloutPage({
     identity: queryIdentity,
-    enabled: expanded && isNearViewport && !noRuns && !searchPending,
+    enabled: expanded && isNearViewport,
+    noRuns,
+    searchPending,
     revision: effectiveRevision,
     offset,
     first: () => setOffset(0),
-    load: async (signal, snapshot) => {
-      const reqIdentity = queryIdentity;
-      const reqPageKey = targetPageKey;
-      const reqSnapshotKey = snapshotKey;
-      const reqOffset = offset;
-      const result = await api.queryTables(projectId, {
-        run_ids: tableRunIds,
-        keys: [entry.key],
-        search: search.trim() || null,
-        filters: applicableFilters.map(toTableQueryFilter),
-        ...toTableQuerySort(querySortBy),
-        descending: effectiveDescending,
-        limit: PAGE_SIZE,
-        offset: reqOffset,
-        snapshot,
-        live: true,
-        compact: true,
-      }, signal);
-      return { result, reqIdentity, reqPageKey, reqSnapshotKey, reqOffset };
-    },
-    anchor: payload => payload.result.snapshot,
-    accept: ({ result, reqIdentity, reqPageKey, reqSnapshotKey, reqOffset }) => {
-      loadedSnapshotKeyRef.current = reqSnapshotKey;
-      setLoadedData({
-        rows: result.items,
-        total: result.total,
-        identity: reqIdentity,
-        pageKey: reqPageKey,
-        offset: reqOffset,
-      });
+    load: (signal, snapshot) => api.queryTables(projectId, {
+      run_ids: tableRunIds,
+      keys: [entry.key],
+      search: search.trim() || null,
+      filters: applicableFilters.map(toTableQueryFilter),
+      ...toTableQuerySort(querySortBy),
+      descending: effectiveDescending,
+      limit: PAGE_SIZE,
+      offset,
+      snapshot,
+      live: true,
+      compact: true,
+    }, signal),
+    accept: result => {
       if (result.columns.length > 0) setColumns(result.columns);
-      if (expandedRef.current && !searchPendingRef.current && reqSnapshotKey === snapshotKeyRef.current) {
-        onRowsSnapshotRef.current?.(entry.key, {
-          rows: result.items,
-          total: result.total,
-          querySig: reqSnapshotKey,
-        });
-      }
     },
   });
-  const { loading, error } = page;
-  const isStale = !noRuns && (searchPending || loadedData?.pageKey !== targetPageKey);
-  const rows = useMemo(() => (isStale ? [] : (loadedData?.rows ?? [])), [isStale, loadedData]);
-  const sameQueryLoaded = !searchPending && loadedData?.identity === queryIdentity;
-  const total = sameQueryLoaded ? (loadedData?.total ?? null) : (noRuns ? 0 : null);
+  const { loading, error, isStale, total } = page;
+  const rows = useMemo(() => page.result?.items ?? [], [page.result]);
+  const sameQueryLoaded = total !== null;
 
   useLayoutEffect(() => {
     if (!isStale && rows.length > 0 && tbodyRef.current) {
@@ -517,7 +403,7 @@ export function CollapsibleTableSection({
   }, [groupedByRun, defaultExpandOnlyFirstRunGroup]);
 
   function handleSortHeader(col: string) {
-    const cellCol = col.startsWith('cell:') ? col.slice(5) : null;
+    const cellCol = parseSampleCellField(col);
     if (cellCol !== null && !isQueryableTableColumn(cellCol)) return;
     const nextDesc = querySortBy === col ? !effectiveDescending : true;
     if (onSortChange) {
@@ -548,27 +434,20 @@ export function CollapsibleTableSection({
     });
   }
 
-  const pageRowsInRenderOrder = useMemo<TableRowRecord[]>(() => {
-    if (isStale) return [];
-    if (!isGroupedView) return rows;
-    const out: TableRowRecord[] = [];
-    for (const [, groupRows] of groupedByRun) {
-      out.push(...groupRows);
-    }
-    return out;
-  }, [isStale, isGroupedView, rows, groupedByRun]);
+  const { pageRowsInRenderOrder, visibleSelectableRows } = useMemo(
+    () => resolveSamplePageRows(rows, isGroupedView ? groupedByRun : null, expandedRunGroups),
+    [rows, isGroupedView, groupedByRun, expandedRunGroups],
+  );
 
-  const visibleSelectableRows = useMemo<TableRowRecord[]>(() => {
-    if (isStale) return [];
-    if (!isGroupedView) return rows;
-    const out: TableRowRecord[] = [];
-    for (const [rid, groupRows] of groupedByRun) {
-      if (expandedRunGroups[rid] ?? true) {
-        out.push(...groupRows);
-      }
-    }
-    return out;
-  }, [isStale, isGroupedView, rows, groupedByRun, expandedRunGroups]);
+  // Filtered comparison and the header checkbox use the same visible rows.
+  // Scrolling off screen pauses fetching without invalidating the loaded page.
+  useLayoutEffect(() => {
+    onRowsSnapshot?.(entry.key, expanded && page.isCurrent && total !== null && visibleSelectableRows.length >= 2
+      ? { rows: visibleSelectableRows, total }
+      : null);
+  }, [entry.key, expanded, page.isCurrent, total, visibleSelectableRows, onRowsSnapshot]);
+
+  useLayoutEffect(() => () => onRowsSnapshot?.(entry.key, null), [entry.key, onRowsSnapshot]);
 
   const selectable = Boolean(selectedRowIds && onToggleSelectRow);
   const pickedPageRows = useMemo(
@@ -1198,7 +1077,7 @@ export function CollapsibleTableSection({
             </div>
           )}
 
-          <div ref={tableWrapRef} className="overflow-x-auto">
+          <div className="overflow-x-auto">
             <table className="w-full table-fixed border-collapse text-left text-xs" style={colResize.tableStyle}>
               <TableColGroup columns={colSpecs} widths={colResize.widths} spacerBeforeColId="__actions" />
               <thead>

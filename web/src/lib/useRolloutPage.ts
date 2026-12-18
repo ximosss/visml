@@ -1,21 +1,20 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { resolveRolloutPage, type LoadedRolloutPage, type RolloutPageTarget } from './rolloutPage';
 import { ApiError } from './api';
 import { useActivityState } from './useActivity';
 
-interface PageOptions<T> {
-  identity: string;
+interface PageOptions<T> extends RolloutPageTarget {
   enabled: boolean;
-  revision: number | string;
-  offset: number;
   first: () => void;
   load: (signal: AbortSignal, snapshot?: string) => Promise<T>;
   accept: (page: T) => void;
-  anchor?: (page: T) => string | undefined;
 }
 
 /** Revisions coalesce behind a running query. Only a view change cancels it. */
-export function useRolloutPage<T>(options: PageOptions<T>) {
-  const { identity, enabled, revision, offset } = options;
+export function useRolloutPage<T extends { offset: number; total: number; snapshot?: string }>(options: PageOptions<T>) {
+  const { identity, revision, offset } = options;
+  const enabled = options.enabled && !options.noRuns && !options.searchPending;
+  const [loaded, setLoaded] = useState<LoadedRolloutPage<T> | null>(null);
   const latest = useRef(options);
   useLayoutEffect(() => { latest.current = options; });
   const [loading, setLoading] = useState(false);
@@ -64,10 +63,12 @@ export function useRolloutPage<T>(options: PageOptions<T>) {
       dirty = false;
       setLoading(true);
       try {
-        const page = await latest.current.load(ctrl.signal, pinned ? cursor.current.token : undefined);
-        if (ctrl.signal.aborted) return;
-        cursor.current = { identity, token: latest.current.anchor?.(page) };
-        latest.current.accept(page);
+        const requestOptions = latest.current;
+        const page = await requestOptions.load(ctrl.signal, pinned ? cursor.current.token : undefined);
+        if (ctrl.signal.aborted || latest.current.identity !== identity || latest.current.offset !== offset) return;
+        cursor.current = { identity, token: page.snapshot };
+        setLoaded({ identity, revision: requestOptions.revision, result: page });
+        requestOptions.accept(page);
         setError(null);
         retries = 0;
       } catch (cause) {
@@ -108,6 +109,7 @@ export function useRolloutPage<T>(options: PageOptions<T>) {
     latest.current.first();
   };
   return {
+    ...resolveRolloutPage(options, loaded),
     loading,
     error,
     pinned,

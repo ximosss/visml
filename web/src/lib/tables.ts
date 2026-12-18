@@ -262,6 +262,19 @@ export function toTableQuerySort(
   return { sort_by: sortField, sort_scope: 'cell' };
 }
 
+/** Manual selections survive collapsing groups. New bulk actions follow the rendered rows. */
+export function resolveSamplePageRows<T>(
+  rows: T[],
+  groups: readonly [string, T[]][] | null,
+  expanded: Readonly<Record<string, boolean>>,
+) {
+  if (!groups) return { pageRowsInRenderOrder: rows, visibleSelectableRows: rows };
+  return {
+    pageRowsInRenderOrder: groups.flatMap(([, items]) => items),
+    visibleSelectableRows: groups.flatMap(([id, items]) => expanded[id] === false ? [] : items),
+  };
+}
+
 export function partitionTableFilters(
   rules: readonly StructuredFilterRule[],
   tableColumns: ReadonlySet<string>,

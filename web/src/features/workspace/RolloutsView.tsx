@@ -27,6 +27,7 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { Popover, PopoverContent, PopoverTrigger } from '../../components/ui/popover';
 import {
   ResizableTableHead,
+  TriStateCheckbox,
   TableColGroup,
   TablePagination,
   TableSpacerCell,
@@ -40,7 +41,6 @@ import {
 } from '../../lib/tableLayout';
 import {
   CollapsibleTableSection,
-  TriStateCheckbox,
   type TableRowsSnapshotPayload,
 } from '../../components/notebook/DataTablePanel';
 import {
@@ -205,13 +205,6 @@ export function RolloutsView({
   const [defaultSystemExpanded, setDefaultSystemExpanded] = useState(false);
 
   // Traces Data state
-  const [loadedTraceData, setLoadedTraceData] = useState<{
-    items: EpisodeSummary[];
-    total: number;
-    identity: string;
-    pageKey: string;
-    offset: number;
-  } | null>(null);
   const [knownTraceDynamic, setKnownTraceDynamic] = useState<{
     rc: string[];
     sc: string[];
@@ -408,42 +401,28 @@ export function RolloutsView({
     && serializedTraceFilters.length === 0
     && offset === 0;
   const traceIdentity = JSON.stringify([projectId, episodeRunIds, noRuns, debouncedSearch, serializedTraceFilters, traceSortBy, traceDescending]);
-  const traceTargetPageKey = JSON.stringify([traceIdentity, offset]);
   const tracePage = useRolloutPage({
     identity: traceIdentity,
-    enabled: rolloutTab === 'traces' && !noRuns && !searchPending,
+    enabled: rolloutTab === 'traces',
+    noRuns,
+    searchPending,
     revision: episodesRevision,
     offset,
     first: () => setOffset(0),
-    load: async (signal, snapshot) => {
-      const reqIdentity = traceIdentity;
-      const reqPageKey = traceTargetPageKey;
-      const reqOffset = offset;
-      const reqWasBaseline = isUnfilteredAllRunsTraceQuery;
-      const page = await api.queryEpisodes(projectId, {
-        run_ids: episodeRunIds,
-        search: debouncedSearch || null,
-        filters: serializedTraceFilters,
-        sort_by: traceSortBy,
-        descending: traceDescending,
-        limit: PAGE_SIZE,
-        offset: reqOffset,
-        snapshot,
-        live: true,
-        include_native: true,
-        search_content: true,
-      }, signal);
-      return { page, reqIdentity, reqPageKey, reqOffset, reqWasBaseline };
-    },
-    anchor: payload => payload.page.snapshot,
-    accept: ({ page, reqIdentity, reqPageKey, reqOffset, reqWasBaseline }) => {
-      setLoadedTraceData({
-        items: page.items,
-        total: page.total,
-        identity: reqIdentity,
-        pageKey: reqPageKey,
-        offset: reqOffset,
-      });
+    load: (signal, snapshot) => api.queryEpisodes(projectId, {
+      run_ids: episodeRunIds,
+      search: debouncedSearch || null,
+      filters: serializedTraceFilters,
+      sort_by: traceSortBy,
+      descending: traceDescending,
+      limit: PAGE_SIZE,
+      offset,
+      snapshot,
+      live: true,
+      include_native: true,
+      search_content: true,
+    }, signal),
+    accept: page => {
       if (page.items.length > 0) {
         setKnownTraceDynamic(prev => {
           const rcSet = new Set(prev.rc);
@@ -464,7 +443,7 @@ export function RolloutsView({
             : prev;
         });
       }
-      if (reqWasBaseline && autoTabResolvedProjectRef.current !== projectId) {
+      if (isUnfilteredAllRunsTraceQuery && autoTabResolvedProjectRef.current !== projectId) {
         if (page.total > 0) {
           autoTabResolvedProjectRef.current = projectId;
         } else {
@@ -473,22 +452,10 @@ export function RolloutsView({
       }
     },
   });
-  const { loading } = tracePage;
-  useEffect(() => {
-    if (noRuns) {
-      setLoadedTraceData({
-        items: [],
-        total: 0,
-        identity: traceIdentity,
-        pageKey: traceTargetPageKey,
-        offset,
-      });
-    }
-  }, [noRuns, traceIdentity, traceTargetPageKey, offset]);
-  const traceDataStale = !noRuns && (searchPending || loadedTraceData?.pageKey !== traceTargetPageKey);
-  const traceSameQueryLoaded = !searchPending && loadedTraceData?.identity === traceIdentity;
-  const items = useMemo(() => (traceDataStale ? [] : (loadedTraceData?.items ?? [])), [traceDataStale, loadedTraceData]);
-  const total = traceSameQueryLoaded ? (loadedTraceData?.total ?? 0) : 0;
+  const { loading, isStale: traceDataStale } = tracePage;
+  const traceSameQueryLoaded = tracePage.total !== null;
+  const items = useMemo(() => tracePage.result?.items ?? [], [tracePage.result]);
+  const total = tracePage.total ?? 0;
 
   useLayoutEffect(() => {
     if (!traceDataStale && items.length > 0 && traceTbodyRef.current) {
@@ -827,10 +794,9 @@ export function RolloutsView({
       }
       if (
         curr
-        && curr.querySig === snapshot.querySig
         && curr.total === snapshot.total
         && curr.rows.length === snapshot.rows.length
-        && curr.rows.every((r, idx) => r.id === snapshot.rows[idx]?.id)
+        && curr.rows.every((r, idx) => r === snapshot.rows[idx])
       ) {
         return prev;
       }
@@ -1117,7 +1083,7 @@ export function RolloutsView({
                       </Button>
                     ) : comparableSampleTables.length === 0 ? (
                       <div className="px-1 py-1 text-[11px] text-[var(--ink-muted)]">
-                        {zh ? '请先展开包含至少 2 行的表格' : 'Expand a table with at least 2 rows to compare'}
+                        {zh ? '请展开表格或分组，至少显示 2 行' : 'Expand a table or group to show at least 2 rows'}
                       </div>
                     ) : (
                       <div className="max-h-40 space-y-1 overflow-y-auto">

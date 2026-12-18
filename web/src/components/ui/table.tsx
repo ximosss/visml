@@ -15,6 +15,45 @@ import { Button } from './button';
 
 export type { ColumnSpec };
 
+export function TriStateCheckbox({
+  checked,
+  indeterminate = false,
+  onChange,
+  ariaLabel,
+  title,
+  disabled = false,
+}: {
+  checked: boolean;
+  indeterminate?: boolean;
+  onChange: () => void;
+  ariaLabel: string;
+  title?: string;
+  disabled?: boolean;
+}) {
+  const ref = React.useRef<HTMLInputElement | null>(null);
+  const shouldBeIndeterminate = indeterminate && !checked;
+
+  React.useLayoutEffect(() => {
+    if (ref.current) ref.current.indeterminate = shouldBeIndeterminate;
+  });
+
+  return (
+    <input
+      ref={ref}
+      type="checkbox"
+      checked={checked}
+      disabled={disabled}
+      onChange={e => {
+        e.currentTarget.indeterminate = shouldBeIndeterminate;
+        onChange();
+      }}
+      aria-label={ariaLabel}
+      title={title}
+      className="accent-[var(--accent)] cursor-pointer disabled:cursor-not-allowed disabled:opacity-45"
+    />
+  );
+}
+
 export function Table({ className, ...props }: React.TableHTMLAttributes<HTMLTableElement>) {
   return <table className={cn('w-full caption-bottom text-[13px] border-collapse', className)} {...props} />;
 }
