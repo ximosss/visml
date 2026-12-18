@@ -1,7 +1,7 @@
 import { useRolloutPage } from '../../lib/useRolloutPage';
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ArrowDown, ArrowUp, ChevronDown, ChevronRight, Columns3, GitCompare, GripVertical, Layers, Maximize2,
+  ArrowDown, ArrowUp, ChevronDown, ChevronRight, Columns3, GitCompare, GripVertical, Layers, Maximize2, RotateCcw,
 } from 'lucide-react';
 import type {
   Api, Run, StructuredFilterRule, TableCatalogEntry, TableCellValue, TableRowRecord,
@@ -461,7 +461,7 @@ export function CollapsibleTableSection({
         draggable={draggableHeader}
         onDragStart={onHeaderDragStart}
         onDragEnd={onHeaderDragEnd}
-        className={cn('group flex flex-wrap items-center justify-between gap-2', asCard && 'relative min-h-[24px] cursor-grab active:cursor-grabbing')}
+        className={cn('@container group flex items-center justify-between gap-2', asCard && 'relative min-h-[24px] cursor-grab active:cursor-grabbing')}
       >
         <div className="flex min-w-0 items-center gap-1.5">
           <button
@@ -507,8 +507,16 @@ export function CollapsibleTableSection({
           )}
           {headerActionsExtra}
           {expanded && !asCard && page.pinned && (
-            <Button size="sm" variant="ghost" onClick={event => { event.stopPropagation(); page.jumpToLatest(); }}>
-              {zh ? '回到最新' : 'Jump to latest'}
+            <Button
+              size="sm"
+              variant="ghost"
+              className="h-6 gap-1 px-2 text-[11px]"
+              onClick={event => { event.stopPropagation(); page.jumpToLatest(); }}
+              title={zh ? '回到最新' : 'Jump to latest'}
+              aria-label={zh ? '回到最新' : 'Jump to latest'}
+            >
+              <RotateCcw className="h-3 w-3 shrink-0" />
+              <span className="hidden @[34rem]:inline">{zh ? '回到最新' : 'Jump to latest'}</span>
             </Button>
           )}
           {(onMoveUp || onMoveDown) && (
@@ -559,18 +567,19 @@ export function CollapsibleTableSection({
               className={cn('h-6 gap-1 px-2 text-[11px]', groupByRun && 'text-[var(--accent)]')}
               onClick={() => setGroupByRun(v => !v)}
               title={zh ? '按实验分组折叠显示' : 'Group rows by run'}
+              aria-label={zh ? '按实验分组折叠显示' : 'Group rows by run'}
             >
-              <Layers className="h-3 w-3" strokeWidth={1.65} />
-              <span>{zh ? '按实验分组' : 'Group by Run'}</span>
+              <Layers className="h-3 w-3 shrink-0" strokeWidth={1.65} />
+              <span className="hidden @[34rem]:inline">{zh ? '按实验分组' : 'Group by Run'}</span>
             </Button>
           )}
 
           {expanded && columns.length > 0 && (
             <Popover>
               <PopoverTrigger asChild>
-                <Button size="sm" variant="ghost" className="h-6 gap-1 px-2 text-[11px]" title={t('tables.columns')}>
-                  <Columns3 className="h-3.5 w-3.5" />
-                  <span>{t('tables.columns')}</span>
+                <Button size="sm" variant="ghost" className="h-6 gap-1 px-2 text-[11px]" title={t('tables.columns')} aria-label={t('tables.columns')}>
+                  <Columns3 className="h-3.5 w-3.5 shrink-0" />
+                  <span className="hidden @[34rem]:inline">{t('tables.columns')}</span>
                 </Button>
               </PopoverTrigger>
               <PopoverContent align="end" className="w-56 space-y-1.5 text-xs">

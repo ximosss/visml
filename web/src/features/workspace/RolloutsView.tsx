@@ -3,7 +3,7 @@ import { useProjectResource } from '../../lib/useResourceStore';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowDown, ArrowUp, Columns3, GalleryThumbnails, GitCompare,
-  Layers, MessageSquareText, MoreHorizontal, Search, X,
+  Layers, MessageSquareText, MoreHorizontal, RotateCcw, Search, X,
 } from 'lucide-react';
 import type {
   Api, EpisodeDetail, EpisodeSummary, Metric, Run, RunGroup,
@@ -715,102 +715,110 @@ export function RolloutsView({
       {/* Right Main Area */}
       {viewMode !== 'full-table' && (
         <section className="flex min-w-0 flex-1 flex-col overflow-hidden bg-[var(--bg-canvas)]">
-          {/* Unified Top Toolbar — Responsive Flex-Wrap Structure across Traces & Samples */}
-          <div className="flex min-h-11 shrink-0 flex-wrap items-center justify-between gap-x-2 gap-y-1.5 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-1.5 text-xs">
-            <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
-              {/* Entity Switcher: Traces | Samples */}
-              <div className="inline-flex shrink-0 rounded-lg bg-[var(--bg-subtle)] p-0.5 text-xs">
-                <button
-                  type="button"
-                  onClick={() => {
-                    userChoseTab.current = true;
-                    setRolloutTab('traces');
-                  }}
-                  className={cn(
-                    'inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 transition-colors cursor-pointer',
-                    rolloutTab === 'traces'
-                      ? 'bg-[var(--bg-surface)] font-medium text-[var(--ink-primary)] shadow-xs'
-                      : 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]',
-                  )}
-                >
-                  <MessageSquareText className="h-3.5 w-3.5" strokeWidth={1.6} />
-                  <span>{t('rollouts.viewTraces')}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    userChoseTab.current = true;
-                    setRolloutTab('samples');
-                  }}
-                  className={cn(
-                    'inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 transition-colors cursor-pointer',
-                    rolloutTab === 'samples'
-                      ? 'bg-[var(--bg-surface)] font-medium text-[var(--ink-primary)] shadow-xs'
-                      : 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]',
-                  )}
-                >
-                  <GalleryThumbnails className="h-3.5 w-3.5" strokeWidth={1.6} />
-                  <span>{t('rollouts.viewSamples')}</span>
-                </button>
-              </div>
-
-              <span className="mx-0.5 hidden h-4 w-px shrink-0 bg-[var(--border-subtle)] sm:inline-block" />
-
-              {/* Compact Search Input */}
-              <div className="flex min-w-[8.5rem] max-w-52 flex-1 items-center gap-1.5 rounded-lg border border-[var(--border-default)] bg-[var(--bg-canvas)] px-2.5 py-1 sm:w-48 sm:flex-initial">
-                <Search className="h-3.5 w-3.5 shrink-0 text-[var(--ink-muted)]" />
-                <input
-                  type="text"
-                  value={search}
-                  onChange={e => { setSearch(e.target.value); setOffset(0); }}
-                  placeholder={rolloutTab === 'traces' ? t('rollouts.searchTraces') : t('rollouts.searchSamples')}
-                  className="w-full bg-transparent font-mono-num text-xs focus:outline-none"
-                />
-                {search && (
+          {/* Unified Single-Row Adaptive Toolbar (@container progressive density, never wraps or overlaps) */}
+          <div className="@container shrink-0 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]">
+            <div className="flex h-11 items-center justify-between gap-2 overflow-x-auto px-4 text-xs [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+              <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                {/* Entity Switcher: Traces | Samples */}
+                <div className="inline-flex shrink-0 rounded-lg bg-[var(--bg-subtle)] p-0.5 text-xs">
                   <button
                     type="button"
-                    onClick={() => { setSearch(''); setOffset(0); }}
-                    className="text-[var(--ink-muted)] hover:text-[var(--ink-primary)] cursor-pointer"
-                    aria-label={zh ? '清空搜索' : 'Clear search'}
-                  >
-                    <X className="h-3 w-3" />
-                  </button>
-                )}
-              </div>
-
-              {/* Universal Filter Popover */}
-              <UniversalFilterPopover
-                fields={activeFilterFields}
-                filters={activeFilters}
-                onChangeFilters={setActiveFilters}
-              />
-
-              {/* Universal Sort Popover */}
-              <UniversalSortPopover
-                fields={activeSortFields}
-                sortBy={activeSortBy}
-                descending={activeDescending}
-                onChangeSort={handleGlobalSortChange}
-              />
-
-              {/* Simplified Row-Centric Compare Popover */}
-              <Popover open={compareMenuOpen} onOpenChange={setCompareMenuOpen}>
-                <PopoverTrigger asChild>
-                  <Button
-                    size="sm"
-                    variant={pickedCount >= 2 ? 'secondary' : 'ghost'}
-                    className={cn('h-7 gap-1 px-2 text-xs', pickedCount >= 2 && 'text-[var(--accent)]')}
-                    title={t('rollouts.compareTitle')}
-                  >
-                    <Layers className="h-3.5 w-3.5" strokeWidth={1.65} />
-                    <span>{t('rollouts.compare')}</span>
-                    {pickedCount > 0 && (
-                      <span className="rounded bg-[var(--accent-soft)] px-1 font-mono-num text-[10px] font-semibold text-[var(--accent)]">
-                        {pickedCount}
-                      </span>
+                    onClick={() => {
+                      userChoseTab.current = true;
+                      setRolloutTab('traces');
+                    }}
+                    title={t('rollouts.viewTraces')}
+                    aria-label={t('rollouts.viewTraces')}
+                    className={cn(
+                      'inline-flex items-center gap-1.5 whitespace-nowrap rounded-md px-2 py-1 transition-colors cursor-pointer @[36rem]:px-2.5',
+                      rolloutTab === 'traces'
+                        ? 'bg-[var(--bg-surface)] font-medium text-[var(--ink-primary)] shadow-xs'
+                        : 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]',
                     )}
-                  </Button>
-                </PopoverTrigger>
+                  >
+                    <MessageSquareText className="h-3.5 w-3.5 shrink-0" strokeWidth={1.6} />
+                    <span className="hidden @[36rem]:inline">{t('rollouts.viewTraces')}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      userChoseTab.current = true;
+                      setRolloutTab('samples');
+                    }}
+                    title={t('rollouts.viewSamples')}
+                    aria-label={t('rollouts.viewSamples')}
+                    className={cn(
+                      'inline-flex items-center gap-1.5 whitespace-nowrap rounded-md px-2 py-1 transition-colors cursor-pointer @[36rem]:px-2.5',
+                      rolloutTab === 'samples'
+                        ? 'bg-[var(--bg-surface)] font-medium text-[var(--ink-primary)] shadow-xs'
+                        : 'text-[var(--ink-secondary)] hover:text-[var(--ink-primary)]',
+                    )}
+                  >
+                    <GalleryThumbnails className="h-3.5 w-3.5 shrink-0" strokeWidth={1.6} />
+                    <span className="hidden @[36rem]:inline">{t('rollouts.viewSamples')}</span>
+                  </button>
+                </div>
+
+                <span className="mx-0.5 h-4 w-px shrink-0 bg-[var(--border-subtle)]" />
+
+                {/* Elastic Search Input */}
+                <div className="flex min-w-[6.5rem] max-w-[13rem] flex-1 items-center gap-1.5 rounded-lg border border-[var(--border-default)] bg-[var(--bg-canvas)] px-2.5 py-1">
+                  <Search className="h-3.5 w-3.5 shrink-0 text-[var(--ink-muted)]" />
+                  <input
+                    type="text"
+                    value={search}
+                    onChange={e => { setSearch(e.target.value); setOffset(0); }}
+                    placeholder={rolloutTab === 'traces' ? t('rollouts.searchTraces') : t('rollouts.searchSamples')}
+                    className="w-full min-w-0 bg-transparent font-mono-num text-xs focus:outline-none"
+                  />
+                  {search && (
+                    <button
+                      type="button"
+                      onClick={() => { setSearch(''); setOffset(0); }}
+                      className="shrink-0 text-[var(--ink-muted)] hover:text-[var(--ink-primary)] cursor-pointer"
+                      aria-label={zh ? '清空搜索' : 'Clear search'}
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  )}
+                </div>
+
+                {/* Universal Filter Popover */}
+                <UniversalFilterPopover
+                  fields={activeFilterFields}
+                  filters={activeFilters}
+                  onChangeFilters={setActiveFilters}
+                  labelClassName="hidden @[62rem]:inline"
+                />
+
+                {/* Universal Sort Popover */}
+                <UniversalSortPopover
+                  fields={activeSortFields}
+                  sortBy={activeSortBy}
+                  descending={activeDescending}
+                  onChangeSort={handleGlobalSortChange}
+                  labelClassName="hidden @[62rem]:inline"
+                />
+
+                {/* Simplified Row-Centric Compare Popover */}
+                <Popover open={compareMenuOpen} onOpenChange={setCompareMenuOpen}>
+                  <PopoverTrigger asChild>
+                    <Button
+                      size="sm"
+                      variant={pickedCount >= 2 ? 'secondary' : 'ghost'}
+                      className={cn('h-7 shrink-0 gap-1 px-2 text-xs', pickedCount >= 2 && 'text-[var(--accent)]')}
+                      title={t('rollouts.compareTitle')}
+                      aria-label={t('rollouts.compareTitle')}
+                    >
+                      <Layers className="h-3.5 w-3.5 shrink-0" strokeWidth={1.65} />
+                      <span className="hidden @[62rem]:inline">{t('rollouts.compare')}</span>
+                      {pickedCount > 0 && (
+                        <span className="rounded bg-[var(--accent-soft)] px-1 font-mono-num text-[10px] font-semibold text-[var(--accent)]">
+                          {pickedCount}
+                        </span>
+                      )}
+                    </Button>
+                  </PopoverTrigger>
                 <PopoverContent align="start" className="w-64 space-y-2.5 p-2.5 text-xs">
                   <div className="space-y-1.5">
                     <div className="flex items-center justify-between text-[11px] font-medium text-[var(--ink-muted)]">
@@ -891,15 +899,21 @@ export function RolloutsView({
                 </PopoverContent>
               </Popover>
 
-              {/* Columns Picker (for Traces main table) */}
-              {rolloutTab === 'traces' && (
-                <Popover>
-                  <PopoverTrigger asChild>
-                    <Button size="sm" variant="ghost" className="h-7 gap-1 px-2 text-xs" title={t('tables.columns')}>
-                      <Columns3 className="h-3.5 w-3.5" strokeWidth={1.65} />
-                      <span>{t('tables.columns')}</span>
-                    </Button>
-                  </PopoverTrigger>
+                {/* Columns Picker (for Traces main table) */}
+                {rolloutTab === 'traces' && (
+                  <Popover>
+                    <PopoverTrigger asChild>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        className="h-7 shrink-0 gap-1 px-2 text-xs"
+                        title={t('tables.columns')}
+                        aria-label={t('tables.columns')}
+                      >
+                        <Columns3 className="h-3.5 w-3.5 shrink-0" strokeWidth={1.65} />
+                        <span className="hidden @[62rem]:inline">{t('tables.columns')}</span>
+                      </Button>
+                    </PopoverTrigger>
                   <PopoverContent align="start" className="w-56 space-y-1.5 text-xs">
                     <div className="flex items-center justify-between gap-2 pb-1">
                       <span className="font-medium text-[var(--ink-secondary)]">{t('tables.columns')}</span>
@@ -942,40 +956,57 @@ export function RolloutsView({
               )}
             </div>
 
-            <div className="ml-auto flex shrink-0 flex-wrap items-center gap-2">
-              {rolloutTab === 'traces' && tracePage.pinned && (
-                <Button size="sm" variant="outline" className="h-7 px-2.5 text-xs" onClick={tracePage.jumpToLatest}>
-                  {zh ? '回到最新' : 'Jump to latest'}
-                </Button>
-              )}
-              <span className="whitespace-nowrap font-mono-num text-[11px] text-[var(--ink-muted)]">
-                {rolloutTab === 'traces'
-                  ? (zh ? `共 ${total} 条轨迹` : `${total} traces`)
-                  : (zh ? `共 ${matchingTableEntries.length} 张表` : `${matchingTableEntries.length} tables`)}
-              </span>
-              {rolloutTab === 'traces' && (
-                <Popover>
-                  <PopoverTrigger asChild>
-                    <Button size="icon-sm" variant="ghost" aria-label={zh ? '选项' : 'Options'} title={zh ? '选项' : 'Options'}>
-                      <MoreHorizontal className="h-4 w-4" strokeWidth={1.65} />
-                    </Button>
-                  </PopoverTrigger>
-                  <PopoverContent align="end" className="w-60 space-y-2.5 text-xs">
-                    <div className="font-medium text-[var(--ink-primary)]">{zh ? '轨迹查看选项' : 'Trace options'}</div>
-                    <label className="flex items-center justify-between gap-2 cursor-pointer">
-                      <span className="text-[var(--ink-secondary)]">
-                        {zh ? '默认展开系统提示词' : 'Expand system prompt by default'}
-                      </span>
-                      <input
-                        type="checkbox"
-                        checked={defaultSystemExpanded}
-                        onChange={e => setDefaultSystemExpanded(e.target.checked)}
-                        className="accent-[var(--accent)]"
-                      />
-                    </label>
-                  </PopoverContent>
-                </Popover>
-              )}
+              <div className="flex shrink-0 items-center gap-1.5">
+                {rolloutTab === 'traces' && tracePage.pinned && (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    className="h-7 shrink-0 gap-1 px-2 text-xs"
+                    onClick={tracePage.jumpToLatest}
+                    title={zh ? '回到最新' : 'Jump to latest'}
+                    aria-label={zh ? '回到最新' : 'Jump to latest'}
+                  >
+                    <RotateCcw className="h-3.5 w-3.5 shrink-0" strokeWidth={1.65} />
+                    <span className="hidden @[62rem]:inline">{zh ? '回到最新' : 'Jump to latest'}</span>
+                  </Button>
+                )}
+                <span className="hidden whitespace-nowrap font-mono-num text-[11px] text-[var(--ink-muted)] @[40rem]:inline">
+                  {rolloutTab === 'traces' ? (
+                    <>
+                      {total}
+                      <span className="hidden @[50rem]:inline">{zh ? ' 条轨迹' : ' traces'}</span>
+                    </>
+                  ) : (
+                    <>
+                      {matchingTableEntries.length}
+                      <span className="hidden @[50rem]:inline">{zh ? ' 张表' : ' tables'}</span>
+                    </>
+                  )}
+                </span>
+                {rolloutTab === 'traces' && (
+                  <Popover>
+                    <PopoverTrigger asChild>
+                      <Button size="icon-sm" variant="ghost" className="shrink-0" aria-label={zh ? '选项' : 'Options'} title={zh ? '选项' : 'Options'}>
+                        <MoreHorizontal className="h-4 w-4" strokeWidth={1.65} />
+                      </Button>
+                    </PopoverTrigger>
+                    <PopoverContent align="end" className="w-60 space-y-2.5 text-xs">
+                      <div className="font-medium text-[var(--ink-primary)]">{zh ? '轨迹查看选项' : 'Trace options'}</div>
+                      <label className="flex items-center justify-between gap-2 cursor-pointer">
+                        <span className="text-[var(--ink-secondary)]">
+                          {zh ? '默认展开系统提示词' : 'Expand system prompt by default'}
+                        </span>
+                        <input
+                          type="checkbox"
+                          checked={defaultSystemExpanded}
+                          onChange={e => setDefaultSystemExpanded(e.target.checked)}
+                          className="accent-[var(--accent)]"
+                        />
+                      </label>
+                    </PopoverContent>
+                  </Popover>
+                )}
+              </div>
             </div>
           </div>
 

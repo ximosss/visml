@@ -235,7 +235,8 @@ export function ArtifactsView({
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden bg-[var(--bg-canvas)]">
       {/* Top Horizontal Sub-Tab Bar: model | dataset | lineage */}
-      <div className="flex min-h-11 shrink-0 flex-wrap items-center justify-between gap-x-3 gap-y-1.5 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-1.5">
+      <div className="@container shrink-0 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]">
+        <div className="flex h-11 items-center justify-between gap-3 overflow-x-auto px-4 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
         <div className="flex items-center gap-1.5 overflow-x-auto">
           {subTabs.map(tab => {
             const Icon = tab.icon;
@@ -263,9 +264,9 @@ export function ArtifactsView({
         </div>
 
         {(activeTab === 'model' || activeTab === 'dataset') && (
-          <div className="flex items-center gap-2">
+          <div className="flex shrink-0 items-center gap-2">
             {activeTab === 'dataset' && others.length > 0 && (
-              <label className="flex items-center gap-1.5 text-[11px] text-[var(--ink-secondary)] cursor-pointer">
+              <label className="flex shrink-0 items-center gap-1.5 whitespace-nowrap text-[11px] text-[var(--ink-secondary)] cursor-pointer">
                 <input
                   type="checkbox"
                   checked={includeOthers}
@@ -274,23 +275,24 @@ export function ArtifactsView({
                 <span>{zh ? `含其他类型 (${others.length})` : `Include other types (${others.length})`}</span>
               </label>
             )}
-            <div className="flex w-52 items-center gap-1.5 rounded-lg border border-[var(--border-default)] bg-[var(--bg-canvas)] px-2.5 py-1">
+            <div className="flex w-36 min-w-[8rem] max-w-52 items-center gap-1.5 rounded-lg border border-[var(--border-default)] bg-[var(--bg-canvas)] px-2.5 py-1 @[42rem]:w-52">
               <Search className="h-3.5 w-3.5 shrink-0 text-[var(--ink-muted)]" />
               <input
                 type="text"
                 value={search}
                 onChange={e => setSearch(e.target.value)}
                 placeholder={zh ? '筛选名称 / 别名…' : 'Filter by name or alias…'}
-                className="w-full bg-transparent text-xs focus:outline-none"
+                className="w-full min-w-0 bg-transparent text-xs focus:outline-none"
               />
               {search && (
-                <button type="button" onClick={() => setSearch('')} className="text-[var(--ink-muted)] hover:text-[var(--ink-primary)] cursor-pointer">
+                <button type="button" onClick={() => setSearch('')} className="shrink-0 text-[var(--ink-muted)] hover:text-[var(--ink-primary)] cursor-pointer">
                   <X className="h-3 w-3" />
                 </button>
               )}
             </div>
           </div>
         )}
+        </div>
       </div>
 
       {/* Main Content Area */}

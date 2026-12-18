@@ -117,44 +117,48 @@ export function RunsToolbar({
   const { t } = useI18n();
 
   return (
-    <div className="flex min-h-10 shrink-0 flex-wrap items-center justify-between gap-x-3 gap-y-1.5 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-5 py-1">
-      <div className="flex min-w-[10rem] max-w-sm flex-1 items-center gap-2 text-[var(--ink-muted)]">
-        <Search className="h-3.5 w-3.5 shrink-0" strokeWidth={1.6} />
-        <input
-          type="text"
-          value={search}
-          onChange={e => onChangeSearch(e.target.value)}
-          placeholder={t('metrics.searchPlaceholder')}
-          className="w-full min-w-0 bg-transparent text-sm text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:outline-none"
-        />
-        {search && (
-          <button type="button" onClick={() => onChangeSearch('')} className="hover:text-[var(--ink-primary)] cursor-pointer">
-            <X className="h-3.5 w-3.5" />
-          </button>
-        )}
-      </div>
+    <div className="@container shrink-0 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]">
+      <div className="flex h-10 items-center justify-between gap-3 overflow-x-auto px-5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+        <div className="flex min-w-[7rem] max-w-sm flex-1 items-center gap-2 text-[var(--ink-muted)]">
+          <Search className="h-3.5 w-3.5 shrink-0" strokeWidth={1.6} />
+          <input
+            type="text"
+            value={search}
+            onChange={e => onChangeSearch(e.target.value)}
+            placeholder={t('metrics.searchPlaceholder')}
+            className="w-full min-w-0 bg-transparent text-sm text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:outline-none"
+          />
+          {search && (
+            <button type="button" onClick={() => onChangeSearch('')} className="shrink-0 hover:text-[var(--ink-primary)] cursor-pointer">
+              <X className="h-3.5 w-3.5" />
+            </button>
+          )}
+        </div>
 
-      <div className="ml-auto flex flex-wrap items-center gap-1.5">
-        {activeGroup?.replicate_key && xAxis !== 'record' && (
-          <Button
-            size="sm"
-            variant={aggregateEnabled ? 'default' : 'outline'}
-            onClick={onToggleAggregate}
-          >
-            <Layers className="h-3.5 w-3.5" />
-            <span>{t('metrics.seedAggregate')}</span>
+        <div className="flex shrink-0 items-center gap-1.5">
+          {activeGroup?.replicate_key && xAxis !== 'record' && (
+            <Button
+              size="sm"
+              variant={aggregateEnabled ? 'default' : 'outline'}
+              onClick={onToggleAggregate}
+              title={t('metrics.seedAggregate')}
+              aria-label={t('metrics.seedAggregate')}
+              className="shrink-0"
+            >
+              <Layers className="h-3.5 w-3.5 shrink-0" />
+              <span className="hidden @[44rem]:inline">{t('metrics.seedAggregate')}</span>
+            </Button>
+          )}
+
+          <Button size="sm" variant="ghost" onClick={onOpenNewSection} title={t('metrics.newSection')} aria-label={t('metrics.newSection')} className="shrink-0">
+            <FolderPlus className="h-3.5 w-3.5 shrink-0" />
+            <span className="hidden @[40rem]:inline">{t('metrics.newSection')}</span>
           </Button>
-        )}
 
-        <Button size="sm" variant="ghost" onClick={onOpenNewSection}>
-          <FolderPlus className="h-3.5 w-3.5" />
-          <span>{t('metrics.newSection')}</span>
-        </Button>
-
-        <Button size="sm" variant="ghost" onClick={onOpenAddPanel}>
-          <Plus className="h-3.5 w-3.5" />
-          <span>{t('metrics.addPanel')}</span>
-        </Button>
+          <Button size="sm" variant="ghost" onClick={onOpenAddPanel} title={t('metrics.addPanel')} aria-label={t('metrics.addPanel')} className="shrink-0">
+            <Plus className="h-3.5 w-3.5 shrink-0" />
+            <span className="hidden @[40rem]:inline">{t('metrics.addPanel')}</span>
+          </Button>
 
         {showSavingIndicator && (
           <span className="px-1.5 text-xs text-[var(--ink-muted)]" role="status">
@@ -473,6 +477,7 @@ export function RunsToolbar({
             </div>
           </PopoverContent>
         </Popover>
+        </div>
       </div>
     </div>
   );

@@ -230,7 +230,7 @@ export function ResizableTableHead({
       )}
       {...props}
     >
-      <div className={cn('min-w-0 truncate', canResize && 'pr-1.5', align === 'right' && 'flex justify-end')}>
+      <div className={cn('min-w-0 truncate', align === 'right' && 'flex justify-end')}>
         {children}
       </div>
       {canResize && resize && (
@@ -246,14 +246,14 @@ export function ResizableTableHead({
             resize.resetColumnWidth(colId);
           }}
           onMouseDown={e => resize.startResize(colId, e)}
-          className="absolute right-0 top-0 z-10 flex h-full w-2.5 cursor-col-resize items-center justify-end select-none touch-none"
+          className="group/resize absolute right-0 top-0 bottom-0 z-10 flex w-2 cursor-col-resize items-center justify-end select-none touch-none"
         >
           <span
             className={cn(
-              'w-[2px] rounded-full transition-all',
+              'h-full w-[2px] transition-colors',
               isResizing
-                ? 'h-full bg-[var(--accent)]'
-                : 'h-3.5 bg-[var(--border-subtle)] opacity-70 group-hover/th:bg-[var(--border-strong)] group-hover/th:opacity-100 hover:!h-full hover:!bg-[var(--accent)]',
+                ? 'bg-[var(--accent)]'
+                : 'bg-transparent group-hover/resize:bg-[var(--accent)]/45',
             )}
           />
         </div>

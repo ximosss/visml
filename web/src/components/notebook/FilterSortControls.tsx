@@ -18,12 +18,14 @@ export interface UniversalFilterPopoverProps {
   fields: FieldOption[];
   filters: StructuredFilterRule[];
   onChangeFilters: (next: StructuredFilterRule[]) => void;
+  labelClassName?: string;
 }
 
 export function UniversalFilterPopover({
   fields,
   filters,
   onChangeFilters,
+  labelClassName,
 }: UniversalFilterPopoverProps) {
   const { locale } = useI18n();
   const zh = locale === 'zh-CN';
@@ -75,11 +77,12 @@ export function UniversalFilterPopover({
         <Button
           size="sm"
           variant={filters.length > 0 ? 'secondary' : 'ghost'}
-          className={cn('h-7 gap-1 px-2 text-xs', filters.length > 0 && 'text-[var(--accent)]')}
+          className={cn('h-7 shrink-0 gap-1 px-2 text-xs', filters.length > 0 && 'text-[var(--accent)]')}
           title={zh ? '筛选' : 'Filter'}
+          aria-label={zh ? '筛选' : 'Filter'}
         >
-          <Filter className="h-3.5 w-3.5" strokeWidth={1.65} />
-          <span>{zh ? '筛选' : 'Filter'}</span>
+          <Filter className="h-3.5 w-3.5 shrink-0" strokeWidth={1.65} />
+          <span className={labelClassName}>{zh ? '筛选' : 'Filter'}</span>
           {filters.length > 0 && (
             <span className="rounded bg-[var(--accent-soft)] px-1 font-mono-num text-[10px] font-semibold text-[var(--accent)]">
               {filters.length}
@@ -182,6 +185,7 @@ export interface UniversalSortPopoverProps {
   sortBy: string;
   descending: boolean;
   onChangeSort: (field: string, descending: boolean) => void;
+  labelClassName?: string;
 }
 
 export function UniversalSortPopover({
@@ -189,10 +193,14 @@ export function UniversalSortPopover({
   sortBy,
   descending,
   onChangeSort,
+  labelClassName,
 }: UniversalSortPopoverProps) {
   const { locale } = useI18n();
   const zh = locale === 'zh-CN';
   const activeLabel = fields.find(f => f.value === sortBy)?.label ?? sortBy;
+  const sortTitle = zh
+    ? `排序：${activeLabel}（${descending ? '降序' : '升序'}）`
+    : `Sort: ${activeLabel} (${descending ? 'desc' : 'asc'})`;
 
   return (
     <Popover>
@@ -200,12 +208,13 @@ export function UniversalSortPopover({
         <Button
           size="sm"
           variant="ghost"
-          className="h-7 gap-1 px-2 text-xs"
-          title={zh ? '排序' : 'Sort'}
+          className="h-7 shrink-0 gap-1 px-2 text-xs"
+          title={sortTitle}
+          aria-label={sortTitle}
         >
-          <ArrowUpDown className="h-3.5 w-3.5" strokeWidth={1.65} />
-          <span className="max-w-[110px] truncate font-mono-num">{activeLabel}</span>
-          {descending ? <ArrowDown className="h-3 w-3 text-[var(--ink-muted)]" /> : <ArrowUp className="h-3 w-3 text-[var(--ink-muted)]" />}
+          <ArrowUpDown className="h-3.5 w-3.5 shrink-0" strokeWidth={1.65} />
+          <span className={cn('max-w-[110px] truncate font-mono-num', labelClassName)}>{activeLabel}</span>
+          {descending ? <ArrowDown className="h-3 w-3 shrink-0 text-[var(--ink-muted)]" /> : <ArrowUp className="h-3 w-3 shrink-0 text-[var(--ink-muted)]" />}
         </Button>
       </PopoverTrigger>
       <PopoverContent align="start" className="w-64 space-y-2.5 p-3 text-xs">
