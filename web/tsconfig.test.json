@@ -20,6 +20,7 @@
     "src/lib/layoutCommit.ts",
     "src/lib/artifacts.ts",
     "src/lib/rollouts.ts",
+    "src/lib/traceCompareFetch.ts",
     "src/lib/traceFields.ts",
     "src/lib/rolloutPage.ts",
     "src/lib/colors.ts",

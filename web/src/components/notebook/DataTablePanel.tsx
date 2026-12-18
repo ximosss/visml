@@ -534,7 +534,7 @@ export function CollapsibleTableSection({
     specs.push({ id: '__actions', defaultWidth: resolveIconActionColumnWidth(rootFontPx), resizable: false });
     return specs;
   }, [selectable, showRunColumn, visibleColumns, mediaKindsByCol, entry.media_kinds, rootFontPx]);
-  const colResize = useResizableColumns(colSpecs, `table:${entry.key}`);
+  const colResize = useResizableColumns(colSpecs, `table:${projectId}:${entry.key}`);
 
   function renderDataRow(row: TableRowRecord) {
     const meta = runMetaMap.get(row.run_id) ?? { label: row.run_id, color: '#2563eb' };

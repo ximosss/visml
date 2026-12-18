@@ -4,7 +4,7 @@ import { useRolloutPage } from '../../lib/useRolloutPage';
 import { useProjectResource } from '../../lib/useResourceStore';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
-  ArrowDown, ArrowUp, Columns3, GalleryThumbnails, GitCompare,
+  ArrowDown, ArrowUp, ArrowUpDown, Columns3, Filter, GalleryThumbnails, GitCompare,
   Layers, MessageSquareText, MoreHorizontal, RotateCcw, Search, X,
 } from 'lucide-react';
 import type {
@@ -45,7 +45,12 @@ import {
   type TableRowsSnapshotPayload,
 } from '../../components/notebook/DataTablePanel';
 import {
-  ActiveFilterChips, UniversalFilterPopover, UniversalSortPopover, type FieldOption,
+  ActiveFilterChips,
+  UniversalFilterPanel,
+  UniversalFilterPopover,
+  UniversalSortPanel,
+  UniversalSortPopover,
+  type FieldOption,
 } from '../../components/notebook/FilterSortControls';
 import { SampleRowsCompareDialog, TraceRowsCompareDialog } from '../../components/notebook/RowCompareDialog';
 import { TraceInspector } from '../../components/notebook/TraceViewer';
@@ -216,14 +221,16 @@ export function RolloutsView({
   const traceTbodyRef = useRef<HTMLTableSectionElement | null>(null);
   const lastTraceTbodyHeightRef = useRef<number>(0);
   const [traceLimitNotice, setTraceLimitNotice] = useState(false);
-  const [error, setError] = useState<string | null>(null);
 
   // Direct Modal Trace Viewer (clicking a trace row opens full dialog directly)
   const [openTraceId, setOpenTraceId] = useState<string | null>(initialEpisodeId);
   const [detailCache, setDetailCache] = useState<Record<string, EpisodeDetail>>({});
   const [detailLoadingId, setDetailLoadingId] = useState<string | null>(null);
+  const [detailError, setDetailError] = useState<string | null>(null);
+  const [detailRetrySeq, setDetailRetrySeq] = useState(0);
   useEffect(() => {
     setDetailCache({});
+    setDetailError(null);
     setPickedTraceMap({});
     setPickedSampleRows({});
     setTableRowSnapshots({});
@@ -245,6 +252,8 @@ export function RolloutsView({
 
   // Row-centric Compare State (Manual Pick + From Filter)
   const [compareMenuOpen, setCompareMenuOpen] = useState(false);
+  const [overflowMenuOpen, setOverflowMenuOpen] = useState(false);
+  const [overflowSection, setOverflowSection] = useState<'filter' | 'sort' | 'compare' | 'columns' | null>(null);
   const [pickedTraceMap, setPickedTraceMap] = useState<Record<string, EpisodeSummary>>({});
   const [compareTraceIds, setCompareTraceIds] = useState<string[]>([]);
   const [traceCompareOpen, setTraceCompareOpen] = useState(false);
@@ -467,9 +476,15 @@ export function RolloutsView({
 
   // Fetch opened trace detail on demand
   useEffect(() => {
-    if (!openTraceId) return;
-    if (Object.hasOwn(detailCache, openTraceId)) return;
-    setError(null);
+    if (!openTraceId) {
+      setDetailError(null);
+      return;
+    }
+    if (Object.hasOwn(detailCache, openTraceId)) {
+      setDetailError(null);
+      return;
+    }
+    setDetailError(null);
     const ctrl = new AbortController();
     setDetailLoadingId(openTraceId);
     api
@@ -479,13 +494,13 @@ export function RolloutsView({
       })
       .catch(err => {
         if (err instanceof Error && err.name === 'AbortError') return;
-        setError(err instanceof Error ? err.message : (zhRef.current ? '加载轨迹详情失败' : 'Failed to load trace details'));
+        setDetailError(err instanceof Error ? err.message : (zhRef.current ? '加载轨迹详情失败' : 'Failed to load trace details'));
       })
       .finally(() => {
         if (!ctrl.signal.aborted) setDetailLoadingId(curr => (curr === openTraceId ? null : curr));
       });
     return () => ctrl.abort();
-  }, [api, projectId, openTraceId, detailCache, cacheDetail]);
+  }, [api, projectId, openTraceId, detailCache, cacheDetail, detailRetrySeq]);
 
   const { traceFilterFields, traceSortFields, traceAllColumns, sampleLabel, hasDynamicFields } = useMemo(
     () => buildTraceFields(knownTraceDynamic, [traceSortBy, ...traceFilters.map(rule => rule.field)], zh),
@@ -572,7 +587,7 @@ export function RolloutsView({
     ],
     [visibleTraceCols, locale, rootFontPx, observedStatusLabels],
   );
-  const traceColResize = useResizableColumns(traceColSpecs, 'rollouts:traces');
+  const traceColResize = useResizableColumns(traceColSpecs, `rollouts:traces:${projectId}`);
 
   // CSS @container rem evaluates against 16px while child rem scales with rootFontPx (15..24px).
   const toolbarLabelClass = rootFontPx >= 24
@@ -589,6 +604,20 @@ export function RolloutsView({
       : rootFontPx >= 18
         ? '@[68rem]:px-2'
         : '@[62rem]:px-2';
+  const toolbarInlineControlClass = rootFontPx >= 24
+    ? 'hidden @[38rem]:inline-flex'
+    : rootFontPx >= 21
+      ? 'hidden @[34rem]:inline-flex'
+      : rootFontPx >= 18
+        ? 'hidden @[30rem]:inline-flex'
+        : 'hidden @[26rem]:inline-flex';
+  const toolbarOverflowOnlyClass = rootFontPx >= 24
+    ? '@[38rem]:hidden'
+    : rootFontPx >= 21
+      ? '@[34rem]:hidden'
+      : rootFontPx >= 18
+        ? '@[30rem]:hidden'
+        : '@[26rem]:hidden';
 
   function toggleRunSelection(runId: string) {
     autoTabResolvedProjectRef.current = projectId;
@@ -689,6 +718,7 @@ export function RolloutsView({
     });
     setCompareTraceIds(sliced.map(e => e.id));
     setCompareMenuOpen(false);
+    setOverflowMenuOpen(false);
     setTraceCompareOpen(true);
   }
 
@@ -753,6 +783,7 @@ export function RolloutsView({
     const sliced = rows.slice(0, MAX_COMPARE_SAMPLES);
     if (sliced.length < 2) return;
     setCompareMenuOpen(false);
+    setOverflowMenuOpen(false);
     setCompareSampleState({ title, rows: sliced });
   }
 
@@ -858,16 +889,17 @@ export function RolloutsView({
       {/* Right Main Area */}
       {viewMode !== 'full-table' && (
         <section className="flex min-w-0 flex-1 flex-col overflow-hidden bg-[var(--bg-canvas)]">
-          {/* Unified Single-Row Adaptive Toolbar (@container progressive density, never wraps or overlaps) */}
+          {/* Unified Single-Row Adaptive Toolbar (@container progressive density, never wraps or clips) */}
           <div className="@container shrink-0 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)]">
             <div className="flex h-11 items-center justify-between gap-1.5 px-3 text-xs @[48rem]:gap-2 @[48rem]:px-4">
-              <div className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden @[48rem]:gap-1.5">
+              <div className="flex min-w-0 flex-1 items-center gap-1 overflow-hidden @[48rem]:gap-1.5">
                 {/* Entity Switcher: Traces | Samples */}
                 <div className="inline-flex shrink-0 rounded-lg bg-[var(--bg-subtle)] p-0.5 text-xs">
                   <button
                     type="button"
                     onClick={() => {
                       userChoseTab.current = true;
+                      setOverflowSection(null);
                       setRolloutTab('traces');
                     }}
                     title={t('rollouts.viewTraces')}
@@ -886,6 +918,7 @@ export function RolloutsView({
                     type="button"
                     onClick={() => {
                       userChoseTab.current = true;
+                      setOverflowSection(null);
                       setRolloutTab('samples');
                     }}
                     title={t('rollouts.viewSamples')}
@@ -905,7 +938,7 @@ export function RolloutsView({
                 <span className="mx-0.5 h-4 w-px shrink-0 bg-[var(--border-subtle)]" />
 
                 {/* Elastic Search Input */}
-                <div className="flex w-[4.5rem] min-w-[4.5rem] max-w-[13rem] flex-1 items-center gap-1.5 rounded-lg border border-[var(--border-default)] bg-[var(--bg-canvas)] px-2 py-1 @[48rem]:px-2.5">
+                <div className="flex w-[3.5rem] min-w-[3.5rem] max-w-[13rem] flex-1 items-center gap-1.5 rounded-lg border border-[var(--border-default)] bg-[var(--bg-canvas)] px-2 py-1 @[48rem]:px-2.5">
                   <Search className="h-3.5 w-3.5 shrink-0 text-[var(--ink-muted)]" />
                   <input
                     type="text"
@@ -938,7 +971,7 @@ export function RolloutsView({
                   onChangeFilters={setActiveFilters}
                   formatField={rolloutTab === 'samples' ? (f => sampleFieldLabels.byField.get(f) ?? formatTableFieldDisplay(f, zh)) : undefined}
                   labelClassName={toolbarLabelClass}
-                  triggerClassName={toolbarBtnPadClass}
+                  triggerClassName={cn(toolbarBtnPadClass, toolbarInlineControlClass)}
                 />
 
                 {/* Universal Sort Popover */}
@@ -949,7 +982,7 @@ export function RolloutsView({
                   onChangeSort={handleGlobalSortChange}
                   formatField={rolloutTab === 'samples' ? (f => sampleFieldLabels.byField.get(f) ?? formatTableFieldDisplay(f, zh)) : undefined}
                   labelClassName={toolbarLabelClass}
-                  triggerClassName={toolbarBtnPadClass}
+                  triggerClassName={cn(toolbarBtnPadClass, toolbarInlineControlClass)}
                 />
 
                 {/* Simplified Row-Centric Compare Popover */}
@@ -958,7 +991,12 @@ export function RolloutsView({
                     <Button
                       size="sm"
                       variant={pickedCount >= 2 ? 'secondary' : 'ghost'}
-                      className={cn('h-7 shrink-0 gap-1 px-1.5 text-xs', toolbarBtnPadClass, pickedCount >= 2 && 'text-[var(--accent)]')}
+                      className={cn(
+                        'h-7 shrink-0 gap-1 px-1.5 text-xs',
+                        toolbarBtnPadClass,
+                        toolbarInlineControlClass,
+                        pickedCount >= 2 && 'text-[var(--accent)]',
+                      )}
                       title={t('rollouts.compareTitle')}
                       aria-label={t('rollouts.compareTitle')}
                     >
@@ -971,7 +1009,7 @@ export function RolloutsView({
                       )}
                     </Button>
                   </PopoverTrigger>
-                <PopoverContent align="start" className="w-64 space-y-2.5 p-2.5 text-xs">
+                <PopoverContent align="start" className="w-64 max-w-[calc(100vw-2rem)] space-y-2.5 p-2.5 text-xs">
                   <div className="space-y-1.5">
                     <div className="flex items-center justify-between text-[11px] font-medium text-[var(--ink-muted)]">
                       <span>{zh ? '已选行' : 'Selected'}</span>
@@ -1058,7 +1096,7 @@ export function RolloutsView({
                       <Button
                         size="sm"
                         variant="ghost"
-                        className={cn('h-7 shrink-0 gap-1 px-1.5 text-xs', toolbarBtnPadClass)}
+                        className={cn('h-7 shrink-0 gap-1 px-1.5 text-xs', toolbarBtnPadClass, toolbarInlineControlClass)}
                         title={t('tables.columns')}
                         aria-label={t('tables.columns')}
                       >
@@ -1066,7 +1104,7 @@ export function RolloutsView({
                         <span className={toolbarLabelClass}>{t('tables.columns')}</span>
                       </Button>
                     </PopoverTrigger>
-                  <PopoverContent align="start" className="w-56 space-y-1.5 text-xs">
+                  <PopoverContent align="start" className="w-56 max-w-[calc(100vw-2rem)] space-y-1.5 text-xs">
                     <div className="flex items-center justify-between gap-2 pb-1">
                       <span className="font-medium text-[var(--ink-secondary)]">{t('tables.columns')}</span>
                       <div className="flex items-center gap-2">
@@ -1117,7 +1155,7 @@ export function RolloutsView({
                   <Button
                     size="sm"
                     variant="outline"
-                    className={cn('h-7 shrink-0 gap-1 px-1.5 text-xs', toolbarBtnPadClass)}
+                    className={cn('h-7 shrink-0 gap-1 px-1.5 text-xs', toolbarBtnPadClass, toolbarInlineControlClass)}
                     onClick={tracePage.jumpToLatest}
                     title={zh ? '回到最新' : 'Jump to latest'}
                     aria-label={zh ? '回到最新' : 'Jump to latest'}
@@ -1139,14 +1177,278 @@ export function RolloutsView({
                     </>
                   )}
                 </span>
+                {/* Compact overflow menu shown only when inline toolbar controls collapse on narrow widths */}
+                <Popover
+                  open={overflowMenuOpen}
+                  onOpenChange={next => {
+                    setOverflowMenuOpen(next);
+                    if (!next) setOverflowSection(null);
+                  }}
+                >
+                  <PopoverTrigger asChild>
+                    <Button
+                      size="icon-sm"
+                      variant="ghost"
+                      className={cn('relative shrink-0', toolbarOverflowOnlyClass)}
+                      aria-label={zh ? '更多工具与选项' : 'More tools & options'}
+                      title={zh ? '更多工具与选项' : 'More tools & options'}
+                    >
+                      <MoreHorizontal className="h-4 w-4" strokeWidth={1.65} />
+                      {(activeFilters.length > 0 || pickedCount > 0) && (
+                        <span className="pointer-events-none absolute right-1 top-1 h-1.5 w-1.5 rounded-full bg-[var(--accent)]" />
+                      )}
+                    </Button>
+                  </PopoverTrigger>
+                  <PopoverContent align="end" className="w-72 max-w-[calc(100vw-2rem)] max-h-[75vh] space-y-2.5 overflow-y-auto p-3 text-xs">
+                    <div className="space-y-2">
+                      <div className="flex flex-wrap gap-1">
+                        <Button
+                          size="sm"
+                          variant={overflowSection === 'filter' || activeFilters.length > 0 ? 'secondary' : 'outline'}
+                          className={cn('h-7 gap-1 px-2 text-xs', activeFilters.length > 0 && 'text-[var(--accent)]')}
+                          onClick={() => setOverflowSection(s => (s === 'filter' ? null : 'filter'))}
+                        >
+                          <Filter className="h-3.5 w-3.5 shrink-0" />
+                          <span>{zh ? '筛选' : 'Filter'}</span>
+                          {activeFilters.length > 0 && (
+                            <span className="rounded bg-[var(--accent-soft)] px-1 font-mono-num text-[10px] font-semibold">
+                              {activeFilters.length}
+                            </span>
+                          )}
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant={overflowSection === 'sort' ? 'secondary' : 'outline'}
+                          className="h-7 gap-1 px-2 text-xs"
+                          onClick={() => setOverflowSection(s => (s === 'sort' ? null : 'sort'))}
+                        >
+                          <ArrowUpDown className="h-3.5 w-3.5 shrink-0" />
+                          <span>{zh ? '排序' : 'Sort'}</span>
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant={overflowSection === 'compare' || pickedCount >= 2 ? 'secondary' : 'outline'}
+                          className={cn('h-7 gap-1 px-2 text-xs', pickedCount >= 2 && 'text-[var(--accent)]')}
+                          onClick={() => setOverflowSection(s => (s === 'compare' ? null : 'compare'))}
+                        >
+                          <Layers className="h-3.5 w-3.5 shrink-0" />
+                          <span>{t('rollouts.compare')}</span>
+                          {pickedCount > 0 && (
+                            <span className="rounded bg-[var(--accent-soft)] px-1 font-mono-num text-[10px] font-semibold">
+                              {pickedCount}
+                            </span>
+                          )}
+                        </Button>
+                        {rolloutTab === 'traces' && (
+                          <Button
+                            size="sm"
+                            variant={overflowSection === 'columns' ? 'secondary' : 'outline'}
+                            className="h-7 gap-1 px-2 text-xs"
+                            onClick={() => setOverflowSection(s => (s === 'columns' ? null : 'columns'))}
+                          >
+                            <Columns3 className="h-3.5 w-3.5 shrink-0" />
+                            <span>{t('tables.columns')}</span>
+                          </Button>
+                        )}
+                      </div>
+
+                      {rolloutTab === 'traces' && tracePage.pinned && (
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          className="h-7 w-full justify-start gap-1.5 text-xs"
+                          onClick={() => {
+                            tracePage.jumpToLatest();
+                            setOverflowMenuOpen(false);
+                          }}
+                        >
+                          <RotateCcw className="h-3.5 w-3.5 shrink-0" />
+                          <span>{zh ? '回到最新' : 'Jump to latest'}</span>
+                        </Button>
+                      )}
+
+                      {overflowSection === 'filter' && (
+                        <div className="border-t border-[var(--border-subtle)] pt-2">
+                          <UniversalFilterPanel
+                            fields={activeFilterFields}
+                            filters={activeFilters}
+                            onChangeFilters={setActiveFilters}
+                            formatField={rolloutTab === 'samples' ? (f => sampleFieldLabels.byField.get(f) ?? formatTableFieldDisplay(f, zh)) : undefined}
+                          />
+                        </div>
+                      )}
+
+                      {overflowSection === 'sort' && (
+                        <div className="border-t border-[var(--border-subtle)] pt-2">
+                          <UniversalSortPanel
+                            fields={activeSortFields}
+                            sortBy={activeSortBy}
+                            descending={activeDescending}
+                            onChangeSort={handleGlobalSortChange}
+                          />
+                        </div>
+                      )}
+
+                      {overflowSection === 'compare' && (
+                        <div className="space-y-2.5 border-t border-[var(--border-subtle)] pt-2">
+                          <div className="space-y-1.5">
+                            <div className="flex items-center justify-between text-[11px] font-medium text-[var(--ink-muted)]">
+                              <span>{zh ? '已选行' : 'Selected'}</span>
+                              {pickedCount > 0 && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    if (rolloutTab === 'traces') setPickedTraceMap({});
+                                    else setPickedSampleRows({});
+                                  }}
+                                  className="text-[11px] text-[var(--ink-muted)] hover:text-[var(--ink-primary)] cursor-pointer"
+                                >
+                                  {zh ? '清空' : 'Clear'}
+                                </button>
+                              )}
+                            </div>
+                            <Button
+                              size="sm"
+                              variant="secondary"
+                              className="h-7 w-full justify-between text-xs"
+                              disabled={pickedCount < 2}
+                              onClick={() => {
+                                if (rolloutTab === 'traces') {
+                                  openTraceCompare(pickedTraceList);
+                                } else {
+                                  openSampleCompare(zh ? '已选样本行' : 'Selected rows', pickedSampleRowList);
+                                }
+                              }}
+                            >
+                              <span className="inline-flex items-center gap-1.5">
+                                <GitCompare className="h-3.5 w-3.5" />
+                                <span>{zh ? '对比所选' : 'Compare selected'}</span>
+                              </span>
+                              <span className="font-mono-num text-[11px]">{pickedCount}</span>
+                            </Button>
+                          </div>
+                          <div className="space-y-1.5 border-t border-[var(--border-subtle)] pt-2">
+                            <div className="text-[11px] font-medium text-[var(--ink-muted)]">
+                              {zh ? '当前筛选' : 'Filtered'}
+                            </div>
+                            {rolloutTab === 'traces' ? (
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                className="h-7 w-full justify-between text-xs"
+                                disabled={!tracePage.isCurrent || items.length < 2}
+                                onClick={() => openTraceCompare(items)}
+                              >
+                                <span>{zh ? '对比筛选结果' : 'Compare filtered'}</span>
+                                <span className="font-mono-num text-[11px] text-[var(--ink-muted)]">
+                                  {!tracePage.isCurrent ? '…' : `${Math.min(items.length, MAX_COMPARE_TRACES)} / ${total}`}
+                                </span>
+                              </Button>
+                            ) : comparableSampleTables.length === 0 ? (
+                              <div className="px-1 py-1 text-[11px] text-[var(--ink-muted)]">
+                                {zh ? '请展开表格或分组，至少显示 2 行' : 'Expand a table or group to show at least 2 rows'}
+                              </div>
+                            ) : (
+                              <div className="max-h-40 space-y-1 overflow-y-auto">
+                                {comparableSampleTables.map(({ entry, rows: snapRows, total: snapTotal }) => (
+                                  <button
+                                    key={entry.key}
+                                    type="button"
+                                    onClick={() => openSampleCompare(entry.key, snapRows)}
+                                    className="flex w-full items-center justify-between gap-2 rounded-lg border border-[var(--border-subtle)] px-2.5 py-1.5 text-left hover:bg-[var(--bg-hover)] cursor-pointer"
+                                  >
+                                    <span className="truncate font-mono-num text-[11.5px] text-[var(--ink-primary)]">{entry.key}</span>
+                                    <span className="shrink-0 font-mono-num text-[10.5px] text-[var(--accent)]">
+                                      {Math.min(snapRows.length, MAX_COMPARE_SAMPLES)} / {snapTotal}
+                                    </span>
+                                  </button>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      )}
+
+                      {rolloutTab === 'traces' && overflowSection === 'columns' && (
+                        <div className="space-y-1.5 border-t border-[var(--border-subtle)] pt-2">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-medium text-[var(--ink-secondary)]">{t('tables.columns')}</span>
+                            <div className="flex items-center gap-2">
+                              {traceColResize.hasCustomWidths && (
+                                <button
+                                  type="button"
+                                  onClick={traceColResize.resetAllWidths}
+                                  className="text-[11px] text-[var(--ink-muted)] hover:text-[var(--ink-primary)] cursor-pointer"
+                                >
+                                  {zh ? '重置列宽' : 'Reset widths'}
+                                </button>
+                              )}
+                              {hiddenTraceCols.size > 0 && (
+                                <button
+                                  type="button"
+                                  onClick={() => setHiddenTraceCols(new Set())}
+                                  className="text-[11px] text-[var(--accent)] cursor-pointer"
+                                >
+                                  {t('runs.showAll')}
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                          <div className="max-h-48 space-y-1 overflow-y-auto pr-1">
+                            {traceAllColumns.map(col => (
+                              <label
+                                key={col.id}
+                                title={col.title ?? col.label}
+                                className="flex items-center gap-2 rounded px-1.5 py-1 hover:bg-[var(--bg-hover)] cursor-pointer"
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={!hiddenTraceCols.has(col.id)}
+                                  onChange={() => toggleTraceColumn(col.id)}
+                                  className="accent-[var(--accent)]"
+                                />
+                                <span className="truncate whitespace-pre font-mono-num">{col.label}</span>
+                              </label>
+                            ))}
+                          </div>
+                        </div>
+                      )}
+                    </div>
+
+                    {rolloutTab === 'traces' && (
+                      <div className="space-y-2 border-t border-[var(--border-subtle)] pt-2">
+                        <div className="font-medium text-[var(--ink-primary)]">{zh ? '轨迹查看选项' : 'Trace options'}</div>
+                        <label className="flex items-center justify-between gap-2 cursor-pointer">
+                          <span className="text-[var(--ink-secondary)]">
+                            {zh ? '默认展开系统提示词' : 'Expand system prompt by default'}
+                          </span>
+                          <input
+                            type="checkbox"
+                            checked={defaultSystemExpanded}
+                            onChange={e => setDefaultSystemExpanded(e.target.checked)}
+                            className="accent-[var(--accent)]"
+                          />
+                        </label>
+                      </div>
+                    )}
+                  </PopoverContent>
+                </Popover>
+
+                {/* Standard trace options trigger on wider viewports */}
                 {rolloutTab === 'traces' && (
                   <Popover>
                     <PopoverTrigger asChild>
-                      <Button size="icon-sm" variant="ghost" className="shrink-0" aria-label={zh ? '选项' : 'Options'} title={zh ? '选项' : 'Options'}>
+                      <Button
+                        size="icon-sm"
+                        variant="ghost"
+                        className={cn('shrink-0', toolbarInlineControlClass)}
+                        aria-label={zh ? '选项' : 'Options'}
+                        title={zh ? '选项' : 'Options'}
+                      >
                         <MoreHorizontal className="h-4 w-4" strokeWidth={1.65} />
                       </Button>
                     </PopoverTrigger>
-                    <PopoverContent align="end" className="w-60 space-y-2.5 text-xs">
+                    <PopoverContent align="end" className="w-60 max-w-[calc(100vw-2rem)] space-y-2.5 text-xs">
                       <div className="font-medium text-[var(--ink-primary)]">{zh ? '轨迹查看选项' : 'Trace options'}</div>
                       <label className="flex items-center justify-between gap-2 cursor-pointer">
                         <span className="text-[var(--ink-secondary)]">
@@ -1300,12 +1602,6 @@ export function RolloutsView({
             </div>
           ) : (
             <div className="flex-1 overflow-y-auto p-4">
-              {error && (
-                <div className="mb-3 rounded-xl px-4 py-2.5 text-xs" style={{ background: 'var(--status-err-soft)', color: 'var(--status-err)' }}>
-                  {error}
-                </div>
-              )}
-
               {runs.length > 0 && selectedRunList.length === 0 ? (
                 <div className="mx-auto mt-14 max-w-md px-6 py-8 text-center text-sm text-[var(--ink-muted)]">
                   {t('rollouts.selectRunHint')}
@@ -1625,7 +1921,15 @@ export function RolloutsView({
       />
 
       {/* Direct Full Trace Dialog on Row Click (no top-right X button) */}
-      <Dialog open={openTraceId !== null} onOpenChange={open => { if (!open) setOpenTraceId(null); }}>
+      <Dialog
+        open={openTraceId !== null}
+        onOpenChange={open => {
+          if (!open) {
+            setOpenTraceId(null);
+            setDetailError(null);
+          }
+        }}
+      >
         <DialogContent className="flex h-[88vh] max-w-5xl flex-col overflow-hidden p-0">
           <DialogHeader className="sr-only">
             <DialogTitle>{openedDetail?.sample_id ?? (zh ? '轨迹详情' : 'Trace Details')}</DialogTitle>
@@ -1652,8 +1956,24 @@ export function RolloutsView({
               onOpenedInTab={() => setOpenTraceId(null)}
             />
           ) : (
-            <div className="flex flex-1 items-center justify-center p-10 text-xs text-[var(--ink-muted)]">
-              {zh ? '无法加载轨迹详情。' : 'Unable to load trace details.'}
+            <div className="flex flex-1 flex-col items-center justify-center gap-3 p-10 text-center text-xs">
+              <div
+                className="max-w-md break-words rounded-lg px-4 py-2.5"
+                style={{ background: 'var(--status-err-soft)', color: 'var(--status-err)' }}
+              >
+                {detailError ?? (zh ? '无法加载轨迹详情。' : 'Unable to load trace details.')}
+              </div>
+              {openTraceId && (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="h-7 gap-1.5 px-3 text-xs"
+                  onClick={() => setDetailRetrySeq(s => s + 1)}
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  <span>{zh ? '重试' : 'Retry'}</span>
+                </Button>
+              )}
             </div>
           )}
         </DialogContent>

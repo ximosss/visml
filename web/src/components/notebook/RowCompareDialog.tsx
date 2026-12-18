@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Columns3, X } from 'lucide-react';
+import { Columns3, RotateCcw, X } from 'lucide-react';
 import type { Api, EpisodeDetail, EpisodeSummary, TableCellValue, TableRowRecord } from '../../lib/api';
 import {
   buildSampleFieldLabels,
@@ -8,6 +8,8 @@ import {
   isMediaRef,
   isMediaRefList,
 } from '../../lib/tables';
+import { createDetailFetchCoordinator } from '../../lib/traceCompareFetch';
+import { buildTraceFields } from '../../lib/traceFields';
 import { formatCompactNumber } from '../../lib/colors';
 import { cn } from '../../lib/cn';
 import { useI18n } from '../../lib/i18n';
@@ -113,6 +115,18 @@ export function SampleRowsCompareDialog({
   const zh = locale === 'zh-CN';
   const [diffOnly, setDiffOnly] = useState(false);
   const [hiddenCols, setHiddenCols] = useState<Set<string>>(() => new Set());
+
+  useEffect(() => {
+    if (!asPage && !open) {
+      setDiffOnly(false);
+      setHiddenCols(prev => (prev.size === 0 ? prev : new Set()));
+    }
+  }, [asPage, open]);
+
+  useEffect(() => {
+    setDiffOnly(false);
+    setHiddenCols(prev => (prev.size === 0 ? prev : new Set()));
+  }, [projectId]);
 
   const allColumns = useMemo(() => {
     const seen = new Set<string>();
@@ -474,6 +488,21 @@ export function TraceRowsCompareDialog({
     return map;
   }, [episodes, detailCache]);
 
+  const metricLabelByField = useMemo(() => {
+    const rcSet = new Set<string>();
+    const scSet = new Set<string>();
+    for (const { rcEntries, scoreEntries } of metricsByEpisodeId.values()) {
+      for (const [k] of rcEntries) rcSet.add(k);
+      for (const [k] of scoreEntries) scSet.add(k);
+    }
+    const { traceAllColumns } = buildTraceFields(
+      { rc: [...rcSet], sc: [...scSet] },
+      [],
+      zh,
+    );
+    return new Map(traceAllColumns.map(col => [col.id, col.label]));
+  }, [metricsByEpisodeId, zh]);
+
   const anyMetricsPresent = useMemo(
     () => episodes.some(ep => {
       const m = metricsByEpisodeId.get(ep.id);
@@ -581,27 +610,85 @@ export function TraceRowsCompareDialog({
     [effectiveMetricsHeight, maxMetricsHeight, commitMetricsHeight],
   );
 
-  const missingIds = useMemo(
-    () => (open ? episodes.map(e => e.id).filter(id => !detailCache[id]) : []),
-    [open, episodes, detailCache],
-  );
-  const missingKey = missingIds.join(',');
+  const [errorById, setErrorById] = useState<Record<string, string>>({});
+  const fetchCoordinatorRef = useRef<ReturnType<typeof createDetailFetchCoordinator<EpisodeDetail>> | null>(null);
+  if (!fetchCoordinatorRef.current) {
+    fetchCoordinatorRef.current = createDetailFetchCoordinator<EpisodeDetail>();
+  }
+  const onLoadedDetailRef = useRef(onLoadedDetail);
+  onLoadedDetailRef.current = onLoadedDetail;
+  const zhRef = useRef(zh);
+  zhRef.current = zh;
+
+  const episodeIds = useMemo(() => episodes.map(e => e.id), [episodes]);
 
   useEffect(() => {
-    if (!open || missingIds.length === 0) return;
-    const ctrl = new AbortController();
-    for (const id of missingIds) {
-      api
-        .getEpisode(projectId, id, ctrl.signal)
-        .then(detail => {
-          if (!ctrl.signal.aborted) onLoadedDetail(detail);
-        })
-        .catch(() => {
-          // Ignore individual fetch errors; column shows fallback state
-        });
+    if (!open) {
+      setErrorById(prev => (Object.keys(prev).length === 0 ? prev : {}));
     }
-    return () => ctrl.abort();
-  }, [api, projectId, open, missingKey]);
+  }, [open]);
+
+  useEffect(() => {
+    setErrorById(prev => (Object.keys(prev).length === 0 ? prev : {}));
+  }, [projectId]);
+
+  useEffect(() => {
+    const activeIds = new Set(episodeIds);
+    setErrorById(prev => {
+      let changed = false;
+      const next: Record<string, string> = {};
+      for (const [id, msg] of Object.entries(prev)) {
+        if (activeIds.has(id) && !detailCache[id]) {
+          next[id] = msg;
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [episodeIds, detailCache]);
+
+  useEffect(() => {
+    const cachedIds = new Set(Object.keys(detailCache));
+    const failedIds = new Set(Object.keys(errorById));
+    fetchCoordinatorRef.current?.sync({
+      scopeKey: projectId,
+      active: open,
+      wantedIds: episodeIds,
+      cachedIds,
+      failedIds,
+      fetchOne: (id, signal) => api.getEpisode(projectId, id, signal),
+      onSuccess: (id, detail) => {
+        setErrorById(prev => {
+          if (!(id in prev)) return prev;
+          const next = { ...prev };
+          delete next[id];
+          return next;
+        });
+        onLoadedDetailRef.current(detail);
+      },
+      onError: (id, err) => {
+        const message = err instanceof Error && err.message
+          ? err.message
+          : (zhRef.current ? '加载轨迹详情失败' : 'Failed to load trace details');
+        setErrorById(prev => (prev[id] === message ? prev : { ...prev, [id]: message }));
+      },
+    });
+  }, [api, projectId, open, episodeIds, detailCache, errorById]);
+
+  useEffect(() => () => {
+    fetchCoordinatorRef.current?.abortAll();
+  }, []);
+
+  const retryEpisode = useCallback((id: string) => {
+    fetchCoordinatorRef.current?.cancel(id);
+    setErrorById(prev => {
+      if (!(id in prev)) return prev;
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+  }, []);
 
   return (
     <DialogOrPage
@@ -727,22 +814,34 @@ export function TraceRowsCompareDialog({
                     >
                       {totalMetricCount > 0 ? (
                         <div className="flex flex-wrap gap-1.5 font-mono-num text-[10.5px]">
-                          {rcEntries.map(([k, v]) => (
-                            <span
-                              key={`rc-${k}`}
-                              className="max-w-full break-all rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[var(--ink-secondary)]"
-                            >
-                              {k}={formatCompactNumber(v, 3)}
-                            </span>
-                          ))}
-                          {scoreEntries.map(([k, v]) => (
-                            <span
-                              key={`sc-${k}`}
-                              className="max-w-full break-all rounded bg-[var(--accent-soft)]/60 px-1.5 py-0.5 text-[var(--ink-primary)]"
-                            >
-                              {k}={typeof v === 'number' ? formatCompactNumber(v, 3) : String(v)}
-                            </span>
-                          ))}
+                          {rcEntries.map(([k, v]) => {
+                            const fieldId = `reward_components.${k}`;
+                            const label = metricLabelByField.get(fieldId) ?? k;
+                            const formatted = formatCompactNumber(v, 3);
+                            return (
+                              <span
+                                key={`rc-${k}`}
+                                title={`${fieldId}=${formatted}`}
+                                className="max-w-full whitespace-pre-wrap break-all rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[var(--ink-secondary)]"
+                              >
+                                {label}={formatted}
+                              </span>
+                            );
+                          })}
+                          {scoreEntries.map(([k, v]) => {
+                            const fieldId = `scores.${k}`;
+                            const label = metricLabelByField.get(fieldId) ?? k;
+                            const formatted = typeof v === 'number' ? formatCompactNumber(v, 3) : String(v);
+                            return (
+                              <span
+                                key={`sc-${k}`}
+                                title={`${fieldId}=${formatted}`}
+                                className="max-w-full whitespace-pre-wrap break-all rounded bg-[var(--accent-soft)]/60 px-1.5 py-0.5 text-[var(--ink-primary)]"
+                              >
+                                {label}={formatted}
+                              </span>
+                            );
+                          })}
                         </div>
                       ) : (
                         <div className="text-[11px] text-[var(--ink-muted)]">
@@ -809,6 +908,24 @@ export function TraceRowsCompareDialog({
                     collapseAllSignal={collapseSignal}
                     expandAllSignal={expandSignal}
                   />
+                ) : errorById[ep.id] ? (
+                  <div className="flex flex-col items-center justify-center gap-2.5 px-4 py-10 text-center text-xs">
+                    <div
+                      className="max-w-full break-words rounded-lg px-3 py-2"
+                      style={{ background: 'var(--status-err-soft)', color: 'var(--status-err)' }}
+                    >
+                      {errorById[ep.id]}
+                    </div>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      className="h-7 gap-1.5 px-2.5 text-xs"
+                      onClick={() => retryEpisode(ep.id)}
+                    >
+                      <RotateCcw className="h-3.5 w-3.5" />
+                      <span>{zh ? '重试' : 'Retry'}</span>
+                    </Button>
+                  </div>
                 ) : (
                   <div className="py-10 text-center text-xs text-[var(--ink-muted)]">
                     {zh ? '正在加载轨迹…' : 'Loading trace…'}
