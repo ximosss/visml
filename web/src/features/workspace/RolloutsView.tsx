@@ -1018,12 +1018,12 @@ export function RolloutsView({
                         size="sm"
                         variant="outline"
                         className="h-7 w-full justify-between text-xs"
-                        disabled={traceDataStale || items.length < 2}
+                        disabled={!tracePage.isCurrent || items.length < 2}
                         onClick={() => openTraceCompare(items)}
                       >
                         <span>{zh ? '对比筛选结果' : 'Compare filtered'}</span>
                         <span className="font-mono-num text-[11px] text-[var(--ink-muted)]">
-                          {traceDataStale ? '…' : `${Math.min(items.length, MAX_COMPARE_TRACES)} / ${total}`}
+                          {!tracePage.isCurrent ? '…' : `${Math.min(items.length, MAX_COMPARE_TRACES)} / ${total}`}
                         </span>
                       </Button>
                     ) : comparableSampleTables.length === 0 ? (
@@ -1092,7 +1092,11 @@ export function RolloutsView({
                     </div>
                     <div className="max-h-56 space-y-1 overflow-y-auto pr-1">
                       {traceAllColumns.map(col => (
-                        <label key={col.id} className="flex items-center gap-2 rounded px-1.5 py-1 hover:bg-[var(--bg-hover)] cursor-pointer">
+                        <label
+                          key={col.id}
+                          title={col.title ?? col.label}
+                          className="flex items-center gap-2 rounded px-1.5 py-1 hover:bg-[var(--bg-hover)] cursor-pointer"
+                        >
                           <input
                             type="checkbox"
                             checked={!hiddenTraceCols.has(col.id)}

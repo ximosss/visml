@@ -108,7 +108,7 @@ export function Select({
                       mono && 'font-mono-num',
                       isSelected
                         ? 'bg-[var(--bg-subtle)] font-medium text-[var(--ink-primary)]'
-                        : 'text-[var(--ink-primary)] hover:bg-[var(--bg-hover)]',
+                        : 'text-[var(--ink-primary)] enabled:hover:bg-[var(--bg-hover)]',
                     )}
                   >
                     <span className="min-w-0 flex-1 truncate whitespace-pre">{opt.label}</span>

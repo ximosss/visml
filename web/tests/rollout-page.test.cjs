@@ -38,6 +38,9 @@ test('bulk selection and filtered comparison use expanded groups in display orde
   assert.deepEqual(grouped.pageRowsInRenderOrder, ['a1', 'a2', 'b1', 'b2']);
   assert.deepEqual(grouped.visibleSelectableRows, ['a1', 'a2']);
   assert.deepEqual(resolveSamplePageRows(rows, groups, {}).visibleSelectableRows, grouped.pageRowsInRenderOrder);
+  assert.deepEqual(resolveSamplePageRows(rows, groups, {}, true).visibleSelectableRows, ['a1', 'a2']);
+  assert.deepEqual(resolveSamplePageRows(rows, groups, { beta: true }, true).visibleSelectableRows, ['a1', 'a2', 'b1', 'b2']);
+  assert.deepEqual(resolveSamplePageRows(rows, groups, { alpha: false }, true).visibleSelectableRows, []);
   assert.deepEqual(resolveSamplePageRows(rows, groups, { alpha: false, beta: false }).visibleSelectableRows, []);
   assert.equal(resolveSamplePageRows(rows, null, { beta: false }).visibleSelectableRows, rows);
 });

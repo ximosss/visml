@@ -249,16 +249,30 @@ export function toTableQuerySort(
   return { sort_by: sortField, sort_scope: 'cell' };
 }
 
+export function isRunGroupExpanded(
+  expanded: Readonly<Record<string, boolean>>,
+  runId: string,
+  groupIndex: number,
+  defaultExpandOnlyFirst = false,
+): boolean {
+  const explicit = expanded[runId];
+  if (explicit !== undefined) return explicit;
+  return defaultExpandOnlyFirst ? groupIndex === 0 : true;
+}
+
 /** Manual selections survive collapsing groups. New bulk actions follow the rendered rows. */
 export function resolveSamplePageRows<T>(
   rows: T[],
   groups: readonly [string, T[]][] | null,
   expanded: Readonly<Record<string, boolean>>,
+  defaultExpandOnlyFirst = false,
 ) {
   if (!groups) return { pageRowsInRenderOrder: rows, visibleSelectableRows: rows };
   return {
     pageRowsInRenderOrder: groups.flatMap(([, items]) => items),
-    visibleSelectableRows: groups.flatMap(([id, items]) => expanded[id] === false ? [] : items),
+    visibleSelectableRows: groups.flatMap(([id, items], idx) =>
+      isRunGroupExpanded(expanded, id, idx, defaultExpandOnlyFirst) ? items : [],
+    ),
   };
 }
 

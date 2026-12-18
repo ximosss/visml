@@ -44,6 +44,7 @@ export function useRolloutPage<T extends { offset: number; total: number; snapsh
     prevOffset.current = offset;
     prevRestart.current = restart;
     if (!enabled || !visible) {
+      if (latest.current.searchPending || latest.current.noRuns) setError(null);
       setLoading(false);
       return;
     }

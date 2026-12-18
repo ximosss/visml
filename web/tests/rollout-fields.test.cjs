@@ -36,3 +36,29 @@ test('trace menus and headers disambiguate system, component and score names wit
       [{ field, op: 'eq', value: '2' }]);
   }
 });
+
+test('empty and control-character trace keys render non-empty unique labels and disable empty-key queries', () => {
+  for (const zh of [false, true]) {
+    const { traceFilterFields, traceSortFields, traceAllColumns } = buildTraceFields({
+      rc: [''],
+      sc: ['', 'a\u000bb', 'a\u00a0b', 'a b'],
+    }, [], zh);
+    for (const fields of [traceFilterFields, traceSortFields, traceAllColumns]) {
+      assert.equal(new Set(fields.map(f => f.label)).size, fields.length);
+      assert.ok(fields.every(f => f.label.length > 0));
+    }
+    for (const emptyId of ['scores.', 'reward_components.']) {
+      const col = traceAllColumns.find(c => c.id === emptyId);
+      const flt = traceFilterFields.find(f => f.value === emptyId);
+      const srt = traceSortFields.find(f => f.value === emptyId);
+      assert.equal(col.label, JSON.stringify(emptyId));
+      assert.equal(col.disabled, true);
+      assert.equal(flt.disabled, true);
+      assert.equal(srt.disabled, true);
+      assert.ok(col.title && col.title.length > 0);
+    }
+    assert.equal(traceAllColumns.find(c => c.id === 'scores.a\u000bb').label, JSON.stringify('scores.a\u000bb'));
+    assert.equal(traceAllColumns.find(c => c.id === 'scores.a\u00a0b').label, JSON.stringify('scores.a\u00a0b'));
+    assert.equal(traceAllColumns.find(c => c.id === 'scores.a b').label, 'a b');
+  }
+});

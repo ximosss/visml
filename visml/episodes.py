@@ -1117,8 +1117,12 @@ def list_episodes(
                 raise ValueError("Invalid filter field")
             if not isinstance(op, str) or op not in _EPISODE_FILTER_OPS:
                 raise ValueError(f"Invalid filter op: {op}")
-            # Nested keys are literal, including any trailing whitespace.
-            if not field.startswith(("scores.", "reward_components.")):
+            # Nested keys are literal, including any trailing whitespace,
+            # but an empty nested key ("scores." / "reward_components.") is invalid.
+            if field.startswith(("scores.", "reward_components.")):
+                if field in ("scores.", "reward_components."):
+                    raise ValueError("Invalid filter field")
+            else:
                 field = field.strip()
             norm_filters.append((field, op, rule.get("value")))
     needle = (

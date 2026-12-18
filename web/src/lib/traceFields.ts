@@ -7,6 +7,23 @@ interface TraceField {
   title?: string;
 }
 
+function needsLiteralTraceLabel(key: string): boolean {
+  if (!key || key.trim() !== key || key.startsWith('"') || key.includes('  ')) return true;
+  for (const ch of key) {
+    const code = ch.codePointAt(0) ?? 0;
+    if (
+      code < 0x20
+      || code === 0x7f
+      || (code >= 0x80 && /\s/.test(ch))
+      || ch === '\u200b'
+      || ch === '\ufeff'
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /** The picker, chips, sort menu and headers must agree on the exact field. */
 export function buildTraceFields(
   known: { rc: readonly string[]; sc: readonly string[] },
@@ -38,9 +55,19 @@ export function buildTraceFields(
     // Qualify ambiguous names, including literals that themselves look qualified.
     const qualify = reserved.has(key.toLowerCase()) || (rc.has(key) && sc.has(key))
       || key.startsWith('scores.') || key.startsWith('reward_components.');
-    const label = key.trim() !== key || /[\t\r\n]| {2}/.test(key) || key.startsWith('"')
+    const label = needsLiteralTraceLabel(key)
       ? JSON.stringify(value)
       : qualify ? value : key;
+    if (!key) {
+      return {
+        value,
+        label,
+        disabled: true,
+        title: zh
+          ? '字段名为空，无法筛选或排序'
+          : 'Empty field key. Filtering and sorting are disabled.',
+      };
+    }
     if (isQueryableField(value)) return { value, label };
     return {
       value, label, disabled: true,

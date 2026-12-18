@@ -543,3 +543,10 @@ def test_nested_filter_preserves_literal_key_whitespace(runs, prefix):
             filters=[{"field": f"{prefix}.{suffix}", "op": "eq", "value": "1"}],
         )
         assert [row["step"] for row in page["items"]] == [expected]
+    with pytest.raises(ValueError, match="Invalid filter field"):
+        episodes.list_episodes(
+            runs,
+            filters=[{"field": f"{prefix}.", "op": "eq", "value": "1"}],
+        )
+    with pytest.raises(ValueError, match="Invalid episode sort key"):
+        episodes.list_episodes(runs, sort_by=f"{prefix}.")

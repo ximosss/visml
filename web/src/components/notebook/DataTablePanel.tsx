@@ -14,6 +14,7 @@ import {
   isMediaRef,
   isMediaRefList,
   isQueryableTableColumn,
+  isRunGroupExpanded,
   MAX_TABLE_FIELD_LENGTH,
   partitionTableFilters,
   parseSampleCellField,
@@ -386,22 +387,6 @@ export function CollapsibleTableSection({
   const canGroupByRun = availableRunIds.length > 1;
   const isGroupedView = canGroupByRun && groupByRun && groupedByRun.length > 1;
 
-  // Initialize collapsible run group states (only 1st expanded when defaultExpandOnlyFirstRunGroup is true)
-  useEffect(() => {
-    if (groupedByRun.length === 0) return;
-    setExpandedRunGroups(prev => {
-      let changed = false;
-      const next = { ...prev };
-      groupedByRun.forEach(([rid], idx) => {
-        if (next[rid] === undefined) {
-          next[rid] = defaultExpandOnlyFirstRunGroup ? idx === 0 : true;
-          changed = true;
-        }
-      });
-      return changed ? next : prev;
-    });
-  }, [groupedByRun, defaultExpandOnlyFirstRunGroup]);
-
   function handleSortHeader(col: string) {
     const cellCol = parseSampleCellField(col);
     if (cellCol !== null && !isQueryableTableColumn(cellCol)) return;
@@ -435,8 +420,8 @@ export function CollapsibleTableSection({
   }
 
   const { pageRowsInRenderOrder, visibleSelectableRows } = useMemo(
-    () => resolveSamplePageRows(rows, isGroupedView ? groupedByRun : null, expandedRunGroups),
-    [rows, isGroupedView, groupedByRun, expandedRunGroups],
+    () => resolveSamplePageRows(rows, isGroupedView ? groupedByRun : null, expandedRunGroups, defaultExpandOnlyFirstRunGroup),
+    [rows, isGroupedView, groupedByRun, expandedRunGroups, defaultExpandOnlyFirstRunGroup],
   );
 
   // Filtered comparison and the header checkbox use the same visible rows.
@@ -1223,9 +1208,9 @@ export function CollapsibleTableSection({
                     </td>
                   </tr>
                 ) : isGroupedView
-                  ? groupedByRun.map(([rid, groupRows]) => {
+                  ? groupedByRun.map(([rid, groupRows], groupIdx) => {
                       const meta = runMetaMap.get(rid) ?? { label: rid, color: '#2563eb' };
-                      const groupOpen = expandedRunGroups[rid] ?? true;
+                      const groupOpen = isRunGroupExpanded(expandedRunGroups, rid, groupIdx, defaultExpandOnlyFirstRunGroup);
                       const dimmed = hoverRunId !== null && hoverRunId !== rid;
                       const groupPickedCount = selectable
                         ? groupRows.reduce((acc, r) => acc + (selectedRowIds?.has(r.id) ? 1 : 0), 0)
