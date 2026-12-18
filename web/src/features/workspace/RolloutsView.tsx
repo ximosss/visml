@@ -1,3 +1,5 @@
+import { buildTraceFields } from '../../lib/traceFields';
+import { serializeFilterRules } from '../../lib/rolloutFields';
 import { useRolloutPage } from '../../lib/useRolloutPage';
 import { useProjectResource } from '../../lib/useResourceStore';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
@@ -16,7 +18,6 @@ import {
   isQueryableTableColumn,
   MAX_TABLE_FIELD_LENGTH,
   sampleCellField,
-  serializeFilterRules,
 } from '../../lib/tables';
 import { formatCompactNumber, runColor, shortRunLabel } from '../../lib/colors';
 import { cn } from '../../lib/cn';
@@ -486,50 +487,10 @@ export function RolloutsView({
     return () => ctrl.abort();
   }, [api, projectId, openTraceId, detailCache, cacheDetail]);
 
-  // Dynamic fields for Traces Filter / Sort / Columns (monotonic across loads & empty filtered results)
-  const { dynamicTraceKeys, duplicateDynamicKeys, traceFilterFields, traceSortFields } = useMemo(() => {
-    const rcKeys = new Set<string>(knownTraceDynamic.rc);
-    const scKeys = new Set<string>(knownTraceDynamic.sc);
-    for (const item of items) {
-      for (const k of Object.keys(item.reward_components ?? {})) rcKeys.add(k);
-      for (const k of Object.keys(item.scores ?? {})) scKeys.add(k);
-    }
-    for (const rule of traceFilters) {
-      if (rule.field.startsWith('reward_components.')) rcKeys.add(rule.field.slice('reward_components.'.length));
-      if (rule.field.startsWith('scores.')) scKeys.add(rule.field.slice('scores.'.length));
-    }
-    if (traceSortBy.startsWith('reward_components.')) rcKeys.add(traceSortBy.slice('reward_components.'.length));
-    if (traceSortBy.startsWith('scores.')) scKeys.add(traceSortBy.slice('scores.'.length));
-
-    const extra: string[] = [
-      ...[...rcKeys].sort().map(k => `reward_components.${k}`),
-      ...[...scKeys].sort().map(k => `scores.${k}`),
-    ];
-    const duplicateDynamicKeys = new Set<string>([...rcKeys].filter(k => scKeys.has(k)));
-    const dynamicLabel = (fullKey: string) => {
-      const bare = fullKey.replace(/^(reward_components|scores)\./, '');
-      return duplicateDynamicKeys.has(bare) ? fullKey : bare;
-    };
-    const base: FieldOption[] = [
-      { value: 'step', label: zh ? '步数' : 'Step' },
-      { value: 'status', label: zh ? '状态' : 'Status' },
-      { value: 'reward', label: zh ? '奖励' : 'Reward' },
-      { value: 'sample_id', label: zh ? '样本 ID' : 'Sample ID' },
-      { value: 'num_turns', label: zh ? '轮数' : 'Turns' },
-      { value: 'num_tokens', label: 'Tokens' },
-      { value: 'split', label: zh ? '划分' : 'Split' },
-      { value: 'run_id', label: zh ? '实验' : 'Run' },
-      { value: 'sampling_group', label: zh ? '采样分组' : 'Sampling group' },
-      ...extra.map(k => ({ value: k, label: dynamicLabel(k) })),
-    ];
-    const sortable: FieldOption[] = base.filter(f => f.value !== 'sampling_group');
-    return {
-      dynamicTraceKeys: extra,
-      duplicateDynamicKeys,
-      traceFilterFields: base,
-      traceSortFields: sortable,
-    };
-  }, [knownTraceDynamic, items, traceFilters, traceSortBy, zh]);
+  const { traceFilterFields, traceSortFields, traceAllColumns, sampleLabel, hasDynamicFields } = useMemo(
+    () => buildTraceFields(knownTraceDynamic, [traceSortBy, ...traceFilters.map(rule => rule.field)], zh),
+    [knownTraceDynamic, traceFilters, traceSortBy, zh],
+  );
 
   // Unified collision-free labels & queryability constraints for all Samples columns
   const allSampleColumns = useMemo(() => {
@@ -575,22 +536,6 @@ export function RolloutsView({
     return out;
   }, [allSampleColumns, sampleFieldLabels, zh]);
 
-  // Trace column definitions
-  const traceAllColumns = useMemo(
-    () => [
-      { id: 'run_id', label: zh ? '实验' : 'Run' },
-      { id: 'step', label: zh ? '步数' : 'Step' },
-      { id: 'reward', label: zh ? '奖励' : 'Reward' },
-      { id: 'status', label: zh ? '状态' : 'Status' },
-      { id: 'turns', label: zh ? '轮数 / Token' : 'Turns / Tokens' },
-      { id: 'split', label: zh ? '划分' : 'Split' },
-      ...dynamicTraceKeys.map(k => {
-        const bare = k.replace(/^(reward_components|scores)\./, '');
-        return { id: k, label: duplicateDynamicKeys.has(bare) ? k : bare };
-      }),
-    ],
-    [zh, dynamicTraceKeys, duplicateDynamicKeys],
-  );
   const visibleTraceCols = useMemo(
     () => traceAllColumns.filter(c => !hiddenTraceCols.has(c.id)),
     [traceAllColumns, hiddenTraceCols],
@@ -1154,7 +1099,7 @@ export function RolloutsView({
                             onChange={() => toggleTraceColumn(col.id)}
                             className="accent-[var(--accent)]"
                           />
-                          <span className="truncate font-mono-num">{col.label}</span>
+                          <span className="truncate whitespace-pre font-mono-num">{col.label}</span>
                         </label>
                       ))}
                     </div>
@@ -1361,7 +1306,7 @@ export function RolloutsView({
                 <div className="mx-auto mt-14 max-w-md px-6 py-8 text-center text-sm text-[var(--ink-muted)]">
                   {t('rollouts.selectRunHint')}
                 </div>
-              ) : !traceDataStale && !tracePage.error && items.length === 0 && !debouncedSearch && activeFilters.length === 0 && dynamicTraceKeys.length === 0 ? (
+              ) : !traceDataStale && !tracePage.error && items.length === 0 && !debouncedSearch && activeFilters.length === 0 && !hasDynamicFields ? (
                 <div className="mx-auto mt-14 max-w-md px-6 py-8 text-center space-y-2">
                   <MessageSquareText className="mx-auto h-6 w-6 text-[var(--ink-muted)]" strokeWidth={1.5} />
                   <div className="text-sm font-medium text-[var(--ink-primary)]">
@@ -1465,7 +1410,7 @@ export function RolloutsView({
                               onClick={() => handleTraceSortHeader('sample_id')}
                               className="inline-flex max-w-full items-center gap-1 truncate hover:text-[var(--ink-primary)] cursor-pointer"
                             >
-                              <span className="truncate">{zh ? '样本 / 任务' : 'Sample / Task'}</span>
+                              <span className="truncate">{sampleLabel}</span>
                               {traceSortBy === 'sample_id' && (traceDescending ? <ArrowDown className="h-3 w-3 shrink-0" /> : <ArrowUp className="h-3 w-3 shrink-0" />)}
                             </button>
                           </ResizableTableHead>
@@ -1479,14 +1424,15 @@ export function RolloutsView({
                                 resize={traceColResize}
                                 align={isRight ? 'right' : 'left'}
                                 className="whitespace-nowrap"
-                                title={col.label}
+                                title={col.title ?? col.label}
                               >
                                 <button
                                   type="button"
+                                  disabled={col.disabled}
                                   onClick={() => handleTraceSortHeader(col.id)}
-                                  className="inline-flex max-w-full items-center gap-1 truncate font-mono-num hover:text-[var(--ink-primary)] cursor-pointer"
+                                  className="inline-flex max-w-full items-center gap-1 truncate font-mono-num hover:text-[var(--ink-primary)] cursor-pointer disabled:cursor-not-allowed disabled:opacity-60"
                                 >
-                                  <span className="truncate">{col.label}</span>
+                                  <span className="truncate whitespace-pre">{col.label}</span>
                                   {traceSortBy === sortKey && (traceDescending ? <ArrowDown className="h-3 w-3 shrink-0" /> : <ArrowUp className="h-3 w-3 shrink-0" />)}
                                 </button>
                               </ResizableTableHead>

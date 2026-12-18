@@ -525,3 +525,21 @@ def test_import_episodes_jsonl_enforces_global_buffer_budget(tmp_path, monkeypat
     bad_path.write_text('{"step": 1, "sample_id": "s1"}\n', encoding="utf-8")
     with pytest.raises(ValueError, match="requires run_id"):
         episodes.import_episodes_jsonl(project, bad_path)
+
+
+@pytest.mark.parametrize("prefix", ["scores", "reward_components"])
+def test_nested_filter_preserves_literal_key_whitespace(runs, prefix):
+    for i in (1, 2):
+        episodes.record_episode(
+            runs,
+            "r1",
+            step=i,
+            sample_id=f"row-{i}",
+            **{prefix: {"metric": 3 - i, "metric ": i}},
+        )
+    for suffix, expected in [("metric", 2), ("metric ", 1)]:
+        page = episodes.list_episodes(
+            runs,
+            filters=[{"field": f"{prefix}.{suffix}", "op": "eq", "value": "1"}],
+        )
+        assert [row["step"] for row in page["items"]] == [expected]

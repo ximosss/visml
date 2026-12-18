@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { ArrowDown, ArrowUp, ArrowUpDown, Filter, Plus, X } from 'lucide-react';
 import type { StructuredFilterOp, StructuredFilterRule } from '../../lib/extendedTypes';
-import { formatFilterOp } from '../../lib/tables';
+import { formatFilterOp } from '../../lib/rolloutFields';
 import { cn } from '../../lib/cn';
 import { useI18n } from '../../lib/i18n';
 import { Button } from '../ui/button';

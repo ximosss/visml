@@ -1117,7 +1117,10 @@ def list_episodes(
                 raise ValueError("Invalid filter field")
             if not isinstance(op, str) or op not in _EPISODE_FILTER_OPS:
                 raise ValueError(f"Invalid filter op: {op}")
-            norm_filters.append((field.strip(), op, rule.get("value")))
+            # Nested keys are literal, including any trailing whitespace.
+            if not field.startswith(("scores.", "reward_components.")):
+                field = field.strip()
+            norm_filters.append((field, op, rule.get("value")))
     needle = (
         search.strip().lower() if isinstance(search, str) and search.strip() else None
     )

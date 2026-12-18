@@ -1,7 +1,11 @@
+import { isQueryableField as isQueryableTableColumn, serializeFilterRules } from './rolloutFields';
 import type {
   MediaRef, StructuredFilterOp, StructuredFilterRule, TableCatalogEntry, TableCellValue,
   TableFieldScope, TableFilterRulePayload, TableRowRecord,
 } from './extendedTypes';
+
+export { isQueryableTableColumn, serializeFilterRules };
+export { MAX_QUERY_FIELD_LENGTH as MAX_TABLE_FIELD_LENGTH } from './rolloutFields';
 
 const SAMPLE_COL_HINTS = new Set([
   'sample_id',
@@ -27,25 +31,8 @@ export function isSummaryTableEntry(entry: TableCatalogEntry): boolean {
   return !entry.columns.some(c => SAMPLE_COL_HINTS.has(c.toLowerCase()));
 }
 
-export function formatFilterOp(op: StructuredFilterOp): string {
-  if (op === 'eq') return '=';
-  if (op === 'ne') return '≠';
-  if (op === 'gt') return '>';
-  if (op === 'gte') return '≥';
-  if (op === 'lt') return '<';
-  if (op === 'lte') return '≤';
-  return '~';
-}
-
 export const SAMPLE_CELL_FIELD_PREFIX = 'cell:';
 export const SAMPLE_META_FIELD_PREFIX = 'meta:';
-/** Must stay aligned with `MAX_TABLE_FIELD_LENGTH` in `visml/tables.py`. */
-export const MAX_TABLE_FIELD_LENGTH = 256;
-
-export function isQueryableTableColumn(colName: string): boolean {
-  return colName.length > 0 && colName.length <= MAX_TABLE_FIELD_LENGTH;
-}
-
 const SYSTEM_TABLE_FIELDS = new Set([
   'run',
   'run_id',
@@ -311,25 +298,6 @@ export function resolveTableSortField(
     return tableColumns.has(cellCol) && isQueryableTableColumn(cellCol) ? sortBy : 'step';
   }
   return tableColumns.has(sortBy) && isQueryableTableColumn(sortBy) ? sampleCellField(sortBy) : 'step';
-}
-
-export function serializeFilterRules(
-  rules: readonly StructuredFilterRule[],
-): Array<{ field: string; op: StructuredFilterOp; value: string }> {
-  const out: Array<{ field: string; op: StructuredFilterOp; value: string }> = [];
-  for (const r of rules) {
-    const value = r.value.trim();
-    if (!value) continue;
-    const cellCol = parseSampleCellField(r.field);
-    if (cellCol !== null) {
-      out.push({ field: r.field, op: r.op, value });
-      continue;
-    }
-    const trimmedField = r.field.trim();
-    if (!trimmedField) continue;
-    out.push({ field: trimmedField, op: r.op, value });
-  }
-  return out;
 }
 
 export function cellDiffSignature(value: TableCellValue | undefined): string {

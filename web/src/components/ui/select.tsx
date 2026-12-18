@@ -104,7 +104,7 @@ export function Select({
                       setOpen(false);
                     }}
                     className={cn(
-                      'flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-xs leading-snug transition-colors cursor-pointer disabled:pointer-events-none disabled:opacity-40',
+                      'flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-xs leading-snug transition-colors cursor-pointer disabled:cursor-not-allowed disabled:opacity-40',
                       mono && 'font-mono-num',
                       isSelected
                         ? 'bg-[var(--bg-subtle)] font-medium text-[var(--ink-primary)]'

@@ -1,3 +1,4 @@
+import { formatFilterOp } from '../../lib/rolloutFields';
 import { useRolloutPage } from '../../lib/useRolloutPage';
 import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -8,7 +9,6 @@ import type {
 } from '../../lib/api';
 import {
   buildSampleFieldLabels,
-  formatFilterOp,
   formatTableFieldDisplay,
   formatVisibleColumnName,
   isMediaRef,
