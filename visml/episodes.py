@@ -44,6 +44,8 @@ from visml.storage import StaleWrite, data_root, db, digest, dumps
 MAX_BYTES = 16_000_000
 MAX_BATCH_BYTES = 64 * 1024 * 1024
 MAX_BATCH_EPISODES = 256
+DEFAULT_IMPORT_BUFFER_BYTES = 16 * 1024 * 1024
+DEFAULT_IMPORT_BUFFER_EPISODES = MAX_BATCH_EPISODES
 MAX_TOKENS = 131_072
 MAX_STREAMS = 64
 MAX_EVENTS = 10_000
@@ -425,6 +427,8 @@ def record_episodes_iter(
             flush()
         pending.append(entry)
         pending_bytes += entry_bytes
+        if len(pending) >= batch_size or pending_bytes >= MAX_BATCH_BYTES:
+            flush()
 
     flush()
     return {"processed": processed, "batches": batches}
@@ -448,32 +452,61 @@ def import_episodes_jsonl(
     run_id: str | None = None,
     batch_size: int = MAX_BATCH_EPISODES,
     max_line_bytes: int = MAX_BYTES,
+    max_buffered_episodes: int = DEFAULT_IMPORT_BUFFER_EPISODES,
+    max_buffered_bytes: int = DEFAULT_IMPORT_BUFFER_BYTES,
 ) -> dict[str, int]:
     """Stream-import a local JSONL file of episodes with bounded memory and lock windows."""
     if type(batch_size) is not int or not 1 <= batch_size <= MAX_BATCH_EPISODES:
         raise ValueError(f"batch_size must be an integer in 1..{MAX_BATCH_EPISODES}")
     if type(max_line_bytes) is not int or max_line_bytes < 1024:
         raise ValueError("max_line_bytes must be an integer >= 1024")
+    if type(max_buffered_episodes) is not int or max_buffered_episodes < 1:
+        raise ValueError("max_buffered_episodes must be an integer >= 1")
+    if type(max_buffered_bytes) is not int or max_buffered_bytes < 1:
+        raise ValueError("max_buffered_bytes must be an integer >= 1")
     if run_id is not None:
         _text(run_id, "run_id")
 
     resolved = Path(path).resolve()
     pending_by_run: dict[str, list[tuple[dict, str, str]]] = {}
     bytes_by_run: dict[str, int] = {}
+    # Exact distinct-run counter: O(1) when --run is fixed; otherwise stores only short
+    # distinct run_id strings (bounded by project run cardinality, negligible vs payloads).
     seen_runs: set[str] = set()
+    saw_fixed_run = False
+    total_pending_episodes = 0
+    total_pending_bytes = 0
     processed = 0
     batches = 0
 
     def flush_run(target_run: str) -> None:
-        nonlocal processed, batches
-        buf = pending_by_run.get(target_run)
+        nonlocal processed, batches, total_pending_episodes, total_pending_bytes
+        buf = pending_by_run.pop(target_run, None)
+        buf_bytes = bytes_by_run.pop(target_run, 0)
         if not buf:
             return
         commit_episodes(project, target_run, buf, writer_token=None)
         processed += len(buf)
         batches += 1
-        pending_by_run[target_run] = []
-        bytes_by_run[target_run] = 0
+        total_pending_episodes -= len(buf)
+        total_pending_bytes -= buf_bytes
+
+    def evict_for_budget(incoming_bytes: int) -> None:
+        while pending_by_run and (
+            total_pending_episodes + 1 > max_buffered_episodes
+            or total_pending_bytes + incoming_bytes > max_buffered_bytes
+        ):
+            if total_pending_bytes + incoming_bytes > max_buffered_bytes:
+                victim = max(
+                    pending_by_run,
+                    key=lambda r: (bytes_by_run[r], len(pending_by_run[r]), r),
+                )
+            else:
+                victim = max(
+                    pending_by_run,
+                    key=lambda r: (len(pending_by_run[r]), bytes_by_run[r], r),
+                )
+            flush_run(victim)
 
     with open_local(resolved) as handle:
         line_no = 0
@@ -515,22 +548,52 @@ def import_episodes_jsonl(
             entry_bytes = len(entry[1].encode())
             for field in ("messages", "tool_events", "tokens", "streams", "scores"):
                 entry[0].pop(field, None)
-            cur_buf = pending_by_run.setdefault(target_run, [])
+
+            cur_buf = pending_by_run.get(target_run)
             cur_bytes = bytes_by_run.get(target_run, 0)
             if cur_buf and (
                 len(cur_buf) >= batch_size or cur_bytes + entry_bytes > MAX_BATCH_BYTES
             ):
                 flush_run(target_run)
-                cur_buf = pending_by_run[target_run]
-                cur_bytes = 0
+
+            evict_for_budget(entry_bytes)
+
+            cur_buf = pending_by_run.setdefault(target_run, [])
             cur_buf.append(entry)
-            bytes_by_run[target_run] = cur_bytes + entry_bytes
-            seen_runs.add(target_run)
+            bytes_by_run[target_run] = bytes_by_run.get(target_run, 0) + entry_bytes
+            total_pending_episodes += 1
+            total_pending_bytes += entry_bytes
+            if run_id is not None:
+                saw_fixed_run = True
+            else:
+                seen_runs.add(target_run)
+
+            if (
+                len(cur_buf) >= batch_size
+                or bytes_by_run[target_run] >= MAX_BATCH_BYTES
+            ):
+                flush_run(target_run)
+            elif (
+                total_pending_episodes >= max_buffered_episodes
+                or total_pending_bytes >= max_buffered_bytes
+            ):
+                if total_pending_bytes >= max_buffered_bytes:
+                    victim = max(
+                        pending_by_run,
+                        key=lambda r: (bytes_by_run[r], len(pending_by_run[r]), r),
+                    )
+                else:
+                    victim = max(
+                        pending_by_run,
+                        key=lambda r: (len(pending_by_run[r]), bytes_by_run[r], r),
+                    )
+                flush_run(victim)
 
     for target_run in sorted(pending_by_run):
         flush_run(target_run)
 
-    return {"processed": processed, "runs": len(seen_runs), "batches": batches}
+    run_count = (1 if saw_fixed_run else 0) if run_id is not None else len(seen_runs)
+    return {"processed": processed, "runs": run_count, "batches": batches}
 
 
 def prepare_episodes(run_id, records, *, summaries_only=False):

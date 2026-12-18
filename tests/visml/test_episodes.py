@@ -366,3 +366,162 @@ def test_streaming_episode_iter_and_jsonl_import(runs, tmp_path):
     # Mismatched --run vs line run_id is rejected cleanly
     with pytest.raises(ValueError, match="does not match --run"):
         episodes.import_episodes_jsonl(runs, jsonl_path, run_id="r1")
+
+
+def test_import_episodes_jsonl_enforces_global_buffer_budget(tmp_path, monkeypatch):
+    import json as pyjson
+    import tracemalloc
+
+    project = "jsonl-budget"
+    run_ids = [f"run-{i:02d}" for i in range(40)]
+    for rid in run_ids:
+        run = trackio.init(
+            project=project,
+            id=rid,
+            name=rid,
+            auto_log_cpu=False,
+            auto_log_gpu=False,
+        )
+        run.finish()
+
+    # 1. Fixed total records (40) x ~64 KB each, batch_size=1 across 1, 10, 40 interleaved runs:
+    #    each record flushes immediately instead of holding one pending record per run until EOF.
+    payload_text = "x" * 64_000
+    peaks: dict[int, int] = {}
+    for n_runs in (1, 10, 40):
+        path = tmp_path / f"interleaved-{n_runs}.jsonl"
+        lines = [
+            pyjson.dumps(
+                {
+                    "id": f"b1-{n_runs}-{i}",
+                    "run_id": run_ids[i % n_runs],
+                    "step": i,
+                    "sample_id": f"s-{n_runs}-{i}",
+                    "messages": [{"turn": 0, "role": "user", "content": payload_text}],
+                }
+            )
+            for i in range(40)
+        ]
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        # Warm SQLite/schema on first pass then measure peak Python allocations.
+        tracemalloc.start()
+        tracemalloc.reset_peak()
+        stats = episodes.import_episodes_jsonl(project, path, batch_size=1)
+        _, peak = tracemalloc.get_traced_memory()
+        tracemalloc.stop()
+        peaks[n_runs] = peak
+        assert stats == {"processed": 40, "runs": n_runs, "batches": 40}
+        # Idempotent retry produces identical stats and does not duplicate records.
+        retry = episodes.import_episodes_jsonl(project, path, batch_size=1)
+        assert retry == stats
+
+    # Peak allocation for 40 interleaved runs must stay close to 1 run (not grow linearly ~40x).
+    assert peaks[40] < peaks[1] * 2.5 + 512_000
+
+    # 2. Multi-run large batch_size under strict global byte & episode budgets:
+    #    verify cross-run eviction bounds both buffered episodes and buffered bytes while
+    #    preserving per-run ordering and exact final stats.
+    observed_commits: list[tuple[str, list[int], int]] = []
+    real_commit = episodes.commit_episodes
+
+    def spy_commit(proj, rid, prepared, *, writer_token):
+        steps = [entry[0]["step"] for entry in prepared]
+        total_b = sum(len(entry[1].encode()) for entry in prepared)
+        observed_commits.append((rid, steps, total_b))
+        return real_commit(proj, rid, prepared, writer_token=writer_token)
+
+    monkeypatch.setattr(episodes, "commit_episodes", spy_commit)
+
+    multi_path = tmp_path / "global-budget.jsonl"
+    multi_lines = []
+    for i in range(30):
+        rid = run_ids[i % 10]
+        multi_lines.append(
+            pyjson.dumps(
+                {
+                    "id": f"mb-{i}",
+                    "run_id": rid,
+                    "step": 2000 + i,
+                    "sample_id": f"ms-{i}",
+                    "messages": [{"turn": 0, "role": "user", "content": "y" * 20_000}],
+                }
+            )
+        )
+    multi_path.write_text("\n".join(multi_lines) + "\n", encoding="utf-8")
+
+    # Byte budget ~65 KB with 20 KB records forces cross-run flushes well before batch_size=50.
+    stats_bytes = episodes.import_episodes_jsonl(
+        project,
+        multi_path,
+        batch_size=50,
+        max_buffered_episodes=50,
+        max_buffered_bytes=65_000,
+    )
+    assert stats_bytes["processed"] == 30
+    assert stats_bytes["runs"] == 10
+    assert stats_bytes["batches"] == len(observed_commits)
+    assert stats_bytes["batches"] >= 10
+    assert all(batch_bytes <= 65_000 for _, _, batch_bytes in observed_commits)
+
+    # Per-run arrival order is strictly preserved across flushes.
+    per_run_steps: dict[str, list[int]] = {}
+    for rid, steps, _ in observed_commits:
+        per_run_steps.setdefault(rid, []).extend(steps)
+    for rid, steps in per_run_steps.items():
+        assert steps == sorted(steps)
+
+    # Episode-count budget forces eviction even when byte size is tiny.
+    observed_commits.clear()
+    tiny_path = tmp_path / "count-budget.jsonl"
+    tiny_lines = [
+        pyjson.dumps(
+            {
+                "id": f"cb-{i}",
+                "run_id": run_ids[i % 12],
+                "step": 3000 + i,
+                "sample_id": f"cs-{i}",
+            }
+        )
+        for i in range(24)
+    ]
+    tiny_path.write_text("\n".join(tiny_lines) + "\n", encoding="utf-8")
+    stats_count = episodes.import_episodes_jsonl(
+        project,
+        tiny_path,
+        batch_size=50,
+        max_buffered_episodes=5,
+        max_buffered_bytes=10_000_000,
+    )
+    assert stats_count["processed"] == 24
+    assert stats_count["runs"] == 12
+    assert stats_count["batches"] == len(observed_commits)
+    assert stats_count["batches"] >= 12
+    assert all(len(steps) <= 5 for _, steps, _ in observed_commits)
+
+    # Single-run fixed --run path (including empty file and invalid budgets / bad JSONL).
+    empty_path = tmp_path / "empty.jsonl"
+    empty_path.write_text("\n   \n", encoding="utf-8")
+    assert episodes.import_episodes_jsonl(project, empty_path, run_id="run-00") == {
+        "processed": 0,
+        "runs": 0,
+        "batches": 0,
+    }
+    single_path = tmp_path / "single.jsonl"
+    single_path.write_text(
+        pyjson.dumps({"id": "sr-1", "step": 1, "sample_id": "s1"}) + "\n",
+        encoding="utf-8",
+    )
+    assert episodes.import_episodes_jsonl(project, single_path, run_id="run-00") == {
+        "processed": 1,
+        "runs": 1,
+        "batches": 1,
+    }
+    with pytest.raises(ValueError, match="max_buffered_episodes"):
+        episodes.import_episodes_jsonl(project, single_path, max_buffered_episodes=0)
+    with pytest.raises(ValueError, match="max_buffered_bytes"):
+        episodes.import_episodes_jsonl(project, single_path, max_buffered_bytes=0)
+    bad_path = tmp_path / "bad.jsonl"
+    bad_path.write_text('{"step": 1, "sample_id": "s1"}\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="requires run_id"):
+        episodes.import_episodes_jsonl(project, bad_path)
