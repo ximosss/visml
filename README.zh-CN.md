@@ -7,7 +7,7 @@
 
   <h1>Vis-ML</h1>
 
-  <p><strong>人类理解并决策，Agent 执行。Vis-ML 提供你理解实验所需的一切。</strong></p>
+  <p><strong>Agent 执行，人类理解并决策。Vis-ML 提供你理解实验所需的一切。</strong></p>
   <p>本地优先的实验追踪、Rollout 轨迹检视与 Markdown 研究笔记——基于 Trackio 构建，面向个人机器学习研究者。</p>
 
   <p>

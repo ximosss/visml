@@ -7,7 +7,7 @@
 
   <h1>Vis-ML</h1>
 
-  <p><strong>Humans understand and decide. Agents execute. Vis-ML provides everything you need to understand.</strong></p>
+  <p><strong>Agents execute. Humans understand and decide. Vis-ML provides everything you need to understand.</strong></p>
   <p>Local-first experiment tracking, rollout inspection, and Markdown research notes — built on Trackio for solo ML researchers.</p>
 
   <p>
