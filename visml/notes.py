@@ -3,20 +3,113 @@
 from __future__ import annotations
 
 import contextlib
+import copy
 import fcntl
 import hashlib
 import math
 import os
 import re
+import stat
 import subprocess
+import sys
 import tempfile
+import threading
+import time
 from datetime import date, datetime
 from pathlib import Path
+from typing import Any
 
 import yaml
 
 from visml.admission import Conflict
 from visml.storage import data_root, uid
+
+_NOTE_CACHE_LOCK = threading.Lock()
+_NOTE_CACHE_MAX = 4096
+# Guard against same-size in-place overwrites within a single coarse kernel mtime tick on Linux.
+_RACY_STAT_NS = 0 if sys.platform == "darwin" else 10_000_000
+# Key: (resolved_notes_root, rel_posix_path)
+# Value: (stat_sig, cached_at_ns, parsed_record)
+_NOTE_CACHE: dict[
+    tuple[str, str],
+    tuple[tuple[int, int, int, int, int], int, dict[str, Any]],
+] = {}
+
+
+def _stat_key(st: os.stat_result) -> tuple[int, int, int, int, int]:
+    return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
+
+
+def _is_racy_stat(sig: tuple[int, int, int, int, int], cached_at_ns: int) -> bool:
+    if _RACY_STAT_NS <= 0:
+        return False
+    return (cached_at_ns - sig[2]) < _RACY_STAT_NS
+
+
+def _clone_note(record: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "path": record["path"],
+        "text": record["text"],
+        "hash": record["hash"],
+        "frontmatter": copy.deepcopy(record["frontmatter"]),
+        "body": record["body"],
+        "parse_error": record["parse_error"],
+    }
+
+
+def _evict_note_cache(notes_root: Path, *names: str) -> None:
+    root_str = str(notes_root)
+    with _NOTE_CACHE_LOCK:
+        for name in names:
+            _NOTE_CACHE.pop((root_str, name), None)
+
+
+def tree_signature() -> tuple[str, tuple[tuple[str, int, int, int, int, int], ...]]:
+    """Return a stat-only signature of all regular `.md` files under `<data_root>/notes`.
+
+    Never creates directories or opens note contents. Skips `.git` and symlinks.
+    """
+    base = (data_root() / "notes").resolve()
+    base_str = str(base)
+    if not base.is_dir():
+        return (base_str, ())
+    entries: list[tuple[str, int, int, int, int, int]] = []
+    stack: list[tuple[str, str]] = [(base_str, "")]
+    while stack:
+        cur_dir, prefix = stack.pop()
+        try:
+            with os.scandir(cur_dir) as it:
+                for entry in it:
+                    name = entry.name
+                    if name == ".git":
+                        continue
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append((entry.path, f"{prefix}{name}/"))
+                            continue
+                        if not name.endswith(".md") or not entry.is_file(
+                            follow_symlinks=False
+                        ):
+                            continue
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    entries.append(
+                        (
+                            f"{prefix}{name}",
+                            st.st_dev,
+                            st.st_ino,
+                            st.st_mtime_ns,
+                            st.st_ctime_ns,
+                            st.st_size,
+                        )
+                    )
+        except OSError:
+            continue
+    entries.sort(key=lambda item: item[0])
+    return (base_str, tuple(entries))
 
 
 def root():
@@ -98,19 +191,52 @@ def sha(text):
     return hashlib.sha256(text.encode()).hexdigest()
 
 
+def _read_note_cached(
+    name: str,
+    *,
+    notes_root: Path | None = None,
+    known_stat: tuple[int, int, int, int, int] | None = None,
+) -> dict[str, Any]:
+    base = root() if notes_root is None else notes_root
+    cache_key = (str(base), name)
+    if known_stat is not None:
+        with _NOTE_CACHE_LOCK:
+            hit = _NOTE_CACHE.get(cache_key)
+        if (
+            hit is not None
+            and hit[0] == known_stat
+            and not _is_racy_stat(hit[0], hit[1])
+        ):
+            return _clone_note(hit[2])
+    return read_note(name)
+
+
 def read_note(name):
+    base = root()
     path = safe_path(name)
-    if not path.is_file():
+    try:
+        st = path.stat()
+    except OSError:
+        _evict_note_cache(base, name)
+        raise FileNotFoundError(f"Note not found: {name}") from None
+    if not stat.S_ISREG(st.st_mode):
+        _evict_note_cache(base, name)
         raise FileNotFoundError(f"Note not found: {name}")
-    if path.stat().st_size > 2_000_000:
+    if st.st_size > 2_000_000:
         raise ValueError("Note exceeds 2 MB")
+    sig = _stat_key(st)
+    cache_key = (str(base), name)
+    with _NOTE_CACHE_LOCK:
+        hit = _NOTE_CACHE.get(cache_key)
+    if hit is not None and hit[0] == sig and not _is_racy_stat(hit[0], hit[1]):
+        return _clone_note(hit[2])
     text = path.read_text()
     try:
         fm, body = parse(text)
         error = None
     except (yaml.YAMLError, ValueError) as exc:
         fm, body, error = {}, text, str(exc)
-    return {
+    record = {
         "path": name,
         "text": text,
         "hash": sha(text),
@@ -118,15 +244,32 @@ def read_note(name):
         "body": body,
         "parse_error": error,
     }
+    now_ns = time.time_ns()
+    try:
+        after_sig = _stat_key(path.stat())
+    except OSError:
+        after_sig = None
+    if after_sig == sig:
+        with _NOTE_CACHE_LOCK:
+            if len(_NOTE_CACHE) >= _NOTE_CACHE_MAX:
+                _NOTE_CACHE.clear()
+            _NOTE_CACHE[cache_key] = (sig, now_ns, record)
+    return _clone_note(record)
 
 
 def list_notes(project=None):
+    base_str, entries = tree_signature()
+    if not entries:
+        return []
+    base = Path(base_str)
     result = []
-    for path in sorted(root().rglob("*.md")):
-        if path.is_symlink() or ".git" in path.parts:
-            continue
+    for rel, dev, ino, mtime_ns, ctime_ns, size in entries:
         try:
-            note = read_note(path.relative_to(root()).as_posix())
+            note = _read_note_cached(
+                rel,
+                notes_root=base,
+                known_stat=(dev, ino, mtime_ns, ctime_ns, size),
+            )
         except (ValueError, FileNotFoundError):
             continue
         fm = note["frontmatter"]
@@ -255,6 +398,7 @@ def write_note(name, text, expected_hash=None, *, force=False):
         finally:
             if os.path.exists(tmp):
                 os.unlink(tmp)
+        _evict_note_cache(root(), name)
         result = git_commit(path)
     return {**read_note(name), **result}
 
@@ -268,6 +412,7 @@ def delete_note(name):
             raise FileNotFoundError(f"Note not found: {name}")
         relative = path.relative_to(root()).as_posix()
         path.unlink()
+        _evict_note_cache(root(), name, relative)
         try:
             if (root() / ".git").exists():
                 subprocess.run(
@@ -330,6 +475,7 @@ def rename_note(old_name, new_name):
         old_rel = old_path.relative_to(root()).as_posix()
         new_rel = new_path.relative_to(root()).as_posix()
         os.replace(old_path, new_path)
+        _evict_note_cache(root(), old_name, new_name, old_rel, new_rel)
         commit_info: dict[str, object] = {}
         try:
             if not (root() / ".git").exists():

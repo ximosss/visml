@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import threading
 from pathlib import Path
 from time import monotonic
@@ -24,7 +23,6 @@ from typing import Any
 from visml import facts, ideas, notes
 from visml.sidecar import file_sig as _stat_sig
 from visml.storage import (
-    data_root,
     db,
     digest,
     project_path,
@@ -39,6 +37,7 @@ _IDEAS_STATE_CACHE: dict[
     tuple[
         tuple[Any, ...],
         tuple[str, ...],
+        dict[str, tuple[tuple[str, ...], tuple[str, ...]]],
         tuple[tuple[str, str] | None, ...],
         str,
     ],
@@ -96,19 +95,8 @@ def _optional_db_file_sig(project: str) -> tuple[Any, ...]:
 
 
 def _notes_dir_sig(project: str) -> tuple[Any, ...]:
-    root = data_root() / "notes"
-    if not root.is_dir():
-        return (str(root), project, ())
-    entries: list[tuple[str, int, int, int]] = []
-    for base, dirs, files in os.walk(root):
-        dirs.sort()
-        for name in sorted(files):
-            if not name.endswith(".md"):
-                continue
-            full = Path(base) / name
-            ino, mtime_ns, size = _stat_sig(full)
-            entries.append((str(full.relative_to(root)), ino, mtime_ns, size))
-    return (str(root), project, tuple(entries))
+    root_str, entries = notes.tree_signature()
+    return (root_str, project, entries)
 
 
 def invalidate_cache(project: str | None = None, *, section: str | None = None) -> None:
@@ -370,25 +358,151 @@ def _compute_notes_digest(project: str, notes_sig: tuple[Any, ...]) -> str:
     return val
 
 
-def _snapshot_referenced_projects(
-    project: str, snap: dict[str, Any]
-) -> tuple[str, ...]:
-    linked: set[str] = set(ideas.referenced_projects(project))
+def _snapshot_external_deps(
+    project: str,
+    snap: dict[str, Any],
+    base_deps: dict[str, tuple[tuple[str, ...], tuple[str, ...]]],
+) -> dict[str, tuple[tuple[str, ...], tuple[str, ...]]]:
+    run_deps: dict[str, set[str]] = {p: set(rids) for p, (rids, _) in base_deps.items()}
+    group_deps: dict[str, set[str]] = {
+        p: set(gids) for p, (_, gids) in base_deps.items()
+    }
     for card in snap.get("cards") or ():
         src = card.get("source_project")
         if isinstance(src, str) and src and src != project:
-            linked.add(src)
+            run_deps.setdefault(src, set())
+            group_deps.setdefault(src, set())
         for ref in card.get("references") or ():
             ref_proj = ref.get("project")
+            ref_id = ref.get("id")
+            ref_kind = ref.get("kind")
             if isinstance(ref_proj, str) and ref_proj and ref_proj != project:
-                linked.add(ref_proj)
-    return tuple(sorted(linked))
+                run_deps.setdefault(ref_proj, set())
+                group_deps.setdefault(ref_proj, set())
+                if isinstance(ref_id, str) and ref_id:
+                    if ref_kind == "run":
+                        run_deps[ref_proj].add(ref_id)
+                    elif ref_kind == "group":
+                        group_deps[ref_proj].add(ref_id)
+    return {
+        ext_p: (tuple(sorted(run_deps[ext_p])), tuple(sorted(group_deps[ext_p])))
+        for ext_p in sorted(run_deps)
+    }
 
 
-def _project_runs_groups_digest(project: str) -> tuple[str, str] | None:
+def _filtered_runs_digest(
+    conn,
+    run_ids: set[str],
+    group_ids: tuple[str, ...],
+) -> tuple[str, str]:
+    """Hash only referenced runs/groups (and redirects) in an external project."""
+    if not run_ids and not group_ids:
+        return ("", "")
+    group_rows: list[dict[str, Any]] = []
+    resolved_runs = set(run_ids)
+    if group_ids:
+        gmarks = ",".join("?" for _ in group_ids)
+        group_rows = [
+            dict(r)
+            for r in conn.execute(
+                f"SELECT * FROM vis_groups WHERE id IN ({gmarks}) ORDER BY created_at",
+                group_ids,
+            )
+        ]
+        members_by_group: dict[str, list[str]] = {}
+        for gid, rid in conn.execute(
+            f"SELECT group_id,run_id FROM vis_group_runs WHERE group_id IN ({gmarks}) ORDER BY group_id,run_id",
+            group_ids,
+        ):
+            members_by_group.setdefault(gid, []).append(rid)
+            resolved_runs.add(rid)
+        for row in group_rows:
+            row["runs"] = members_by_group.get(row["id"], [])
+            row["meta"] = json.loads(row["meta"])
+            row["source"] = facts.group_source(row)
+    if not resolved_runs:
+        return ("", digest(group_rows))
+
+    ordered_runs = tuple(sorted(resolved_runs))
+    rmarks = ",".join("?" for _ in ordered_runs)
+    hasher = hashlib.sha256()
+
+    def feed(tag: str, rows) -> None:
+        hasher.update(tag.encode())
+        hasher.update(b"\x00")
+        for row in rows:
+            for value in row:
+                if value is None:
+                    hasher.update(b"\x01")
+                else:
+                    raw = str(value).encode("utf-8")
+                    hasher.update(b"\x02")
+                    hasher.update(str(len(raw)).encode("ascii"))
+                    hasher.update(b":")
+                    hasher.update(raw)
+            hasher.update(b"\x03")
+
+    feed(
+        "rev",
+        conn.execute(
+            f"SELECT run_id,revision FROM vis_data_revisions WHERE run_id IN ({rmarks}) ORDER BY run_id",
+            ordered_runs,
+        ),
+    )
+    feed(
+        "cfg",
+        conn.execute(
+            f"SELECT run_id,run_name,config,created_at FROM configs WHERE run_id IN ({rmarks}) ORDER BY run_id",
+            ordered_runs,
+        ),
+    )
+    state_rows = conn.execute(
+        "SELECT run_id,status,exit_code,tags,summary,notes,provenance,source "
+        f"FROM vis_run_state WHERE run_id IN ({rmarks}) ORDER BY run_id",
+        ordered_runs,
+    ).fetchall()
+    feed("state", state_rows)
+    feed(
+        "grp",
+        conn.execute(
+            f"SELECT run_id,group_id FROM vis_group_runs WHERE run_id IN ({rmarks}) ORDER BY run_id,group_id",
+            ordered_runs,
+        ),
+    )
+    if conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='vis_run_redirects'"
+    ).fetchone():
+        feed(
+            "redir",
+            conn.execute(
+                f"SELECT run_id,target_project,target_run_id FROM vis_run_redirects WHERE run_id IN ({rmarks}) ORDER BY run_id",
+                ordered_runs,
+            ),
+        )
+    shared_ids = [row["run_id"] for row in state_rows if row["source"] == "sdk-shared"]
+    if shared_ids:
+        from visml.shared import describe
+
+        shared_payload = [
+            (rid, digest(describe(conn, rid, full=False))) for rid in shared_ids
+        ]
+        feed("shared", shared_payload)
+    return (hasher.hexdigest(), digest(group_rows))
+
+
+def _project_runs_groups_digest(
+    project: str,
+    *,
+    run_ids: tuple[str, ...] | None = None,
+    group_ids: tuple[str, ...] | None = None,
+) -> tuple[str, str] | None:
     """Read factual `(runs_digest, groups_digest)` without mutating caches."""
     try:
         with db(project, readonly=True) as conn:
+            if run_ids is not None or group_ids is not None:
+                return _filtered_runs_digest(
+                    conn, set(run_ids or ()), tuple(group_ids or ())
+                )
             runs_hash = _runs_digest(conn)
             group_rows = [
                 dict(r)
@@ -417,15 +531,14 @@ def _compute_ideas_digest(
     with _STATE_LOCK:
         cached = _IDEAS_STATE_CACHE.get(project)
     if cached is not None:
-        cached_key, ext_projects, cached_ext_facts, cached_rev = cached
+        cached_key, ext_projects, cached_ext_deps, cached_ext_facts, cached_rev = cached
         ext_sigs = tuple(_optional_db_file_sig(p) for p in ext_projects)
         cur_key = (notes_sig, db_sections["runs"], db_sections["groups"], ext_sigs)
         if cur_key == cached_key:
             return cached_rev
         # Secondary factual check: if only external DB file signatures changed
-        # (e.g. an unrelated layout save in a referenced project), verify each
-        # changed external project's factual `(runs, groups)` digest before
-        # paying for a full `ideas.snapshot(project)` recomputation.
+        # (e.g. an unrelated layout save or unreferenced run append in a referenced
+        # project), verify only the referenced runs/groups before recomputing.
         if cur_key[:3] == cached_key[:3]:
             cached_sigs = cached_key[3]
             facts_unchanged = True
@@ -433,7 +546,13 @@ def _compute_ideas_digest(
                 ext_projects, cached_sigs, ext_sigs, cached_ext_facts
             ):
                 if new_sig != old_sig:
-                    if _project_runs_groups_digest(ext_p) != old_fact:
+                    dep_runs, dep_groups = cached_ext_deps.get(ext_p, ((), ()))
+                    if (
+                        _project_runs_groups_digest(
+                            ext_p, run_ids=dep_runs, group_ids=dep_groups
+                        )
+                        != old_fact
+                    ):
                         facts_unchanged = False
                         break
             if facts_unchanged:
@@ -442,6 +561,7 @@ def _compute_ideas_digest(
                         _IDEAS_STATE_CACHE[project] = (
                             cur_key,
                             ext_projects,
+                            cached_ext_deps,
                             cached_ext_facts,
                             cached_rev,
                         )
@@ -450,14 +570,21 @@ def _compute_ideas_digest(
     # Double-check local & cross-project factual inputs BEFORE and AFTER computing
     # `ideas.snapshot(project)` (A3): if any external DB or Markdown file changed
     # factually mid-flight, return uncached so the very next stable poll catches up.
-    before_ext = ideas.referenced_projects(project)
+    before_deps = ideas.external_dependencies(project)
+    before_ext = tuple(before_deps.keys())
     before_ext_sigs = tuple(_optional_db_file_sig(p) for p in before_ext)
-    before_ext_facts = {p: _project_runs_groups_digest(p) for p in before_ext}
+    before_ext_facts = {
+        p: _project_runs_groups_digest(
+            p, run_ids=before_deps[p][0], group_ids=before_deps[p][1]
+        )
+        for p in before_ext
+    }
 
     snap = ideas.snapshot(project)
     val = snap["revision"]
 
-    after_ext = _snapshot_referenced_projects(project, snap)
+    after_deps = _snapshot_external_deps(project, snap, before_deps)
+    after_ext = tuple(after_deps.keys())
     after_notes = _notes_dir_sig(project)
     after_db = _db_file_sig(project)
     after_ext_sigs = tuple(_optional_db_file_sig(p) for p in after_ext)
@@ -466,11 +593,14 @@ def _compute_ideas_digest(
         db_sections["runs"],
         db_sections["groups"],
     )
-    ext_facts_stable = after_ext == before_ext
+    ext_facts_stable = after_deps == before_deps
     if ext_facts_stable:
         for ext_p, b_sig, a_sig in zip(after_ext, before_ext_sigs, after_ext_sigs):
             if b_sig != a_sig:
-                if _project_runs_groups_digest(ext_p) != before_ext_facts.get(ext_p):
+                dep_runs, dep_groups = after_deps[ext_p]
+                if _project_runs_groups_digest(
+                    ext_p, run_ids=dep_runs, group_ids=dep_groups
+                ) != before_ext_facts.get(ext_p):
                     ext_facts_stable = False
                     break
 
@@ -486,7 +616,13 @@ def _compute_ideas_digest(
             stable_ext_facts = tuple(before_ext_facts.get(p) for p in after_ext)
             if len(_IDEAS_STATE_CACHE) > 64:
                 _IDEAS_STATE_CACHE.clear()
-            _IDEAS_STATE_CACHE[project] = (full_key, after_ext, stable_ext_facts, val)
+            _IDEAS_STATE_CACHE[project] = (
+                full_key,
+                after_ext,
+                after_deps,
+                stable_ext_facts,
+                val,
+            )
         else:
             _IDEAS_STATE_CACHE.pop(project, None)
     return val

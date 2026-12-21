@@ -10,11 +10,17 @@ and run state.
 from __future__ import annotations
 
 import contextlib
+import copy
 import fcntl
 import math
 import re
+import sys
+import threading
+import time
 from collections import Counter
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 from urllib.parse import quote
 
 import yaml
@@ -128,15 +134,93 @@ def resolve_reference(value, kind=None):
         return {**target, "status": "missing", "data": None, "error": str(exc)}
 
 
+@dataclass(frozen=True)
+class _InventorySnapshot:
+    sig: tuple[str, tuple[tuple[str, int, int, int, int, int], ...]]
+    cached_at_ns: int
+    notes: tuple[dict[str, Any], ...]
+    by_path: dict[str, dict[str, Any]]
+    by_sig: dict[str, tuple[tuple[int, int, int, int, int], dict[str, Any]]]
+    cards: tuple[dict[str, Any], ...]
+    notes_by_owner: dict[str | None, tuple[dict[str, Any], ...]]
+    foreign_ref_notes: tuple[dict[str, Any], ...]
+
+
+_INV_LOCK = threading.Lock()
+_INV_CACHE: _InventorySnapshot | None = None
+_INV_RACY_NS = 0 if sys.platform == "darwin" else 10_000_000
+
+
+def _inventory_is_racy(snap: _InventorySnapshot) -> bool:
+    if _INV_RACY_NS <= 0:
+        return False
+    return any((snap.cached_at_ns - entry[3]) < _INV_RACY_NS for entry in snap.sig[1])
+
+
+def _inventory_snapshot() -> _InventorySnapshot:
+    """Return a stat-verified inventory of Markdown notes, reading only changed files."""
+    global _INV_CACHE
+    sig = notes.tree_signature()
+    with _INV_LOCK:
+        cached = _INV_CACHE
+    if cached is not None and cached.sig == sig and not _inventory_is_racy(cached):
+        return cached
+
+    prev_by_sig = (
+        cached.by_sig if (cached is not None and cached.sig[0] == sig[0]) else {}
+    )
+    prev_cached_at = cached.cached_at_ns if cached is not None else 0
+
+    all_notes: list[dict[str, Any]] = []
+    by_path: dict[str, dict[str, Any]] = {}
+    by_sig: dict[str, tuple[tuple[int, int, int, int, int], dict[str, Any]]] = {}
+    for rel, dev, ino, mtime_ns, ctime_ns, size in sig[1]:
+        fsig = (dev, ino, mtime_ns, ctime_ns, size)
+        reused = prev_by_sig.get(rel)
+        if (
+            reused is not None
+            and reused[0] == fsig
+            and (_INV_RACY_NS <= 0 or (prev_cached_at - mtime_ns) >= _INV_RACY_NS)
+        ):
+            note = reused[1]
+        else:
+            try:
+                note = notes.read_note(rel)
+            except (ValueError, FileNotFoundError):
+                continue
+        all_notes.append(note)
+        by_path[rel] = note
+        by_sig[rel] = (fsig, note)
+
+    cards_list = tuple(n for n in all_notes if _is_card(n))
+    by_owner_mut: dict[str | None, list[dict[str, Any]]] = {}
+    foreign_refs: list[dict[str, Any]] = []
+    for note in all_notes:
+        fm = note["frontmatter"]
+        owner = fm.get("project")
+        owner_key = owner if isinstance(owner, str) else None
+        by_owner_mut.setdefault(owner_key, []).append(note)
+        if owner_key is not None and (fm.get("groups") or fm.get("runs")):
+            foreign_refs.append(note)
+
+    snap = _InventorySnapshot(
+        sig=sig,
+        cached_at_ns=time.time_ns(),
+        notes=tuple(all_notes),
+        by_path=by_path,
+        by_sig=by_sig,
+        cards=cards_list,
+        notes_by_owner={k: tuple(v) for k, v in by_owner_mut.items()},
+        foreign_ref_notes=tuple(foreign_refs),
+    )
+    if notes.tree_signature() == sig:
+        with _INV_LOCK:
+            _INV_CACHE = snap
+    return snap
+
+
 def _inventory():
-    # Re-read files on every call; external editors are authoritative too.
-    result = []
-    for item in notes.list_notes():
-        try:
-            result.append(notes.read_note(item["path"]))
-        except FileNotFoundError:
-            continue  # An external editor may have removed a file while listing.
-    return result
+    return list(_inventory_snapshot().notes)
 
 
 def _is_card(note):
@@ -489,11 +573,20 @@ def _progress(rows, target_steps=None):
     }
 
 
-def _card(note, *, inventory=None):
+def _card(note, *, inventory=None, inventory_by_path=None):
     fm = note["frontmatter"]
     issues, refs, rows = [], [], {}
-    inv = _inventory() if inventory is None else inventory
-    inv_by_path = {item["path"]: item for item in inv}
+    if inventory is None:
+        snap = _inventory_snapshot()
+        inv = snap.cards
+        inv_by_path = snap.by_path
+    else:
+        inv = inventory
+        inv_by_path = (
+            {item["path"]: item for item in inv}
+            if inventory_by_path is None
+            else inventory_by_path
+        )
     own_project = fm.get("project")
     try:
         _validate(fm, references=False)
@@ -611,7 +704,7 @@ def _card(note, *, inventory=None):
     return {
         "path": note["path"],
         "hash": note["hash"],
-        "frontmatter": fm,
+        "frontmatter": copy.deepcopy(fm),
         "id": fm.get("id"),
         "source_project": own_project,
         "references": refs,
@@ -626,11 +719,9 @@ def _card(note, *, inventory=None):
 def card_summaries(project):
     """Lightweight Markdown-only card summaries for Overview without loading project runs."""
     _project(project)
-    inventory = _inventory()
+    inv_snap = _inventory_snapshot()
     result = []
-    for note in inventory:
-        if not _is_card(note):
-            continue
+    for note in inv_snap.cards:
         fm = note["frontmatter"]
         visible = fm.get("project") == project
         for field, kind in (("groups", "group"), ("runs", "run")):
@@ -646,54 +737,78 @@ def card_summaries(project):
                 {
                     "id": fm["id"],
                     "path": note["path"],
-                    "frontmatter": fm,
+                    "frontmatter": copy.deepcopy(fm),
                 }
             )
     return result
 
 
-def referenced_projects(project) -> tuple[str, ...]:
-    """Return sorted external project IDs referenced by this project's visible Idea cards."""
+def external_dependencies(
+    project: str,
+) -> dict[str, tuple[tuple[str, ...], tuple[str, ...]]]:
+    """Return per-external-project `(run_ids, group_ids)` referenced by visible cards."""
     _project(project)
-    others: set[str] = set()
-    for note in _inventory():
-        if not _is_card(note):
-            continue
+    inv_snap = _inventory_snapshot()
+    run_deps: dict[str, set[str]] = {}
+    group_deps: dict[str, set[str]] = {}
+    for note in inv_snap.cards:
         fm = note["frontmatter"]
         visible = fm.get("project") == project
-        linked: set[str] = set()
+        card_runs: list[tuple[str, str]] = []
+        card_groups: list[tuple[str, str]] = []
         for field, kind in (("groups", "group"), ("runs", "run")):
             values = fm.get(field, [])
             for value in values if isinstance(values, list) else []:
                 try:
-                    req_p, final_p = _reference_projects(value, kind)
-                    for ref_proj in (req_p, final_p):
-                        if ref_proj == project:
+                    target = _reference(value, kind)
+                    req_p = target["project"]
+                    if kind == "run":
+                        try:
+                            final_p, final_id, _ = follow_run_redirects(
+                                req_p, target["id"]
+                            )
+                        except (FileNotFoundError, ValueError):
+                            final_p, final_id = req_p, target["id"]
+                        if project in (req_p, final_p):
+                            visible = True
+                        if req_p != project:
+                            card_runs.append((req_p, target["id"]))
+                        if final_p != project:
+                            card_runs.append((final_p, final_id))
+                    else:
+                        if req_p == project:
                             visible = True
                         else:
-                            linked.add(ref_proj)
+                            card_groups.append((req_p, target["id"]))
                 except (ValueError, TypeError):
                     pass
         if visible:
-            if isinstance(fm.get("project"), str) and fm["project"] != project:
-                others.add(fm["project"])
-            others.update(linked)
-    return tuple(sorted(others))
+            src_proj = fm.get("project")
+            if isinstance(src_proj, str) and src_proj != project:
+                run_deps.setdefault(src_proj, set())
+                group_deps.setdefault(src_proj, set())
+            for ext_p, rid in card_runs:
+                run_deps.setdefault(ext_p, set()).add(rid)
+                group_deps.setdefault(ext_p, set())
+            for ext_p, gid in card_groups:
+                group_deps.setdefault(ext_p, set()).add(gid)
+                run_deps.setdefault(ext_p, set())
+    return {
+        ext_p: (tuple(sorted(run_deps[ext_p])), tuple(sorted(group_deps[ext_p])))
+        for ext_p in sorted(run_deps)
+    }
 
 
-def cards(project):
-    """Owned cards plus cards explicitly linking this project's groups/runs.
+def referenced_projects(project) -> tuple[str, ...]:
+    """Return sorted external project IDs referenced by this project's visible Idea cards."""
+    return tuple(external_dependencies(project).keys())
 
-    Each card includes source_project, cross_project, references (resolved/missing/
-    invalid), unique runs, related_cards, related_notes, observed status counts
-    and nullable progress.fraction.
-    """
-    _project(project)
-    inventory = _inventory()
+
+def _cards_from_snapshot(
+    project: str, inv_snap: _InventorySnapshot
+) -> list[dict[str, Any]]:
     result = []
-    for note in inventory:
-        if not _is_card(note):
-            continue
+    for note in inv_snap.cards:
         fm = note["frontmatter"]
         visible = fm.get("project") == project
         for field, kind in (("groups", "group"), ("runs", "run")):
@@ -707,17 +822,32 @@ def cards(project):
         if visible:
             result.append(
                 {
-                    **_card(note, inventory=inventory),
+                    **_card(
+                        note,
+                        inventory=inv_snap.cards,
+                        inventory_by_path=inv_snap.by_path,
+                    ),
                     "cross_project": fm.get("project") != project,
                 }
             )
     # Validate externally edited parent relationships without hiding broken cards.
     for card in result:
         try:
-            _parent_check(card["frontmatter"], inventory)
+            _parent_check(card["frontmatter"], inv_snap.cards)
         except (ValueError, TypeError) as exc:
             card["issues"].append(str(exc))
     return result
+
+
+def cards(project):
+    """Owned cards plus cards explicitly linking this project's groups/runs.
+
+    Each card includes source_project, cross_project, references (resolved/missing/
+    invalid), unique runs, related_cards, related_notes, observed status counts
+    and nullable progress.fraction.
+    """
+    _project(project)
+    return _cards_from_snapshot(project, _inventory_snapshot())
 
 
 def _lineage(project, values):
@@ -755,25 +885,30 @@ def lineage(project):
     return _lineage(project, cards(project))
 
 
-def _project_notes(project, inventory):
-    for note in inventory:
-        fm = note["frontmatter"]
-        # Unassigned ordinary notes are workspace-wide, not foreign project notes.
-        if fm.get("project") in (None, project):
-            yield note
+def _project_notes(project: str, inv_snap: _InventorySnapshot):
+    matched: dict[str, dict[str, Any]] = {}
+    for note in inv_snap.notes_by_owner.get(project, ()):
+        matched[note["path"]] = note
+    for note in inv_snap.notes_by_owner.get(None, ()):
+        matched[note["path"]] = note
+    for note in inv_snap.foreign_ref_notes:
+        if note["path"] in matched:
             continue
+        fm = note["frontmatter"]
         for field, kind in (("groups", "group"), ("runs", "run")):
             values = fm.get(field, [])
             for value in values if isinstance(values, list) else []:
                 try:
                     if project in _reference_projects(value, kind):
-                        yield note
+                        matched[note["path"]] = note
                         break
                 except (ValueError, TypeError):
                     pass
             else:
                 continue
             break
+    for path in sorted(matched):
+        yield matched[path]
 
 
 def search(project, query, limit=100):
@@ -784,7 +919,7 @@ def search(project, query, limit=100):
     if type(limit) is not int or not 1 <= limit <= 1000:
         raise ValueError("Invalid search limit")
     result = []
-    for note in _project_notes(project, _inventory()):
+    for note in _project_notes(project, _inventory_snapshot()):
         if query.casefold() in note["text"].casefold():
             lines = [
                 i
@@ -795,7 +930,7 @@ def search(project, query, limit=100):
                 {
                     "path": note["path"],
                     "hash": note["hash"],
-                    "frontmatter": note["frontmatter"],
+                    "frontmatter": copy.deepcopy(note["frontmatter"]),
                     "parse_error": note["parse_error"],
                     "matching_lines": lines,
                 }
@@ -805,11 +940,11 @@ def search(project, query, limit=100):
     return result
 
 
-def file_tree(project):
-    """Flat tree: sorted directory entries + Markdown files, with note hashes/errors."""
-    _project(project)
-    entries = {}
-    for note in _project_notes(project, _inventory()):
+def _file_tree_from_snapshot(
+    project: str, inv_snap: _InventorySnapshot
+) -> list[dict[str, Any]]:
+    entries: dict[str, dict[str, Any]] = {}
+    for note in _project_notes(project, inv_snap):
         parts = note["path"].split("/")
         for depth in range(1, len(parts)):
             name = "/".join(parts[:depth])
@@ -823,17 +958,25 @@ def file_tree(project):
     return [entries[key] for key in sorted(entries)]
 
 
+def file_tree(project):
+    """Flat tree: sorted directory entries + Markdown files, with note hashes/errors."""
+    _project(project)
+    return _file_tree_from_snapshot(project, _inventory_snapshot())
+
+
 def snapshot(project):
     """Poll revision for subscriptions. Content digest, not a transactional DB clock.
 
     Files/DBs are independently read; a concurrent external edit may be reflected
     in the next poll. revision describes exactly the content returned here.
     """
-    values = cards(project)
+    _project(project)
+    inv_snap = _inventory_snapshot()
+    values = _cards_from_snapshot(project, inv_snap)
     result = {
         "project": project,
         "cards": values,
         "lineage": _lineage(project, values),
-        "files": file_tree(project),
+        "files": _file_tree_from_snapshot(project, inv_snap),
     }
     return {**result, "revision": digest(result)}

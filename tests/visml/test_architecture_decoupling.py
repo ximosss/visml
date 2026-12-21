@@ -1808,3 +1808,66 @@ def test_cleanup_run_tables_honors_fact_spec_custom_run_id_column(monkeypatch):
     rows = conn.execute("SELECT owner_run, val FROM vis_custom_fact").fetchall()
     assert rows == [("r2", "keep")]
     conn.close()
+
+
+def test_note_cache_avoids_rereads_on_scalar_ticks_and_external_unreferenced_runs(
+    isolated_storage,
+):
+    """Scalar ticks never re-read unchanged Markdown; external unreferenced runs do not trigger ideas.snapshot."""
+    from trackio.sqlite_storage import SQLiteStorage
+
+    for proj in ("active-proj", "other-notes", "ext-src"):
+        t.create_project(proj)
+
+    SQLiteStorage.bulk_log("active-proj", "r1", [{"loss": 1.0}], run_id="r1")
+    SQLiteStorage.bulk_log("ext-src", "linked", [{"loss": 1.0}], run_id="linked")
+    SQLiteStorage.bulk_log("ext-src", "unrelated", [{"loss": 1.0}], run_id="unrelated")
+
+    ideas.create_card("active-proj", "Cross ref", runs=["vis://ext-src/run/linked"])
+    other_dir = notes.root() / "projects" / "other-notes" / "notes"
+    other_dir.mkdir(parents=True, exist_ok=True)
+    for i in range(120):
+        (other_dir / f"note-{i}.md").write_text(
+            f"---\nproject: other-notes\ntitle: Note {i}\n---\nBody {i}\n"
+        )
+
+    # Warm caches once.
+    baseline = subscriptions.state("active-proj")["sections"]
+
+    # 1. Scalar append on local run must trigger 0 Markdown file reads.
+    SQLiteStorage.bulk_log("active-proj", "r1", [{"loss": 0.5}], run_id="r1", steps=[1])
+    with patch.object(notes, "read_note", wraps=notes.read_note) as read_spy:
+        after_local = subscriptions.state("active-proj")["sections"]
+        assert read_spy.call_count == 0
+    assert after_local["runs"] != baseline["runs"]
+
+    # 2. Scalar append on an UNREFERENCED run in external project triggers 0 ideas.snapshot calls.
+    with (
+        patch.object(ideas, "snapshot", wraps=ideas.snapshot) as snap_spy,
+        patch.object(notes, "read_note", wraps=notes.read_note) as read_spy,
+    ):
+        SQLiteStorage.bulk_log(
+            "ext-src", "unrelated", [{"loss": 0.2}], run_id="unrelated", steps=[1]
+        )
+        after_unrelated = subscriptions.state("active-proj")["sections"]
+        assert snap_spy.call_count == 0
+        assert read_spy.call_count == 0
+        assert after_unrelated["ideas"] == after_local["ideas"]
+
+        # 3. Scalar append on the REFERENCED external run DOES advance ideas digest with 0 note re-reads.
+        SQLiteStorage.bulk_log(
+            "ext-src", "linked", [{"loss": 0.2}], run_id="linked", steps=[1]
+        )
+        after_linked = subscriptions.state("active-proj")["sections"]
+        assert snap_spy.call_count == 1
+        assert read_spy.call_count == 0
+        assert after_linked["ideas"] != after_local["ideas"]
+
+    # 4. External edit to 1 of 120 notes reads ONLY that 1 edited file (not all 120).
+    edited = other_dir / "note-0.md"
+    edited.write_text(
+        "---\nproject: other-notes\ntitle: Edited 0\n---\nUpdated content\n"
+    )
+    with patch.object(notes, "read_note", wraps=notes.read_note) as read_spy:
+        _ = ideas.snapshot("active-proj")
+        assert read_spy.call_count == 1
