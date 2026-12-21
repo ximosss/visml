@@ -318,15 +318,17 @@ test('XY alignment, multi-method smoothing, point sampling, and cross-run aggreg
   assert.equal(computeAggregatedBandPoints([rA, rB], 'min')[1].mean, 4);
   assert.equal(computeAggregatedBandPoints([rA, rB], 'max')[1].mean, 8);
 
-  // Shading modes: std, stderr, none
+  // Shading modes: sample std (ddof=1, matching backend comparison.py), stderr, none
   const stdAgg = computeAggregatedBandPoints([rA, rB], 'mean', 'std');
+  const expectedSampleStd = Math.sqrt(8); // vals=[2, 6], mean=4 -> ((4 + 4) / 1)^0.5
   assert.equal(stdAgg[0].mean, 4);
-  assert.equal(stdAgg[0].low, 2);
-  assert.equal(stdAgg[0].high, 6);
+  assert.ok(Math.abs(stdAgg[0].std - expectedSampleStd) < 1e-9);
+  assert.ok(Math.abs(stdAgg[0].low - (4 - expectedSampleStd)) < 1e-9);
+  assert.ok(Math.abs(stdAgg[0].high - (4 + expectedSampleStd)) < 1e-9);
   assert.equal(stdAgg[0].n, 2);
 
   const stderrAgg = computeAggregatedBandPoints([rA, rB], 'mean', 'stderr');
-  assert.ok(Math.abs((stderrAgg[0].high - stderrAgg[0].mean) - (2 / Math.sqrt(2))) < 1e-9);
+  assert.ok(Math.abs((stderrAgg[0].high - stderrAgg[0].mean) - (expectedSampleStd / Math.sqrt(2))) < 1e-9);
 
   const noneAgg = computeAggregatedBandPoints([rA, rB], 'mean', 'none');
   assert.equal(noneAgg[0].low, undefined);

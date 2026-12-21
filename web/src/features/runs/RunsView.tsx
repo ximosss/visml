@@ -3,7 +3,7 @@ import { useActivityScope } from '../../lib/useActivity';
 import { useProjectResource } from '../../lib/useResourceStore';
 import { buildChartData, prettyMetricTitle, type NotebookBandSeries } from '../../lib/lineChart';
 import type {
-  Api, GroupAggregateResult, IndexingProgress, LayoutPanel, LayoutRecord, Metric,
+  Api, GroupAggregateResult, IndexingProgress, LayoutPanel, LayoutRecord, Metric, MetricJumpIntent,
   Run, RunGroup, TableCatalogEntry, TableRowRecord, XAxis,
 } from '../../lib/api';
 import type { PanelGroupAggMode } from '../../lib/extendedTypes';
@@ -87,6 +87,8 @@ export interface RunsViewProps {
   onGroupsChanged?: () => void;
   openAddPanelSignal?: number;
   openCompareSignal?: number;
+  metricJump?: MetricJumpIntent | null;
+  onConsumedMetricJump?: () => void;
   /** Render only this panel/table as a full page (in-app tab), sharing the live layout state. */
   focus?: Extract<ViewTarget, { kind: 'panel' | 'table' }> | null;
 }
@@ -133,6 +135,8 @@ export function RunsView({
   onGroupsChanged,
   openAddPanelSignal,
   openCompareSignal,
+  metricJump = null,
+  onConsumedMetricJump,
   focus = null,
 }: RunsViewProps) {
   const { locale, t } = useI18n();
@@ -340,6 +344,47 @@ export function RunsView({
     if (allSectionNames.length > 4) layout.setCollapsedSections(new Set(allSectionNames.slice(3)));
   }, [layout.layoutLoaded, allSectionNames]);
 
+  const consumedJumpSeqRef = useRef(0);
+  useEffect(() => {
+    if (!metricJump || !layout.layoutLoaded || metricJump.seq === consumedJumpSeqRef.current) return;
+    consumedJumpSeqRef.current = metricJump.seq;
+    const mk = metricJump.metricKey;
+    setViewMode('explorer');
+    if (layout.search && !mk.toLowerCase().includes(layout.search.trim().toLowerCase())) {
+      layout.setSearch('');
+    }
+    layout.setHiddenMetrics(prev => (prev.includes(mk) ? prev.filter(item => item !== mk) : prev));
+    const rawSection =
+      layout.autoPanels.get(mk)?.section
+      || catalog.find(m => m.key === mk)?.section
+      || (mk.includes('/') ? mk.split('/')[0] : 'metrics');
+    const targetSection = layout.sectionRenames[rawSection] || rawSection;
+    layout.setCollapsedSections(prev => {
+      if (!prev.has(targetSection) && !prev.has(rawSection)) return prev;
+      const next = new Set(prev);
+      next.delete(targetSection);
+      next.delete(rawSection);
+      return next;
+    });
+    if (metricJump.range || (metricJump.step !== null && metricJump.step !== undefined)) {
+      if (layout.xAxis !== 'step') {
+        layout.setXAxis('step');
+      }
+      if (metricJump.range && metricJump.range[0] < metricJump.range[1]) {
+        setAppliedRange(metricJump.range);
+        setRangeDraft([String(metricJump.range[0]), String(metricJump.range[1])]);
+      } else {
+        setAppliedRange(null);
+        setRangeDraft(['', '']);
+      }
+      if (metricJump.step !== null && metricJump.step !== undefined) {
+        setClickedStepJump({ step: metricJump.step, runId: metricJump.runId ?? undefined });
+      }
+    }
+    setExpandedTarget({ kind: 'logged', metricKey: mk, section: targetSection });
+    onConsumedMetricJump?.();
+  }, [metricJump, layout.layoutLoaded, catalog, onConsumedMetricJump]);
+
   // Panel query & viewport scheduling
   function panelQuery(panel: LayoutPanel | undefined, keys: string[], priority: 0 | 1 = 0): PanelQuery {
     const queryKeys = panel?.x_metric ? [...new Set([...keys, panel.x_metric])] : keys;
@@ -474,7 +519,7 @@ export function RunsView({
     if (
       allowReplicateSeedBand && keys.length === 1 && !panel?.x_metric
       && effGroupAgg === 'none' && aggregateEnabled && spec.axis === layout.xAxis
-      && layout.xAxis !== 'record' && !appliedRange && aggregateResult?.x_axis === layout.xAxis && aggByMetric.has(keys[0])
+      && layout.xAxis !== 'record' && aggregateResult?.x_axis === layout.xAxis && aggByMetric.has(keys[0])
     ) {
       const aggMetric = aggByMetric.get(keys[0]);
       if (aggMetric) {
@@ -527,7 +572,8 @@ export function RunsView({
         .aggregateGroup(projectId, activeGroup.id, {
           metric_keys: JSON.parse(aggregateKeys) as string[],
           x_axis: aggAxis,
-          max_points: 500,
+          max_points: 1000,
+          ...(appliedRange ? { x_range: appliedRange } : {}),
         }, nextCtrl.signal)
         .then(res => {
           if (nextCtrl.signal.aborted) return;
@@ -558,7 +604,7 @@ export function RunsView({
       unsub();
       stopFetch();
     };
-  }, [api, projectId, activityScope, aggregateEnabled, activeGroup, layout.xAxis, revision, aggregateKeys]);
+  }, [api, projectId, activityScope, aggregateEnabled, activeGroup, layout.xAxis, appliedRange, revision, aggregateKeys]);
 
   function toggleRun(id: string) {
     hoverBus.emit(null);

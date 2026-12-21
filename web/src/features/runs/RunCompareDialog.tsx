@@ -132,7 +132,7 @@ export function RunCompareDialog({
     setLoading(true);
     api.compareRuns(projectId, {
       left_run_id: leftId, right_run_id: rightId,
-      metric_keys: selectedMetrics, x_axis: xAxis, include_code: includeCode,
+      metric_keys: selectedMetrics, x_axis: xAxis, max_points: 1000, include_code: includeCode,
     }, ctrl.signal).then(value => {
       if (!ctrl.signal.aborted) setResult(value);
     }).catch(err => {
@@ -365,7 +365,9 @@ export function RunCompareDialog({
                             ? `${m.stored_summary.delta >= 0 ? '+' : ''}${formatCompactNumber(m.stored_summary.delta, 4)}`
                             : '—'}
                         </TableCell>
-                        <TableCell className="truncate font-mono-num text-[var(--ink-muted)]">{m.common_x_count ?? 0}</TableCell>
+                        <TableCell className="truncate font-mono-num text-[var(--ink-muted)]">
+                          {m.total_common_x_count ?? m.common_x_count ?? 0}
+                        </TableCell>
                         <TableSpacerCell />
                       </TableRow>
                     ))}
@@ -375,22 +377,48 @@ export function RunCompareDialog({
 
               {/* Per-metric Right - Left Delta Charts */}
               <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-                {result.metrics.map(m => (
-                  <div key={m.metric_key} className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5">
-                    <div className="mb-1.5 flex items-center justify-between gap-2">
-                      <span className="truncate font-mono-num text-xs font-medium">Δ {m.metric_key}</span>
-                    </div>
-                    {m.delta_points.length > 0 ? (
-                      <DeltaLineChart points={m.delta_points} height={165} theme={theme} />
-                    ) : (
-                      <div className="flex h-[165px] items-center justify-center text-center text-xs text-[var(--ink-muted)]">
-                        {m.definition_status !== 'same'
-                          ? (zh ? '指标定义不同，暂不计算逐点差值' : 'Pointwise delta unavailable when metric definitions differ')
-                          : (zh ? '没有共同的横轴数据点' : 'No shared x-axis points')}
+                {result.metrics.map(m => {
+                  const totalCommon = m.total_common_x_count ?? m.common_x_count ?? 0;
+                  const isSampled = Boolean(m.downsampled || m.truncated);
+                  const finalDelta = m.final_common?.delta ?? null;
+                  return (
+                    <div key={m.metric_key} className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5">
+                      <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
+                        <span className="truncate font-mono-num text-xs font-medium">Δ {m.metric_key}</span>
+                        <div className="flex flex-wrap items-center gap-1.5 font-mono-num text-[11px] text-[var(--ink-muted)]">
+                          {m.x_bounds && (
+                            <span>
+                              x ∈ [{formatCompactNumber(m.x_bounds[0], 4)}, {formatCompactNumber(m.x_bounds[1], 4)}]
+                            </span>
+                          )}
+                          {finalDelta !== null && (
+                            <span
+                              style={{
+                                color: finalDelta >= 0 ? 'var(--status-ok)' : 'var(--status-err)',
+                              }}
+                            >
+                              {zh ? '末点' : 'end'} {finalDelta >= 0 ? '+' : ''}{formatCompactNumber(finalDelta, 4)}
+                            </span>
+                          )}
+                          {isSampled && (
+                            <Badge variant="neutral">
+                              {zh ? `采样 ${m.delta_points.length}/${totalCommon}` : `Sampled ${m.delta_points.length}/${totalCommon}`}
+                            </Badge>
+                          )}
+                        </div>
                       </div>
-                    )}
-                  </div>
-                ))}
+                      {m.delta_points.length > 0 ? (
+                        <DeltaLineChart points={m.delta_points} height={165} theme={theme} />
+                      ) : (
+                        <div className="flex h-[165px] items-center justify-center text-center text-xs text-[var(--ink-muted)]">
+                          {m.definition_status !== 'same'
+                            ? (zh ? '指标定义不同，暂不计算逐点差值' : 'Pointwise delta unavailable when metric definitions differ')
+                            : (zh ? '没有共同的横轴数据点' : 'No shared x-axis points')}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
               </div>
             </TabsContent>
 

@@ -1006,7 +1006,7 @@ export function computeAggregatedBandPoints(
     const max = Math.max(...vals);
     const mean = vals.reduce((a, b) => a + b, 0) / vals.length;
     const variance = vals.length > 1
-      ? vals.reduce((acc, v) => acc + (v - mean) * (v - mean), 0) / vals.length
+      ? vals.reduce((acc, v) => acc + (v - mean) * (v - mean), 0) / (vals.length - 1)
       : 0;
     const std = vals.length > 1 ? Math.sqrt(variance) : null;
     const center = mode === 'min' ? min : mode === 'max' ? max : mean;

@@ -201,8 +201,14 @@ export function ExpandedMetricPanelBody({
             onPointClick={
               onOpenRolloutsAt && !expandedMetric.panel?.x_metric && (expandedMetric.spec.axis === 'step' || expandedMetric.spec.axis === 'defined')
                 ? info => {
-                    if (Number.isInteger(info.x) && info.x >= 0) {
-                      onSetClickedStepJump({ step: info.x, runId: info.runId });
+                    const targetStep =
+                      info.step !== undefined && Number.isInteger(info.step) && info.step >= 0
+                        ? info.step
+                        : expandedMetric.spec.axis === 'step' && Number.isInteger(info.x) && info.x >= 0
+                        ? info.x
+                        : null;
+                    if (targetStep !== null) {
+                      onSetClickedStepJump({ step: targetStep, runId: info.runId });
                     }
                   }
                 : undefined

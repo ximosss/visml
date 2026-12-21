@@ -5,7 +5,7 @@ from __future__ import annotations
 from urllib.parse import quote
 
 from visml import tracking
-from visml.admission import resolve_object_redirect, resolve_run_redirect
+from visml.admission import follow_run_redirects, resolve_object_redirect
 from visml.uri import metric_address, parse
 
 __all__ = ["metric_address", "parse", "resolve"]
@@ -38,14 +38,8 @@ def resolve(address, run_ids=None, max_points=200, *, _visited=None):
         else None
     )
     if owner_run:
-        redirect = resolve_run_redirect(project, owner_run)
-        if redirect:
-            visited = set() if _visited is None else set(_visited)
-            identity = (project, owner_run)
-            if identity in visited or len(visited) >= 16:
-                raise ValueError("Run redirect cycle or depth limit")
-            visited.add(identity)
-            destination, rid = redirect["target_project"], redirect["target_run_id"]
+        destination, rid, hops = follow_run_redirects(project, owner_run)
+        if hops:
             if kind == "run_metric":
                 next_address = metric_address(
                     destination,
@@ -58,14 +52,14 @@ def resolve(address, run_ids=None, max_points=200, *, _visited=None):
             elif kind == "episode":
                 next_address = f"vis://{destination}/run/{quote(rid, safe='')}/episode/{quote(target['id'], safe='')}"
             else:
-                next_address = redirect["address"]
+                next_address = hops[-1]["address"]
             result = resolve(
-                next_address, run_ids=run_ids, max_points=max_points, _visited=visited
+                next_address, run_ids=run_ids, max_points=max_points, _visited=_visited
             )
             return {
                 **result,
                 "requested_address": address,
-                "redirects": [redirect, *result.get("redirects", [])],
+                "redirects": [*hops, *result.get("redirects", [])],
             }
     if kind == "run":
         return {**target, "data": tracking.run_detail(project, target["id"])}

@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
-  FileText, Layers, Link2, Save,
+  CheckCircle2, FileText, Layers, Link2, RotateCcw, Save, XCircle,
 } from 'lucide-react';
-import type { Api, NoteFile, RunGroup } from '../../lib/api';
+import type { Api, IdeaStatus, NoteFile, RunGroup } from '../../lib/api';
 import type { ThoughtBlock } from '../../lib/thoughtBlocks';
 import { replaceNoteBody, splitFrontmatter } from '../../lib/boards';
 import { runColor, shortRunLabel } from '../../lib/colors';
@@ -12,6 +12,13 @@ import { Button } from '../../components/ui/button';
 import { Dialog, DialogContent, DialogTitle } from '../../components/ui/dialog';
 import { RunStatusDot } from '../../components/notebook/StatusGlyph';
 import { LiveMarkdownEditor } from '../../components/notebook/LiveMarkdownEditor';
+
+const VIS_URI_PATTERN = /vis:\/\/[^\s)\]"'>]+/g;
+
+function extractVisLinks(text: string): string[] {
+  const matches = text.match(VIS_URI_PATTERN);
+  return matches ? [...new Set(matches)] : [];
+}
 
 interface ThoughtBlockPeekProps {
   api: Api;
@@ -60,23 +67,33 @@ export function ThoughtBlockPeek({
   const { t } = useI18n();
   const [note, setNote] = useState<NoteFile | null>(null);
   const [titleDraft, setTitleDraft] = useState('');
+  const [hypothesisDraft, setHypothesisDraft] = useState('');
+  const [conclusionDraft, setConclusionDraft] = useState('');
   const [bodyDraft, setBodyDraft] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const cardPath = block?.card.path ?? null;
+  const cardHash = block?.card.hash ?? null;
+
   useEffect(() => {
-    if (!block) {
+    if (!block || !cardPath) {
       setNote(null);
       return;
     }
     setTitleDraft(block.card.frontmatter.title ?? '');
+    setHypothesisDraft(block.card.frontmatter.hypothesis ?? '');
+    setConclusionDraft(block.card.frontmatter.conclusion ?? '');
     setError(null);
 
     const ctrl = new AbortController();
     api
-      .readNote(block.card.path, ctrl.signal)
+      .readNote(cardPath, ctrl.signal)
       .then(file => {
         setNote(file);
+        if (typeof file.frontmatter.title === 'string') setTitleDraft(file.frontmatter.title);
+        setHypothesisDraft(typeof file.frontmatter.hypothesis === 'string' ? file.frontmatter.hypothesis : '');
+        setConclusionDraft(typeof file.frontmatter.conclusion === 'string' ? file.frontmatter.conclusion : '');
         setBodyDraft(splitFrontmatter(file.text).body);
       })
       .catch(err => {
@@ -84,7 +101,7 @@ export function ThoughtBlockPeek({
         setError(err instanceof Error ? err.message : 'Failed to load card');
       });
     return () => ctrl.abort();
-  }, [api, block]);
+  }, [api, cardPath, cardHash]);
 
   const groupNameMap = useMemo(() => {
     const map = new Map<string, string>();
@@ -157,7 +174,22 @@ export function ThoughtBlockPeek({
   const fm = card.frontmatter;
   const cleanOriginalBody = note ? splitFrontmatter(note.text).body : '';
   const bodyDirty = note ? bodyDraft !== cleanOriginalBody : false;
-  const titleDirty = titleDraft.trim() !== '' && titleDraft.trim() !== (fm.title ?? '');
+  const savedTitle = typeof note?.frontmatter?.title === 'string' ? note.frontmatter.title : (fm.title ?? '');
+  const savedHypothesis = typeof note?.frontmatter?.hypothesis === 'string' ? note.frontmatter.hypothesis : (fm.hypothesis ?? '');
+  const savedConclusion = typeof note?.frontmatter?.conclusion === 'string' ? note.frontmatter.conclusion : (fm.conclusion ?? '');
+  const savedStatus: IdeaStatus =
+    note && typeof note.frontmatter.status === 'string'
+    && (note.frontmatter.status === 'idea' || note.frontmatter.status === 'doing' || note.frontmatter.status === 'done' || note.frontmatter.status === 'dropped')
+      ? note.frontmatter.status
+      : fm.status;
+  const titleDirty = titleDraft.trim() !== '' && titleDraft.trim() !== savedTitle;
+  const hypothesisDirty = hypothesisDraft !== savedHypothesis;
+  const conclusionDirty = conclusionDraft !== savedConclusion;
+  const frontmatterDirty = titleDirty || hypothesisDirty || conclusionDirty;
+  const isDirty = bodyDirty || frontmatterDirty;
+
+  const hypothesisLinks = extractVisLinks(hypothesisDraft);
+  const conclusionLinks = extractVisLinks(conclusionDraft);
 
   const linkedGroups = card.references.filter(r => r.kind === 'group' && r.status === 'resolved');
   const relatedNotes = card.related_notes ?? [];
@@ -167,17 +199,22 @@ export function ThoughtBlockPeek({
     || relatedCardLinks.length > 0
     || relatedNotes.length > 0;
 
-  async function handleSaveDocument() {
+  async function handleSaveDocument(statusOverride?: IdeaStatus) {
     if (!note) return;
     setBusy(true);
     setError(null);
     try {
       let currentNote = note;
-      if (titleDirty) {
+      if (frontmatterDirty || statusOverride) {
         const updatedCard = await api.updateIdea({
           path: card.path,
           expected_hash: currentNote.hash,
-          patch: { title: titleDraft.trim() },
+          patch: {
+            ...(titleDirty ? { title: titleDraft.trim() } : {}),
+            ...(hypothesisDirty ? { hypothesis: hypothesisDraft } : {}),
+            ...(conclusionDirty ? { conclusion: conclusionDraft } : {}),
+            ...(statusOverride ? { status: statusOverride } : {}),
+          },
         });
         currentNote = await api.readNote(updatedCard.path);
       }
@@ -186,6 +223,9 @@ export function ThoughtBlockPeek({
         currentNote = await api.writeNote(card.path, nextFull, currentNote.hash);
       }
       setNote(currentNote);
+      if (typeof currentNote.frontmatter.title === 'string') setTitleDraft(currentNote.frontmatter.title);
+      setHypothesisDraft(typeof currentNote.frontmatter.hypothesis === 'string' ? currentNote.frontmatter.hypothesis : '');
+      setConclusionDraft(typeof currentNote.frontmatter.conclusion === 'string' ? currentNote.frontmatter.conclusion : '');
       setBodyDraft(splitFrontmatter(currentNote.text).body);
       onChanged();
     } catch (err) {
@@ -198,21 +238,36 @@ export function ThoughtBlockPeek({
   return (
     <Dialog open={true} onOpenChange={open => { if (!open) onClose(); }}>
       <DialogContent className="max-w-3xl">
-        {/* Minimal Top Bar: zero preset property clutter */}
+        {/* Minimal Top Bar */}
         <div className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-4">
           <div className="flex min-w-0 items-center gap-2">
             {card.cross_project && <Badge variant="accent">{card.source_project}</Badge>}
+            {block.stage === 'review' && <Badge variant="warn">{t('block.stageReview')}</Badge>}
+            {block.stage === 'concluded' && <Badge variant="ok">{t('block.stageConcluded')}</Badge>}
+            {block.stage === 'archived' && <Badge variant="neutral">{t('block.stageDropped')}</Badge>}
             <span className="truncate font-mono-num text-[11px] text-[var(--ink-muted)]">
               {card.path}
             </span>
           </div>
 
-          <div className="flex shrink-0 items-center gap-1">
-            {(bodyDirty || titleDirty) && (
+          <div className="flex shrink-0 items-center gap-1.5">
+            {(savedStatus === 'done' || savedStatus === 'dropped') && (
+              <Button
+                size="sm"
+                variant="ghost"
+                disabled={busy || !note}
+                onClick={() => void handleSaveDocument('doing')}
+                className="h-7 px-2 text-xs"
+              >
+                <RotateCcw className="h-3 w-3" />
+                <span>{t('block.keepActive')}</span>
+              </Button>
+            )}
+            {isDirty && (
               <Button
                 size="icon-sm"
                 variant="default"
-                disabled={busy}
+                disabled={busy || !note}
                 onClick={() => void handleSaveDocument()}
                 title={busy ? t('common.saving') : t('common.save')}
                 aria-label={t('common.save')}
@@ -232,6 +287,35 @@ export function ThoughtBlockPeek({
               </div>
             )}
 
+            {/* Human-Review Decision Bar when linked runs finished or Agent proposed a conclusion */}
+            {(block.stage === 'review' || (savedStatus === 'doing' && conclusionDraft.trim() !== '')) && (
+              <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)]/75 px-3.5 py-2.5 text-xs">
+                <span className="text-[var(--ink-secondary)]">{t('block.reviewPrompt')}</span>
+                <div className="flex items-center gap-1.5">
+                  <Button
+                    size="sm"
+                    variant="default"
+                    disabled={busy || !note}
+                    onClick={() => void handleSaveDocument('done')}
+                    className="h-7 px-2.5 text-xs"
+                  >
+                    <CheckCircle2 className="h-3.5 w-3.5" />
+                    <span>{t('block.markConcluded')}</span>
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={busy || !note}
+                    onClick={() => void handleSaveDocument('dropped')}
+                    className="h-7 px-2.5 text-xs"
+                  >
+                    <XCircle className="h-3.5 w-3.5" />
+                    <span>{t('block.markDropped')}</span>
+                  </Button>
+                </div>
+              </div>
+            )}
+
             {/* Editable Title */}
             <DialogTitle className="sr-only">{fm.title}</DialogTitle>
             <input
@@ -242,12 +326,85 @@ export function ThoughtBlockPeek({
               onKeyDown={e => {
                 if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
                   e.preventDefault();
-                  if ((bodyDirty || titleDirty) && !busy) void handleSaveDocument();
+                  if (isDirty && !busy) void handleSaveDocument();
                 }
               }}
               placeholder={t('idea.untitled')}
               className="w-full bg-transparent text-2xl font-semibold tracking-tight text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:outline-none"
             />
+
+            {/* Structured Hypothesis & Conclusion (synced with YAML frontmatter) */}
+            <div className="grid grid-cols-1 gap-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)]/40 p-3.5">
+              <div className="space-y-1">
+                <div className="text-[11px] font-medium uppercase tracking-wider text-[var(--ink-muted)]">
+                  {t('block.hypothesis')}
+                </div>
+                <textarea
+                  rows={2}
+                  value={hypothesisDraft}
+                  onChange={e => setHypothesisDraft(e.target.value)}
+                  onBlur={() => { if (hypothesisDirty && !busy) void handleSaveDocument(); }}
+                  onKeyDown={e => {
+                    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
+                      e.preventDefault();
+                      if (isDirty && !busy) void handleSaveDocument();
+                    }
+                  }}
+                  placeholder={t('block.hypothesisPlaceholder')}
+                  className="w-full resize-y rounded-lg bg-transparent text-xs leading-relaxed text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:outline-none"
+                />
+                {hypothesisLinks.length > 0 && (
+                  <div className="flex flex-wrap gap-1 pt-0.5">
+                    {hypothesisLinks.map(uri => (
+                      <button
+                        key={uri}
+                        type="button"
+                        onClick={() => onVisLink(uri)}
+                        className="inline-flex max-w-full items-center gap-1 truncate rounded-md border border-[var(--accent-border)] bg-[var(--accent-soft)] px-2 py-0.5 font-mono-num text-[11px] text-[var(--accent)] hover:opacity-85 cursor-pointer"
+                      >
+                        <Link2 className="h-2.5 w-2.5 shrink-0" />
+                        <span className="truncate">{uri}</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div className="space-y-1 border-t border-[var(--border-subtle)] pt-2.5">
+                <div className="text-[11px] font-medium uppercase tracking-wider text-[var(--ink-muted)]">
+                  {t('block.conclusion')}
+                </div>
+                <textarea
+                  rows={2}
+                  value={conclusionDraft}
+                  onChange={e => setConclusionDraft(e.target.value)}
+                  onBlur={() => { if (conclusionDirty && !busy) void handleSaveDocument(); }}
+                  onKeyDown={e => {
+                    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
+                      e.preventDefault();
+                      if (isDirty && !busy) void handleSaveDocument();
+                    }
+                  }}
+                  placeholder={t('block.conclusionPlaceholder')}
+                  className="w-full resize-y rounded-lg bg-transparent text-xs leading-relaxed text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:outline-none"
+                />
+                {conclusionLinks.length > 0 && (
+                  <div className="flex flex-wrap gap-1 pt-0.5">
+                    {conclusionLinks.map(uri => (
+                      <button
+                        key={uri}
+                        type="button"
+                        onClick={() => onVisLink(uri)}
+                        className="inline-flex max-w-full items-center gap-1 truncate rounded-md border border-[var(--accent-border)] bg-[var(--accent-soft)] px-2 py-0.5 font-mono-num text-[11px] text-[var(--accent)] hover:opacity-85 cursor-pointer"
+                      >
+                        <Link2 className="h-2.5 w-2.5 shrink-0" />
+                        <span className="truncate">{uri}</span>
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
 
             {/* Real-time Live Preview Markdown Canvas */}
             {!note ? (
@@ -256,10 +413,10 @@ export function ThoughtBlockPeek({
               <LiveMarkdownEditor
                 value={bodyDraft}
                 onChange={setBodyDraft}
-                onSave={() => { if ((bodyDirty || titleDirty) && !busy) void handleSaveDocument(); }}
+                onSave={() => { if (isDirty && !busy) void handleSaveDocument(); }}
                 onVisLink={onVisLink}
                 placeholder={t('block.markdownPlaceholder')}
-                minHeight={260}
+                minHeight={240}
               />
             )}
 

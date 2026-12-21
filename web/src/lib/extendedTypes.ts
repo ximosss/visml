@@ -55,6 +55,7 @@ export interface RunCompareRequest {
   metric_keys: string[];
   x_axis?: 'step' | 'timestamp' | 'defined';
   max_points?: number;
+  x_range?: [number, number] | null;
   include_code?: boolean;
   max_diff_bytes?: number;
 }
@@ -77,7 +78,12 @@ export interface RunCompareMetricItem {
   left: RunCompareMetricStats;
   right: RunCompareMetricStats;
   common_x_count?: number;
+  total_common_x_count?: number;
+  x_bounds?: [number, number] | null;
+  downsampled?: boolean;
   truncated?: boolean;
+  delta_summary?: RunCompareMetricStats;
+  final_common?: { x: number; left: number; right: number; delta: number } | null;
   delta_points: { x: number; left: number; right: number; delta: number }[];
   stored_summary: {
     left_present: boolean;
@@ -117,6 +123,7 @@ export interface GroupAggregateRequest {
   metric_keys: string[];
   x_axis?: 'step' | 'timestamp' | 'defined';
   max_points?: number;
+  x_range?: [number, number] | null;
 }
 
 export interface GroupAggregatePoint {
@@ -135,7 +142,12 @@ export interface GroupAggregateResult {
   metrics: {
     metric_key: string;
     common_x_count: number;
+    total_common_x_count?: number;
+    x_bounds?: [number, number] | null;
+    downsampled?: boolean;
     truncated: boolean;
+    mean_summary?: RunCompareMetricStats;
+    final_common?: GroupAggregatePoint | null;
     points: GroupAggregatePoint[];
     stored_summary: {
       n: number;
@@ -566,6 +578,15 @@ export interface ResolveRequest {
   address: string;
   run_ids?: string[] | null;
   max_points?: number;
+}
+
+export interface MetricJumpIntent {
+  seq: number;
+  metricKey: string;
+  runId?: string | null;
+  groupId?: string | null;
+  range?: [number, number] | null;
+  step?: number | null;
 }
 
 export interface ResolveResult {

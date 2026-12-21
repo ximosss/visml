@@ -21,6 +21,7 @@ import yaml
 
 from visml import notes, tracking
 from visml import uri as address
+from visml.admission import follow_run_redirects
 from visml.storage import digest, project_path, uid
 
 STATUSES = ("idea", "doing", "done", "dropped")
@@ -75,27 +76,53 @@ def _reference(value, kind=None):
     return target
 
 
+def _reference_projects(value, kind=None) -> tuple[str, str]:
+    """Return `(requested_project, final_project)` for a canonical group/run URI."""
+    target = _reference(value, kind)
+    req_proj = target["project"]
+    if target["kind"] == "run":
+        try:
+            final_proj, _, _ = follow_run_redirects(req_proj, target["id"])
+            return req_proj, final_proj
+        except (FileNotFoundError, ValueError):
+            return req_proj, req_proj
+    return req_proj, req_proj
+
+
 def resolve_reference(value, kind=None):
     """Return {address, project, kind, id, status, data/error}; missing != invalid.
 
     Invalid syntax raises ValueError. Valid but deleted objects return missing.
+    Follows committed multi-hop run redirects while preserving requested_address.
     """
     target = _reference(value, kind)
     try:
-        _project(target["project"])
         if target["kind"] == "run":
-            data = tracking.run_detail(target["project"], target["id"])
-        else:
-            data = next(
-                (
-                    g
-                    for g in tracking.groups(target["project"])
-                    if g["id"] == target["id"]
-                ),
-                None,
+            final_proj, final_id, redirects = follow_run_redirects(
+                target["project"], target["id"]
             )
-            if data is None:
-                raise FileNotFoundError("Group not found")
+            _project(final_proj)
+            data = tracking.run_detail(final_proj, final_id)
+            canonical_addr = f"vis://{final_proj}/run/{quote(final_id, safe='')}"
+            resolved = {
+                **target,
+                "project": final_proj,
+                "id": final_id,
+                "address": canonical_addr,
+                "status": "resolved",
+                "data": data,
+            }
+            if redirects:
+                resolved["requested_address"] = value
+                resolved["redirects"] = redirects
+            return resolved
+        _project(target["project"])
+        data = next(
+            (g for g in tracking.groups(target["project"]) if g["id"] == target["id"]),
+            None,
+        )
+        if data is None:
+            raise FileNotFoundError("Group not found")
         return {**target, "status": "resolved", "data": data}
     except FileNotFoundError as exc:
         return {**target, "status": "missing", "data": None, "error": str(exc)}
@@ -610,7 +637,8 @@ def card_summaries(project):
             values = fm.get(field, [])
             for value in values if isinstance(values, list) else []:
                 try:
-                    visible |= _reference(value, kind)["project"] == project
+                    req_p, final_p = _reference_projects(value, kind)
+                    visible |= project in (req_p, final_p)
                 except (ValueError, TypeError):
                     pass
         if visible:
@@ -638,11 +666,12 @@ def referenced_projects(project) -> tuple[str, ...]:
             values = fm.get(field, [])
             for value in values if isinstance(values, list) else []:
                 try:
-                    ref_proj = _reference(value, kind)["project"]
-                    if ref_proj == project:
-                        visible = True
-                    else:
-                        linked.add(ref_proj)
+                    req_p, final_p = _reference_projects(value, kind)
+                    for ref_proj in (req_p, final_p):
+                        if ref_proj == project:
+                            visible = True
+                        else:
+                            linked.add(ref_proj)
                 except (ValueError, TypeError):
                     pass
         if visible:
@@ -671,7 +700,8 @@ def cards(project):
             values = fm.get(field, [])
             for value in values if isinstance(values, list) else []:
                 try:
-                    visible |= _reference(value, kind)["project"] == project
+                    req_p, final_p = _reference_projects(value, kind)
+                    visible |= project in (req_p, final_p)
                 except (ValueError, TypeError):
                     pass
         if visible:
@@ -736,7 +766,7 @@ def _project_notes(project, inventory):
             values = fm.get(field, [])
             for value in values if isinstance(values, list) else []:
                 try:
-                    if _reference(value, kind)["project"] == project:
+                    if project in _reference_projects(value, kind):
                         yield note
                         break
                 except (ValueError, TypeError):

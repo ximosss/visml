@@ -33,6 +33,7 @@ vis metrics PROJECT --runs RUN_A,RUN_B --keys train/loss,eval/acc --axis defined
 vis metrics PROJECT --runs RUN_A --keys train/loss --range 100 300 --raw
 vis metrics PROJECT --runs RUN_A --keys train/loss --producers PRODUCER_ID
 vis compare PROJECT LEFT_RUN RIGHT_RUN --keys train/loss,eval/acc --axis defined --include-code
+vis compare PROJECT LEFT_RUN RIGHT_RUN --keys train/loss --range 1000 1500
 vis aggregate PROJECT GROUP_ID --keys train/loss,eval/acc --axis defined
 vis group list PROJECT
 vis group create PROJECT --name "ablation-v2" --objective eval/acc --goal max --replicate-key seed
@@ -44,8 +45,9 @@ vis group delete PROJECT --id GROUP_ID
 **Important metric semantics:**
 - `--axis defined` uses the metric's declared `step_metric` (e.g. `global_step` or `prime_step`), not necessarily `_step`.
 - Metric queries return exact raw statistics (`statistics: {count, min, max, mean}`) alongside plotted points (`downsampled: true/false`). Never estimate exact statistics from downsampled points.
+- `vis compare` and `vis aggregate` compute exact common-`x` statistics (`delta_summary` / `mean_summary`, `final_common`, sample std `ddof=1`) across the full range before endpoint+extrema downsampling; inspect `common_x_count`, `x_bounds`, and `downsampled`, and pass `--range START END` to zoom into a regime at full resolution.
 - Shared producers (`mode="shared"`) are components of **one run**, not independent seeds or replicates.
-- `vis://` addresses percent-encode `@` in metric names (`avg%401`), while `/` remains a path separator. Selectors (`@100..200`, `@final`, `@min`, `@max`) refer to the stored logging step.
+- `vis://` addresses percent-encode `@` in metric names (`avg%401`), while `/` remains a path separator. Selectors (`@100..200`, `@final`, `@min`, `@max`) refer to the stored logging step (`_step`). Prefer deterministic step ranges (`@1150..1250`) and concrete episode URIs (`vis://PROJECT/run/RUN_ID/episode/EPISODE_ID`) over floating `@final` when citing evidence.
 
 ## 3. Tables, Rollout Traces, Logs & Artifacts
 
@@ -110,7 +112,7 @@ vis note rename --old projects/PROJECT/notes/draft.md --new projects/PROJECT/not
 vis note delete --path projects/PROJECT/notes/old.md
 ```
 
-Omit `--expected-hash` for unconditional direct overwrite; pass `--expected-hash HASH` only when you explicitly want conflict checking.
+When editing an existing note, read its `hash` via `vis note show` first and pass `--expected-hash HASH` so concurrent human edits raise a conflict (reload and merge) instead of being silently overwritten; omit `--expected-hash` only for new files or intentional direct overwrites.
 
 ### Ideas (Hypotheses, Lineage & Conclusions)
 
@@ -124,8 +126,10 @@ vis idea update PROJECT --file update.json
 ```
 
 - `create` JSON: `{"title": "...", "hypothesis": "...", "parent": "IDEA_ID", "runs": ["vis://PROJECT/run/RUN_ID"], "groups": ["vis://PROJECT/group/GROUP_ID"], "related_cards": ["IDEA_ID"], "related_notes": ["projects/PROJECT/notes/findings.md"], "target_steps": 1000}` (`title` is required; all other fields are optional).
-- `update` JSON: `{"path": "projects/PROJECT/cards/IDEA_ID.md", "patch": {"status": "done", "conclusion": "...", "runs": [...], "groups": [...], "related_cards": ["OTHER_IDEA_ID"], "related_notes": ["projects/PROJECT/notes/findings.md"]}}`
-  Thought cards in the UI are intentionally minimalist; agents enrich cards by linking related `runs`/`groups`, `related_cards` (card IDs, paths, or `vis://PROJECT/idea/...`), and `related_notes` (note paths or `vis://PROJECT/note/...`). Allowed statuses: `idea | doing | done | dropped`.
+- `update` JSON: `{"path": "projects/PROJECT/cards/IDEA_ID.md", "expected_hash": "NOTE_SHA256", "patch": {"status": "doing", "conclusion": "...", "runs": [...], "groups": [...], "related_cards": ["OTHER_IDEA_ID"], "related_notes": ["projects/PROJECT/notes/findings.md"]}}`
+  - **Human-review handoff**: Record verified findings and uncertainties in `conclusion` (plus detailed Markdown body / linked notes with deterministic `vis://` step ranges and episode URIs), while keeping `"status": "doing"`. Once linked runs finish, the card automatically enters the UI's **Needs review** stage so the human researcher can verify and mark it `"done"` or `"dropped"`. Only set `"done"` / `"dropped"` directly when explicitly instructed by the user.
+  - Pass `"expected_hash"` from `vis idea list` / `vis note show` when updating an existing card so concurrent edits are detected; pass `"force": true` only for intentional unconditional overwrites.
+  - Allowed statuses: `idea | doing | done | dropped`.
 
 ## 5. Scientific Discipline
 

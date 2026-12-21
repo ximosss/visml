@@ -1,7 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   Api, type ConnectionStatus, type ExplorerPrefsRecord,
-  type IndexingProgress, type LayoutRecord, type Metric,
+  type IndexingProgress, type LayoutRecord, type Metric, type MetricJumpIntent,
   type Project, type ProjectEvent, type ProjectPatchRequest, type Run, type RunGroup,
 } from '../../lib/api';
 import {
@@ -61,6 +61,37 @@ function routeTabTarget(route: LiveRoute): TabTarget | null {
   return null;
 }
 
+function parseMetricJumpSelector(
+  selector?: string | null,
+  data?: unknown,
+): { range: [number, number] | null; step: number | null } {
+  if (selector && /^\d+(?:\.\.\d+)?$/.test(selector)) {
+    const parts = selector.split('..').map(Number);
+    if (parts.length === 2 && Number.isFinite(parts[0]) && Number.isFinite(parts[1])) {
+      const lo = Math.min(parts[0], parts[1]);
+      const hi = Math.max(parts[0], parts[1]);
+      return { range: [lo, hi], step: lo === hi ? lo : null };
+    }
+    if (parts.length === 1 && Number.isFinite(parts[0])) {
+      return { range: [parts[0], parts[0]], step: parts[0] };
+    }
+  }
+  if (data && typeof data === 'object' && 'series' in data && Array.isArray((data as { series?: unknown }).series)) {
+    const steps: number[] = [];
+    for (const item of (data as { series: Array<{ resolved_selector?: unknown }> }).series) {
+      if (typeof item?.resolved_selector === 'number' && Number.isInteger(item.resolved_selector)) {
+        steps.push(item.resolved_selector);
+      }
+    }
+    if (steps.length > 0) {
+      const lo = Math.min(...steps);
+      const hi = Math.max(...steps);
+      return { range: [lo, hi], step: lo === hi ? lo : null };
+    }
+  }
+  return { range: null, step: null };
+}
+
 export function NotebookApp() {
   const api = useMemo(() => new Api(), []);
   const rootActivity = useMemo(() => createDocumentActivityScope(), []);
@@ -118,6 +149,9 @@ function NotebookAppShell({ api }: { api: Api }) {
   const [lastWorkspaceTab, setLastWorkspaceTab] = useState<WorkspaceTab>('metrics');
   const [lastArtifactTab, setLastArtifactTab] = useState<ArtifactSubTab>('model');
   const [pendingIdeaNotePath, setPendingIdeaNotePath] = useState<string | null>(null);
+  const [pendingIdeaCardId, setPendingIdeaCardId] = useState<string | null>(null);
+  const [metricJump, setMetricJump] = useState<MetricJumpIntent | null>(null);
+  const metricJumpSeqRef = useRef(0);
   const [episodeFilter, setEpisodeFilter] = useState<{ runId?: string | null; step?: number | null; episodeId?: string | null; rolloutTab?: 'traces' | 'samples' | null }>({});
   const [resolvedModal, setResolvedModal] = useState<{ title: string; content: string } | null>(null);
 
@@ -296,6 +330,8 @@ function NotebookAppShell({ api }: { api: Api }) {
   function handleSelectProject(id: string) {
     setActiveGroupId(null);
     setPendingIdeaNotePath(null);
+    setPendingIdeaCardId(null);
+    setMetricJump(null);
     // Navigate immediately so project switching never waits on a SQLite write lock.
     navigateHash(id, 'overview');
     const openedAt = Date.now() / 1000;
@@ -385,17 +421,43 @@ function NotebookAppShell({ api }: { api: Api }) {
         navigateHash(targetProj, 'workspace', { workspaceTab: 'rollouts' });
         return;
       }
-      if (resolved.kind === 'run_metric' && resolved.id) {
+      if (resolved.kind === 'run_metric' && resolved.id && resolved.metric_key) {
+        const { range, step } = parseMetricJumpSelector(resolved.selector, resolved.data);
+        metricJumpSeqRef.current += 1;
+        setInspectRunId(null);
+        setMetricJump({
+          seq: metricJumpSeqRef.current,
+          metricKey: resolved.metric_key,
+          runId: resolved.id,
+          range,
+          step,
+        });
         navigateHash(targetProj, 'workspace', { workspaceTab: 'metrics' });
-        setInspectRunId(resolved.id);
         return;
       }
-      if (resolved.kind === 'group_metric' && resolved.id) {
+      if (resolved.kind === 'group_metric' && resolved.id && resolved.metric_key) {
+        const { range, step } = parseMetricJumpSelector(resolved.selector, resolved.data);
+        metricJumpSeqRef.current += 1;
         setActiveGroupId(resolved.id);
+        setMetricJump({
+          seq: metricJumpSeqRef.current,
+          metricKey: resolved.metric_key,
+          groupId: resolved.id,
+          range,
+          step,
+        });
         navigateHash(targetProj, 'workspace', { workspaceTab: 'metrics' });
         return;
       }
-      if (resolved.kind === 'metric') {
+      if (resolved.kind === 'metric' && resolved.metric_key) {
+        const { range, step } = parseMetricJumpSelector(resolved.selector, resolved.data);
+        metricJumpSeqRef.current += 1;
+        setMetricJump({
+          seq: metricJumpSeqRef.current,
+          metricKey: resolved.metric_key,
+          range,
+          step,
+        });
         navigateHash(targetProj, 'workspace', { workspaceTab: 'metrics' });
         return;
       }
@@ -408,6 +470,17 @@ function NotebookAppShell({ api }: { api: Api }) {
           && typeof resolved.data.path === 'string'
         ) {
           setPendingIdeaNotePath(resolved.data.path);
+        } else if (
+          resolved.kind === 'idea'
+          && typeof resolved.data === 'object'
+          && resolved.data !== null
+          && 'frontmatter' in resolved.data
+          && typeof resolved.data.frontmatter === 'object'
+          && resolved.data.frontmatter !== null
+          && 'id' in resolved.data.frontmatter
+          && typeof (resolved.data.frontmatter as { id?: unknown }).id === 'string'
+        ) {
+          setPendingIdeaCardId((resolved.data.frontmatter as { id: string }).id);
         }
         navigateHash(targetProj, 'idea');
         return;
@@ -664,6 +737,8 @@ function NotebookAppShell({ api }: { api: Api }) {
                               artifactTab={activeWorkspaceArtifactTab}
                               activeGroupId={activeGroupId}
                               episodeFilter={episodeFilter}
+                              metricJump={metricJump}
+                              onConsumedMetricJump={() => setMetricJump(null)}
                               onChangeTab={handleWorkspaceChangeTab}
                               onSelectGroup={setActiveGroupId}
                               onInspectRun={setInspectRunId}
@@ -738,6 +813,8 @@ function NotebookAppShell({ api }: { api: Api }) {
                             projects={projects}
                             initialNotePath={pendingIdeaNotePath}
                             onConsumedInitialNote={() => setPendingIdeaNotePath(null)}
+                            initialCardId={pendingIdeaCardId}
+                            onConsumedInitialCard={() => setPendingIdeaCardId(null)}
                             snapshot={ideaSnapshot}
                             groups={groups}
                             runColorMap={runColorMap}

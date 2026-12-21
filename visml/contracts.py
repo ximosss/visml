@@ -143,6 +143,7 @@ class RunCompare(RequestModel):
     metric_keys: list[str] = Field(min_length=1, max_length=30)
     x_axis: Literal["step", "timestamp", "defined"] = "step"
     max_points: int = Field(default=1000, ge=1, le=10000)
+    x_range: tuple[float, float] | None = None
     include_code: bool = False
     max_diff_bytes: int = Field(default=65536, ge=1, le=262144)
 
@@ -151,6 +152,7 @@ class GroupAggregate(RequestModel):
     metric_keys: list[str] = Field(min_length=1, max_length=30)
     x_axis: Literal["step", "timestamp", "defined"] = "step"
     max_points: int = Field(default=1000, ge=1, le=10000)
+    x_range: tuple[float, float] | None = None
 
 
 class EpisodeWrite(RequestModel):

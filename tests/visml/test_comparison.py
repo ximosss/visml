@@ -270,3 +270,67 @@ def test_output_limit_and_duplicate_x_fail_closed(monkeypatch):
     monkeypatch.setattr(comparison, "MAX_OUTPUT_BYTES", 1)
     with pytest.raises(ValueError, match="Output budget"):
         comparison.compare_runs(PROJECT, "a", "a", metric_keys=["loss"], x_axis="step")
+
+
+def test_long_run_downsampling_preserves_late_collapse_and_supports_x_range():
+    make_run("base", 1, [(i, 0.8) for i in range(1500)])
+    make_run(
+        "cand",
+        2,
+        [(i, 0.8 if i < 1200 else 0.1) for i in range(1500)],
+    )
+    gid = group("base", "cand")
+
+    diff = comparison.compare_runs(
+        PROJECT,
+        "base",
+        "cand",
+        metric_keys=["loss"],
+        x_axis="defined",
+        max_points=200,
+    )
+    m_diff = diff["metrics"][0]
+    assert m_diff["common_x_count"] == 1500
+    assert m_diff["total_common_x_count"] == 1500
+    assert m_diff["x_bounds"] == [0, 1499]
+    assert m_diff["downsampled"] is True
+    assert len(m_diff["delta_points"]) <= 200
+    assert m_diff["delta_points"][0]["x"] == 0
+    assert m_diff["delta_points"][-1]["x"] == 1499
+    assert m_diff["final_common"]["delta"] == pytest.approx(-0.7)
+    assert min(pt["delta"] for pt in m_diff["delta_points"]) == pytest.approx(-0.7)
+    assert m_diff["delta_summary"]["min"] == pytest.approx(-0.7)
+    assert m_diff["delta_summary"]["mean"] == pytest.approx((-0.7 * 300) / 1500)
+
+    ranged_diff = comparison.compare_runs(
+        PROJECT,
+        "base",
+        "cand",
+        metric_keys=["loss"],
+        x_axis="defined",
+        max_points=200,
+        x_range=[1195, 1205],
+    )
+    rm = ranged_diff["metrics"][0]
+    assert rm["common_x_count"] == 11
+    assert rm["total_common_x_count"] == 1500
+    assert rm["x_bounds"] == [1195, 1205]
+    assert rm["downsampled"] is False
+    assert rm["delta_points"][0]["delta"] == pytest.approx(0.0)
+    assert rm["delta_points"][-1]["delta"] == pytest.approx(-0.7)
+
+    agg = comparison.aggregate_group(
+        PROJECT,
+        gid,
+        metric_keys=["loss"],
+        x_axis="defined",
+        max_points=200,
+    )
+    m_agg = agg["metrics"][0]
+    assert m_agg["common_x_count"] == 1500
+    assert m_agg["x_bounds"] == [0, 1499]
+    assert m_agg["downsampled"] is True
+    assert m_agg["points"][-1]["x"] == 1499
+    assert m_agg["final_common"]["mean"] == pytest.approx(0.45)
+    assert min(pt["mean"] for pt in m_agg["points"]) == pytest.approx(0.45)
+    assert m_agg["mean_summary"]["min"] == pytest.approx(0.45)

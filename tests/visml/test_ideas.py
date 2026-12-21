@@ -299,3 +299,51 @@ def test_rename_note_atomic_and_conflict_safe(experiment):
     assert "# Draft" in renamed["text"]
     assert not notes.safe_path(src).exists()
     assert notes.read_note(dst)["text"] == "# Draft\nBody text\n"
+
+
+def test_moved_run_redirects_resolve_in_idea_cards_and_deduplicate(experiment):
+    from visml import address, run_moves
+
+    tracking.create_project("dest")
+    tracking.create_project("final-dest")
+    card = ideas.create_card(
+        "test-project",
+        "Moved run evidence",
+        hypothesis="Track r1 across project moves",
+        runs=["vis://test-project/run/r1"],
+    )
+
+    run_moves.move_run("test-project", "r1", "dest", offline=True)
+    run_moves.move_run("dest", "r1", "final-dest", offline=True)
+
+    resolved_addr = address.resolve("vis://test-project/run/r1")
+    assert resolved_addr["project"] == "final-dest"
+    assert resolved_addr["id"] == "r1"
+    assert len(resolved_addr["redirects"]) == 2
+
+    ref = ideas.resolve_reference("vis://test-project/run/r1")
+    assert ref["status"] == "resolved"
+    assert ref["project"] == "final-dest"
+    assert ref["id"] == "r1"
+    assert ref["address"] == "vis://final-dest/run/r1"
+    assert ref["requested_address"] == "vis://test-project/run/r1"
+    assert len(ref["redirects"]) == 2
+
+    snap = ideas.snapshot("test-project")
+    loaded = snap["cards"][0]
+    assert loaded["issues"] == []
+    assert loaded["progress"]["run_count"] == 1
+    assert loaded["runs"][0]["id"] == "r1"
+    assert loaded["runs"][0]["address"] == "vis://final-dest/run/r1"
+    assert "final-dest" in ideas.referenced_projects("test-project")
+
+    # Cross-project visibility in final-dest and deduplication if both old & new URIs are listed
+    ideas.update_card(
+        card["path"],
+        {"runs": ["vis://test-project/run/r1", "vis://final-dest/run/r1"]},
+        card["hash"],
+    )
+    dest_cards = ideas.cards("final-dest")
+    assert len(dest_cards) == 1
+    assert dest_cards[0]["progress"]["run_count"] == 1
+    assert len(dest_cards[0]["runs"]) == 1

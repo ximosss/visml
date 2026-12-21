@@ -335,7 +335,7 @@ def _unique(points):
     return result
 
 
-def _validate(metric_keys, x_axis, max_points):
+def _validate(metric_keys, x_axis, max_points, x_range=None):
     if (
         not metric_keys
         or len(metric_keys) > 30
@@ -350,6 +350,69 @@ def _validate(metric_keys, x_axis, max_points):
         )
     if not isinstance(max_points, int) or not 1 <= max_points <= 10_000:
         raise ValueError("max_points must be 1..10000")
+    if x_range is not None:
+        if (
+            not isinstance(x_range, (list, tuple))
+            or len(x_range) != 2
+            or not _number(x_range[0])
+            or not _number(x_range[1])
+            or x_range[0] > x_range[1]
+        ):
+            raise ValueError(
+                "x_range must be [min_x, max_x] with finite min_x <= max_x"
+            )
+
+
+def _sample_minmax_dicts(items: list[dict], budget: int, y_key: str) -> list[dict]:
+    """Full-range endpoint + bucket extrema downsampling over precomputed exact points."""
+    if len(items) <= budget:
+        return items
+    if budget <= 1:
+        return [items[0]]
+    if budget < 4:
+        return [items[0], items[-1]]
+    buckets = (budget - 2) // 2
+    result = [items[0]]
+    interior = items[1:-1]
+    n_int = len(interior)
+    for i in range(buckets):
+        chunk = interior[i * n_int // buckets : (i + 1) * n_int // buckets]
+        if not chunk:
+            continue
+        lo_idx = -1
+        hi_idx = -1
+        lo_val = 0.0
+        hi_val = 0.0
+        for j, pt in enumerate(chunk):
+            y = pt.get(y_key)
+            if (
+                isinstance(y, (int, float))
+                and not isinstance(y, bool)
+                and math.isfinite(y)
+            ):
+                yf = float(y)
+                if lo_idx < 0:
+                    lo_idx = hi_idx = j
+                    lo_val = hi_val = yf
+                else:
+                    if yf < lo_val:
+                        lo_val = yf
+                        lo_idx = j
+                    if yf > hi_val:
+                        hi_val = yf
+                        hi_idx = j
+        if lo_idx < 0:
+            result.append(chunk[0])
+        elif lo_idx == hi_idx:
+            result.append(chunk[lo_idx])
+        elif lo_idx < hi_idx:
+            result.append(chunk[lo_idx])
+            result.append(chunk[hi_idx])
+        else:
+            result.append(chunk[hi_idx])
+            result.append(chunk[lo_idx])
+    result.append(items[-1])
+    return result
 
 
 def _git(repo, args, limit):
@@ -445,15 +508,16 @@ def compare_runs(
     metric_keys: list[str],
     x_axis: str = "step",
     max_points: int = 1000,
+    x_range: tuple[float, float] | list[float] | None = None,
     include_code: bool = False,
     max_diff_bytes: int = 65536,
 ) -> dict:
     """Compare config, definitions, raw metrics and optionally authorized historical code.
 
     Deltas are right-left. Unknown/different definitions suppress metric deltas.
-    Point output is a prefix of fully computed exact matches, not statistical input.
+    Exact statistics are computed over all common x before endpoint+minmax sampling.
     """
-    _validate(metric_keys, x_axis, max_points)
+    _validate(metric_keys, x_axis, max_points, x_range)
     if not 1 <= max_diff_bytes <= 262144:
         raise ValueError("max_diff_bytes must be 1..262144")
     with _snapshot(project) as conn:
@@ -502,14 +566,27 @@ def compare_runs(
             }
             if status == "same":
                 lm, rm = _unique(lp), _unique(rp)
-                common = sorted(lm.keys() & rm.keys())
+                common_all = sorted(lm.keys() & rm.keys())
+                common = (
+                    [x for x in common_all if x_range[0] <= x <= x_range[1]]
+                    if x_range is not None
+                    else common_all
+                )
+                full_deltas = [
+                    {"x": x, "left": lm[x], "right": rm[x], "delta": rm[x] - lm[x]}
+                    for x in common
+                ]
+                sampled = _sample_minmax_dicts(full_deltas, max_points, "delta")
+                is_downsampled = len(full_deltas) > max_points
                 item.update(
-                    common_x_count=len(common),
-                    truncated=len(common) > max_points,
-                    delta_points=[
-                        {"x": x, "left": lm[x], "right": rm[x], "delta": rm[x] - lm[x]}
-                        for x in common[:max_points]
-                    ],
+                    common_x_count=len(full_deltas),
+                    total_common_x_count=len(common_all),
+                    x_bounds=[common[0], common[-1]] if common else None,
+                    downsampled=is_downsampled,
+                    truncated=is_downsampled,
+                    delta_summary=_stats([pt["delta"] for pt in full_deltas]),
+                    final_common=full_deltas[-1] if full_deltas else None,
+                    delta_points=sampled,
                 )
             metrics.append(item)
         code = _code(conn, left, right, include_code, max_diff_bytes)
@@ -558,6 +635,7 @@ def aggregate_group(
     metric_keys: list[str],
     x_axis: str = "step",
     max_points: int = 1000,
+    x_range: tuple[float, float] | list[float] | None = None,
 ) -> dict:
     """Aggregate one run per distinct config[replicate_key]; never producers as seeds.
 
@@ -565,7 +643,7 @@ def aggregate_group(
     unknown/different metric definitions and repeated x within a run. Summary values
     are separately labelled stored summaries, never conflated with raw-point means.
     """
-    _validate(metric_keys, x_axis, max_points)
+    _validate(metric_keys, x_axis, max_points, x_range)
     with _snapshot(project) as conn:
         group = conn.execute(
             "SELECT * FROM vis_groups WHERE id=?", (group_id,)
@@ -640,20 +718,32 @@ def aggregate_group(
                 coverage.append(
                     {"run_id": run["id"], **counts, "finite_points": len(mapping)}
                 )
-            common = sorted(set.intersection(*(set(m) for m in maps)))
+            common_all = sorted(set.intersection(*(set(m) for m in maps)))
+            common = (
+                [x for x in common_all if x_range[0] <= x <= x_range[1]]
+                if x_range is not None
+                else common_all
+            )
+            full_points = [{"x": x, **_stats([m[x] for m in maps])} for x in common]
+            sampled_points = _sample_minmax_dicts(full_points, max_points, "mean")
+            is_downsampled = len(full_points) > max_points
             summaries = [r["summary"].get(key) for r in runs]
             metrics.append(
                 {
                     "metric_key": key,
                     "definition": definitions[0],
-                    "common_x_count": len(common),
-                    "truncated": len(common) > max_points,
-                    "points": [
-                        {"x": x, **_stats([m[x] for m in maps])}
-                        for x in common[:max_points]
-                    ],
+                    "common_x_count": len(full_points),
+                    "total_common_x_count": len(common_all),
+                    "x_bounds": [common[0], common[-1]] if common else None,
+                    "downsampled": is_downsampled,
+                    "truncated": is_downsampled,
+                    "mean_summary": _stats(
+                        [pt["mean"] for pt in full_points if pt["mean"] is not None]
+                    ),
+                    "final_common": full_points[-1] if full_points else None,
+                    "points": sampled_points,
                     "coverage": [
-                        {**c, "excluded_noncommon_x": len(m) - len(common)}
+                        {**c, "excluded_noncommon_x": len(m) - len(common_all)}
                         for c, m in zip(coverage, maps)
                     ],
                     "stored_summary": {

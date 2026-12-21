@@ -277,9 +277,36 @@ def resolve_run_redirect(project, run_id, *, data_dir=None, _tables_fn=_tables):
                     "target_project": row["target_project"],
                     "target_run_id": row["target_run_id"],
                     "move_id": row["move_id"],
-                    "address": f"vis://{row['target_project']}/run/{row['target_run_id']}",
+                    "address": f"vis://{row['target_project']}/run/{quote(str(row['target_run_id']), safe='')}",
                 }
     return None
+
+
+def follow_run_redirects(
+    project: str,
+    run_id: str,
+    *,
+    data_dir=None,
+    max_hops: int = 16,
+    _tables_fn=_tables,
+) -> tuple[str, str, list[dict]]:
+    """Follow committed multi-hop run redirects up to ``max_hops`` with cycle detection."""
+    cur_project, cur_run = project, run_id
+    visited: set[tuple[str, str]] = set()
+    hops: list[dict] = []
+    while True:
+        hop = resolve_run_redirect(
+            cur_project, cur_run, data_dir=data_dir, _tables_fn=_tables_fn
+        )
+        if not hop:
+            return cur_project, cur_run, hops
+        identity = (cur_project, cur_run)
+        if identity in visited or len(visited) >= max_hops:
+            raise ValueError("Run redirect cycle or depth limit")
+        visited.add(identity)
+        hops.append(hop)
+        cur_project = str(hop["target_project"])
+        cur_run = str(hop["target_run_id"])
 
 
 def iter_project_catalogs(root: Path):

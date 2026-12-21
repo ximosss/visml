@@ -142,6 +142,8 @@ def parser():
     s.add_argument("right")
     s.add_argument("--keys", required=True)
     s.add_argument("--axis", default="step", choices=["step", "timestamp", "defined"])
+    s.add_argument("--max-points", type=int, default=1000)
+    s.add_argument("--range", type=float, nargs=2, metavar=("START", "END"))
     s.add_argument("--include-code", action="store_true")
     s.add_argument("--offline", action="store_true")
 
@@ -150,6 +152,8 @@ def parser():
     s.add_argument("group")
     s.add_argument("--keys", required=True)
     s.add_argument("--axis", default="step", choices=["step", "timestamp", "defined"])
+    s.add_argument("--max-points", type=int, default=1000)
+    s.add_argument("--range", type=float, nargs=2, metavar=("START", "END"))
     s.add_argument("--offline", action="store_true")
 
     s = sub.add_parser("group", help="List or manage run groups")
@@ -610,7 +614,13 @@ def execute(a):
             "GET", f"/projects/{_seg(a.project)}/runs/{_seg(a.run)}/resources"
         )
     if cmd in ("compare", "aggregate"):
-        payload = {"metric_keys": a.keys.split(","), "x_axis": a.axis}
+        cmp_payload: dict[str, object] = {
+            "metric_keys": a.keys.split(","),
+            "x_axis": a.axis,
+            "max_points": a.max_points,
+        }
+        if a.range is not None:
+            cmp_payload["x_range"] = list(a.range)
         if cmd == "compare":
             if a.offline:
                 from visml import comparison
@@ -619,27 +629,33 @@ def execute(a):
                     a.project,
                     left_run_id=a.left,
                     right_run_id=a.right,
-                    metric_keys=payload["metric_keys"],
+                    metric_keys=a.keys.split(","),
                     x_axis=a.axis,
+                    max_points=a.max_points,
+                    x_range=a.range,
                     include_code=a.include_code,
                 )
-            payload.update(
+            cmp_payload.update(
                 left_run_id=a.left, right_run_id=a.right, include_code=a.include_code
             )
-            return request("POST", f"/projects/{_seg(a.project)}/runs/compare", payload)
+            return request(
+                "POST", f"/projects/{_seg(a.project)}/runs/compare", cmp_payload
+            )
         if a.offline:
             from visml import comparison
 
             return comparison.aggregate_group(
                 a.project,
                 a.group,
-                metric_keys=payload["metric_keys"],
+                metric_keys=a.keys.split(","),
                 x_axis=a.axis,
+                max_points=a.max_points,
+                x_range=a.range,
             )
         return request(
             "POST",
             f"/projects/{_seg(a.project)}/groups/{_seg(a.group)}/aggregate",
-            payload,
+            cmp_payload,
         )
     if cmd == "layout":
         prefix = f"/projects/{_seg(a.project)}/layouts/{_seg(a.name)}"

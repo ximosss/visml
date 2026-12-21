@@ -36,6 +36,8 @@ interface IdeaViewProps {
   projects?: Project[];
   initialNotePath?: string | null;
   onConsumedInitialNote?: () => void;
+  initialCardId?: string | null;
+  onConsumedInitialCard?: () => void;
   snapshot: IdeaSnapshot | null;
   groups: RunGroup[];
   runColorMap?: Map<string, string>;
@@ -60,6 +62,8 @@ export function IdeaView({
   projects = [],
   initialNotePath,
   onConsumedInitialNote,
+  initialCardId,
+  onConsumedInitialCard,
   snapshot,
   groups,
   runColorMap,
@@ -272,6 +276,14 @@ export function IdeaView({
     openNoteByPath(initialNotePath);
     onConsumedInitialNote?.();
   }, [initialNotePath, openNoteByPath, onConsumedInitialNote]);
+
+  // Open a requested Idea card directly (e.g., vis:// idea link)
+  useEffect(() => {
+    if (!initialCardId) return;
+    setSection('blocks');
+    setSelectedCardId(initialCardId);
+    onConsumedInitialCard?.();
+  }, [initialCardId, onConsumedInitialCard]);
 
   // Auto-select first note in current project when opening Notes tab
   useEffect(() => {
@@ -997,7 +1009,9 @@ export function IdeaView({
                       </div>
                       <div className="divide-y divide-[var(--border-subtle)] rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]" style={{ boxShadow: 'var(--shadow-card)' }}>
                         {items.map(block => {
-                          const relCardsCount = (block.card.related_cards?.length ?? 0) + block.childIds.length + (block.card.frontmatter.parent ? 1 : 0);
+                          const fm = block.card.frontmatter;
+                          const summaryText = fm.conclusion?.trim() || fm.hypothesis?.trim() || '';
+                          const relCardsCount = (block.card.related_cards?.length ?? 0) + block.childIds.length + (fm.parent ? 1 : 0);
                           const relNotesCount = block.card.related_notes?.length ?? 0;
                           return (
                             <button
@@ -1006,9 +1020,20 @@ export function IdeaView({
                               onClick={() => setSelectedCardId(block.card.id)}
                               className="flex w-full items-center justify-between gap-4 px-4 py-3 text-left transition-colors hover:bg-[var(--bg-hover)]/65 cursor-pointer"
                             >
-                              <span className="truncate text-sm font-medium text-[var(--ink-primary)]">
-                                {block.card.frontmatter.title}
-                              </span>
+                              <div className="min-w-0 flex-1 space-y-0.5">
+                                <div className="flex items-center gap-2">
+                                  <span className="truncate text-sm font-medium text-[var(--ink-primary)]">
+                                    {fm.title}
+                                  </span>
+                                  {block.stage === 'review' && <Badge variant="warn">{t('block.stageReview')}</Badge>}
+                                  {block.stage === 'concluded' && <Badge variant="ok">{t('block.stageConcluded')}</Badge>}
+                                </div>
+                                {summaryText && (
+                                  <p className="truncate text-xs text-[var(--ink-secondary)]">
+                                    {summaryText}
+                                  </p>
+                                )}
+                              </div>
                               <div className="flex shrink-0 items-center gap-2.5 text-xs text-[var(--ink-muted)]">
                                 {relCardsCount > 0 && (
                                   <span className="inline-flex items-center gap-1 font-mono-num">
@@ -1707,11 +1732,14 @@ function NotionThoughtCard({
   onClick: () => void;
   onDragStart: () => void;
 }) {
+  const { t } = useI18n();
   const { card } = block;
   const fm = card.frontmatter;
+  const summaryText = fm.conclusion?.trim() || fm.hypothesis?.trim() || '';
   const relCardsCount = (card.related_cards?.length ?? 0) + block.childIds.length + (fm.parent ? 1 : 0);
   const relNotesCount = card.related_notes?.length ?? 0;
-  const hasFooter = card.runs.length > 0 || relCardsCount > 0 || relNotesCount > 0 || card.cross_project;
+  const hasStageBadge = block.stage === 'review' || block.stage === 'concluded';
+  const hasFooter = hasStageBadge || card.runs.length > 0 || relCardsCount > 0 || relNotesCount > 0 || card.cross_project;
 
   return (
     <button
@@ -1723,8 +1751,15 @@ function NotionThoughtCard({
       style={{ boxShadow: 'var(--shadow-card)' }}
     >
       <div className="text-sm font-medium leading-snug text-[var(--ink-primary)]">{fm.title}</div>
+      {summaryText && (
+        <p className="line-clamp-2 text-xs leading-relaxed text-[var(--ink-secondary)]">
+          {summaryText}
+        </p>
+      )}
       {hasFooter && (
-        <div className="flex flex-wrap items-center gap-2.5 pt-1 text-[11px] text-[var(--ink-muted)]">
+        <div className="flex flex-wrap items-center gap-2 pt-1 text-[11px] text-[var(--ink-muted)]">
+          {block.stage === 'review' && <Badge variant="warn">{t('block.stageReview')}</Badge>}
+          {block.stage === 'concluded' && <Badge variant="ok">{t('block.stageConcluded')}</Badge>}
           {card.runs.length > 0 && (
             <div className="flex items-center -space-x-1">
               {card.runs.slice(0, 4).map((r, i) => (
@@ -2022,11 +2057,13 @@ function LineageBranch({
   onOpenNote: (path: string) => void;
   onVisLink: (href: string) => void;
 }) {
+  const { t } = useI18n();
   const children = allBlocks.filter(b => block.childIds.includes(b.card.id));
   const groupRefs = block.card.references.filter(r => r.kind === 'group');
   const relatedCards = (block.card.related_cards ?? []).filter(c => c.status === 'resolved');
   const relatedNotes = (block.card.related_notes ?? []).filter(n => n.status === 'resolved' && n.path);
   const hasLinks = groupRefs.length > 0 || block.card.runs.length > 0 || relatedCards.length > 0 || relatedNotes.length > 0;
+  const summaryText = block.card.frontmatter.conclusion?.trim() || block.card.frontmatter.hypothesis?.trim() || '';
 
   return (
     <div style={{ paddingLeft: depth > 0 ? 22 : 0 }}>
@@ -2035,7 +2072,16 @@ function LineageBranch({
         onClick={() => onSelect(block.card.id)}
         className="flex w-full items-center justify-between gap-3 rounded-lg px-3 py-2 text-left transition-colors hover:bg-[var(--bg-hover)] cursor-pointer"
       >
-        <span className="truncate text-sm font-medium">{block.card.frontmatter.title}</span>
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-2">
+            <span className="truncate text-sm font-medium">{block.card.frontmatter.title}</span>
+            {block.stage === 'review' && <Badge variant="warn">{t('block.stageReview')}</Badge>}
+            {block.stage === 'concluded' && <Badge variant="ok">{t('block.stageConcluded')}</Badge>}
+          </div>
+          {summaryText && (
+            <p className="mt-0.5 truncate text-xs text-[var(--ink-secondary)]">{summaryText}</p>
+          )}
+        </div>
       </button>
 
       {hasLinks && (

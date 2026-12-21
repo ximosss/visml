@@ -48,7 +48,7 @@ interface NotebookChartProps {
   highlightRange?: [number, number] | null;
   evidenceRanges?: ChartRangeMark[];
   onBrush?: (range: [number, number]) => void;
-  onPointClick?: (info: { x: number; runId?: string; label?: string }) => void;
+  onPointClick?: (info: { x: number; step?: number; runId?: string; label?: string }) => void;
   connectGroup?: string;
   syncBus?: CrosshairSyncBus | null;
   syncGroup?: string;
@@ -565,8 +565,22 @@ export function NotebookChart({
       }
       if (clickedX === null) return;
       const matched = seriesRef.current.find(s => s.label === params.seriesName);
+      let matchedStep: number | undefined;
+      if (matched) {
+        let bestDist = Infinity;
+        for (const p of matched.points) {
+          if (!Number.isFinite(p.x)) continue;
+          const dist = Math.abs(p.x - clickedX);
+          if (dist < bestDist) {
+            bestDist = dist;
+            matchedStep = p.step;
+            if (dist === 0) break;
+          }
+        }
+      }
       onPointClickRef.current?.({
         x: clickedX,
+        step: matchedStep,
         runId: matched ? extractBaseRunId(matched) : undefined,
         label: matched?.label ?? params.seriesName,
       });
@@ -584,6 +598,7 @@ export function NotebookChart({
         if (!Array.isArray(converted) || !Number.isFinite(converted[0])) return;
         const targetX = converted[0];
         let nearestX: number | null = null;
+        let nearestStep: number | undefined;
         let bestDist = Infinity;
         let nearestRunId: string | undefined;
         for (const s of seriesRef.current) {
@@ -593,12 +608,13 @@ export function NotebookChart({
             if (dist < bestDist) {
               bestDist = dist;
               nearestX = p.x;
+              nearestStep = p.step;
               nearestRunId = extractBaseRunId(s);
             }
           }
         }
         if (nearestX !== null) {
-          onPointClickRef.current?.({ x: nearestX, runId: nearestRunId });
+          onPointClickRef.current?.({ x: nearestX, step: nearestStep, runId: nearestRunId });
         }
       } catch {
         // Ignore click when coordinate system isn't initialized yet

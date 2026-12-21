@@ -3,7 +3,7 @@ import {
   ChevronsLeft, ChevronsRight, GitBranch, GitCompare, LineChart,
   MessageSquareText, Package, Plus,
 } from 'lucide-react';
-import { type Api, type ExplorerPrefsRecord, type IndexingProgress, type LayoutRecord, type Metric, type Project, type Run, type RunGroup } from '../../lib/api';
+import { type Api, type ExplorerPrefsRecord, type IndexingProgress, type LayoutRecord, type Metric, type MetricJumpIntent, type Project, type Run, type RunGroup } from '../../lib/api';
 import { explorerPrefsStore } from '../../lib/layoutCommit';
 import { resolveExplorerGroupBy, type SidebarEdit } from '../../lib/notebookLayout';
 import type { ArtifactSubTab, ViewTarget, WorkspaceTab } from '../../lib/liveRoute';
@@ -46,6 +46,8 @@ interface WorkspaceViewProps {
   artifactTab: ArtifactSubTab;
   activeGroupId: string | null;
   episodeFilter: { runId?: string | null; step?: number | null; episodeId?: string | null; rolloutTab?: 'traces' | 'samples' | null };
+  metricJump?: MetricJumpIntent | null;
+  onConsumedMetricJump?: () => void;
   onChangeTab: (tab: WorkspaceTab, artifactTab?: ArtifactSubTab) => void;
   onSelectGroup: (groupId: string | null) => void;
   onInspectRun: (runId: string) => void;
@@ -86,6 +88,8 @@ export const WorkspaceView = memo(function WorkspaceView({
   artifactTab,
   activeGroupId,
   episodeFilter,
+  metricJump = null,
+  onConsumedMetricJump,
   onChangeTab,
   onSelectGroup,
   onInspectRun,
@@ -162,6 +166,24 @@ export const WorkspaceView = memo(function WorkspaceView({
       hydratedExplorerRef.current = { projectId: '', revision: -1 };
     }
   }, [project.id, runs]);
+
+  // Ensure a vis:// run_metric jump target run is visible in the Explorer selection
+  useEffect(() => {
+    const targetRunId = metricJump?.runId;
+    if (!targetRunId) return;
+    setWorkingSetIds(prev => {
+      if (!prev || prev.has(targetRunId)) return prev;
+      const next = new Set(prev);
+      next.add(targetRunId);
+      return next;
+    });
+    setSelectedRunIds(prev => {
+      if (prev.has(targetRunId)) return prev;
+      const next = new Set(prev);
+      next.add(targetRunId);
+      return next;
+    });
+  }, [metricJump]);
 
   // Keep shared selection synced with runs & activeGroup
   useEffect(() => {
@@ -588,6 +610,8 @@ export const WorkspaceView = memo(function WorkspaceView({
               onGroupsChanged={onGroupsChanged}
               openAddPanelSignal={addPanelSignal}
               openCompareSignal={compareSignal}
+              metricJump={metricJump}
+              onConsumedMetricJump={onConsumedMetricJump}
               focus={focus}
             />
           ) : activeTab === 'rollouts' ? (

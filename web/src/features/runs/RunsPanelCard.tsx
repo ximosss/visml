@@ -319,8 +319,14 @@ export function RunsLinePanelCard({
           onPointClick={
             hasRolloutsAction && !card.panel?.x_metric && (spec.axis === 'step' || spec.axis === 'defined')
               ? info => {
-                  if (Number.isInteger(info.x) && info.x >= 0) {
-                    onSetClickedStepJump({ step: info.x, runId: info.runId });
+                  const targetStep =
+                    info.step !== undefined && Number.isInteger(info.step) && info.step >= 0
+                      ? info.step
+                      : spec.axis === 'step' && Number.isInteger(info.x) && info.x >= 0
+                      ? info.x
+                      : null;
+                  if (targetStep !== null) {
+                    onSetClickedStepJump({ step: targetStep, runId: info.runId });
                   }
                 }
               : undefined
