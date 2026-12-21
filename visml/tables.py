@@ -10,6 +10,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import re
 import shutil
 import sqlite3
 import stat
@@ -27,6 +28,8 @@ from visml import facts, read_guard, rollout_index
 from visml.rollout_media import (
     ALL_MEDIA_MIME,
     clean_json,
+    decode_episode_blob,
+    encode_episode_blob,
     is_media_dict,
     normalize_media,
 )
@@ -37,13 +40,7 @@ from visml.storage import (
     digest,
     dumps,
     read_run_instance_generations,
-    register_run_cleanup,
 )
-
-register_run_cleanup("vis_run_table_catalog")
-register_run_cleanup("vis_run_table_meta")
-register_run_cleanup("vis_table_rows")
-register_run_cleanup("vis_table_key_columns")
 
 MAX_PAGE_SIZE = 500
 MAX_MEDIA_BYTES = 64 * 1024 * 1024
@@ -591,7 +588,15 @@ def _ensure_table_row_schema(conn):
         "row_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, metric_id INTEGER NOT NULL, "
         "step INTEGER NOT NULL, timestamp TEXT, metric_key TEXT NOT NULL, "
         "kind TEXT NOT NULL, row_index INTEGER NOT NULL, "
-        "cells_json TEXT NOT NULL, search_text TEXT NOT NULL)"
+        "search_text TEXT NOT NULL)"
+    )
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS vis_table_row_cells("
+        "row_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, cells_blob BLOB NOT NULL) WITHOUT ROWID"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_vis_table_row_cells_run "
+        "ON vis_table_row_cells(run_id)"
     )
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_vis_table_rows_key_step "
@@ -712,7 +717,7 @@ def _index_entries(conn, rid, entries, payload):
                     info["columns"].append(col)
                 _collect_media_kinds(cell, kinds)
             conn.execute(
-                "INSERT INTO vis_table_rows VALUES(?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO vis_table_rows VALUES(?,?,?,?,?,?,?,?,?)",
                 (
                     item["id"],
                     rid,
@@ -722,8 +727,15 @@ def _index_entries(conn, rid, entries, payload):
                     key,
                     kind,
                     item["row_index"],
-                    dumps(item["cells"]),
                     _table_row_search_text(item),
+                ),
+            )
+            conn.execute(
+                "INSERT INTO vis_table_row_cells VALUES(?,?,?)",
+                (
+                    item["id"],
+                    rid,
+                    encode_episode_blob(dumps(item["cells"])),
                 ),
             )
     for key, info in payload.items():
@@ -742,6 +754,7 @@ def _sync_table_rows(src, conn, reset):
             "vis_run_table_meta",
             "vis_table_key_columns",
             "vis_table_rows",
+            "vis_table_row_cells",
             "sample_steps",
         ):
             conn.execute(f"DELETE FROM {table}")
@@ -786,6 +799,7 @@ def _sync_table_rows(src, conn, reset):
                 "vis_run_table_meta",
                 "vis_table_key_columns",
                 "vis_table_rows",
+                "vis_table_row_cells",
                 "sample_steps",
             ):
                 conn.execute(f"DELETE FROM {table} WHERE run_id=?", (rid,))
@@ -961,7 +975,9 @@ def _query_tables_indexed(
     order_sql = sql_sort_map.get(sort_name) if sort_kind == "meta" else None
     use_sql_fast_path = not remaining_rules and order_sql is not None
 
-    def _row_to_item(r: sqlite3.Row) -> dict[str, Any]:
+    def _row_to_item(
+        r: sqlite3.Row, cells_raw: bytes | memoryview | str
+    ) -> dict[str, Any]:
         return {
             "id": str(r["row_id"]),
             "run_id": str(r["run_id"]),
@@ -970,7 +986,7 @@ def _query_tables_indexed(
             "record_id": int(r["metric_id"]),
             "timestamp": r["timestamp"],
             "row_index": int(r["row_index"]),
-            "cells": orjson.loads(r["cells_json"]),
+            "cells": orjson.loads(decode_episode_blob(cells_raw)),
         }
 
     steps = (
@@ -1020,11 +1036,20 @@ def _query_tables_indexed(
         )
         read_guard.check_cancelled()
         rows = conn.execute(
-            "SELECT row_id, run_id, metric_id, step, timestamp, metric_key, row_index, cells_json "
+            "SELECT row_id, run_id, metric_id, step, timestamp, metric_key, row_index "
             f"FROM vis_table_rows{full_where} ORDER BY {order_sql} LIMIT ? OFFSET ?",
             [*sql_args, limit, offset],
         ).fetchall()
-        page = [_row_to_item(r) for r in rows]
+        cells_by_id: dict[str, bytes] = {}
+        if rows:
+            page_ids = [str(r["row_id"]) for r in rows]
+            marks = ",".join("?" for _ in page_ids)
+            for cid, cblob in conn.execute(
+                f"SELECT row_id, cells_blob FROM vis_table_row_cells WHERE row_id IN ({marks})",
+                page_ids,
+            ):
+                cells_by_id[str(cid)] = cblob
+        page = [_row_to_item(r, cells_by_id.get(str(r["row_id"]), b"{}")) for r in rows]
         for item in page:
             for col in item["cells"]:
                 if col not in col_set:
@@ -1040,22 +1065,28 @@ def _query_tables_indexed(
         }
 
     def matches(after):
-        where = full_where
-        args = list(sql_args)
-        if after is not None:
-            where += (" AND " if where else " WHERE ") + "metric_id>?"
-            args.append(after)
         # Force the tail range. SQLite otherwise prefers scanning a complete key
         # in step order even when only one new metric record is eligible.
         access = " INDEXED BY samples_watermark" if after is not None else ""
+        qualified_where = (
+            re.sub(r"\b(row_id|run_id)\b", r"r.\1", full_where) if full_where else ""
+        )
+        tail_clause = (
+            (" AND " if qualified_where else " WHERE ") + "r.metric_id>?"
+            if after is not None
+            else ""
+        )
         cursor = conn.execute(
-            "SELECT row_id, run_id, metric_id, step, timestamp, metric_key, row_index, cells_json "
-            f"FROM vis_table_rows{access}{where} ORDER BY step DESC, run_id ASC, metric_id ASC, row_index ASC,metric_key ASC",
-            args,
+            "SELECT r.row_id, r.run_id, r.metric_id, r.step, r.timestamp, r.metric_key, r.row_index, c.cells_blob "
+            f"FROM vis_table_rows AS r{access} "
+            "JOIN vis_table_row_cells AS c ON c.row_id = r.row_id"
+            f"{qualified_where}{tail_clause}"
+            " ORDER BY r.step DESC, r.run_id ASC, r.metric_id ASC, r.row_index ASC, r.metric_key ASC",
+            [*sql_args, *([after] if after is not None else [])],
         )
         for row in cursor:
             read_guard.check_cancelled()
-            item = _row_to_item(row)
+            item = _row_to_item(row, row["cells_blob"])
             if all(
                 _matches_filter_value(_table_row_field(item, fk, fn), op, target)
                 for fk, fn, op, target in remaining_rules
@@ -1176,6 +1207,57 @@ def query_tables(
         return result
 
 
+def _has_redirect_lineage(source_project: str, target_project: str) -> bool:
+    """Return True if a committed `vis_run_redirects` chain links `source_project` -> `target_project`."""
+    from visml.admission import require_regular_file, validate_project_id
+
+    try:
+        validate_project_id(source_project)
+        validate_project_id(target_project)
+    except ValueError:
+        return False
+    root = data_root()
+    frontier = [source_project]
+    visited = {source_project}
+    for _ in range(16):
+        if not frontier:
+            return False
+        next_frontier: list[str] = []
+        for cur in frontier:
+            db_file = root / f"{cur}.db"
+            if not db_file.exists():
+                continue
+            try:
+                resolved = require_regular_file(db_file)
+                conn = sqlite3.connect(
+                    resolved.as_uri() + "?mode=ro", uri=True, timeout=0.2
+                )
+            except (OSError, ValueError, sqlite3.Error):
+                continue
+            try:
+                conn.execute("PRAGMA query_only=ON")
+                if not conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='vis_run_redirects'"
+                ).fetchone():
+                    continue
+                for (nxt,) in conn.execute(
+                    "SELECT DISTINCT target_project FROM vis_run_redirects"
+                ):
+                    if not isinstance(nxt, str) or not nxt:
+                        continue
+                    if nxt == target_project:
+                        return True
+                    if nxt not in visited:
+                        visited.add(nxt)
+                        next_frontier.append(nxt)
+            except sqlite3.Error:
+                continue
+            finally:
+                conn.close()
+        frontier = next_frontier
+    return False
+
+
 def _safe_media_parts(project: str, relative_path: str) -> list[str]:
     if (
         not isinstance(relative_path, str)
@@ -1189,7 +1271,9 @@ def _safe_media_parts(project: str, relative_path: str) -> list[str]:
     if any(part in ("", ".", "..") for part in parts):
         raise ValueError("Unsafe media path")
     expected_prefix = canonical_project_name(project)
-    if parts[0] != expected_prefix or len(parts) < 2:
+    if len(parts) < 2:
+        raise ValueError("Media path must belong to the requested project")
+    if parts[0] != expected_prefix and not _has_redirect_lineage(parts[0], project):
         raise ValueError("Media path must belong to the requested project")
     ext = Path(parts[-1]).suffix.lower()
     if ext not in ALL_MEDIA_MIME:

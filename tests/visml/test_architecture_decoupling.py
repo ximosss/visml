@@ -1026,7 +1026,7 @@ def test_read_paths_never_contend_on_project_sqlite_write_lock(
         assert "vis_run_agg_meta" not in tables_present
         assert "vis_run_catalog_meta" not in tables_present
         assert "vis_run_catalog_keys" not in tables_present
-        assert conn.execute("SELECT COUNT(*) FROM vis_query_cache").fetchone()[0] == 0
+        assert "vis_query_cache" not in tables_present
 
     # Sidecar cache file exists under .visml-cache and degrades gracefully if unwritable.
     sidecar = query_cache.cache_path(project_path(p).parent, p, create=False)
@@ -1230,9 +1230,6 @@ def test_trackio_package_has_zero_visml_table_dependencies():
         "vis_revision_clock",
         "vis_trace_clock",
         "vis_table_ptr_watermarks",
-        "vis_context_snapshots",
-        "vis_metrics_replace_probe",
-        "vis_metrics_replace_id_probe",
     }
     root = Path(__file__).resolve().parents[2] / "trackio"
     pattern = re.compile(r"\b(vis_[a-z0-9_]+)\b")

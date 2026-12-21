@@ -13,13 +13,14 @@ Training / Evaluation Scripts               External Coding Agents (Codex, Claud
 │  Local Data Directory (~/.vis-ml/ or TRACKIO_DIR; .local/data in make dev) │
 │  ├─ <project>.db (SQLite WAL)   ── Trackio fact tables + vis_* extensions  │
 │  ├─ .visml-cache/               ── disposable read-side SQLite caches      │
+│  ├─ .visml-blobs/               ── >64 KiB externalized episode CAS blobs  │
 │  ├─ media/ · runs/ · resources/ ── native media, console logs, CAS blobs   │
 │  └─ notes/ (local Git repo)     ── plain Markdown Notes & Idea cards       │
 └────────────────────────────────────────────────────────────────────────────┘
                         ▲                               ▲
-                        │ single worker (service.lock)  │ Vite proxy /api/vis/v1
+                        │ single worker (service.lock)  │ Vite proxy (dev) or built-in SPA
 ┌───────────────────────┴───────────────────────────────┴────────────────────┐
-│  vis serve (Trackio Starlette ASGI + visml/app.py HTTP/WS /api/vis/v1)     │
+│  vis serve (Trackio Starlette ASGI + visml/app.py HTTP/WS + web/dist SPA)  │
 │  ├─ Loopback-only + Host/Origin allowlist (no local token)                 │
 │  ├─ read_guard concurrency bulkheads + client-disconnect SQLite cancel     │
 │  └─ Background poller: Trackio JSONL inbox + Episode spool + shared state  │
@@ -57,9 +58,9 @@ Module dependencies are enforced as a strict DAG with **zero cross-module `_priv
 | Layer | Modules | Role |
 |---|---|---|
 | **0 · Zero-Dep Primitives** | `admission`, `projections`, `sidecar`, `contracts`, `uri`, `columnar`, `read_guard`, `indexing` | Admission/move locks, `RUN_TABLE_SPECS` manifest, `.visml-cache/` substrate, Pydantic request contracts & shared constants, `vis://` URI parser, write-time columnar chunks, read bulkheads & cancel handles |
-| **1 · Storage & Cache Infra** | `storage`, `fs_ops`, `facts`, `definitions`, `import_codec`, `query_cache`, `series_cache`, `rollout_index`, `rollout_media` | SQLite WAL context & `vis_migrations` (v1–v7), atomic offline FS ops, factual identity/revisions/mutation trackers, metric definitions, disposable sidecar caches |
-| **2 · Core Domain Services** | `committed_summary`, `metric_projection`, `tracking`, `tables`, `episodes`, `trace_index`, `comparison`, `layouts`, `notes`, `ideas`, `resources`, `lifecycle`, `materializer` | Committed summary reducer, streaming/cached series queries, run/catalog queries, indexed tables & multimodal rollouts, exact-x comparison/aggregation, orthogonal `runs`/`explorer` layouts, pure-FS Git Markdown notes & idea lineage, background columnar materialization |
-| **3 · Composition & Ops** | `overview`, `address`, `context_index`, `subscriptions`, `sdk`, `shared`, `capture`, `observability`, `imports`, `import_jobs`, `backup`, `project_bundle`, `run_moves`, `diagnostics` | Project overview, universal `vis://` resolver, causal WS change digests, SDK hooks, local multiprocess `shared` mode, async `EpisodeWriter`, W&B import, offline backup/bundle/run-move |
+| **1 · Storage & Cache Infra** | `storage`, `fs_ops`, `facts`, `definitions`, `import_codec`, `query_cache`, `series_cache`, `rollout_index`, `rollout_media` | SQLite WAL context, `vis_migrations` v1 baseline & network-FS guard (`mmap_size=0`), atomic offline FS ops, factual identity/revisions/mutation trackers, metric definitions, disposable sidecar caches, >64 KiB episode CAS spill |
+| **2 · Core Domain Services** | `committed_summary`, `metric_projection`, `tracking`, `tables`, `episodes`, `trace_index`, `comparison`, `layouts`, `notes`, `ideas`, `resources`, `lifecycle`, `materializer` | Committed summary reducer, streaming/cached series queries, run/catalog queries, hot/cold indexed tables & multimodal rollouts, exact-x comparison/aggregation, orthogonal `runs`/`explorer` layouts, stat-cached pure-FS Git Markdown notes & idea lineage, background columnar materialization |
+| **3 · Composition & Ops** | `overview`, `address`, `context_index`, `subscriptions`, `sdk`, `shared`, `capture`, `observability`, `imports`, `import_jobs`, `backup`, `project_bundle`, `run_moves`, `gc`, `diagnostics` | Project overview, universal `vis://` resolver, causal WS change digests, SDK hooks, local multiprocess `shared` mode, async `EpisodeWriter`, W&B import, offline backup/bundle/run-move/GC & storage diagnostics |
 | **4 · Entrypoints & Bridge** | `app`, `cli`, `trackio_bridge` | Starlette ASGI `/api/vis/v1` + single-broker WS `_ProjectEventHub`, `vis` CLI (HTTP + `--offline`), zero-in-degree SPI registration into `trackio._spi` |
 
 ### Upstream Fork Boundary (`trackio/`)
@@ -96,9 +97,9 @@ main.tsx
 
 ## 3. Key Invariants & Focus Areas
 
-1. **Migration Immutability (`visml/storage.py`)**: Never alter Trackio's `PRAGMA user_version` (2) or modify already-applied `vis_migrations` v1–v7 DDL (v1 is protected by a SHA-256 checksum). Legacy v1 tables remain in schema definitions for backward compatibility; always append a new migration version for new tables.
+1. **Migration Immutability & Read-Only Safety (`visml/storage.py`)**: Never alter Trackio's `PRAGMA user_version` (2) or modify the applied `vis_migrations` v1 baseline DDL (append a new migration version for future schema additions). New project DBs enable `PRAGMA auto_vacuum = INCREMENTAL`; `db(..., readonly=True)` opens SQLite with `?mode=ro` + `PRAGMA query_only=ON`; network filesystems (NFS/Lustre/SMB/GPFS/FUSE) automatically disable SQLite mmap (`mmap_size=0`) and emit a `RuntimeWarning`.
 2. **Run Table Lifecycle Manifest (`visml/projections.py`)**: Every table containing a `run_id` column must be declared in `RUN_TABLE_SPECS` with explicit `on_delete` and `on_move` policies. Both `delete_run_extensions()` and `run_moves.py` consume this manifest, and CI fails if a migration adds an undeclared `run_id` table.
-3. **Read/Write Lock Separation (`.visml-cache/`)**: Training writers write only to `<project>.db` (with write-time columnar chunks in `vis_metric_chunks` via transaction `SAVEPOINT`). All read-path derived caches (`query-*`, `series-v3`, `samples-*`, `traces-*`) live in disposable sidecar SQLite files under `.visml-cache/` via `visml/sidecar.py`—excluded from backups and safe to delete when stopped.
+3. **Read/Write Lock Separation & Blob Hygiene (`.visml-cache/`, `.visml-blobs/`)**: Training writers write only to `<project>.db` (with write-time columnar chunks in `vis_metric_chunks` via transaction `SAVEPOINT`), spilling compressed episode payloads >64 KiB to content-addressed `.visml-blobs/sha256/<hh>/<sha256>.epz`. All read-path derived caches (`query-v2-*`, `series-v4`, `samples-v2-*` with hot/cold row-cell split, `traces-v1-*`) live in disposable sidecar SQLite files under `.visml-cache/` via `visml/sidecar.py`—excluded from backups and safe to delete when stopped. Offline `vis gc` sweeps orphaned media/blobs/resources/artifacts/sidecars across all DBs and reclaims SQLite freelist pages.
 4. **Factual Truth vs. Derived Projections**: `comparison.py` (two-run diff & exact-x replicate aggregation) always reads authoritative raw points—never downsampled chart caches. All caches validate `(db_path, inode, db_instance, run_generation, mutation_seq)` so restores, deletions, or historical SQL edits automatically invalidate stale projections.
 5. **Notes Isolation (`visml/notes.py`)**: Plain Markdown files under `<data_dir>/notes/` with auto-Git commit and optional `expected_hash` CAS. `notes.py` has zero SQLite or `trackio` imports.
 6. **Concurrency Bulkheads & WS Fanout (`visml/read_guard.py`, `visml/app.py`)**: Single-worker server (`service.lock`) isolates reads into `metric_read_slots=4` and `heavy_read_slots=2`, interrupts SQLite queries via `set_progress_handler` on HTTP client disconnect (`499`), and multiplexes WebSocket `/api/vis/v1/events` through one `_ProjectEventHub` channel per project (with 15s `ping` heartbeats for SSH tunnels).

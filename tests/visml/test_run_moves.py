@@ -149,11 +149,9 @@ def assert_moved(root):
 
 
 def test_move_preserves_facts_evidence_resources_and_redirect(sdk_root):
-    frozen = rows(SOURCE, "vis_context_snapshots")
     attempts = rows(SOURCE, "vis_run_attempts", "WHERE run_id=? ORDER BY id", (RID,))
     report = move(sdk_root)
     assert_moved(sdk_root)
-    assert rows(SOURCE, "vis_context_snapshots") == frozen
     moved_attempts = rows(
         TARGET, "vis_run_attempts", "WHERE run_id=? ORDER BY id", (RID,)
     )

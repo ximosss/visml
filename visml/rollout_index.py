@@ -27,9 +27,10 @@ def identity(project, src):
 
 
 def _path(project, kind, *, create):
+    ver = "v2" if kind == "samples" else "v1"
     return sidecar_path(
         data_root(),
-        f"{kind}-v1-{digest(project)}.sqlite",
+        f"{kind}-{ver}-{digest(project)}.sqlite",
         create=create,
         require_existing_file=False,
     )

@@ -577,7 +577,9 @@ def populate_search(src, conn, reset):
             if row is None:
                 text = ""
             elif row[1] is not None:
-                decoded = orjson.loads(decode_episode_blob(row[1]))
+                from visml.storage import data_root
+
+                decoded = orjson.loads(decode_episode_blob(row[1], root=data_root()))
                 text = orjson.dumps(
                     [decoded.get("messages"), decoded.get("tool_events")]
                 ).decode("utf-8")

@@ -252,43 +252,7 @@ RUN_TABLE_SPECS: tuple[RunTableSpec, ...] = (
         on_delete="keep",
         on_move="custom",
     ),
-    # Derived run-scoped projection tables (current + legacy retained for safe cleanup)
-    RunTableSpec(
-        "vis_series_cache",
-        owner="metric_projection",
-        kind="derived",
-        on_delete="cascade",
-        on_move="rebuild",
-        generation=1,
-        legacy=True,
-    ),
-    RunTableSpec(
-        "vis_series_cache_runs",
-        owner="metric_projection",
-        kind="derived",
-        on_delete="cascade",
-        on_move="rebuild",
-        generation=1,
-        legacy=True,
-    ),
-    RunTableSpec(
-        "vis_series_proj_v2_points",
-        owner="metric_projection",
-        kind="derived",
-        on_delete="cascade",
-        on_move="rebuild",
-        generation=2,
-        legacy=True,
-    ),
-    RunTableSpec(
-        "vis_series_proj_v2_runs",
-        owner="metric_projection",
-        kind="derived",
-        on_delete="cascade",
-        on_move="rebuild",
-        generation=2,
-        legacy=True,
-    ),
+    # Derived run-scoped projection tables in main project DB
     RunTableSpec(
         "vis_run_columnar_meta",
         owner="columnar",
@@ -313,78 +277,6 @@ RUN_TABLE_SPECS: tuple[RunTableSpec, ...] = (
         on_move="rebuild",
         generation=1,
     ),
-    RunTableSpec(
-        "vis_run_catalog_meta",
-        owner="tracking",
-        kind="derived",
-        on_delete="cascade",
-        on_move="rebuild",
-        generation=1,
-        legacy=True,
-    ),
-    RunTableSpec(
-        "vis_run_catalog_keys",
-        owner="tracking",
-        kind="derived",
-        on_delete="cascade",
-        on_move="rebuild",
-        generation=1,
-        legacy=True,
-    ),
-    RunTableSpec(
-        "vis_run_agg_meta",
-        owner="tracking",
-        kind="derived",
-        on_delete="cascade",
-        on_move="rebuild",
-        generation=1,
-        legacy=True,
-    ),
-    RunTableSpec(
-        "vis_run_table_catalog",
-        owner="tables",
-        kind="derived",
-        on_delete="cascade",
-        on_move="rebuild",
-        generation=1,
-        legacy=True,
-    ),
-    RunTableSpec(
-        "vis_run_table_meta",
-        owner="tables",
-        kind="derived",
-        on_delete="cascade",
-        on_move="rebuild",
-        generation=1,
-        legacy=True,
-    ),
-    RunTableSpec(
-        "vis_table_rows",
-        owner="tables",
-        kind="derived",
-        on_delete="cascade",
-        on_move="rebuild",
-        generation=1,
-        legacy=True,
-    ),
-    RunTableSpec(
-        "vis_table_key_columns",
-        owner="tables",
-        kind="derived",
-        on_delete="cascade",
-        on_move="rebuild",
-        generation=1,
-        legacy=True,
-    ),
-    RunTableSpec(
-        "vis_table_summary_runs",
-        owner="tables",
-        kind="derived",
-        on_delete="cascade",
-        on_move="rebuild",
-        generation=1,
-        legacy=True,
-    ),
 )
 
 # Backwards-compatible views derived from RUN_TABLE_SPECS.
@@ -407,7 +299,7 @@ DERIVED_PROJECTIONS: tuple[ProjectionSpec, ...] = tuple(
 )
 
 # Project-level derived caches cleared whenever a run is deleted.
-PROJECT_CACHE_TABLES: tuple[str, ...] = ("vis_query_cache",)
+PROJECT_CACHE_TABLES: tuple[str, ...] = ()
 
 # Current algorithm/format generation for series projections.
 # v4 supersedes pre-fix v3 series checkpoints that could have been built from v1 columnar data.
@@ -547,14 +439,6 @@ def ensure_mutation_tracker(conn) -> None:
         "ON CONFLICT(run_id) DO UPDATE SET mutation_seq = mutation_seq + 1; "
         "END"
     )
-    # Clean up any legacy replace-probe objects if present; the supported write
-    # protocol is append-only (`INSERT` / `INSERT OR IGNORE`) plus `UPDATE` / `DELETE`
-    # (out-of-band `INSERT OR REPLACE` with `recursive_triggers=OFF` is unsupported).
-    conn.execute("DROP TRIGGER IF EXISTS vis_metrics_mut_pre_replace_log")
-    conn.execute("DROP TRIGGER IF EXISTS vis_metrics_mut_pre_replace_id")
-    conn.execute("DROP TRIGGER IF EXISTS vis_metrics_mut_post_replace")
-    conn.execute("DROP TABLE IF EXISTS vis_metrics_replace_probe")
-    conn.execute("DROP TABLE IF EXISTS vis_metrics_replace_id_probe")
 
 
 def ensure_table_change_tracker(conn) -> None:

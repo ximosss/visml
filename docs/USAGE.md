@@ -14,7 +14,8 @@ make dev        # backend
 make dev-web    # Notebook UI (separate terminal, proxies /api/vis/v1)
 ```
 
-- `vis serve` runs a single-worker Starlette ASGI server (`service.lock`), accepts only loopback `Host`/`Origin` requests (no local token), and exposes `/api/vis/v1/health`, `/api/vis/v1/schema`, and `/api/vis/v1/diagnostics`.
+- `vis serve` runs a single-worker Starlette ASGI server (`service.lock`), serves the built Notebook SPA directly at `http://127.0.0.1:7861/` (from packaged `visml/_web_dist` or repo `web/dist`; `make dev-web` is only needed for Vite HMR), accepts only loopback `Host`/`Origin` requests (no local token), and exposes `/api/vis/v1/health`, `/api/vis/v1/schema`, and `/api/vis/v1/diagnostics`.
+- On HPC/cluster setups, place `TRACKIO_DIR` on local NVMe rather than NFS/Lustre/GPFS; when a network filesystem is detected, Vis-ML automatically sets `PRAGMA mmap_size=0` and reports a warning in `vis doctor`.
 - For remote viewing on a training server, forward the loopback port over SSH (`ssh -L 7861:127.0.0.1:7861 ...`) or put an authenticated reverse proxy in front of `/api/vis/v1` (including WebSockets). Do not expose `vis serve` directly to untrusted networks.
 
 ---
@@ -174,7 +175,7 @@ vis import-job create llm-rl-math --file /private/run.jsonl
 vis import-job run llm-rl-math --id IMPORT_ID --batch-size 1000
 ```
 
-### Offline Backup, Project Bundles & Cross-Project Moves
+### Offline Backup, Project Bundles, Garbage Collection & Cross-Project Moves
 
 Stop `vis serve` and all training writers before running offline storage operations:
 
@@ -187,6 +188,11 @@ vis restore --file /private/visml-backup.tar --destination /private/restored-dat
 vis --data-dir ~/.vis-ml export-project llm-rl-math --output /private/project.tar
 vis import-project --file /private/project.tar --destination /private/new-root
 
+# Offline garbage collection & SQLite freelist reclamation
+vis --data-dir ~/.vis-ml gc --dry-run
+vis --data-dir ~/.vis-ml gc llm-rl-math
+vis --data-dir ~/.vis-ml gc --full-vacuum
+
 # Offline cross-project run move & crash recovery
 vis --data-dir ~/.vis-ml move-run SOURCE_PROJECT RUN_ID TARGET_PROJECT --offline
 vis --data-dir ~/.vis-ml recover-moves
@@ -194,4 +200,5 @@ vis doctor --check-storage
 ```
 
 - Backups exclude `.visml-cache/` (rebuilt automatically on demand).
+- `vis gc` scans every project database in the data root before sweeping orphaned `media/`, `.visml-blobs/sha256/`, `.visml-resources/sha256/`, `artifacts/<project>/blobs/sha256/` (including `.partial.` uploads), and stale `.visml-cache/` sidecars so cross-project borrowed media from `move-run` is never deleted, then runs `PRAGMA incremental_vacuum` (or full `VACUUM` with `--full-vacuum`).
 - Run moves leave multi-hop `vis://` redirects and reserve deleted destination IDs to prevent silent reuse.

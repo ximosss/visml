@@ -300,6 +300,22 @@ def parser():
     s.add_argument("--file", type=Path, required=True)
     s.add_argument("--destination", type=Path, required=True)
 
+    s = sub.add_parser(
+        "gc",
+        help="Offline sweep of orphan media/blobs/sidecars and SQLite freelist reclamation",
+    )
+    s.add_argument("project", nargs="?", default=None)
+    s.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Report reclaimable files and pages without modifying disk",
+    )
+    s.add_argument(
+        "--full-vacuum",
+        action="store_true",
+        help="Run full SQLite VACUUM (enables INCREMENTAL auto_vacuum on older DBs)",
+    )
+
     s = sub.add_parser("move-run", help="Move a run cleanly to another project")
     s.add_argument("source_project")
     s.add_argument("run_id")
@@ -702,6 +718,10 @@ def execute(a):
             else restore_backup(a.file, a.destination)
         )
         return {"path": str(backup_path)}
+    if cmd == "gc":
+        from visml.gc import collect_garbage
+
+        return collect_garbage(a.project, dry_run=a.dry_run, full_vacuum=a.full_vacuum)
     if cmd == "import-job":
         from visml import import_jobs
 

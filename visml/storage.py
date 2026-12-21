@@ -316,50 +316,86 @@ def validate_writer(conn: sqlite3.Connection, run_id: str, token: str) -> None:
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS vis_migrations(version INTEGER PRIMARY KEY, checksum TEXT NOT NULL, applied_at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS vis_db_instance(id INTEGER PRIMARY KEY CHECK(id=1), instance_id TEXT NOT NULL, rotated_at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS vis_run_instances(run_id TEXT PRIMARY KEY, generation INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS vis_run_state(
  run_id TEXT PRIMARY KEY, status TEXT NOT NULL DEFAULT 'running', exit_code INTEGER,
  tags TEXT NOT NULL DEFAULT '[]', summary TEXT NOT NULL DEFAULT '{}', metric_defs TEXT NOT NULL DEFAULT '{}',
  notes TEXT NOT NULL DEFAULT '', started_at REAL NOT NULL, finished_at REAL,
- provenance TEXT NOT NULL DEFAULT '{}', source TEXT NOT NULL DEFAULT 'sdk');
+ provenance TEXT NOT NULL DEFAULT '{}', source TEXT NOT NULL DEFAULT 'sdk',
+ reducer_state TEXT NOT NULL DEFAULT '{}');
 CREATE TABLE IF NOT EXISTS vis_metric_origins(run_id TEXT NOT NULL, metric_key TEXT NOT NULL, file TEXT, line INTEGER,
  PRIMARY KEY(run_id,metric_key));
+CREATE TABLE IF NOT EXISTS vis_revision_clock(id INTEGER PRIMARY KEY CHECK(id=1), value INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS vis_data_revisions(run_id TEXT PRIMARY KEY, revision INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS vis_groups(id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, objective_metric TEXT,
  goal TEXT CHECK(goal IN ('min','max')), replicate_key TEXT, meta TEXT NOT NULL DEFAULT '{}', created_at REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS vis_group_runs(group_id TEXT NOT NULL REFERENCES vis_groups(id) ON DELETE CASCADE,
  run_id TEXT NOT NULL, PRIMARY KEY(group_id,run_id));
-CREATE TABLE IF NOT EXISTS vis_pages(id TEXT PRIMARY KEY, metric_key TEXT NOT NULL, identity TEXT NOT NULL,
- runs TEXT NOT NULL, view TEXT NOT NULL DEFAULT '{}', thread_id TEXT NOT NULL,
- status TEXT NOT NULL DEFAULT 'open', position INTEGER NOT NULL DEFAULT 0, revision INTEGER NOT NULL DEFAULT 1,
- opened_at REAL NOT NULL, closed_at REAL);
-CREATE UNIQUE INDEX IF NOT EXISTS vis_open_page_identity ON vis_pages(identity) WHERE status='open';
-CREATE TABLE IF NOT EXISTS vis_threads(id TEXT PRIMARY KEY, title TEXT NOT NULL, created_at REAL NOT NULL);
-CREATE TABLE IF NOT EXISTS vis_context_snapshots(id TEXT PRIMARY KEY, page_id TEXT NOT NULL,
- hash TEXT NOT NULL, payload TEXT NOT NULL, created_at REAL NOT NULL);
-CREATE TABLE IF NOT EXISTS vis_turns(id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, request_key TEXT NOT NULL,
- snapshot_id TEXT NOT NULL, status TEXT NOT NULL, agent TEXT NOT NULL, created_at REAL NOT NULL, finished_at REAL,
- UNIQUE(thread_id,request_key));
-CREATE UNIQUE INDEX IF NOT EXISTS vis_one_active_turn ON vis_turns(thread_id)
- WHERE status IN ('queued','starting','running','waiting_permission','cancelling');
-CREATE TABLE IF NOT EXISTS vis_thread_events(thread_id TEXT NOT NULL, seq INTEGER NOT NULL, turn_id TEXT,
- type TEXT NOT NULL, payload TEXT NOT NULL, ts REAL NOT NULL, PRIMARY KEY(thread_id,seq));
-CREATE TABLE IF NOT EXISTS vis_permissions(id TEXT PRIMARY KEY, turn_id TEXT NOT NULL, payload TEXT NOT NULL,
- status TEXT NOT NULL DEFAULT 'pending', decision TEXT, expires_at REAL NOT NULL);
-CREATE TABLE IF NOT EXISTS vis_metric_cards(id TEXT PRIMARY KEY, metric_key TEXT NOT NULL,
- source_identity TEXT NOT NULL, payload TEXT NOT NULL, created_at REAL NOT NULL);
-CREATE TABLE IF NOT EXISTS vis_analyses(id TEXT PRIMARY KEY, page_id TEXT NOT NULL, snapshot_id TEXT NOT NULL,
- payload TEXT NOT NULL, created_at REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS vis_imports(source TEXT PRIMARY KEY, run_id TEXT NOT NULL, fingerprint TEXT NOT NULL,
  report TEXT NOT NULL, imported_at REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS vis_project_info(id INTEGER PRIMARY KEY CHECK(id=1), payload TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS vis_run_attempts(id INTEGER PRIMARY KEY, run_id TEXT NOT NULL, started_at REAL NOT NULL, provenance TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS vis_run_attempts_run ON vis_run_attempts(run_id);
+CREATE TABLE IF NOT EXISTS vis_shared_state(run_id TEXT PRIMARY KEY, finish_exit_code INTEGER);
+CREATE TABLE IF NOT EXISTS vis_run_producers(
+ id TEXT PRIMARY KEY, run_id TEXT NOT NULL, label TEXT NOT NULL, pid INTEGER NOT NULL,
+ identity TEXT NOT NULL, is_primary INTEGER NOT NULL, is_finisher INTEGER NOT NULL,
+ status TEXT NOT NULL, started_at REAL NOT NULL, last_seen REAL NOT NULL, finished_at REAL,
+ config TEXT NOT NULL, provenance TEXT NOT NULL, write_failures INTEGER NOT NULL DEFAULT 0);
+CREATE UNIQUE INDEX IF NOT EXISTS vis_live_producer_label ON vis_run_producers(run_id,label) WHERE status='running';
+CREATE INDEX IF NOT EXISTS vis_run_producers_run ON vis_run_producers(run_id);
+CREATE TABLE IF NOT EXISTS vis_metric_producers(log_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, producer_id TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_vis_metric_producers_run ON vis_metric_producers(run_id);
+CREATE TABLE IF NOT EXISTS vis_episodes(
+ id TEXT PRIMARY KEY, run_id TEXT NOT NULL, step INTEGER NOT NULL,
+ split TEXT NOT NULL, sample_id TEXT NOT NULL, sampling_group TEXT,
+ sample_index INTEGER NOT NULL, identity TEXT NOT NULL UNIQUE,
+ reward REAL, reward_components TEXT NOT NULL,
+ status TEXT NOT NULL CHECK(status IN ('normal','error','timeout','truncated')),
+ num_turns INTEGER NOT NULL, num_tokens INTEGER NOT NULL,
+ payload TEXT NOT NULL, created_at REAL NOT NULL);
+CREATE INDEX IF NOT EXISTS vis_episodes_run_step ON vis_episodes(run_id,step,split);
+CREATE INDEX IF NOT EXISTS idx_vis_episodes_run_id_cursor ON vis_episodes(run_id);
+CREATE INDEX IF NOT EXISTS vis_episodes_sample ON vis_episodes(sample_id,step,run_id);
+CREATE INDEX IF NOT EXISTS vis_episodes_reward ON vis_episodes(reward,id);
+CREATE TABLE IF NOT EXISTS vis_episode_payloads(
+ episode_id TEXT PRIMARY KEY, run_id TEXT NOT NULL, payload BLOB NOT NULL
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS vis_episode_payloads_run ON vis_episode_payloads(run_id);
+CREATE TRIGGER IF NOT EXISTS vis_episodes_payload_delete AFTER DELETE ON vis_episodes BEGIN
+ DELETE FROM vis_episode_payloads WHERE episode_id = OLD.id;
+END;
+CREATE TABLE IF NOT EXISTS vis_layouts(
+ id TEXT PRIMARY KEY, payload TEXT NOT NULL, revision INTEGER NOT NULL, updated_at REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS vis_resource_imports(
+ run_id TEXT NOT NULL, id TEXT NOT NULL, manifest_hash TEXT NOT NULL,
+ source TEXT NOT NULL, report TEXT NOT NULL, created_at REAL NOT NULL,
+ PRIMARY KEY(run_id,id));
+CREATE TABLE IF NOT EXISTS vis_resources(
+ run_id TEXT NOT NULL, id TEXT NOT NULL, manifest_id TEXT NOT NULL,
+ payload TEXT NOT NULL, bound_record_id INTEGER, metric_key TEXT,
+ PRIMARY KEY(run_id,id), UNIQUE(run_id,bound_record_id,metric_key),
+ FOREIGN KEY(run_id,manifest_id) REFERENCES vis_resource_imports(run_id,id) ON DELETE CASCADE);
+CREATE TABLE IF NOT EXISTS vis_committed_summaries(
+ run_id TEXT PRIMARY KEY, last_rowid INTEGER NOT NULL DEFAULT 0, defs_hash TEXT NOT NULL DEFAULT '',
+ auto_summary TEXT NOT NULL DEFAULT '{}', stats TEXT NOT NULL DEFAULT '{}',
+ manual_summary TEXT NOT NULL DEFAULT '{}', deleted_keys TEXT NOT NULL DEFAULT '[]',
+ mutation_seq INTEGER NOT NULL DEFAULT -1);
 CREATE TRIGGER IF NOT EXISTS vis_metrics_insert AFTER INSERT ON metrics BEGIN
- INSERT INTO vis_data_revisions VALUES(NEW.run_id,1) ON CONFLICT(run_id) DO UPDATE SET revision=revision+1;
+ UPDATE vis_revision_clock SET value=value+1 WHERE id=1;
+ INSERT INTO vis_data_revisions(run_id,revision) VALUES(NEW.run_id,(SELECT value FROM vis_revision_clock WHERE id=1))
+ ON CONFLICT(run_id) DO UPDATE SET revision=excluded.revision;
 END;
 CREATE TRIGGER IF NOT EXISTS vis_metrics_update AFTER UPDATE ON metrics BEGIN
- INSERT INTO vis_data_revisions VALUES(NEW.run_id,1) ON CONFLICT(run_id) DO UPDATE SET revision=revision+1;
+ UPDATE vis_revision_clock SET value=value+1 WHERE id=1;
+ INSERT INTO vis_data_revisions(run_id,revision) VALUES(NEW.run_id,(SELECT value FROM vis_revision_clock WHERE id=1))
+ ON CONFLICT(run_id) DO UPDATE SET revision=excluded.revision;
 END;
 CREATE TRIGGER IF NOT EXISTS vis_metrics_delete AFTER DELETE ON metrics BEGIN
- INSERT INTO vis_data_revisions VALUES(OLD.run_id,1) ON CONFLICT(run_id) DO UPDATE SET revision=revision+1;
+ UPDATE vis_revision_clock SET value=value+1 WHERE id=1;
+ INSERT INTO vis_data_revisions(run_id,revision) VALUES(OLD.run_id,(SELECT value FROM vis_revision_clock WHERE id=1))
+ ON CONFLICT(run_id) DO UPDATE SET revision=excluded.revision;
 END;
 """
 
@@ -382,90 +418,8 @@ def uid(prefix: str) -> str:
     return f"{prefix}-{uuid.uuid4().hex}"
 
 
-_RUNTIME_SCHEMA = frozenset(
-    {
-        "vis_db_instance",
-        "vis_run_instances",
-        "vis_metrics_mutations",
-        "vis_metrics_mut_update",
-        "vis_metrics_mut_delete",
-        "vis_metrics_mut_backfill",
-        "idx_metrics_run_id_cursor",
-        "idx_vis_metric_producers_run",
-        "vis_trace_clock",
-        "vis_trace_run_clocks",
-        "vis_metrics_tbl_insert",
-        "vis_table_record_ids",
-        "vis_table_ptr_watermarks",
-        "vis_metrics_tbl_ptr_insert",
-        "vis_episode_payloads",
-        "vis_episode_payloads_run",
-        "vis_episodes_payload_delete",
-        "idx_vis_episodes_run_id_cursor",
-    }
-)
-
-
-def _ensure_runtime_schema(conn: sqlite3.Connection) -> None:
-    """Install additive runtime identity/tracker/index objects outside v1–v7 checksums."""
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS vis_db_instance("
-        "id INTEGER PRIMARY KEY CHECK(id=1), instance_id TEXT NOT NULL, rotated_at REAL NOT NULL)"
-    )
-    conn.execute(
-        "INSERT OR IGNORE INTO vis_db_instance(id, instance_id, rotated_at) VALUES(1, ?, ?)",
-        (uid("dbinst"), time.time()),
-    )
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS vis_run_instances("
-        "run_id TEXT PRIMARY KEY, generation INTEGER NOT NULL DEFAULT 0)"
-    )
-    ensure_mutation_tracker(conn)
-    ensure_rollout_trackers(conn)
-    if any(col[1] == "run_id" for col in conn.execute("PRAGMA table_info(metrics)")):
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_metrics_run_id_cursor "
-            "ON metrics(run_id, id)"
-        )
-    if conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='vis_metric_producers'"
-    ).fetchone():
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_vis_metric_producers_run "
-            "ON vis_metric_producers(run_id)"
-        )
-    if conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='vis_episodes'"
-    ).fetchone():
-        conn.execute(
-            """CREATE TABLE IF NOT EXISTS vis_episode_payloads(
-                episode_id TEXT PRIMARY KEY,
-                run_id TEXT NOT NULL,
-                payload BLOB NOT NULL
-            ) WITHOUT ROWID"""
-        )
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS vis_episode_payloads_run "
-            "ON vis_episode_payloads(run_id)"
-        )
-        conn.execute(
-            "CREATE TRIGGER IF NOT EXISTS vis_episodes_payload_delete "
-            "AFTER DELETE ON vis_episodes BEGIN "
-            "DELETE FROM vis_episode_payloads WHERE episode_id = OLD.id; "
-            "END"
-        )
-    if conn.execute(
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='vis_committed_summaries'"
-    ).fetchone() and not any(
-        col[1] == "mutation_seq"
-        for col in conn.execute("PRAGMA table_info(vis_committed_summaries)")
-    ):
-        conn.execute(
-            "ALTER TABLE vis_committed_summaries ADD COLUMN mutation_seq INTEGER NOT NULL DEFAULT -1"
-        )
-
-
 def migrate(conn: sqlite3.Connection):
+    """Install the clean v1 Vis-ML schema baseline without altering Trackio user_version."""
     checksum = hashlib.sha256(SCHEMA.encode()).hexdigest()
     has_migrations = conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='vis_migrations'"
@@ -474,15 +428,11 @@ def migrate(conn: sqlite3.Connection):
         previous = conn.execute(
             "SELECT checksum FROM vis_migrations WHERE version=1"
         ).fetchone()
-        if previous and previous[0] != checksum:
-            raise RuntimeError(
-                "Vis-ML migration checksum mismatch; do not edit applied migrations"
-            )
-        if (
-            previous
-            and conn.execute("SELECT 1 FROM vis_migrations WHERE version=7").fetchone()
-        ):
-            _ensure_runtime_schema(conn)
+        if previous:
+            if previous[0] != checksum:
+                raise RuntimeError(
+                    "Vis-ML migration checksum mismatch; do not edit applied migrations"
+                )
             return
     # Executescript commits implicitly: execute statements individually to preserve caller's transaction.
     conn.execute("SAVEPOINT vis_migrate")
@@ -501,125 +451,38 @@ def migrate(conn: sqlite3.Connection):
                 "Vis-ML migration checksum mismatch; do not edit applied migrations"
             )
         if not previous:
-            # Backfill revisions for any pre-existing metrics rows in raw Trackio DBs
-            # upgraded to Vis-ML for the first time, before v4 seeds vis_revision_clock.
-            if conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='metrics'"
-            ).fetchone():
+            conn.execute(
+                "INSERT OR IGNORE INTO vis_db_instance(id, instance_id, rotated_at) VALUES(1, ?, ?)",
+                (uid("dbinst"), time.time()),
+            )
+            has_metrics = bool(
+                conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='metrics'"
+                ).fetchone()
+            )
+            if has_metrics:
                 conn.execute(
                     "INSERT OR IGNORE INTO vis_data_revisions(run_id, revision) "
                     "SELECT DISTINCT run_id, 1 FROM metrics"
                 )
+                if any(
+                    col[1] == "run_id"
+                    for col in conn.execute("PRAGMA table_info(metrics)")
+                ):
+                    conn.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_metrics_run_id_cursor "
+                        "ON metrics(run_id, id)"
+                    )
             conn.execute(
-                "INSERT OR IGNORE INTO vis_migrations VALUES(1,?,?)",
+                "INSERT OR IGNORE INTO vis_revision_clock(id, value) "
+                "SELECT 1, COALESCE(MAX(revision), 0) FROM vis_data_revisions"
+            )
+            ensure_mutation_tracker(conn)
+            ensure_rollout_trackers(conn)
+            conn.execute(
+                "INSERT INTO vis_migrations VALUES(1,?,?)",
                 (checksum, time.time()),
             )
-        if not conn.execute("SELECT 1 FROM vis_migrations WHERE version=2").fetchone():
-            conn.execute(
-                "ALTER TABLE vis_run_state ADD COLUMN reducer_state TEXT NOT NULL DEFAULT '{}'"
-            )
-            conn.execute(
-                "CREATE TABLE vis_query_cache(kind TEXT PRIMARY KEY, watermark TEXT NOT NULL, payload TEXT NOT NULL)"
-            )
-            conn.execute(
-                "INSERT INTO vis_migrations VALUES(2,?,?)",
-                ("reducer-state-and-query-cache-v1", time.time()),
-            )
-        if not conn.execute("SELECT 1 FROM vis_migrations WHERE version=3").fetchone():
-            conn.execute(
-                "CREATE TABLE vis_run_attempts(id INTEGER PRIMARY KEY,run_id TEXT NOT NULL,started_at REAL NOT NULL,provenance TEXT NOT NULL)"
-            )
-            conn.execute(
-                "CREATE INDEX vis_run_attempts_run ON vis_run_attempts(run_id)"
-            )
-            conn.execute(
-                "INSERT INTO vis_migrations VALUES(3,?,?)",
-                ("append-only-run-source-attempts-v1", time.time()),
-            )
-        if not conn.execute("SELECT 1 FROM vis_migrations WHERE version=4").fetchone():
-            conn.execute(
-                "CREATE TABLE vis_revision_clock(id INTEGER PRIMARY KEY CHECK(id=1),value INTEGER NOT NULL)"
-            )
-            conn.execute(
-                "INSERT INTO vis_revision_clock SELECT 1,COALESCE(MAX(revision),0) FROM vis_data_revisions"
-            )
-            for operation, which in [
-                ("insert", "NEW"),
-                ("update", "NEW"),
-                ("delete", "OLD"),
-            ]:
-                conn.execute(f"DROP TRIGGER vis_metrics_{operation}")
-                conn.execute(f"""CREATE TRIGGER vis_metrics_{operation} AFTER {operation.upper()} ON metrics BEGIN
-                    UPDATE vis_revision_clock SET value=value+1 WHERE id=1;
-                    INSERT INTO vis_data_revisions(run_id,revision) VALUES({which}.run_id,(SELECT value FROM vis_revision_clock WHERE id=1))
-                    ON CONFLICT(run_id) DO UPDATE SET revision=excluded.revision;
-                END""")
-            conn.execute(
-                "INSERT INTO vis_migrations VALUES(4,?,?)",
-                ("project-monotonic-revision-clock-v1", time.time()),
-            )
-        if not conn.execute("SELECT 1 FROM vis_migrations WHERE version=5").fetchone():
-            conn.execute(
-                "CREATE TABLE vis_shared_state(run_id TEXT PRIMARY KEY,finish_exit_code INTEGER)"
-            )
-            conn.execute(
-                "CREATE TABLE vis_run_producers(id TEXT PRIMARY KEY,run_id TEXT NOT NULL,label TEXT NOT NULL,pid INTEGER NOT NULL,identity TEXT NOT NULL,is_primary INTEGER NOT NULL,is_finisher INTEGER NOT NULL,status TEXT NOT NULL,started_at REAL NOT NULL,last_seen REAL NOT NULL,finished_at REAL,config TEXT NOT NULL,provenance TEXT NOT NULL,write_failures INTEGER NOT NULL DEFAULT 0)"
-            )
-            conn.execute(
-                "CREATE UNIQUE INDEX vis_live_producer_label ON vis_run_producers(run_id,label) WHERE status='running'"
-            )
-            conn.execute(
-                "CREATE INDEX vis_run_producers_run ON vis_run_producers(run_id)"
-            )
-            conn.execute(
-                "CREATE TABLE vis_metric_producers(log_id TEXT PRIMARY KEY,run_id TEXT NOT NULL,producer_id TEXT NOT NULL)"
-            )
-            conn.execute(
-                "INSERT INTO vis_migrations VALUES(5,?,?)",
-                ("local-shared-producers-v1", time.time()),
-            )
-        if not conn.execute("SELECT 1 FROM vis_migrations WHERE version=6").fetchone():
-            conn.execute("""CREATE TABLE IF NOT EXISTS vis_episodes(
-                id TEXT PRIMARY KEY, run_id TEXT NOT NULL, step INTEGER NOT NULL,
-                split TEXT NOT NULL, sample_id TEXT NOT NULL, sampling_group TEXT,
-                sample_index INTEGER NOT NULL, identity TEXT NOT NULL UNIQUE,
-                reward REAL, reward_components TEXT NOT NULL,
-                status TEXT NOT NULL CHECK(status IN ('normal','error','timeout','truncated')),
-                num_turns INTEGER NOT NULL, num_tokens INTEGER NOT NULL,
-                payload TEXT NOT NULL, created_at REAL NOT NULL)""")
-            conn.execute("""CREATE INDEX IF NOT EXISTS vis_episodes_run_step
-                ON vis_episodes(run_id,step,split)""")
-            conn.execute("""CREATE INDEX IF NOT EXISTS vis_episodes_sample
-                ON vis_episodes(sample_id,step,run_id)""")
-            conn.execute("""CREATE INDEX IF NOT EXISTS vis_episodes_reward
-                ON vis_episodes(reward,id)""")
-            conn.execute(
-                "INSERT INTO vis_migrations VALUES(6,?,?)",
-                ("episodes-v1", time.time()),
-            )
-        if not conn.execute("SELECT 1 FROM vis_migrations WHERE version=7").fetchone():
-            conn.execute(
-                "CREATE TABLE IF NOT EXISTS vis_layouts("
-                "id TEXT PRIMARY KEY,payload TEXT NOT NULL,revision INTEGER NOT NULL,updated_at REAL NOT NULL)"
-            )
-            conn.execute(
-                "CREATE TABLE IF NOT EXISTS vis_resource_imports("
-                "run_id TEXT NOT NULL,id TEXT NOT NULL,manifest_hash TEXT NOT NULL,"
-                "source TEXT NOT NULL,report TEXT NOT NULL,created_at REAL NOT NULL,"
-                "PRIMARY KEY(run_id,id))"
-            )
-            conn.execute(
-                "CREATE TABLE IF NOT EXISTS vis_resources("
-                "run_id TEXT NOT NULL,id TEXT NOT NULL,manifest_id TEXT NOT NULL,"
-                "payload TEXT NOT NULL,bound_record_id INTEGER,metric_key TEXT,"
-                "PRIMARY KEY(run_id,id),UNIQUE(run_id,bound_record_id,metric_key),"
-                "FOREIGN KEY(run_id,manifest_id) REFERENCES vis_resource_imports(run_id,id) ON DELETE CASCADE)"
-            )
-            conn.execute(
-                "INSERT INTO vis_migrations VALUES(7,?,?)",
-                ("layouts-resource-catalog-v1", time.time()),
-            )
-        _ensure_runtime_schema(conn)
         conn.execute("RELEASE vis_migrate")
     except BaseException:
         conn.execute("ROLLBACK TO vis_migrate")
@@ -693,77 +556,56 @@ def db(
         with _MIGRATED_LOCK:
             already_migrated = st_ino != 0 and db_key in _MIGRATED_DBS
 
-        conn = sqlite3.connect(path, timeout=max(0.05, busy_timeout_ms / 1000.0))
+        timeout_s = max(0.05, busy_timeout_ms / 1000.0)
+        if readonly:
+            conn = sqlite3.connect(
+                path.resolve().as_uri() + "?mode=ro",
+                uri=True,
+                timeout=timeout_s,
+            )
+        else:
+            conn = sqlite3.connect(path, timeout=timeout_s)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys=ON")
         conn.execute(f"PRAGMA busy_timeout={int(busy_timeout_ms)}")
-        conn.execute("PRAGMA synchronous=NORMAL")
+        if readonly:
+            conn.execute("PRAGMA query_only=ON")
+        else:
+            conn.execute("PRAGMA synchronous=NORMAL")
         conn.execute("PRAGMA temp_store=MEMORY")
-        if streaming_scan:
-            conn.execute("PRAGMA cache_size=-16000")
-            conn.execute("PRAGMA mmap_size=0")
-        elif is_network_fs:
-            conn.execute("PRAGMA cache_size=-64000")
+        if streaming_scan or is_network_fs:
+            conn.execute(f"PRAGMA cache_size={-16000 if streaming_scan else -64000}")
             conn.execute("PRAGMA mmap_size=0")
         else:
             conn.execute("PRAGMA cache_size=-64000")
             conn.execute("PRAGMA mmap_size=268435456")
         try:
             if not already_migrated:
-                # Preserve applied migrations, including migration 7 (and any newer migrations).
-                schema_names = {
-                    row[0] for row in conn.execute("SELECT name FROM sqlite_master")
-                }
-                has_v7 = "vis_migrations" in schema_names and bool(
+                has_v1 = bool(
                     conn.execute(
-                        "SELECT 1 FROM vis_migrations WHERE version=7"
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='vis_migrations'"
+                    ).fetchone()
+                    and conn.execute(
+                        "SELECT 1 FROM vis_migrations WHERE version=1"
                     ).fetchone()
                 )
-                needs_summary_col = (
-                    "vis_committed_summaries" in schema_names
-                    and not any(
-                        col[1] == "mutation_seq"
-                        for col in conn.execute(
-                            "PRAGMA table_info(vis_committed_summaries)"
-                        )
-                    )
-                )
-                needs_rollout_upgrade = (
-                    "traces" in schema_names
-                    and "idx_traces_run_id_cursor" not in schema_names
-                ) or any(
-                    "excluded.epoch" not in (row[0] or "")
-                    for row in conn.execute(
-                        "SELECT sql FROM sqlite_master WHERE type='trigger' "
-                        "AND name IN ('vis_watch_run_traces_insert', 'vis_watch_run_vis_episodes_insert')"
-                    )
-                )
-                migrated_ok = True
-                if not has_v7:
-                    conn.execute("BEGIN IMMEDIATE")
-                    migrate(conn)
-                    conn.commit()
-                elif (
-                    not (_RUNTIME_SCHEMA <= schema_names)
-                    or needs_summary_col
-                    or needs_rollout_upgrade
-                ):
-                    try:
-                        if readonly:
-                            conn.execute("PRAGMA busy_timeout=50")
+                if not has_v1:
+                    if readonly:
+                        # One-time onboarding for an unmigrated raw Trackio DB when writable;
+                        # never mutates an already-initialized DB on read paths.
+                        wconn = sqlite3.connect(path, timeout=timeout_s)
+                        try:
+                            wconn.execute(f"PRAGMA busy_timeout={int(busy_timeout_ms)}")
+                            wconn.execute("BEGIN IMMEDIATE")
+                            migrate(wconn)
+                            wconn.commit()
+                        finally:
+                            wconn.close()
+                    else:
                         conn.execute("BEGIN IMMEDIATE")
-                        _ensure_runtime_schema(conn)
+                        migrate(conn)
                         conn.commit()
-                    except sqlite3.OperationalError:
-                        if conn.in_transaction:
-                            conn.rollback()
-                        if not readonly:
-                            raise
-                        migrated_ok = False
-                    finally:
-                        if readonly:
-                            conn.execute(f"PRAGMA busy_timeout={int(busy_timeout_ms)}")
-                if migrated_ok and st_ino != 0:
+                if st_ino != 0:
                     with _MIGRATED_LOCK:
                         if len(_MIGRATED_DBS) >= _MIGRATED_DBS_MAX:
                             _MIGRATED_DBS.clear()

@@ -55,12 +55,6 @@ def _database(path, check_storage):
                         "SELECT status,COUNT(*) FROM vis_import_jobs GROUP BY status"
                     )
                 )
-            if "vis_turns" in tables:
-                result["turns_by_status"] = dict(
-                    conn.execute(
-                        "SELECT status,COUNT(*) FROM vis_turns GROUP BY status"
-                    )
-                )
             if "vis_run_producers" in tables:
                 result["producer_write_failures"] = conn.execute(
                     "SELECT COALESCE(SUM(write_failures),0) FROM vis_run_producers"

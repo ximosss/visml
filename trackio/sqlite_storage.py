@@ -91,6 +91,8 @@ def _env_pragma_int(name: str) -> int | None:
 
 
 def _configure_sqlite_pragmas(conn: sqlite3.Connection) -> None:
+    if conn.execute("PRAGMA page_count").fetchone()[0] == 0:
+        conn.execute("PRAGMA auto_vacuum = INCREMENTAL")
     override = os.environ.get("TRACKIO_SQLITE_JOURNAL_MODE", "").strip().lower()
     if override in _JOURNAL_MODE_WHITELIST:
         journal = override.upper()

@@ -91,7 +91,11 @@ from visml.admission import (
 from visml.admission import (
     validate_project_id as _project,
 )
-from visml.rollout_media import decode_episode_blob
+from visml.rollout_media import (
+    decode_episode_blob,
+    episode_blob_relpath,
+    parse_episode_blob_ref,
+)
 from visml.storage import dumps
 
 _VERSION = 1
@@ -181,7 +185,6 @@ def _writers(conn):
     # Unknown/stale active state is deliberately not reaped by an offline move.
     checks = {
         "vis_import_jobs": "status NOT IN ('completed','cancelled')",
-        "vis_turns": "status IN ('queued','starting','running','waiting_permission','cancelling')",
     }
     for table, where in checks.items():
         if (
@@ -375,12 +378,22 @@ def _transform(source, target, source_project, run_id, target_project, move_id, 
             row = dict(original)
             for value in row.values():
                 # SQLite accepts SDK JSON bytes as BLOB even in TEXT columns,
-                # and `vis_episode_payloads.payload` stores zlib-compressed JSON.
+                # and `vis_episode_payloads.payload` stores zlib-compressed JSON
+                # or a `C1:<sha256>:<size>` CAS pointer under `.visml-blobs/sha256/`.
                 # Decode only for scanning; preserve the original stored bytes.
                 if isinstance(value, bytes):
+                    if table == "vis_episode_payloads":
+                        try:
+                            cas_ref = parse_episode_blob_ref(value)
+                        except ValueError as exc:
+                            raise RunMoveError(str(exc)) from exc
+                        if cas_ref is not None:
+                            blob_name = episode_blob_relpath(cas_ref[0])
+                            blob_path = _regular(root / blob_name)
+                            dependencies[blob_name] = fs_ops.hash_file(blob_path)
                     try:
                         value = (
-                            decode_episode_blob(value)
+                            decode_episode_blob(value, root=root)
                             if table == "vis_episode_payloads"
                             else value.decode("utf-8")
                         )
@@ -548,21 +561,6 @@ def _transform(source, target, source_project, run_id, target_project, move_id, 
         "UPDATE artifact_versions SET producer_run_id=NULL,producer_run_name=NULL WHERE producer_run_id=?",
         (run_id,),
     )
-    retained = []
-    for page in source.execute("SELECT * FROM vis_pages").fetchall():
-        if run_id in json.loads(page["runs"]):
-            retained.append(
-                {
-                    "id": page["id"],
-                    "kind": "singleton"
-                    if json.loads(page["runs"]) == [run_id]
-                    else "multi-run",
-                }
-            )
-            source.execute(
-                "UPDATE vis_pages SET status='closed',closed_at=COALESCE(closed_at,?),revision=revision+1 WHERE id=? AND status='open'",
-                (__import__("time").time(), page["id"]),
-            )
     # Moving into another project's revision domain must invalidate every cache.
     revision = (
         max(
@@ -577,7 +575,6 @@ def _transform(source, target, source_project, run_id, target_project, move_id, 
     )
     for conn in (source, target):
         conn.execute("UPDATE vis_revision_clock SET value=? WHERE id=1", (revision,))
-        conn.execute("DELETE FROM vis_query_cache")
     source.execute("DELETE FROM vis_data_revisions WHERE run_id=?", (run_id,))
     target.execute(
         "INSERT INTO vis_data_revisions VALUES(?,?) ON CONFLICT(run_id) DO UPDATE SET revision=excluded.revision",
@@ -599,8 +596,6 @@ def _transform(source, target, source_project, run_id, target_project, move_id, 
         "run_id": run_id,
         "resource_paths": sorted(dependencies),
         "dependency_hashes": dependencies,
-        "retained_source_pages": retained,
-        "target_pages_copied": False,
         "source_files_retained_for_evidence": True,
         "artifact_relationships": len(links),
         "artifact_producer_redirects": producer_redirects,

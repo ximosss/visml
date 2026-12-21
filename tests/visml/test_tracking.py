@@ -177,7 +177,24 @@ def test_migrations_idempotent_and_upstream_version(experiment):
         SQLiteStorage.init_db("test-project")
     with sqlite3.connect(path) as conn:
         assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
-        assert conn.execute("SELECT COUNT(*) FROM vis_migrations").fetchone()[0] == 7
+        assert conn.execute("PRAGMA auto_vacuum").fetchone()[0] == 2
+        assert conn.execute("SELECT COUNT(*) FROM vis_migrations").fetchone()[0] == 1
+        tables = {
+            r[0]
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        }
+        for retired in (
+            "vis_pages",
+            "vis_threads",
+            "vis_context_snapshots",
+            "vis_turns",
+            "vis_thread_events",
+            "vis_permissions",
+            "vis_metric_cards",
+            "vis_analyses",
+            "vis_query_cache",
+        ):
+            assert retired not in tables
 
 
 def test_rename_delete_and_move(experiment):

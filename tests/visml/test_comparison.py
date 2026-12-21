@@ -207,14 +207,26 @@ def test_historical_code_allowed_only_and_no_external_diff(tmp_path, monkeypatch
 
 
 def test_comparison_does_not_write():
+    from visml.storage import project_path
+
     make_run("a", 1, [(0, 1)])
-    with db(PROJECT) as conn:
-        before = conn.execute("SELECT COUNT(*) FROM vis_query_cache").fetchone()[0]
+    db_file = project_path(PROJECT)
+    st_before = db_file.stat()
+    with db(PROJECT, readonly=True) as conn:
+        tables = {
+            r[0]
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+        }
+        assert "vis_query_cache" not in tables
+        version_before = conn.execute("PRAGMA data_version").fetchone()[0]
     comparison.compare_runs(PROJECT, "a", "a", metric_keys=["loss"])
-    with db(PROJECT) as conn:
-        assert (
-            conn.execute("SELECT COUNT(*) FROM vis_query_cache").fetchone()[0] == before
-        )
+    st_after = db_file.stat()
+    assert (st_after.st_mtime_ns, st_after.st_size) == (
+        st_before.st_mtime_ns,
+        st_before.st_size,
+    )
+    with db(PROJECT, readonly=True) as conn:
+        assert conn.execute("PRAGMA data_version").fetchone()[0] == version_before
 
 
 def test_different_definitions_suppress_deltas():

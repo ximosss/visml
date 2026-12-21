@@ -28,16 +28,20 @@ from pathlib import Path
 
 from visml import backup, fs_ops
 from visml.admission import BackupError
+from visml.rollout_media import (
+    EPISODE_BLOB_DIRNAME,
+    episode_blob_relpath,
+    parse_episode_blob_ref,
+)
 
 ProjectBundleError = BackupError
 FORMAT_VERSION = 1
 REPORT = "project-bundle.json"
-LEGACY_WORKSPACE = "vis-workspace.db"
 WARNINGS = [
-    "Source paths in provenance, frozen contexts and artifact references are historical references; external checkpoints and repositories are not copied.",
-    "After machine migration, reconfigure the project repo and local agent profiles/credentials before starting agents.",
+    "Source paths in provenance and artifact references are historical references; external checkpoints and repositories are not copied.",
+    "After machine migration, reconfigure the project repo before running code diffs.",
     "Unscoped/shared notes are not implicitly owned by a project and are not included. Review external_dependencies.",
-    "Frozen snapshots and project conversation history are preserved verbatim and may already contain raw data quoted from other projects; review historical content before sharing.",
+    "Stored project records are preserved verbatim and may already contain raw data quoted from other projects; review content before sharing.",
 ]
 
 
@@ -300,15 +304,40 @@ def _resource_files(conn, root, dependencies):
     return selected
 
 
+def _episode_blob_files(conn, root) -> set[str]:
+    """Select verified externalized `.visml-blobs/sha256/...` files referenced by episodes."""
+    selected: set[str] = set()
+    if "vis_episode_payloads" not in _tables(conn):
+        return selected
+    for row in conn.execute("SELECT episode_id, payload FROM vis_episode_payloads"):
+        raw = row["payload"]
+        if raw is None:
+            continue
+        try:
+            ref = parse_episode_blob_ref(raw)
+        except ValueError as exc:
+            raise ProjectBundleError(
+                f"Invalid episode CAS pointer: {row['episode_id']}"
+            ) from exc
+        if ref is None:
+            continue
+        digest, size = ref
+        name = episode_blob_relpath(digest)
+        path = root / name
+        if (
+            not path.is_file()
+            or path.stat().st_size != size
+            or fs_ops.hash_file(path) != digest
+        ):
+            raise ProjectBundleError(
+                f"Episode blob missing or integrity mismatch: {name}"
+            )
+        selected.add(name)
+    return selected
+
+
 def _filter_database(conn, owned_notes, project, dependencies):
     tables = _tables(conn)
-    if "vis_note_changes" in tables:
-        for row in conn.execute("SELECT id,path FROM vis_note_changes").fetchall():
-            if row["path"] not in owned_notes:
-                dependencies.add(
-                    ("external-note-proposal", "vis_note_changes", row["path"])
-                )
-                conn.execute("DELETE FROM vis_note_changes WHERE id=?", (row["id"],))
     if "run_artifact_links" in tables:
         for row in conn.execute(
             "SELECT id,run_project FROM run_artifact_links WHERE run_project IS NOT NULL AND run_project != ?",
@@ -319,7 +348,6 @@ def _filter_database(conn, owned_notes, project, dependencies):
             )
             conn.execute("DELETE FROM run_artifact_links WHERE id=?", (row["id"],))
     conn.commit()
-    # Deleted cross-project proposals must not survive in freelist pages.
     conn.execute("PRAGMA journal_mode=DELETE")
     conn.execute("VACUUM")
     fs_ops.check_sqlite_integrity(conn)
@@ -397,6 +425,7 @@ def _export_project_admitted(project, output, *, data_dir=None) -> dict:
                 _filter_database(dest, owned_notes, project, dependencies)
                 selected = _artifact_files(dest, root, project, dependencies)
                 selected.update(_resource_files(dest, root, dependencies))
+                selected.update(_episode_blob_files(dest, root))
                 selected.update(_native_media_files(dest, root, project, dependencies))
                 for table in sorted(_tables(dest)):
                     # Stored project data is preserved, including exact frozen prompts.
@@ -447,36 +476,6 @@ def _export_project_admitted(project, output, *, data_dir=None) -> dict:
             os.link(pending, output)
             fs_ops.fsync_directory(output.parent)
     return {**report, "output": str(output)}
-
-
-def _check_legacy_workspace(stage: Path, owned_notes: set[str]) -> int:
-    """Validate optional legacy v1 `vis-workspace.db` ownership & structure.
-
-    Legacy single-project v1 bundles exported before the Markdown/Git notes
-    migration may include `vis-workspace.db` containing only `vis_note_changes`
-    rows for notes owned by this project. We strictly validate integrity,
-    schema, and ownership, then discard the deprecated file on import.
-    """
-    path = stage / LEGACY_WORKSPACE
-    if not path.exists():
-        return 0
-    with contextlib.closing(fs_ops.open_sqlite(path, immutable=True)) as conn:
-        fs_ops.check_sqlite_integrity(conn)
-        if (
-            _tables(conn) != {"vis_note_changes"}
-            or conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE type IN ('trigger','view')"
-            ).fetchone()
-        ):
-            raise ProjectBundleError("Bundle contains non-project workspace data")
-        count = 0
-        for row in conn.execute("SELECT path FROM vis_note_changes"):
-            if row["path"] not in owned_notes:
-                raise ProjectBundleError(
-                    "Bundle contains non-project workspace proposals"
-                )
-            count += 1
-    return count
 
 
 def import_project(bundle, destination) -> dict:
@@ -541,10 +540,12 @@ def import_project(bundle, destination) -> dict:
                     "runs",
                     "artifacts",
                     ".visml-resources",
+                    EPISODE_BLOB_DIRNAME,
                 )
-                or (name == LEGACY_WORKSPACE and kind == "file")
                 or name.startswith(".visml-resources/sha256/")
                 or name == ".visml-resources/sha256"
+                or name.startswith(f"{EPISODE_BLOB_DIRNAME}/sha256/")
+                or name == f"{EPISODE_BLOB_DIRNAME}/sha256"
                 or name.startswith("notes/")
                 or name in native_allowed
                 or any(
@@ -559,10 +560,6 @@ def import_project(bundle, destination) -> dict:
             n for n, e in inventory.items() if n.startswith("notes/") and e[0] == "file"
         }:
             raise ProjectBundleError("Bundle contains non-project notes")
-        legacy_workspace_path = stage / LEGACY_WORKSPACE
-        legacy_proposals = _check_legacy_workspace(stage, owned)
-        if legacy_workspace_path.exists():
-            legacy_workspace_path.unlink()
         with contextlib.closing(
             fs_ops.open_sqlite(stage / f"{project}.db", immutable=True)
         ) as conn:
@@ -581,16 +578,17 @@ def import_project(bundle, destination) -> dict:
                 if n.startswith(".visml-resources/") and e[0] == "file"
             }:
                 raise ProjectBundleError("Bundle contains unreferenced resource files")
+            episode_blobs = _episode_blob_files(conn, stage)
+            if episode_blobs != {
+                n
+                for n, e in inventory.items()
+                if n.startswith(f"{EPISODE_BLOB_DIRNAME}/") and e[0] == "file"
+            }:
+                raise ProjectBundleError(
+                    "Bundle contains unreferenced episode blob files"
+                )
         fs_ops.fsync_tree_directories(stage)
         fs_ops.publish_directory(stage, destination)
         fs_ops.fsync_directory(stage.parent)
         fs_ops.fsync_directory(destination.parent)
-    warnings = list(WARNINGS)
-    if legacy_proposals > 0 or LEGACY_WORKSPACE in inventory:
-        warnings.append(
-            f"Ignored deprecated legacy {LEGACY_WORKSPACE} ({legacy_proposals} historical note proposal row(s)); notes are now stored directly as Markdown + Git."
-        )
-    result = {**report, "warnings": warnings, "destination": str(destination)}
-    if legacy_proposals > 0 or LEGACY_WORKSPACE in inventory:
-        result["ignored_legacy_proposals"] = legacy_proposals
-    return result
+    return {**report, "warnings": list(WARNINGS), "destination": str(destination)}

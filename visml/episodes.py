@@ -660,14 +660,14 @@ def _header_payload_json(payload: dict, encoded: str) -> str:
 def _load_stored_payload(
     conn: sqlite3.Connection, episode_id: str, inline_payload: str
 ) -> str:
-    """Resolve full episode payload from cold `vis_episode_payloads`, falling back to legacy inline."""
+    """Resolve full episode payload from cold `vis_episode_payloads`, falling back to inline."""
     if '"_ext":1' in inline_payload:
         blob_row = conn.execute(
             "SELECT payload FROM vis_episode_payloads WHERE episode_id=?",
             (episode_id,),
         ).fetchone()
         if blob_row is not None and blob_row[0] is not None:
-            return decode_episode_blob(blob_row[0])
+            return decode_episode_blob(blob_row[0], root=data_root())
     return inline_payload
 
 
@@ -714,7 +714,7 @@ def _insert_episode(conn, tables, run_id, payload, encoded, identity):
         conn.execute(
             "INSERT OR REPLACE INTO vis_episode_payloads(episode_id, run_id, payload) "
             "VALUES(?,?,?)",
-            (episode_id, run_id, encode_episode_blob(encoded)),
+            (episode_id, run_id, encode_episode_blob(encoded, root=data_root())),
         )
         return dict(payload, created_at=created_at)
     existing = conn.execute(

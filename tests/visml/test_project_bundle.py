@@ -61,6 +61,7 @@ def sdk_project(project):
         id="r1",
         name="run",
         config={"owner": project},
+        settings=trackio.Settings(disable_git=True),
         auto_log_cpu=False,
         auto_log_gpu=False,
     )
@@ -96,33 +97,11 @@ def source(isolated_storage):
     put(root, "agent-profiles.json", b"AGENT-CREDENTIAL")
     put(root, "registry-team.db", b"REGISTRY-PRIVATE")
     with storage.db("A") as conn:
-        conn.execute("INSERT INTO vis_threads VALUES('t','thread',1)")
         conn.execute(
-            "INSERT INTO vis_pages(id,metric_key,identity,runs,thread_id,opened_at) VALUES('p','loss','identity','[\"r1\"]','t',1)"
-        )
-        conn.execute(
-            "INSERT INTO vis_context_snapshots VALUES('s','p','hash','{\"prompt\":\"frozen prompt\"}',1)"
-        )
-        conn.execute(
-            "INSERT INTO vis_analyses VALUES('analysis','p','s','{\"text\":\"analysis\"}',1)"
-        )
-        conn.execute(
-            "INSERT INTO vis_turns VALUES('turn','t','request','s','completed','local',1,2)"
-        )
-        conn.execute(
-            "INSERT INTO vis_thread_events VALUES('t',1,'turn','text','{\"text\":\"assistant answer\"}',1)"
-        )
-        conn.execute(
-            "INSERT INTO vis_metric_cards VALUES('card','loss','identity','{\"text\":\"metric card\"}',1)"
+            "INSERT OR REPLACE INTO vis_layouts(id,payload,revision,updated_at) VALUES('runs','{\"hiddenMetrics\":[]}',1,1)"
         )
         conn.execute(
             'INSERT OR REPLACE INTO vis_project_info VALUES(1,\'{"repo":"/old-machine/repo"}\')'
-        )
-        conn.execute(
-            "CREATE TABLE vis_note_changes(id TEXT PRIMARY KEY,path TEXT,after_text TEXT,status TEXT,source TEXT,created_at REAL)"
-        )
-        conn.execute(
-            "INSERT INTO vis_note_changes(id,path,after_text,status,source,created_at) VALUES('cross','b.md','B-PROPOSAL-SECRET','proposed','test',1)"
         )
     episodes.record_episode(
         "A",
@@ -170,7 +149,6 @@ def test_roundtrip_single_project(source, tmp_path):
         "external-note",
         "project-reference",
         "note-reference",
-        "external-note-proposal",
     } <= kinds
     destination = tmp_path / "imported"
     restored = bundles.import_project(bundle, destination)
@@ -183,22 +161,16 @@ def test_roundtrip_single_project(source, tmp_path):
     with sqlite3.connect(destination / "A.db") as conn:
         assert conn.execute("PRAGMA integrity_check").fetchone() == ("ok",)
         assert (
-            conn.execute("SELECT payload FROM vis_context_snapshots").fetchone()[0]
-            == '{"prompt":"frozen prompt"}'
+            conn.execute("SELECT payload FROM vis_layouts WHERE id='runs'").fetchone()[
+                0
+            ]
+            == '{"hiddenMetrics":[]}'
         )
-        assert conn.execute("SELECT COUNT(*) FROM vis_analyses").fetchone()[0] == 1
         assert conn.execute("SELECT COUNT(*) FROM vis_episodes").fetchone()[0] == 1
-        assert conn.execute("SELECT status FROM vis_turns").fetchone()[0] == "completed"
-        assert (
-            "assistant answer"
-            in conn.execute("SELECT payload FROM vis_thread_events").fetchone()[0]
-        )
-        assert conn.execute("SELECT id FROM vis_metric_cards").fetchone()[0] == "card"
         assert (
             "/old-machine/repo"
             in conn.execute("SELECT payload FROM vis_project_info").fetchone()[0]
         )
-        assert conn.execute("SELECT COUNT(*) FROM vis_note_changes").fetchone()[0] == 0
         assert (
             conn.execute(
                 "SELECT source_project FROM external_run_artifact_links"
@@ -324,11 +296,11 @@ def test_import_unsafe_tar_paths(tmp_path, name):
 def test_structured_frozen_note_dependencies(source, tmp_path):
     with storage.db("A") as conn:
         conn.execute(
-            "UPDATE vis_context_snapshots SET payload=?",
+            "UPDATE vis_layouts SET payload=? WHERE id='runs'",
             (
                 json.dumps(
                     {
-                        "prompt": "frozen",
+                        "hiddenMetrics": [],
                         "related_notes": [{"path": "b.md", "hash": "historical"}],
                     }
                 ),
@@ -337,7 +309,7 @@ def test_structured_frozen_note_dependencies(source, tmp_path):
     result = bundles.export_project("A", tmp_path / "out.tar", data_dir=source)
     assert {
         "kind": "external-note-reference",
-        "source": "vis_context_snapshots",
+        "source": "vis_layouts",
         "target": "b.md",
     } in result["external_dependencies"]
     assert any(d["kind"] == "source-repo" for d in result["external_dependencies"])
@@ -540,11 +512,12 @@ def test_import_rejects_unreferenced_resource_blob(resource_source, tmp_path):
 def test_frozen_history_external_data_warning(source, tmp_path):
     with storage.db("A") as conn:
         payload = {
-            "prompt": "historical quoted cross-project raw data",
+            "hiddenMetrics": [],
             "related_notes": [{"path": "b.md", "hash": "old"}],
         }
         conn.execute(
-            "UPDATE vis_context_snapshots SET payload=?", (json.dumps(payload),)
+            "UPDATE vis_layouts SET payload=? WHERE id='runs'",
+            (json.dumps(payload),),
         )
     bundle = tmp_path / "frozen.tar"
     exported = bundles.export_project("A", bundle, data_dir=source)
@@ -556,64 +529,33 @@ def test_frozen_history_external_data_warning(source, tmp_path):
     with sqlite3.connect(tmp_path / "dest/A.db") as conn:
         assert (
             json.loads(
-                conn.execute("SELECT payload FROM vis_context_snapshots").fetchone()[0]
+                conn.execute(
+                    "SELECT payload FROM vis_layouts WHERE id='runs'"
+                ).fetchone()[0]
             )
             == payload
         )
 
 
-def test_legacy_workspace_db_not_exported_and_strictly_validated_on_v1_import(
-    source, tmp_path
-):
-    # Even if a legacy global vis-workspace.db exists on disk, project export ignores it
-    # (notes are pure Markdown + Git; legacy proposal DB is decoupled from single-project bundles).
+def test_unrelated_extra_db_not_exported_and_rejected_on_import(source, tmp_path):
+    # Extra unrelated databases in the source root are ignored on export and rejected if injected.
     with sqlite3.connect(source / "vis-workspace.db") as conn:
-        conn.execute(
-            "CREATE TABLE vis_threads(id TEXT PRIMARY KEY, title TEXT, created_at REAL)"
-        )
-        conn.execute("INSERT INTO vis_threads VALUES('private','B-WORKSPACE-SECRET',1)")
+        conn.execute("CREATE TABLE scratch(id TEXT PRIMARY KEY)")
+        conn.execute("INSERT INTO scratch VALUES('B-WORKSPACE-SECRET')")
     bundle = tmp_path / "workspace.tar"
     bundles.export_project("A", bundle, data_dir=source)
     destination = tmp_path / "imported"
     bundles.import_project(bundle, destination)
     assert not (destination / "vis-workspace.db").exists()
 
-    # 1. Legacy v1 bundle with owned `vis_note_changes` imports cleanly, strips deprecated DB, and warns.
-    valid_stage = tmp_path / "legacy-valid-stage"
-    bundles.import_project(bundle, valid_stage)
-    with sqlite3.connect(valid_stage / "vis-workspace.db") as conn:
-        conn.execute("CREATE TABLE vis_note_changes(id TEXT PRIMARY KEY, path TEXT)")
-        conn.execute("INSERT INTO vis_note_changes VALUES('ok','a.md')")
-    legacy_ok = tmp_path / "legacy-ok.tar"
-    backup.create_backup(legacy_ok, data_dir=valid_stage)
-    restored = tmp_path / "restored-legacy"
-    res = bundles.import_project(legacy_ok, restored)
-    assert res["project"] == "A"
-    assert res["ignored_legacy_proposals"] == 1
-    assert any("vis-workspace.db" in w for w in res["warnings"])
-    assert not (restored / "vis-workspace.db").exists()
-
-    # 2. Legacy v1 bundle with non-project proposal (`b.md`) MUST be rejected.
     with sqlite3.connect(destination / "vis-workspace.db") as conn:
-        conn.execute("CREATE TABLE vis_note_changes(id TEXT PRIMARY KEY, path TEXT)")
-        conn.execute("INSERT INTO vis_note_changes VALUES('x','b.md')")
+        conn.execute("CREATE TABLE scratch(id TEXT PRIMARY KEY)")
+        conn.execute("INSERT INTO scratch VALUES('injected')")
     tampered = tmp_path / "tampered-workspace.tar"
     backup.create_backup(tampered, data_dir=destination)
-    with pytest.raises(backup.BackupError, match="non-project workspace proposals"):
+    with pytest.raises(backup.BackupError, match="Unexpected project bundle path"):
         bundles.import_project(tampered, tmp_path / "rejected")
     assert not (tmp_path / "rejected").exists()
-
-    # 3. Legacy v1 bundle with extra tables in `vis-workspace.db` MUST be rejected.
-    extra_stage = tmp_path / "legacy-extra-stage"
-    bundles.import_project(bundle, extra_stage)
-    with sqlite3.connect(extra_stage / "vis-workspace.db") as conn:
-        conn.execute("CREATE TABLE vis_note_changes(id TEXT PRIMARY KEY, path TEXT)")
-        conn.execute("CREATE TABLE vis_threads(id TEXT PRIMARY KEY)")
-    tampered_extra = tmp_path / "tampered-extra.tar"
-    backup.create_backup(tampered_extra, data_dir=extra_stage)
-    with pytest.raises(backup.BackupError, match="non-project workspace data"):
-        bundles.import_project(tampered_extra, tmp_path / "rejected-extra")
-    assert not (tmp_path / "rejected-extra").exists()
 
 
 def test_import_rejects_other_project_payload(source, tmp_path):

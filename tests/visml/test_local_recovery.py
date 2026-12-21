@@ -398,13 +398,14 @@ def test_incomplete_tracker_forces_authoritative_read(monkeypatch):
     assert query()["statistics"]["mean"] == 5
 
 
-def test_legacy_v7_db_upgrades_runtime_schema_on_first_open():
+def test_raw_trackio_db_onboards_v1_schema_on_first_read():
     from visml import storage
 
-    p = "legacy-v7"
+    p = "raw-trackio-onboard"
     seed(p)
-    # Simulate an existing v7 DB created prior to backfill trigger / cursor index / instance tables.
+    # Simulate an unmigrated raw Trackio DB that has not yet been onboarded to Vis-ML v1.
     with db(p) as c:
+        c.execute("DELETE FROM vis_migrations")
         c.execute("DROP TRIGGER IF EXISTS vis_metrics_mut_backfill")
         c.execute("DROP INDEX IF EXISTS idx_metrics_run_id_cursor")
         c.execute("DROP TABLE IF EXISTS vis_db_instance")
@@ -412,7 +413,6 @@ def test_legacy_v7_db_upgrades_runtime_schema_on_first_open():
     with storage._MIGRATED_LOCK:
         storage._MIGRATED_DBS.clear()
 
-    # First read-only metric_query must upgrade runtime schema and populate series-v3 cache.
     first = tracking.metric_query(p, ["stable"], ["loss"], max_points=250)
     assert first["series"][0]["statistics"]["mean"] == 2
     with db(p, readonly=True) as c:
@@ -570,48 +570,3 @@ def test_runs_read_advances_uncheckpointed_tail_and_preserves_manual_summary():
     item2 = next(r for r in second if r["id"] == run.id)
     assert item2["summary"]["loss"] == 2.0
     assert item2["summary"]["note"] == "keep-manual"
-
-
-def test_legacy_committed_summary_without_mutation_seq_upgrades_and_checkpoints():
-    from visml import storage
-
-    p = "legacy-summary-col"
-    run = trackio.init(project=p, name="legacy")
-    run.log({"loss": 3.0}, step=0)
-    run.log({"loss": 1.5}, step=1)
-    run.finish()
-
-    # Simulate a pre-patch 185ef9e table lacking the mutation_seq column.
-    with db(p) as c:
-        row = c.execute(
-            "SELECT run_id,last_rowid,defs_hash,auto_summary,stats,manual_summary,deleted_keys "
-            "FROM vis_committed_summaries WHERE run_id=?",
-            (run.id,),
-        ).fetchone()
-        c.execute("DROP TABLE vis_committed_summaries")
-        c.execute(
-            """CREATE TABLE vis_committed_summaries(
-                run_id TEXT PRIMARY KEY,
-                last_rowid INTEGER NOT NULL DEFAULT 0,
-                defs_hash TEXT NOT NULL DEFAULT '',
-                auto_summary TEXT NOT NULL DEFAULT '{}',
-                stats TEXT NOT NULL DEFAULT '{}',
-                manual_summary TEXT NOT NULL DEFAULT '{}',
-                deleted_keys TEXT NOT NULL DEFAULT '[]'
-            )"""
-        )
-        c.execute(
-            "INSERT INTO vis_committed_summaries VALUES(?,?,?,?,?,?,?)", tuple(row)
-        )
-    with storage._MIGRATED_LOCK:
-        storage._MIGRATED_DBS.clear()
-
-    first = tracking.runs(p)
-    assert next(r for r in first if r["id"] == run.id)["summary"]["loss"] == 1.5
-    with patch.object(
-        committed_summary,
-        "_fold_payload",
-        side_effect=AssertionError("unexpected repeated full rescan"),
-    ):
-        second = tracking.runs(p)
-    assert next(r for r in second if r["id"] == run.id)["summary"]["loss"] == 1.5
