@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import fcntl
 import os
+import re
 import shutil
 import sqlite3
 import stat
 from pathlib import Path
 from typing import Any
 
-from visml.storage import data_root
+from visml.storage import data_root, detect_filesystem
 
 
 def _database(path, check_storage):
@@ -156,25 +157,39 @@ def _report_admitted(*, check_storage=False, max_databases=500, max_inbox_files=
             if inbox["truncated"]:
                 break
     service = "not_running"
+    service_owner: str | None = None
     lock = root / "service.lock"
     if lock.exists():
         if lock.is_symlink():
             service = "unsafe_lock"
         else:
             try:
-                with lock.open("r") as handle:
+                with lock.open("r", encoding="utf-8", errors="ignore") as handle:
                     try:
                         fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
                         fcntl.flock(handle, fcntl.LOCK_UN)
                     except BlockingIOError:
                         service = "running"
+                        raw_owner = handle.read(256).strip()
+                        if re.fullmatch(r"[A-Za-z0-9._-]+:[0-9]+", raw_owner):
+                            service_owner = raw_owner
             except OSError:
                 service = "unknown"
+    fs_info = detect_filesystem(root)
+    warnings_list: list[str] = []
+    if fs_info.get("is_network_fs"):
+        warnings_list.append(
+            f"Data directory resides on network filesystem ({fs_info.get('fstype')}); "
+            "SQLite mmap is disabled (mmap_size=0). Move TRACKIO_DIR to local disk/NVMe for cluster training."
+        )
     return {
         "data_dir": str(root),
         "exists": root.is_dir(),
         "writable": os.access(root, os.W_OK),
         "service": service,
+        "service_owner": service_owner,
+        "filesystem": fs_info,
+        "warnings": warnings_list,
         "disk": {"total_bytes": usage.total, "free_bytes": usage.free},
         "databases": projects,
         "databases_truncated": len(databases) > max_databases,

@@ -7,11 +7,15 @@ import hashlib
 import json
 import os
 import sqlite3
+import subprocess
+import sys
 import threading
 import time
 import uuid
+import warnings
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 from visml.admission import (
     Conflict,
@@ -32,6 +36,7 @@ __all__ = [
     "db",
     "delete_run_extensions",
     "delete_run_files",
+    "detect_filesystem",
     "digest",
     "dumps",
     "ensure_db_instance",
@@ -48,6 +53,138 @@ __all__ = [
 _MIGRATED_LOCK = threading.Lock()
 _MIGRATED_DBS: set[tuple[str, int]] = set()
 _MIGRATED_DBS_MAX = 512
+
+_FS_DETECT_LOCK = threading.Lock()
+_FS_DETECT_CACHE: dict[int, dict[str, Any]] = {}
+_FS_WARNED_DEVS: set[int] = set()
+_NETWORK_FS_TYPES = frozenset(
+    {
+        "nfs",
+        "nfs4",
+        "lustre",
+        "cifs",
+        "smb",
+        "smb2",
+        "smb3",
+        "smbfs",
+        "afs",
+        "ceph",
+        "gpfs",
+        "glusterfs",
+        "beegfs",
+        "panfs",
+        "pvfs2",
+        "orangefs",
+        "weka",
+        "wekafs",
+        "9p",
+        "ncpfs",
+        "coda",
+        "ocfs2",
+        "gfs",
+        "gfs2",
+        "webdav",
+        "afpfs",
+        "osxfuse",
+        "macfuse",
+    }
+)
+_NETWORK_FS_PREFIXES = (
+    "nfs",
+    "smb",
+    "cifs",
+    "lustre",
+    "gpfs",
+    "ceph",
+    "fuse.sshfs",
+    "fuse.s3fs",
+    "fuse.gcsfuse",
+    "fuse.rclone",
+    "fuse.glusterfs",
+    "fuse.ceph",
+    "fuse.lustre",
+)
+
+
+def _is_network_fstype(fstype: str) -> bool:
+    norm = fstype.strip().lower()
+    if not norm or norm == "unknown":
+        return False
+    return norm in _NETWORK_FS_TYPES or norm.startswith(_NETWORK_FS_PREFIXES)
+
+
+def _detect_mount_fstype(target: Path) -> tuple[str, str | None]:
+    resolved_str = str(target)
+    best_mp: str | None = None
+    best_fs = "unknown"
+    if sys.platform.startswith("linux"):
+        try:
+            with open("/proc/mounts", encoding="utf-8", errors="replace") as handle:
+                for line in handle:
+                    parts = line.split()
+                    if len(parts) < 3:
+                        continue
+                    mp = parts[1].replace("\\040", " ").replace("\\011", "\t")
+                    fstype = parts[2]
+                    if resolved_str == mp or (
+                        mp == "/" or resolved_str.startswith(mp.rstrip("/") + "/")
+                    ):
+                        if best_mp is None or len(mp) > len(best_mp):
+                            best_mp = mp
+                            best_fs = fstype
+        except OSError:
+            pass
+        return best_fs, best_mp
+    if sys.platform == "darwin":
+        try:
+            out = subprocess.check_output(
+                ["mount"], text=True, stderr=subprocess.DEVNULL, timeout=2
+            )
+            for line in out.splitlines():
+                on_idx = line.find(" on ")
+                paren_idx = line.rfind(" (")
+                if on_idx < 0 or paren_idx <= on_idx:
+                    continue
+                mp = line[on_idx + 4 : paren_idx]
+                opts = line[paren_idx + 2 :].rstrip(")")
+                fstype = opts.split(",", 1)[0].strip()
+                if resolved_str == mp or (
+                    mp == "/" or resolved_str.startswith(mp.rstrip("/") + "/")
+                ):
+                    if best_mp is None or len(mp) > len(best_mp):
+                        best_mp = mp
+                        best_fs = fstype
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return best_fs, best_mp
+
+
+def detect_filesystem(path: Path | None = None) -> dict[str, Any]:
+    """Detect filesystem type for `path` (default `data_root()`), cached per `st_dev`."""
+    target = (data_root() if path is None else Path(path)).expanduser()
+    while not target.exists() and target != target.parent:
+        target = target.parent
+    try:
+        resolved = target.resolve()
+        dev = os.stat(resolved).st_dev
+    except OSError:
+        return {"fstype": "unknown", "is_network_fs": False, "mount_point": None}
+    with _FS_DETECT_LOCK:
+        cached = _FS_DETECT_CACHE.get(dev)
+    if cached is not None:
+        return dict(cached)
+    fstype, mount_point = _detect_mount_fstype(resolved)
+    info: dict[str, Any] = {
+        "fstype": fstype,
+        "is_network_fs": _is_network_fstype(fstype),
+        "mount_point": mount_point,
+    }
+    with _FS_DETECT_LOCK:
+        if len(_FS_DETECT_CACHE) >= 128:
+            _FS_DETECT_CACHE.clear()
+        _FS_DETECT_CACHE[dev] = info
+    return dict(info)
+
 
 _HOOKS_LOCK = threading.Lock()
 _COMMIT_HOOKS: list[Callable[[str, str | None], None]] = []
@@ -528,10 +665,30 @@ def db(
     with admission(data_dir=data_root()):
         path = project_path(project)
         try:
-            st_ino = os.stat(path).st_ino
+            st_info = os.stat(path)
+            st_ino = st_info.st_ino
+            st_dev = st_info.st_dev
         except OSError:
             st_ino = 0
+            st_dev = 0
         db_key = (str(path), st_ino)
+
+        fs_info = detect_filesystem(path.parent)
+        is_network_fs = bool(fs_info.get("is_network_fs"))
+        if is_network_fs:
+            should_warn = False
+            with _FS_DETECT_LOCK:
+                if st_dev not in _FS_WARNED_DEVS:
+                    _FS_WARNED_DEVS.add(st_dev)
+                    should_warn = True
+            if should_warn:
+                warnings.warn(
+                    f"Vis-ML data directory ({path.parent}) is on a network filesystem "
+                    f"({fs_info.get('fstype')}); disabling SQLite mmap (mmap_size=0). "
+                    "For best reliability and speed on clusters, place TRACKIO_DIR on local NVMe.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
 
         with _MIGRATED_LOCK:
             already_migrated = st_ino != 0 and db_key in _MIGRATED_DBS
@@ -544,6 +701,9 @@ def db(
         conn.execute("PRAGMA temp_store=MEMORY")
         if streaming_scan:
             conn.execute("PRAGMA cache_size=-16000")
+            conn.execute("PRAGMA mmap_size=0")
+        elif is_network_fs:
+            conn.execute("PRAGMA cache_size=-64000")
             conn.execute("PRAGMA mmap_size=0")
         else:
             conn.execute("PRAGMA cache_size=-64000")
