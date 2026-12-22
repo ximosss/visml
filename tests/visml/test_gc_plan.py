@@ -87,3 +87,45 @@ def test_gc_network_preview_only(isolated_storage, monkeypatch):
     with pytest.raises(backup.BackupError, match="preview"):
         gc.collect_garbage()
     assert all(f.exists() for f in files)
+
+
+def test_gc_wraps_stat_oserror_during_scan_as_backup_error(
+    isolated_storage, monkeypatch
+):
+    import os
+
+    files = _files(isolated_storage)
+    target_dir = Path(isolated_storage) / "media" / "sample"
+    real_scandir = os.scandir
+
+    class _VanishingEntry:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+        def stat(self, *, follow_symlinks=True):
+            if self._inner.name == "a.png":
+                raise FileNotFoundError(self._inner.path)
+            return self._inner.stat(follow_symlinks=follow_symlinks)
+
+    class _WrappedScanDir:
+        def __init__(self, ctx):
+            self._ctx = ctx
+
+        def __enter__(self):
+            return [_VanishingEntry(e) for e in self._ctx.__enter__()]
+
+        def __exit__(self, *args):
+            return self._ctx.__exit__(*args)
+
+    def scandir_wrapper(path="."):
+        if isinstance(path, (str, os.PathLike)) and Path(path) == target_dir:
+            return _WrappedScanDir(real_scandir(path))
+        return real_scandir(path)
+
+    monkeypatch.setattr(os, "scandir", scandir_wrapper)
+    with pytest.raises(backup.BackupError, match="Cannot inspect"):
+        gc.collect_garbage(dry_run=True)
+    assert all(f.exists() for f in files)

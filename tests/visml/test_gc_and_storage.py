@@ -796,3 +796,39 @@ def test_tool_event_media_only_in_content(isolated_storage, tmp_path):
     img.unlink()
     with pytest.raises(backup.BackupError, match="Missing"):
         project_bundle.export_project("dest", tmp_path / "missing.tar", data_dir=root)
+
+
+def test_trace_bare_media_part_is_not_a_file_dependency(isolated_storage, tmp_path):
+    root = Path(isolated_storage)
+    real_rel = "src/real-trace.png"
+    real_img = root / "media" / real_rel
+    real_img.parent.mkdir(parents=True, exist_ok=True)
+    real_img.write_bytes(_png_bytes())
+    fake_rel = "other/unreferenced.png"
+
+    run = trackio.init(project="src", id="a", auto_log_cpu=False, auto_log_gpu=False)
+    run.log(
+        {
+            "trace": trackio.Trace(
+                messages=[
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "media", "url": "https://example.com/ext.png"},
+                            {"type": "media", "kind": "image", "path": fake_rel},
+                            {"_type": "trackio.image", "file_path": real_rel},
+                        ],
+                    }
+                ]
+            )
+        }
+    )
+    run.finish()
+
+    assert not tables._project_references_borrowed_media("src", fake_rel)
+    assert tables._project_references_borrowed_media("src", real_rel)
+    tracking.create_project("dest")
+    run_moves.move_run("src", "a", "dest", offline=True)
+    gc.collect_garbage()
+    assert tables.read_media("dest", real_rel)[0] == _png_bytes()
+    project_bundle.export_project("dest", tmp_path / "dest.tar", data_dir=root)

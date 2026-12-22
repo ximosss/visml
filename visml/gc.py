@@ -220,7 +220,10 @@ def _iter_regular_files_no_symlink(base: Path) -> list[Path]:
         except OSError as exc:
             raise BackupError(f"Cannot scan {current}") from exc
         for entry in children:
-            info = entry.stat(follow_symlinks=False)
+            try:
+                info = entry.stat(follow_symlinks=False)
+            except OSError as exc:
+                raise BackupError(f"Cannot inspect {entry.path}") from exc
             if stat.S_ISLNK(info.st_mode):
                 continue
             p = Path(entry.path)

@@ -1,8 +1,9 @@
 """File reference grammar shared by maintenance and live WAL reads.
 
 Only declared columns carry managed media. A bare 'type' is meaningful only in
-message content. User config, scores, metadata inside a part and arbitrary
-managed_path fields cannot declare a file dependency.
+episode message and tool-event content (`vis_episodes` / `vis_episode_payloads`).
+User config, scores, trace messages, metadata inside a part and arbitrary
+managed_path fields cannot declare a file dependency without a declared `_type`.
 """
 
 from __future__ import annotations
@@ -80,8 +81,6 @@ def media_paths(
                 raise ValueError(f"Invalid episode {key}")
             yield from _content_paths(messages)
         return
-    if table == "traces" and field == "messages" and isinstance(data, list):
-        yield from _content_paths(data)
     # Native media may be embedded in nested tables and trace structures.
     stack = [data]
     while stack:
