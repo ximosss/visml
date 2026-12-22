@@ -1,5 +1,8 @@
 import type { Api, IdeaCard } from './api';
-import { DraftSession, type DiskWriteResult, type DraftDisk, type DraftRecord } from './ideaDraft';
+import {
+  DraftSession, isValidDraftRecord,
+  type DiskWriteResult, type DraftDisk, type DraftRecord,
+} from './ideaDraft';
 
 const PROJECT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
@@ -35,8 +38,9 @@ function tabId() {
     const key = 'visml-draft-owner';
     const navigation = performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming | undefined;
     const previous = navigation?.type === 'reload' && sessionStorage.getItem(key);
-    owner = previous || randomId();
-    sessionStorage.setItem(key, owner);
+    const next = previous || randomId();
+    sessionStorage.setItem(key, next);
+    owner = next;
   }
   return owner;
 }
@@ -114,6 +118,7 @@ export function createIndexedDbDisk(
         tx.onabort = () => reject(tx.error ?? new Error('Draft read aborted'));
         tx.onerror = () => reject(tx.error ?? new Error('Draft read failed'));
       } catch (err) {
+        connection = undefined;
         reject(err);
       }
     });
@@ -148,12 +153,47 @@ export function createIndexedDbDisk(
         tx.onabort = () => reject(tx.error ?? new Error('Draft write aborted'));
         tx.onerror = () => reject(tx.error ?? new Error('Draft write failed'));
       } catch (err) {
+        connection = undefined;
         reject(err);
       }
     });
   }
 
-  return { read, write };
+  async function list(): Promise<Array<{ key: string; record: DraftRecord }>> {
+    const currentOwner = getOwner();
+    const db = await acquire();
+    return new Promise<Array<{ key: string; record: DraftRecord }>>((resolve, reject) => {
+      try {
+        const tx = db.transaction('drafts', 'readonly');
+        const store = tx.objectStore('drafts');
+        const items: Array<{ key: string; record: DraftRecord }> = [];
+        const req = store.openCursor();
+        req.onsuccess = () => {
+          const cursor = req.result;
+          if (!cursor) return;
+          try {
+            const parsed = typeof cursor.key === 'string' ? JSON.parse(cursor.key) : null;
+            if (Array.isArray(parsed) && parsed.length === 2 && parsed[0] === currentOwner && typeof parsed[1] === 'string') {
+              if (isValidDraftRecord(cursor.value)) {
+                items.push({ key: parsed[1], record: cursor.value });
+              }
+            }
+          } catch {
+            // Ignore malformed keys from foreign/corrupt entries.
+          }
+          cursor.continue();
+        };
+        tx.oncomplete = () => resolve(items);
+        tx.onabort = () => reject(tx.error ?? new Error('Draft list aborted'));
+        tx.onerror = () => reject(tx.error ?? new Error('Draft list failed'));
+      } catch (err) {
+        connection = undefined;
+        reject(err);
+      }
+    });
+  }
+
+  return { read, write, list };
 }
 
 const disk: DraftDisk = createIndexedDbDisk();
@@ -162,26 +202,62 @@ export class IdeaDraftStore {
   private sessions = new Map<string, DraftSession>();
   private listeners = new Set<() => void>();
   private alerts: DraftSession[] = [];
-  constructor(private api: Api) {}
+  private pendingWork = false;
+  private hydrated = false;
+  constructor(private api: Api, private backingDisk: DraftDisk = disk) {}
   subscribe = (listener: () => void) => {
     this.listeners.add(listener);
     return () => { this.listeners.delete(listener); };
   };
   getAlerts = () => this.alerts;
-  session(card: IdeaCard, projectId?: string) {
-    const { primary, legacy } = cardStorageKeys(card);
+  hasPendingWork = () => this.pendingWork;
+
+  private recompute = () => {
+    const all = [...this.sessions.values()];
+    this.alerts = all.filter(item => {
+      const s = item.get();
+      return s.file && (s.conflict || s.error || s.diskState === 'read_failed' || (s.storageError && item.dirty));
+    });
+    this.pendingWork = all.some(item => {
+      const s = item.get();
+      return item.dirty || item.hasUnpersistedEdits || s.saving || s.diskState === 'read_failed';
+    });
+    this.listeners.forEach(fn => fn());
+  };
+
+  private bindSession(primary: string, legacy?: string) {
     let session = this.sessions.get(primary);
     if (!session) {
-      session = new DraftSession(this.api, primary, disk, legacy);
+      session = new DraftSession(this.api, primary, this.backingDisk, legacy);
       this.sessions.set(primary, session);
-      session.subscribe(() => {
-        this.alerts = [...this.sessions.values()].filter(item => {
-          const s = item.get();
-          return s.file && (s.conflict || s.error || s.diskState === 'read_failed' || (s.storageError && item.dirty));
-        });
-        this.listeners.forEach(fn => fn());
-      });
+      session.subscribe(this.recompute);
     }
+    return session;
+  }
+
+  async hydrateTabDrafts(): Promise<void> {
+    if (this.hydrated || !this.backingDisk.list) return;
+    this.hydrated = true;
+    try {
+      const entries = await this.backingDisk.list();
+      for (const { key, record } of entries) {
+        if (this.sessions.has(key)) continue;
+        const session = this.bindSession(key);
+        session.cardPath = record.base.path;
+        const fmId = record.base.frontmatter?.id;
+        if (typeof fmId === 'string' && fmId) session.cardId = fmId;
+        const fmProj = canonicalProjectId(record.base.frontmatter?.project);
+        if (fmProj) session.ownerProject = fmProj;
+        void session.open(record.base.path);
+      }
+    } catch {
+      // IndexedDB unavailable at startup; individual cards handle storage fallback on open.
+    }
+  }
+
+  session(card: IdeaCard, projectId?: string) {
+    const { primary, legacy } = cardStorageKeys(card);
+    const session = this.bindSession(primary, legacy);
     const validOwner = canonicalProjectId(card.source_project);
     const validOpened = canonicalProjectId(projectId);
     session.ownerProject = validOwner;

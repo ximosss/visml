@@ -81,6 +81,7 @@ export type DiskWriteResult =
 export interface DraftDisk {
   read(key: string): Promise<DraftRecord | undefined>;
   write(key: string, value?: DraftRecord, expectedRev?: number): Promise<DiskWriteResult>;
+  list?(): Promise<Array<{ key: string; record: DraftRecord }>>;
 }
 
 export type DiskState =
@@ -483,6 +484,17 @@ export class DraftSession {
           if (generation === this.version) await this.reconcileWithDiskRecord(record, remote, fromLegacy);
         });
         await this.writes;
+        if (
+          generation === this.version
+          && !this.state.conflict
+          && this.dirty
+          && !this.running
+          && !this.state.error
+          && this.state.diskState !== 'read_failed'
+        ) {
+          clearTimeout(this.timer);
+          this.timer = setTimeout(() => void this.flush(), 1200);
+        }
         return;
       }
 
@@ -565,11 +577,30 @@ export class DraftSession {
   async resolve(choice: 'local' | 'remote'): Promise<SaveOutcome> {
     const { conflict, draft } = this.state;
     if (!conflict || this.running) return 'noop';
+    if (this.state.diskState === 'read_failed') {
+      this.update({ lastOutcome: 'failed' });
+      return 'failed';
+    }
+    let targetRemote = conflict;
+    if (choice === 'remote') {
+      try {
+        const latest = await this.api.readNote(conflict.path);
+        if (!this.cardId || latest.frontmatter.id === this.cardId) {
+          targetRemote = latest;
+        }
+      } catch {
+        // Fall back to the cached conflict snapshot if the server cannot be reached.
+      }
+      const afterRead: DraftState = this.state;
+      if (afterRead.conflict !== conflict || this.running || afterRead.diskState === 'read_failed') {
+        return 'noop';
+      }
+    }
     this.review = false;
     this.outageBase = null;
     this.update({
-      file: conflict,
-      draft: choice === 'local' ? draft : readDraft(conflict),
+      file: targetRemote,
+      draft: choice === 'local' ? draft : readDraft(targetRemote),
       conflict: null,
       conflicts: [],
       recoveredDrafts: [],
@@ -734,6 +765,7 @@ export class DraftSession {
           this.externalEpoch++;
           throw new Error('Card identity changed during review save.');
         }
+        this.review = false;
         this.update({ file: next, draft: this.state.draft === reviewed ? draft : this.state.draft });
         this.persist();
       }, intent.targetStatus);

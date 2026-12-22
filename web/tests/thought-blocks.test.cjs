@@ -56,4 +56,8 @@ test('same-ID cards in different projects keep separate selection, placement and
   const board = { columns: [{ id: 'one' }, { id: 'two' }], placements: { dup: 'one', [cardKey(b)]: 'two' } };
   assert.equal(resolveCardColumn(board, a, false), 'one');
   assert.equal(resolveCardColumn(board, b, false), 'two');
+  // Legacy bare-id placement must never hijack a cross-project card that has no cardKey entry yet.
+  const legacyOnlyBoard = { columns: [{ id: 'one' }, { id: 'two' }], placements: { dup: 'one' } };
+  assert.equal(resolveCardColumn(legacyOnlyBoard, a, false), 'one');
+  assert.equal(resolveCardColumn(legacyOnlyBoard, b, false), null);
 });

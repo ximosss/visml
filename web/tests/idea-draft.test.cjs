@@ -569,3 +569,136 @@ test('repeated CAS mismatches fail closed without unbounded recursion', async ()
   assert.equal(s.get().diskState, 'read_failed');
   assert.equal(s.get().storageError, true);
 });
+
+test('retrying a failed decision clears review flag, deletes disk record, and avoids spurious conflicts', async () => {
+  const disk = localDisk();
+  let failOnce = true;
+  let current = initial;
+  const api = {
+    readNote: async () => current,
+    updateIdea: async ({ patch, body }) => {
+      if (failOnce) {
+        failOnce = false;
+        throw new Error('temporary 500');
+      }
+      current = {
+        ...current,
+        hash: 'h-done',
+        frontmatter: { ...current.frontmatter, ...patch },
+        text: body !== undefined ? `---\nid: i1\ntitle: ${patch.title ?? current.frontmatter.title}\nstatus: ${patch.status ?? 'doing'}\n---\n${body}` : current.text,
+      };
+      return current;
+    },
+    writeNote: async () => current,
+  };
+  const s = new DraftSession(api, 'k', disk);
+  await s.open(initial.path);
+  assert.equal(await s.flush('done'), 'failed');
+  await s.persisted();
+  assert.equal((await disk.read('k')).review, true);
+
+  // Retry succeeds -> review flag cleared, IDB record deleted, re-open stays clean.
+  assert.equal(await s.flush('done'), 'committed');
+  await s.persisted();
+  assert.equal(await disk.read('k'), undefined);
+  await s.open(initial.path);
+  assert.equal(s.get().conflict, null);
+  assert.equal(s.get().error, null);
+});
+
+test('resolve is blocked while diskState is read_failed so recoveredDrafts cannot be silently lost', async () => {
+  const disk = localDisk();
+  const baseDraft = readDraft(initial);
+  await disk.write('k', {
+    base: initial,
+    draft: { ...baseDraft, hypothesis: 'local-b' },
+    review: false,
+    unresolved: { fields: ['hypothesis'], recovered: [{ ...baseDraft, hypothesis: 'local-a' }] },
+  });
+  let failWrites = false;
+  const wrappedDisk = {
+    read: key => disk.read(key),
+    write: async (key, value, expectedRev) => {
+      if (failWrites) {
+        return { ok: false, current: { rev: 99, base: initial, draft: baseDraft, review: false } };
+      }
+      return disk.write(key, value, expectedRev);
+    },
+  };
+  const s = new DraftSession({ readNote: async () => initial }, 'k', wrappedDisk);
+  await s.open(initial.path);
+  assert.ok(s.get().conflict);
+  assert.equal(s.get().recoveredDrafts.length, 1);
+
+  failWrites = true;
+  s.edit('hypothesis', 'local-c');
+  await s.persisted();
+  assert.equal(s.get().diskState, 'read_failed');
+
+  assert.equal(await s.resolve('local'), 'failed');
+  assert.equal(await s.resolve('remote'), 'failed');
+  assert.ok(s.get().conflict);
+  assert.equal(s.get().recoveredDrafts.length, 1);
+});
+
+test('resolve(remote) fetches latest server revision when server advanced while conflict banner was open', async () => {
+  const disk = localDisk();
+  const h2 = { ...initial, hash: 'h2', frontmatter: { ...initial.frontmatter, hypothesis: 'server-v2' } };
+  const h3 = { ...initial, hash: 'h3', frontmatter: { ...initial.frontmatter, hypothesis: 'server-v3' } };
+  let serverFile = initial;
+  const api = {
+    readNote: async () => serverFile,
+    updateIdea: async () => {
+      const err = new Error('conflict');
+      err.status = 409;
+      throw err;
+    },
+    writeNote: async () => serverFile,
+  };
+  const s = new DraftSession(api, 'k', disk);
+  await s.open(initial.path);
+  s.edit('hypothesis', 'local-edit');
+  serverFile = h2;
+  assert.equal(await s.flush(), 'conflict');
+  assert.equal(s.get().conflict.hash, 'h2');
+
+  // Server advances to h3 while conflict banner is open
+  serverFile = h3;
+  assert.equal(await s.resolve('remote'), 'committed');
+  assert.equal(s.get().file.hash, 'h3');
+  assert.equal(s.get().draft.hypothesis, 'server-v3');
+});
+
+test('IdeaDraftStore.hydrateTabDrafts surfaces persisted drafts on reload and tracks pendingWork', async () => {
+  const { IdeaDraftStore } = require('../.test-build/lib/draftDisk.js');
+  const records = new Map();
+  const key = JSON.stringify(['scope-1', 'p1', 'i1', initial.path]);
+  records.set(key, {
+    rev: 0,
+    base: initial,
+    draft: { ...readDraft(initial), hypothesis: 'unsaved-before-reload' },
+    review: true,
+  });
+  const backingDisk = {
+    read: async k => records.get(k),
+    write: async (k, v) => {
+      if (!v) { records.delete(k); return { ok: true, rev: -1 }; }
+      const rev = (records.get(k)?.rev ?? -1) + 1;
+      records.set(k, { ...v, rev });
+      return { ok: true, rev };
+    },
+    list: async () => [...records.entries()].map(([k, record]) => ({ key: k, record })),
+  };
+  const api = {
+    readNote: async () => initial,
+    updateIdea: async () => initial,
+    writeNote: async () => initial,
+  };
+  const store = new IdeaDraftStore(api, backingDisk);
+  await store.hydrateTabDrafts();
+  // Let session.open settle
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.equal(store.getAlerts().length, 1);
+  assert.equal(store.getAlerts()[0].get().draft.hypothesis, 'unsaved-before-reload');
+  assert.equal(store.hasPendingWork(), true);
+});

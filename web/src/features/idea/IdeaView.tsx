@@ -146,9 +146,12 @@ export function IdeaView({
   );
 
   const [hasBoardsNote, setHasBoardsNote] = useState<boolean | null>(null);
+  const boardsHydratedProjectRef = useRef<string | null>(null);
 
   // Keep newNotePath and open modal state synced when switching projects
   useEffect(() => {
+    boardsHydratedProjectRef.current = null;
+    boardsHashRef.current = null;
     setHasBoardsNote(null);
     setNewNotePath(`projects/${projectId}/notes/note.md`);
     setSelectedCardKey(null);
@@ -161,8 +164,12 @@ export function IdeaView({
   useEffect(() => {
     if (hasBoardsNote === null) return;
     if (!hasBoardsNote) {
+      boardsHydratedProjectRef.current = projectId;
       boardsHashRef.current = null;
       setBoardsDoc(defaultProjectBoards());
+      return;
+    }
+    if (boardsHydratedProjectRef.current === projectId && boardsHashRef.current !== null) {
       return;
     }
     const ctrl = new AbortController();
@@ -171,11 +178,13 @@ export function IdeaView({
       .readNote(boardsNotePath(projectId), ctrl.signal)
       .then(file => {
         if (ctrl.signal.aborted) return;
+        boardsHydratedProjectRef.current = projectId;
         boardsHashRef.current = file.hash;
         setBoardsDoc(parseBoardsNote(file.text));
       })
       .catch(() => {
         if (!ctrl.signal.aborted) {
+          boardsHydratedProjectRef.current = projectId;
           boardsHashRef.current = null;
           setBoardsDoc(defaultProjectBoards());
         }
@@ -191,6 +200,7 @@ export function IdeaView({
         serializeBoardsNote(nextDoc),
         boardsHashRef.current,
       );
+      boardsHydratedProjectRef.current = projectId;
       boardsHashRef.current = saved.hash;
       setHasBoardsNote(true);
     } catch {
@@ -550,10 +560,16 @@ export function IdeaView({
     const block = blocks.find(b => b.key === key);
     const col = activeBoard.columns.find(c => c.id === columnId);
     if (!block || !col) return;
-    updateActiveBoard(b => ({
-      ...b,
-      placements: { ...b.placements, [key]: columnId },
-    }));
+    updateActiveBoard(b => {
+      const nextPlacements = { ...b.placements, [key]: columnId };
+      if (!block.card.cross_project && Object.hasOwn(nextPlacements, block.card.id)) {
+        delete nextPlacements[block.card.id];
+      }
+      return {
+        ...b,
+        placements: nextPlacements,
+      };
+    });
     if (col.statusHint && block.card.frontmatter.status !== col.statusHint) {
       try {
         await api.setIdeaStatus(block.card.path, col.statusHint, block.card.hash);

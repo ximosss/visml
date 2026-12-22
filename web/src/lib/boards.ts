@@ -99,7 +99,7 @@ export function resolveCardColumn(
 ): string | null {
   if (board.columns.length === 0) return null;
   const colIds = new Set(board.columns.map(c => c.id));
-  const explicit = board.placements[cardKey(card)] ?? board.placements[card.id];
+  const explicit = board.placements[cardKey(card)] ?? (!card.cross_project ? board.placements[card.id] : undefined);
   if (explicit && colIds.has(explicit)) return explicit;
   if (!isPrimaryBoard) return null;
   const byHint = board.columns.find(c => c.statusHint === card.frontmatter.status);

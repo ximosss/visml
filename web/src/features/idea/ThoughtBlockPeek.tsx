@@ -110,7 +110,7 @@ function CardEditor({
     const items: UnifiedCardLink[] = [];
 
     const add = (item: UnifiedCardLink) => {
-      const dedupeKey = item.path || item.id || item.key;
+      const dedupeKey = item.path || item.key;
       if (seen.has(dedupeKey)) return;
       seen.add(dedupeKey);
       items.push(item);
@@ -272,8 +272,8 @@ function CardEditor({
                 ))}
                 {conflicts.length > 0 && <p>{conflicts.join(', ')}</p>}
                 <div className="flex gap-2">
-                  <Button size="sm" disabled={busy} onClick={() => void session.resolve('local').then(() => { if (!session.get().error && !session.get().conflict) onChanged(); })}>{t('block.keepDraft')}</Button>
-                  <Button size="sm" disabled={busy} variant="outline" onClick={() => void session.resolve('remote').then(() => { if (!session.get().error && !session.get().conflict) onChanged(); })}>{t('block.useRemote')}</Button>
+                  <Button size="sm" disabled={busy || readBlocked} onClick={() => void session.resolve('local').then(() => { if (!session.get().error && !session.get().conflict) onChanged(); })}>{t('block.keepDraft')}</Button>
+                  <Button size="sm" disabled={busy || readBlocked} variant="outline" onClick={() => void session.resolve('remote').then(() => { if (!session.get().error && !session.get().conflict) onChanged(); })}>{t('block.useRemote')}</Button>
                 </div>
               </section>
             )}

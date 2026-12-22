@@ -99,12 +99,16 @@ function NotebookAppShell({ api }: { api: Api }) {
 
   const drafts = draftStore(api);
   const alerts = useSyncExternalStore(drafts.subscribe, drafts.getAlerts);
+  const hasPendingDraftWork = useSyncExternalStore(drafts.subscribe, drafts.hasPendingWork);
   useEffect(() => {
-    if (!alerts.some(item => item.hasUnpersistedEdits || item.get().diskState === 'read_failed')) return;
+    void drafts.hydrateTabDrafts();
+  }, [drafts]);
+  useEffect(() => {
+    if (!hasPendingDraftWork && !alerts.some(item => item.hasUnpersistedEdits || item.get().diskState === 'read_failed')) return;
     const warn = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = true; };
     window.addEventListener('beforeunload', warn);
     return () => window.removeEventListener('beforeunload', warn);
-  }, [alerts]);
+  }, [alerts, hasPendingDraftWork]);
 
   // Global dialogs
   const [settingsOpen, setSettingsOpen] = useState(false);
