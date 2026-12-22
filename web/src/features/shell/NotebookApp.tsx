@@ -424,9 +424,11 @@ function NotebookAppShell({ api }: { api: Api }) {
       if (resolved.kind === 'run_metric' && resolved.id && resolved.metric_key) {
         const { range, step } = parseMetricJumpSelector(resolved.selector, resolved.data);
         metricJumpSeqRef.current += 1;
+        setActiveGroupId(null);
         setInspectRunId(null);
         setMetricJump({
           seq: metricJumpSeqRef.current,
+          projectId: targetProj,
           metricKey: resolved.metric_key,
           runId: resolved.id,
           range,
@@ -441,6 +443,7 @@ function NotebookAppShell({ api }: { api: Api }) {
         setActiveGroupId(resolved.id);
         setMetricJump({
           seq: metricJumpSeqRef.current,
+          projectId: targetProj,
           metricKey: resolved.metric_key,
           groupId: resolved.id,
           range,
@@ -454,6 +457,7 @@ function NotebookAppShell({ api }: { api: Api }) {
         metricJumpSeqRef.current += 1;
         setMetricJump({
           seq: metricJumpSeqRef.current,
+          projectId: targetProj,
           metricKey: resolved.metric_key,
           range,
           step,
@@ -737,8 +741,8 @@ function NotebookAppShell({ api }: { api: Api }) {
                               artifactTab={activeWorkspaceArtifactTab}
                               activeGroupId={activeGroupId}
                               episodeFilter={episodeFilter}
-                              metricJump={metricJump}
-                              onConsumedMetricJump={() => setMetricJump(null)}
+                              metricJump={metricJump && metricJump.projectId === activeProject.id ? metricJump : null}
+                              onConsumedMetricJump={() => setMetricJump(prev => (prev && prev.projectId === activeProject.id ? null : prev))}
                               onChangeTab={handleWorkspaceChangeTab}
                               onSelectGroup={setActiveGroupId}
                               onInspectRun={setInspectRunId}

@@ -1010,7 +1010,10 @@ export function IdeaView({
                       <div className="divide-y divide-[var(--border-subtle)] rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]" style={{ boxShadow: 'var(--shadow-card)' }}>
                         {items.map(block => {
                           const fm = block.card.frontmatter;
-                          const summaryText = fm.conclusion?.trim() || fm.hypothesis?.trim() || '';
+                          const summaryText =
+                            (typeof fm.conclusion === 'string' && fm.conclusion.trim())
+                            || (typeof fm.hypothesis === 'string' && fm.hypothesis.trim())
+                            || '';
                           const relCardsCount = (block.card.related_cards?.length ?? 0) + block.childIds.length + (fm.parent ? 1 : 0);
                           const relNotesCount = block.card.related_notes?.length ?? 0;
                           return (
@@ -1735,7 +1738,10 @@ function NotionThoughtCard({
   const { t } = useI18n();
   const { card } = block;
   const fm = card.frontmatter;
-  const summaryText = fm.conclusion?.trim() || fm.hypothesis?.trim() || '';
+  const summaryText =
+    (typeof fm.conclusion === 'string' && fm.conclusion.trim())
+    || (typeof fm.hypothesis === 'string' && fm.hypothesis.trim())
+    || '';
   const relCardsCount = (card.related_cards?.length ?? 0) + block.childIds.length + (fm.parent ? 1 : 0);
   const relNotesCount = card.related_notes?.length ?? 0;
   const hasStageBadge = block.stage === 'review' || block.stage === 'concluded';
@@ -2063,7 +2069,10 @@ function LineageBranch({
   const relatedCards = (block.card.related_cards ?? []).filter(c => c.status === 'resolved');
   const relatedNotes = (block.card.related_notes ?? []).filter(n => n.status === 'resolved' && n.path);
   const hasLinks = groupRefs.length > 0 || block.card.runs.length > 0 || relatedCards.length > 0 || relatedNotes.length > 0;
-  const summaryText = block.card.frontmatter.conclusion?.trim() || block.card.frontmatter.hypothesis?.trim() || '';
+  const summaryText =
+    (typeof block.card.frontmatter.conclusion === 'string' && block.card.frontmatter.conclusion.trim())
+    || (typeof block.card.frontmatter.hypothesis === 'string' && block.card.frontmatter.hypothesis.trim())
+    || '';
 
   return (
     <div style={{ paddingLeft: depth > 0 ? 22 : 0 }}>

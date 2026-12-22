@@ -337,16 +337,26 @@ export function RunsView({
   const pickedSummaryRowIds = useMemo(() => new Set(Object.keys(pickedSummaryRows)), [pickedSummaryRows]);
   layout.allSectionNamesRef.current = allSectionNames;
 
+  const jumpProtectedSectionsRef = useRef<Set<string>>(new Set());
   const needsAutoCollapse = layout.layoutLoaded && !layout.autoCollapseAppliedRef.current && allSectionNames.length > 4;
   useEffect(() => {
     if (!layout.layoutLoaded || layout.autoCollapseAppliedRef.current || allSectionNames.length === 0) return;
     layout.autoCollapseAppliedRef.current = true;
-    if (allSectionNames.length > 4) layout.setCollapsedSections(new Set(allSectionNames.slice(3)));
+    if (allSectionNames.length > 4) {
+      layout.setCollapsedSections(
+        new Set(allSectionNames.slice(3).filter(sec => !jumpProtectedSectionsRef.current.has(sec))),
+      );
+    }
   }, [layout.layoutLoaded, allSectionNames]);
 
   const consumedJumpSeqRef = useRef(0);
   useEffect(() => {
-    if (!metricJump || !layout.layoutLoaded || metricJump.seq === consumedJumpSeqRef.current) return;
+    if (
+      !metricJump
+      || metricJump.projectId !== projectId
+      || !layout.layoutLoaded
+      || metricJump.seq === consumedJumpSeqRef.current
+    ) return;
     consumedJumpSeqRef.current = metricJump.seq;
     const mk = metricJump.metricKey;
     setViewMode('explorer');
@@ -359,6 +369,8 @@ export function RunsView({
       || catalog.find(m => m.key === mk)?.section
       || (mk.includes('/') ? mk.split('/')[0] : 'metrics');
     const targetSection = layout.sectionRenames[rawSection] || rawSection;
+    jumpProtectedSectionsRef.current.add(rawSection);
+    jumpProtectedSectionsRef.current.add(targetSection);
     layout.setCollapsedSections(prev => {
       if (!prev.has(targetSection) && !prev.has(rawSection)) return prev;
       const next = new Set(prev);
@@ -379,11 +391,15 @@ export function RunsView({
       }
       if (metricJump.step !== null && metricJump.step !== undefined) {
         setClickedStepJump({ step: metricJump.step, runId: metricJump.runId ?? undefined });
+      } else {
+        setClickedStepJump(null);
       }
+    } else {
+      setClickedStepJump(null);
     }
     setExpandedTarget({ kind: 'logged', metricKey: mk, section: targetSection });
     onConsumedMetricJump?.();
-  }, [metricJump, layout.layoutLoaded, catalog, onConsumedMetricJump]);
+  }, [metricJump, projectId, layout.layoutLoaded, catalog, onConsumedMetricJump]);
 
   // Panel query & viewport scheduling
   function panelQuery(panel: LayoutPanel | undefined, keys: string[], priority: 0 | 1 = 0): PanelQuery {
@@ -515,11 +531,16 @@ export function RunsView({
       ? (layout.relativeTime ? 'relative_time' : 'wall_time')
       : 'number';
 
+    // Relative-time timestamp brushes use elapsed seconds from each run's t0,
+    // whereas backend aggregateGroup x_range filters raw UNIX epoch timestamps.
+    const aggRangeIncompatible = layout.xAxis === 'timestamp' && layout.relativeTime && Boolean(appliedRange);
+
     let seedBand: NotebookBandSeries | undefined;
     if (
       allowReplicateSeedBand && keys.length === 1 && !panel?.x_metric
       && effGroupAgg === 'none' && aggregateEnabled && spec.axis === layout.xAxis
-      && layout.xAxis !== 'record' && aggregateResult?.x_axis === layout.xAxis && aggByMetric.has(keys[0])
+      && layout.xAxis !== 'record' && !aggRangeIncompatible
+      && aggregateResult?.x_axis === layout.xAxis && aggByMetric.has(keys[0])
     ) {
       const aggMetric = aggByMetric.get(keys[0]);
       if (aggMetric) {
@@ -555,11 +576,14 @@ export function RunsView({
   }
 
   useEffect(() => {
-    if (!aggregateEnabled || !activeGroup || layout.xAxis === 'record' || aggregateKeys === '[]') {
+    const aggRangeIncompatible = layout.xAxis === 'timestamp' && layout.relativeTime && Boolean(appliedRange);
+    if (!aggregateEnabled || !activeGroup || layout.xAxis === 'record' || aggregateKeys === '[]' || aggRangeIncompatible) {
       setAggregateResult(null);
       setAggregateError(null);
       return;
     }
+    // Clear stale band data from a previous x_range / axis / group before refetching.
+    setAggregateResult(null);
     const aggAxis = layout.xAxis;
     let ctrl: AbortController | null = null;
     let settled = false;
@@ -604,7 +628,7 @@ export function RunsView({
       unsub();
       stopFetch();
     };
-  }, [api, projectId, activityScope, aggregateEnabled, activeGroup, layout.xAxis, appliedRange, revision, aggregateKeys]);
+  }, [api, projectId, activityScope, aggregateEnabled, activeGroup, layout.xAxis, layout.relativeTime, appliedRange, revision, aggregateKeys]);
 
   function toggleRun(id: string) {
     hoverBus.emit(null);

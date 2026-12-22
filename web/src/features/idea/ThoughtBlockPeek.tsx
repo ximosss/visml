@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   CheckCircle2, FileText, Layers, Link2, RotateCcw, Save, XCircle,
 } from 'lucide-react';
@@ -13,11 +13,20 @@ import { Dialog, DialogContent, DialogTitle } from '../../components/ui/dialog';
 import { RunStatusDot } from '../../components/notebook/StatusGlyph';
 import { LiveMarkdownEditor } from '../../components/notebook/LiveMarkdownEditor';
 
-const VIS_URI_PATTERN = /vis:\/\/[^\s)\]"'>]+/g;
+const VIS_URI_PATTERN = /vis:\/\/[^\s)\]"'>`]+/g;
+const TRAILING_PUNCTUATION = /[.,;:!?。，；：！？]+$/;
 
 function extractVisLinks(text: string): string[] {
   const matches = text.match(VIS_URI_PATTERN);
-  return matches ? [...new Set(matches)] : [];
+  if (!matches) return [];
+  const cleaned = matches
+    .map(raw => raw.replace(TRAILING_PUNCTUATION, ''))
+    .filter(uri => uri.length > 'vis://'.length);
+  return [...new Set(cleaned)];
+}
+
+function asText(value: unknown): string {
+  return typeof value === 'string' ? value : '';
 }
 
 interface ThoughtBlockPeekProps {
@@ -75,25 +84,47 @@ export function ThoughtBlockPeek({
 
   const cardPath = block?.card.path ?? null;
   const cardHash = block?.card.hash ?? null;
+  const loadedCardPathRef = useRef<string | null>(null);
+  const loadedCardHashRef = useRef<string | null>(null);
+  const isDirtyRef = useRef(false);
+  const savingRef = useRef(false);
 
   useEffect(() => {
     if (!block || !cardPath) {
+      loadedCardPathRef.current = null;
+      loadedCardHashRef.current = null;
       setNote(null);
+      setBodyDraft('');
       return;
     }
-    setTitleDraft(block.card.frontmatter.title ?? '');
-    setHypothesisDraft(block.card.frontmatter.hypothesis ?? '');
-    setConclusionDraft(block.card.frontmatter.conclusion ?? '');
-    setError(null);
+    const switchedCard = loadedCardPathRef.current !== cardPath;
+    if (!switchedCard) {
+      // Avoid clobbering unsaved edits or re-fetching our own just-saved hash.
+      if (cardHash && cardHash === loadedCardHashRef.current) return;
+      if (isDirtyRef.current || savingRef.current) return;
+    } else {
+      // Immediately clear previous card's NoteFile so in-flight clicks cannot reuse Card A's hash/body.
+      loadedCardPathRef.current = cardPath;
+      loadedCardHashRef.current = null;
+      setNote(null);
+      setBodyDraft('');
+      setTitleDraft(asText(block.card.frontmatter.title));
+      setHypothesisDraft(asText(block.card.frontmatter.hypothesis));
+      setConclusionDraft(asText(block.card.frontmatter.conclusion));
+      setError(null);
+    }
 
     const ctrl = new AbortController();
     api
       .readNote(cardPath, ctrl.signal)
       .then(file => {
+        if (ctrl.signal.aborted) return;
+        loadedCardPathRef.current = cardPath;
+        loadedCardHashRef.current = file.hash;
         setNote(file);
-        if (typeof file.frontmatter.title === 'string') setTitleDraft(file.frontmatter.title);
-        setHypothesisDraft(typeof file.frontmatter.hypothesis === 'string' ? file.frontmatter.hypothesis : '');
-        setConclusionDraft(typeof file.frontmatter.conclusion === 'string' ? file.frontmatter.conclusion : '');
+        setTitleDraft(asText(file.frontmatter.title));
+        setHypothesisDraft(asText(file.frontmatter.hypothesis));
+        setConclusionDraft(asText(file.frontmatter.conclusion));
         setBodyDraft(splitFrontmatter(file.text).body);
       })
       .catch(err => {
@@ -174,19 +205,28 @@ export function ThoughtBlockPeek({
   const fm = card.frontmatter;
   const cleanOriginalBody = note ? splitFrontmatter(note.text).body : '';
   const bodyDirty = note ? bodyDraft !== cleanOriginalBody : false;
-  const savedTitle = typeof note?.frontmatter?.title === 'string' ? note.frontmatter.title : (fm.title ?? '');
-  const savedHypothesis = typeof note?.frontmatter?.hypothesis === 'string' ? note.frontmatter.hypothesis : (fm.hypothesis ?? '');
-  const savedConclusion = typeof note?.frontmatter?.conclusion === 'string' ? note.frontmatter.conclusion : (fm.conclusion ?? '');
+  const savedTitle = typeof note?.frontmatter?.title === 'string' ? note.frontmatter.title : asText(fm.title);
+  const savedHypothesis = typeof note?.frontmatter?.hypothesis === 'string' ? note.frontmatter.hypothesis : asText(fm.hypothesis);
+  const savedConclusion = typeof note?.frontmatter?.conclusion === 'string' ? note.frontmatter.conclusion : asText(fm.conclusion);
   const savedStatus: IdeaStatus =
     note && typeof note.frontmatter.status === 'string'
     && (note.frontmatter.status === 'idea' || note.frontmatter.status === 'doing' || note.frontmatter.status === 'done' || note.frontmatter.status === 'dropped')
       ? note.frontmatter.status
       : fm.status;
+  const effectiveStage: ThoughtBlock['stage'] =
+    savedStatus === 'done'
+      ? 'concluded'
+      : savedStatus === 'dropped'
+        ? 'archived'
+        : block.stage === 'review'
+          ? 'review'
+          : 'active';
   const titleDirty = titleDraft.trim() !== '' && titleDraft.trim() !== savedTitle;
   const hypothesisDirty = hypothesisDraft !== savedHypothesis;
   const conclusionDirty = conclusionDraft !== savedConclusion;
   const frontmatterDirty = titleDirty || hypothesisDirty || conclusionDirty;
   const isDirty = bodyDirty || frontmatterDirty;
+  isDirtyRef.current = isDirty;
 
   const hypothesisLinks = extractVisLinks(hypothesisDraft);
   const conclusionLinks = extractVisLinks(conclusionDraft);
@@ -200,7 +240,8 @@ export function ThoughtBlockPeek({
     || relatedNotes.length > 0;
 
   async function handleSaveDocument(statusOverride?: IdeaStatus) {
-    if (!note) return;
+    if (!note || savingRef.current) return;
+    savingRef.current = true;
     setBusy(true);
     setError(null);
     try {
@@ -217,20 +258,25 @@ export function ThoughtBlockPeek({
           },
         });
         currentNote = await api.readNote(updatedCard.path);
+        // Commit updated hash immediately so a subsequent writeNote failure never leaves a stale hash.
+        loadedCardHashRef.current = currentNote.hash;
+        setNote(currentNote);
       }
       if (bodyDirty) {
         const nextFull = replaceNoteBody(currentNote.text, bodyDraft);
         currentNote = await api.writeNote(card.path, nextFull, currentNote.hash);
+        loadedCardHashRef.current = currentNote.hash;
+        setNote(currentNote);
       }
-      setNote(currentNote);
-      if (typeof currentNote.frontmatter.title === 'string') setTitleDraft(currentNote.frontmatter.title);
-      setHypothesisDraft(typeof currentNote.frontmatter.hypothesis === 'string' ? currentNote.frontmatter.hypothesis : '');
-      setConclusionDraft(typeof currentNote.frontmatter.conclusion === 'string' ? currentNote.frontmatter.conclusion : '');
+      setTitleDraft(asText(currentNote.frontmatter.title));
+      setHypothesisDraft(asText(currentNote.frontmatter.hypothesis));
+      setConclusionDraft(asText(currentNote.frontmatter.conclusion));
       setBodyDraft(splitFrontmatter(currentNote.text).body);
       onChanged();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to save');
     } finally {
+      savingRef.current = false;
       setBusy(false);
     }
   }
@@ -242,9 +288,9 @@ export function ThoughtBlockPeek({
         <div className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-4">
           <div className="flex min-w-0 items-center gap-2">
             {card.cross_project && <Badge variant="accent">{card.source_project}</Badge>}
-            {block.stage === 'review' && <Badge variant="warn">{t('block.stageReview')}</Badge>}
-            {block.stage === 'concluded' && <Badge variant="ok">{t('block.stageConcluded')}</Badge>}
-            {block.stage === 'archived' && <Badge variant="neutral">{t('block.stageDropped')}</Badge>}
+            {effectiveStage === 'review' && <Badge variant="warn">{t('block.stageReview')}</Badge>}
+            {effectiveStage === 'concluded' && <Badge variant="ok">{t('block.stageConcluded')}</Badge>}
+            {effectiveStage === 'archived' && <Badge variant="neutral">{t('block.stageDropped')}</Badge>}
             <span className="truncate font-mono-num text-[11px] text-[var(--ink-muted)]">
               {card.path}
             </span>
@@ -256,6 +302,7 @@ export function ThoughtBlockPeek({
                 size="sm"
                 variant="ghost"
                 disabled={busy || !note}
+                onMouseDown={e => e.preventDefault()}
                 onClick={() => void handleSaveDocument('doing')}
                 className="h-7 px-2 text-xs"
               >
@@ -268,6 +315,7 @@ export function ThoughtBlockPeek({
                 size="icon-sm"
                 variant="default"
                 disabled={busy || !note}
+                onMouseDown={e => e.preventDefault()}
                 onClick={() => void handleSaveDocument()}
                 title={busy ? t('common.saving') : t('common.save')}
                 aria-label={t('common.save')}
@@ -287,15 +335,18 @@ export function ThoughtBlockPeek({
               </div>
             )}
 
-            {/* Human-Review Decision Bar when linked runs finished or Agent proposed a conclusion */}
-            {(block.stage === 'review' || (savedStatus === 'doing' && conclusionDraft.trim() !== '')) && (
+            {/* Human-Review Decision Bar when linked runs finished or conclusion is ready */}
+            {(effectiveStage === 'review' || (savedStatus === 'doing' && conclusionDraft.trim() !== '')) && (
               <div className="flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)]/75 px-3.5 py-2.5 text-xs">
-                <span className="text-[var(--ink-secondary)]">{t('block.reviewPrompt')}</span>
+                <span className="text-[var(--ink-secondary)]">
+                  {effectiveStage === 'review' ? t('block.reviewPrompt') : t('block.conclusion')}
+                </span>
                 <div className="flex items-center gap-1.5">
                   <Button
                     size="sm"
                     variant="default"
                     disabled={busy || !note}
+                    onMouseDown={e => e.preventDefault()}
                     onClick={() => void handleSaveDocument('done')}
                     className="h-7 px-2.5 text-xs"
                   >
@@ -306,6 +357,7 @@ export function ThoughtBlockPeek({
                     size="sm"
                     variant="outline"
                     disabled={busy || !note}
+                    onMouseDown={e => e.preventDefault()}
                     onClick={() => void handleSaveDocument('dropped')}
                     className="h-7 px-2.5 text-xs"
                   >
@@ -317,7 +369,7 @@ export function ThoughtBlockPeek({
             )}
 
             {/* Editable Title */}
-            <DialogTitle className="sr-only">{fm.title}</DialogTitle>
+            <DialogTitle className="sr-only">{asText(fm.title)}</DialogTitle>
             <input
               type="text"
               value={titleDraft}

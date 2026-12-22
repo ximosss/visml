@@ -582,6 +582,7 @@ export interface ResolveRequest {
 
 export interface MetricJumpIntent {
   seq: number;
+  projectId: string;
   metricKey: string;
   runId?: string | null;
   groupId?: string | null;
