@@ -40,6 +40,7 @@ from visml.admission import (
     JOURNAL,
     BackupError,
     PendingRunMove,
+    RunMoveError,
     admission_lock,
     require_regular_file,
     resolve_root,
@@ -77,6 +78,98 @@ def _normalize_media_rel(raw_path: str) -> str | None:
     if any(part in {"", ".", ".."} for part in parts):
         return None
     return rel
+
+
+def _register_pending_upload(
+    root: Path,
+    proj_id: str,
+    file_path: Any,
+    kind: Any,
+    digest_val: Any,
+    live_media: set[str],
+    live_artifacts_by_project: dict[str, set[str]],
+) -> None:
+    """Protect pending media and artifact blobs regardless of absolute or relative file_path."""
+    canonical_proj = canonical_project_name(proj_id)
+    if isinstance(digest_val, str) and _SHA256_RE.fullmatch(digest_val):
+        if kind == "artifact_blob":
+            proj_set = live_artifacts_by_project.setdefault(proj_id, set())
+            canonical_set = live_artifacts_by_project.setdefault(canonical_proj, set())
+            proj_set.add(
+                f"artifacts/{proj_id}/blobs/sha256/{digest_val[:2]}/{digest_val}"
+            )
+            canonical_set.add(
+                f"artifacts/{canonical_proj}/blobs/sha256/{digest_val[:2]}/{digest_val}"
+            )
+    if not isinstance(file_path, str) or not file_path:
+        return
+    normalized_fp = file_path.replace("\\", "/")
+    rel_under_root: str | None = None
+    fp_obj = Path(normalized_fp)
+    if fp_obj.is_absolute():
+        for base in dict.fromkeys((root, root.resolve())):
+            try:
+                rel_under_root = fp_obj.relative_to(base).as_posix()
+                break
+            except ValueError:
+                continue
+        if rel_under_root is None:
+            # Handle symlinked parent segments on macOS/Linux (e.g., /var -> /private/var)
+            # without dereferencing the leaf file itself.
+            try:
+                parent_rel = (
+                    fp_obj.parent.resolve().relative_to(root.resolve()).as_posix()
+                )
+                rel_under_root = (
+                    fp_obj.name if parent_rel == "." else f"{parent_rel}/{fp_obj.name}"
+                )
+            except (ValueError, OSError):
+                rel_under_root = None
+    if rel_under_root is not None:
+        parts = rel_under_root.split("/")
+        if any(part in {"", ".", ".."} for part in parts):
+            return
+        if parts[0] == "media" and len(parts) >= 2:
+            live_media.add(rel_under_root)
+            return
+        if parts[0] == "artifacts" and len(parts) >= 2:
+            live_artifacts_by_project.setdefault(parts[1], set()).add(rel_under_root)
+            return
+    if kind == "artifact_blob":
+        return
+    rel = _normalize_media_rel(normalized_fp)
+    if rel is not None:
+        live_media.add(rel)
+
+
+def _lstat_dir_no_symlink(path: Path, stage: str) -> bool:
+    """Return True iff `path` is a real directory with zero symlink ancestors; fail closed on symlinks."""
+    fs_ops.safe_path(path)
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    except OSError as exc:
+        raise BackupError(f"[{stage}] Cannot inspect {path}: {exc}") from exc
+    if stat.S_ISLNK(info.st_mode):
+        raise BackupError(f"[{stage}] Symlink path is not allowed: {path}")
+    return stat.S_ISDIR(info.st_mode)
+
+
+def _check_db_sidecars_no_symlink(db_path: Path, stage: str) -> None:
+    """Reject symlinked SQLite WAL/SHM/journal sidecars before opening a project DB."""
+    for suffix in ("-wal", "-shm", "-journal"):
+        sidecar = Path(f"{db_path}{suffix}")
+        try:
+            info = sidecar.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise BackupError(f"[{stage}] Cannot inspect {sidecar}: {exc}") from exc
+        if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+            raise BackupError(
+                f"[{stage}] Unsafe SQLite sidecar path is not allowed: {sidecar}"
+            )
 
 
 def _scan_json_text_for_media(
@@ -133,12 +226,20 @@ def _scan_db_references(
         pu_cols = {
             row[1] for row in conn.execute('PRAGMA table_info("pending_uploads")')
         }
-        if "file_path" in pu_cols:
-            for (fp,) in conn.execute('SELECT "file_path" FROM pending_uploads'):
-                if isinstance(fp, str):
-                    rel = _normalize_media_rel(fp)
-                    if rel is not None:
-                        live_media.add(rel)
+        select_cols = [c for c in ("file_path", "kind", "digest") if c in pu_cols]
+        if select_cols:
+            col_sql = ", ".join(f'"{c}"' for c in select_cols)
+            for row in conn.execute(f"SELECT {col_sql} FROM pending_uploads"):
+                row_map = dict(zip(select_cols, row, strict=True))
+                _register_pending_upload(
+                    root,
+                    proj_id,
+                    row_map.get("file_path"),
+                    row_map.get("kind"),
+                    row_map.get("digest"),
+                    live_media,
+                    live_artifacts_by_project,
+                )
 
     if "vis_episode_payloads" in tables:
         for (raw,) in conn.execute("SELECT payload FROM vis_episode_payloads"):
@@ -172,13 +273,23 @@ def _scan_db_references(
             if not isinstance(record, dict):
                 raise BackupError("Invalid resource record")
             managed_path = record.get("managed_path")
+            has_valid_managed = False
             if isinstance(managed_path, str) and managed_path.startswith(
                 ".visml-resources/sha256/"
             ):
                 live_resources.add(managed_path)
+                has_valid_managed = True
             sha = record.get("sha256")
+            has_valid_sha = False
             if isinstance(sha, str) and _SHA256_RE.fullmatch(sha):
                 live_resources.add(f".visml-resources/sha256/{sha[:2]}/{sha}")
+                has_valid_sha = True
+            if (
+                record.get("status") == "available"
+                and not has_valid_managed
+                and not has_valid_sha
+            ):
+                raise BackupError("Invalid available resource record")
 
     # 4. Trackio artifact CAS blobs (artifacts/<proj>/blobs/sha256/<hh>/<digest>)
     if "artifact_versions" in tables:
@@ -252,10 +363,12 @@ def _iter_regular_files_no_symlink(base: Path) -> list[Path]:
     return found
 
 
-def _prune_empty_dirs(base: Path) -> None:
-    """Remove empty real subdirectories under `base` (never removing `base` itself)."""
-    fs_ops.safe_path(base)
-    if not base.is_dir():
+def _prune_empty_dirs(root: Path, base: Path) -> None:
+    """Remove empty real subdirectories under `base` using dir_fd (never removing `base` itself)."""
+    try:
+        if not _lstat_dir_no_symlink(base, "prune"):
+            return
+    except BackupError:
         return
     dirs: list[Path] = []
     stack = [base]
@@ -276,8 +389,10 @@ def _prune_empty_dirs(base: Path) -> None:
             continue
     for d in sorted(dirs, key=lambda p: len(p.parts), reverse=True):
         try:
-            d.rmdir()
-        except OSError:
+            rel = d.relative_to(root).as_posix()
+            with _open_verified_parent(root, rel, "prune") as (parent_fd, leaf):
+                os.rmdir(leaf, dir_fd=parent_fd)
+        except (BackupError, OSError, ValueError):
             pass
 
 
@@ -316,14 +431,14 @@ def _is_live_sidecar(
 
 def _has_pending_inbox_files(root: Path) -> str | None:
     """Return a reason if unreplayed inbox JSONL fragments or episode spools exist."""
-    inbox = fs_ops.safe_path(root / "inbox")
-    if not inbox.exists() or inbox.is_symlink() or not inbox.is_dir():
+    inbox = root / "inbox"
+    if not _lstat_dir_no_symlink(inbox, "inbox"):
         return None
     for path in _iter_regular_files_no_symlink(inbox):
         if path.name.endswith(".jsonl") and not path.name.startswith("."):
             return "Pending JSONL inbox fragments exist; recover/replay before running vis gc"
     ep_spool = inbox / "episodes"
-    if ep_spool.is_dir() and not ep_spool.is_symlink():
+    if _lstat_dir_no_symlink(ep_spool, "inbox"):
         for path in _iter_regular_files_no_symlink(ep_spool):
             if path.name.endswith(".epbatch") and not path.name.startswith("."):
                 return (
@@ -469,14 +584,20 @@ def _project_inventory(root: Path, stage: str) -> list[Path]:
 
 @contextlib.contextmanager
 def _gc_io_errors(root: Path):
-    """Keep uncategorized OS failures (including lock acquisition) in the GC error contract."""
+    """Keep uncategorized OS, SQLite, and file-safety failures in the GC error contract."""
     try:
         yield
-    except OSError as exc:
+    except (BackupError, PendingRunMove):
+        raise
+    except (OSError, sqlite3.Error, RunMoveError) as exc:
         raise BackupError(f"GC filesystem error at {root}: {exc}") from exc
 
 
-def _execute_plan(root: Path, plan: list[_PlanItem], databases) -> None:
+def _execute_plan(
+    root: Path,
+    plan: list[_PlanItem],
+    databases: list[tuple[str, Path, sqlite3.Connection, fs_ops.FileIdentity]],
+) -> None:
     """Recheck the complete snapshot before the first unlink, under all offline locks."""
     pending = _has_pending_inbox_files(root)
     if pending:
@@ -484,9 +605,23 @@ def _execute_plan(root: Path, plan: list[_PlanItem], databases) -> None:
     if os.path.lexists(root / JOURNAL):
         raise PendingRunMove("Pending run move during GC")
     current_dbs = set(_project_inventory(root, "preflight"))
-    if current_dbs != {path for _, path, _ in databases}:
+    if current_dbs != {path for _, path, _, _ in databases}:
         raise BackupError("[preflight] Project inventory changed during GC")
-    for _, _, conn in databases:
+    for _, db_path, conn, expected_id in databases:
+        try:
+            info = db_path.lstat()
+        except OSError as exc:
+            raise BackupError(
+                f"[preflight] Project DB unavailable ({db_path.name}): {exc}"
+            ) from exc
+        if (
+            stat.S_ISLNK(info.st_mode)
+            or not stat.S_ISREG(info.st_mode)
+            or (info.st_dev, info.st_ino) != expected_id
+        ):
+            raise BackupError(
+                f"[preflight] Project DB replaced during GC ({db_path.name})"
+            )
         fs_ops.assert_no_active_writers(conn)
 
     # Full preflight verification before unlinking the very first file.
@@ -526,14 +661,36 @@ def collect_garbage(
     full_vacuum: bool = False,
 ) -> dict[str, Any]:
     """Sweep orphan media/blobs/resources/artifacts/sidecars and reclaim SQLite space."""
-    root = resolve_root(data_root() if data_dir is None else data_dir)
-    if not root.is_dir():
+    raw_dir = data_root() if data_dir is None else data_dir
+    try:
+        root = resolve_root(raw_dir)
+    except (OSError, RunMoveError) as exc:
+        if isinstance(exc, FileNotFoundError):
+            raise FileNotFoundError(f"Data directory not found: {raw_dir}") from exc
+        raise BackupError(f"GC filesystem error at {raw_dir}: {exc}") from exc
+    try:
+        root_info = root.lstat()
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(f"Data directory not found: {root}") from exc
+    except OSError as exc:
+        raise BackupError(f"GC filesystem error at {root}: {exc}") from exc
+    if stat.S_ISLNK(root_info.st_mode):
+        raise BackupError(f"Symlink path is not allowed: {root}")
+    if not stat.S_ISDIR(root_info.st_mode):
         raise FileNotFoundError(f"Data directory not found: {root}")
     if project is not None:
         validate_project_id(project)
         target_db = root / f"{project}.db"
-        if not target_db.is_file():
-            raise FileNotFoundError(f"Project not found: {project}")
+        try:
+            target_info = target_db.lstat()
+        except FileNotFoundError as exc:
+            raise FileNotFoundError(f"Project not found: {project}") from exc
+        except OSError as exc:
+            raise BackupError(f"GC filesystem error at {target_db}: {exc}") from exc
+        if stat.S_ISLNK(target_info.st_mode):
+            raise BackupError(f"Symlink path is not allowed: {target_db}")
+        if not stat.S_ISREG(target_info.st_mode):
+            raise BackupError(f"Project database is not a regular file: {target_db}")
 
     filesystem = detect_filesystem(root)
     if not dry_run and (
@@ -550,10 +707,13 @@ def collect_garbage(
             )
         with contextlib.ExitStack() as stack:
             lock_path = root / "service.lock"
-            if lock_path.exists() or lock_path.is_symlink():
+            if lock_path.is_symlink() or lock_path.exists():
                 require_regular_file(lock_path)
             fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
             lock = stack.enter_context(os.fdopen(fd, "a"))
+            lock_stat = os.fstat(lock.fileno())
+            if not stat.S_ISREG(lock_stat.st_mode) or lock_stat.st_nlink != 1:
+                raise BackupError(f"Invalid service lock file: {lock_path}")
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError as exc:
@@ -566,9 +726,14 @@ def collect_garbage(
                 raise BackupError(pending_inbox)
 
             # Open and exclusively guard ALL top-level project DBs.
-            project_dbs: list[tuple[str, Path, sqlite3.Connection]] = []
+            project_dbs: list[
+                tuple[str, Path, sqlite3.Connection, fs_ops.FileIdentity]
+            ] = []
             for entry in _project_inventory(root, "scan"):
                 require_regular_file(entry)
+                _check_db_sidecars_no_symlink(entry, "scan")
+                db_stat = entry.lstat()
+                db_identity = fs_ops.FileIdentity(db_stat.st_dev, db_stat.st_ino)
                 try:
                     conn = fs_ops.open_sqlite(entry, "rw")
                     stack.callback(conn.close)
@@ -578,7 +743,7 @@ def collect_garbage(
                         "SQLite writer is active; stop all writers before running vis gc"
                     ) from exc
                 fs_ops.assert_no_active_writers(conn)
-                project_dbs.append((entry.stem, entry, conn))
+                project_dbs.append((entry.stem, entry, conn, db_identity))
 
             live_media: set[str] = set()
             live_episode_blobs: set[str] = set()
@@ -588,7 +753,7 @@ def collect_garbage(
             live_rollout_digests: set[str] = set()
             live_query_hashes: set[str] = set()
 
-            for proj_id, _db_path, conn in project_dbs:
+            for proj_id, _db_path, conn, _db_id in project_dbs:
                 live_rollout_digests.add(digest(proj_id))
                 live_query_hashes.add(
                     hashlib.sha256(proj_id.encode("utf-8")).hexdigest()[:16]
@@ -694,35 +859,45 @@ def collect_garbage(
                 inspect(path, "resources")
 
             # 4. Artifact CAS blobs sweep (including `.partial.` upload leftovers)
-            artifacts_root = fs_ops.safe_path(root / "artifacts")
-            if artifacts_root.is_dir():
+            artifacts_root = root / "artifacts"
+            artifact_candidate_dirs: list[Path] = []
+            if _lstat_dir_no_symlink(artifacts_root, "scan"):
                 if project is not None:
-                    candidate_dirs = []
                     for name in dict.fromkeys(
                         (project, canonical_project_name(project))
                     ):
                         p = artifacts_root / name
-                        if p.is_dir() and not p.is_symlink():
-                            candidate_dirs.append(p)
+                        if _lstat_dir_no_symlink(p, "scan"):
+                            artifact_candidate_dirs.append(p)
                 else:
                     try:
-                        candidate_dirs = [
-                            p
-                            for p in sorted(artifacts_root.iterdir())
-                            if p.is_dir() and not p.is_symlink()
-                        ]
+                        with os.scandir(artifacts_root) as entries:
+                            art_entries = sorted(entries, key=lambda e: e.name)
                     except OSError as exc:
                         raise BackupError(
                             f"[scan] Cannot scan {artifacts_root}: {exc}"
                         ) from exc
-                for proj_dir in candidate_dirs:
+                    for art_entry in art_entries:
+                        try:
+                            art_info = art_entry.stat(follow_symlinks=False)
+                        except OSError as exc:
+                            raise BackupError(
+                                f"[scan] Cannot inspect {art_entry.path}: {exc}"
+                            ) from exc
+                        if stat.S_ISLNK(art_info.st_mode):
+                            raise BackupError(
+                                f"[scan] Symlink path is not allowed: {art_entry.path}"
+                            )
+                        if stat.S_ISDIR(art_info.st_mode):
+                            artifact_candidate_dirs.append(Path(art_entry.path))
+                for proj_dir in artifact_candidate_dirs:
                     blobs_dir = proj_dir / "blobs" / "sha256"
                     for path in _iter_regular_files_no_symlink(blobs_dir):
                         inspect(path, "artifacts")
 
             # 5. Stale / obsolete disposable sidecars in .visml-cache/
-            cache_dir = fs_ops.safe_path(root / CACHE_DIRNAME)
-            if cache_dir.is_dir() and not cache_dir.is_symlink():
+            cache_dir = root / CACHE_DIRNAME
+            if _lstat_dir_no_symlink(cache_dir, "cache-scan"):
                 try:
                     with os.scandir(cache_dir) as entries:
                         cache_entries = sorted(entries, key=lambda e: e.name)
@@ -752,15 +927,19 @@ def collect_garbage(
 
             if not dry_run:
                 _execute_plan(root, plan, project_dbs)
-                _prune_empty_dirs(root / "media")
-                _prune_empty_dirs(ep_blob_base)
-                _prune_empty_dirs(res_base)
-                _prune_empty_dirs(artifacts_root)
+                _prune_empty_dirs(root, media_base)
+                _prune_empty_dirs(root, ep_blob_base)
+                _prune_empty_dirs(root, res_base)
+                if project is not None:
+                    for proj_dir in artifact_candidate_dirs:
+                        _prune_empty_dirs(root, proj_dir)
+                else:
+                    _prune_empty_dirs(root, artifacts_root)
 
             # 6. SQLite freelist reclamation on target project DB(s)
             target_dbs = [
                 (pid, pth, conn)
-                for pid, pth, conn in project_dbs
+                for pid, pth, conn, _db_id in project_dbs
                 if project is None or pid == project
             ]
             sqlite_bytes_reclaimed = 0
@@ -851,7 +1030,7 @@ def collect_garbage(
                 "vacuum_mode": "dry_run"
                 if dry_run
                 else ("full" if full_vacuum else "incremental"),
-                "projects_scanned": [pid for pid, _, _ in project_dbs],
+                "projects_scanned": [pid for pid, _, _, _ in project_dbs],
                 "projects_vacuumed": vacuumed_projects,
                 "categories": category_summary,
                 "files_reclaimed": files_reclaimed,

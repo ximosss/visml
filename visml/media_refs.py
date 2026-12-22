@@ -92,7 +92,7 @@ def media_paths(
                 if path is not None:
                     if not isinstance(path, str) or not path:
                         raise ValueError("Invalid native media path")
-                    yield path
+                    yield path.replace("\\", "/")
             stack.extend(node.values())
         elif isinstance(node, list):
             stack.extend(node)

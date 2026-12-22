@@ -390,9 +390,16 @@ def main(argv=None):
         sqlite3.Error,
         zlib.error,
     ) as exc:
+        err_body: dict[str, object] = {
+            "type": type(exc).__name__,
+            "message": str(exc),
+        }
+        gc_progress = getattr(exc, "gc_progress", None)
+        if gc_progress is not None:
+            err_body["gc_progress"] = gc_progress
         print(
             json.dumps(
-                {"error": {"type": type(exc).__name__, "message": str(exc)}},
+                {"error": err_body},
                 ensure_ascii=False,
             ),
             file=sys.stderr,
