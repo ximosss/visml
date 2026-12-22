@@ -129,3 +129,65 @@ def test_gc_wraps_stat_oserror_during_scan_as_backup_error(
     with pytest.raises(backup.BackupError, match="Cannot inspect"):
         gc.collect_garbage(dry_run=True)
     assert all(f.exists() for f in files)
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+@pytest.mark.parametrize("fault", ["unlink", "replace", "symlink"])
+def test_gc_plan_build_converts_post_scan_drift_to_backup_error(
+    isolated_storage, monkeypatch, dry_run, fault
+):
+    files = _files(isolated_storage)
+    target = files[0]
+    real_iter = gc._iter_regular_files_no_symlink
+
+    def drifted(base):
+        items = real_iter(base)
+        if target in items:
+            if fault == "unlink":
+                target.unlink()
+            elif fault == "replace":
+                tmp = target.with_suffix(".new")
+                tmp.write_bytes(b"file")
+                tmp.replace(target)
+            else:
+                target.unlink()
+                target.symlink_to(files[1])
+        return items
+
+    monkeypatch.setattr(gc, "_iter_regular_files_no_symlink", drifted)
+    with pytest.raises(backup.BackupError) as exc_info:
+        gc.collect_garbage(dry_run=dry_run)
+    assert "[plan]" in str(exc_info.value) or "Symlink" in str(exc_info.value)
+    # Zero deletions on other files in every pre-unlink failure mode.
+    assert files[1].exists()
+    assert files[2].exists()
+    assert files[3].exists()
+
+
+def test_gc_mid_unlink_failure_stops_and_reports_partial_progress(
+    isolated_storage, monkeypatch
+):
+    import os
+
+    files = _files(isolated_storage)
+    extra = Path(isolated_storage) / "media" / "sample" / "c.png"
+    extra.write_bytes(b"file")
+    real_unlink = os.unlink
+
+    def fail_second(path, *, dir_fd=None):
+        if str(path) == "b.png":
+            raise PermissionError("denied on b.png")
+        return real_unlink(path, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "unlink", fail_second)
+    with pytest.raises(backup.BackupError, match=r"\[unlink\]") as exc_info:
+        gc.collect_garbage(dry_run=False)
+    progress = getattr(exc_info.value, "gc_progress", None)
+    assert progress == {
+        "deleted": ["media/sample/a.png"],
+        "failed": "media/sample/b.png",
+        "remaining": ["media/sample/c.png"],
+    }
+    assert not files[0].exists()
+    assert files[1].exists()
+    assert extra.exists()

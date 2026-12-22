@@ -19,6 +19,7 @@ Safety invariants:
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import fcntl
 import hashlib
 import json
@@ -205,12 +206,26 @@ def _scan_db_references(
                 )
 
 
+_SCAN_STATS: contextvars.ContextVar[dict[Path, os.stat_result] | None] = (
+    contextvars.ContextVar("_visml_gc_scan_stats", default=None)
+)
+
+
 def _iter_regular_files_no_symlink(base: Path) -> list[Path]:
     """Return sorted regular files under `base`, never traversing or yielding symlinks."""
     fs_ops.safe_path(base)
-    if not base.is_dir():
+    try:
+        base_info = base.lstat()
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        raise BackupError(f"[scan] Cannot inspect {base}: {exc}") from exc
+    if stat.S_ISLNK(base_info.st_mode):
+        raise BackupError(f"[scan] Symlink path is not allowed: {base}")
+    if not stat.S_ISDIR(base_info.st_mode):
         return []
     found: list[Path] = []
+    scan_stats = _SCAN_STATS.get()
     stack = [base]
     while stack:
         current = stack.pop()
@@ -218,12 +233,12 @@ def _iter_regular_files_no_symlink(base: Path) -> list[Path]:
             with os.scandir(current) as entries:
                 children = sorted(entries, key=lambda e: e.name)
         except OSError as exc:
-            raise BackupError(f"Cannot scan {current}") from exc
+            raise BackupError(f"[scan] Cannot scan {current}: {exc}") from exc
         for entry in children:
             try:
                 info = entry.stat(follow_symlinks=False)
             except OSError as exc:
-                raise BackupError(f"Cannot inspect {entry.path}") from exc
+                raise BackupError(f"[scan] Cannot inspect {entry.path}: {exc}") from exc
             if stat.S_ISLNK(info.st_mode):
                 continue
             p = Path(entry.path)
@@ -231,6 +246,8 @@ def _iter_regular_files_no_symlink(base: Path) -> list[Path]:
                 stack.append(p)
             elif stat.S_ISREG(info.st_mode):
                 found.append(p)
+                if scan_stats is not None:
+                    scan_stats[p] = info
     found.sort()
     return found
 
@@ -395,6 +412,51 @@ class _PlanItem:
         )
 
 
+@contextlib.contextmanager
+def _open_verified_parent(root: Path, rel: str, stage: str):
+    """Walk `rel` from `root` with O_NOFOLLOW and yield `(parent_fd, leaf_name)`."""
+    fs_ops.validate_member_path(rel)
+    parts = rel.split("/")
+    open_flags = (
+        os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    )
+    try:
+        cur_fd = os.open(root, open_flags)
+    except OSError as exc:
+        raise BackupError(f"[{stage}] Cannot open root for {rel}: {exc}") from exc
+    try:
+        for seg in parts[:-1]:
+            try:
+                next_fd = os.open(seg, open_flags, dir_fd=cur_fd)
+            except OSError as exc:
+                raise BackupError(
+                    f"[{stage}] Directory unavailable or symlink on {rel}: {exc}"
+                ) from exc
+            os.close(cur_fd)
+            cur_fd = next_fd
+        yield cur_fd, parts[-1]
+    finally:
+        os.close(cur_fd)
+
+
+def _verify_item_in_parent(
+    parent_fd: int, leaf: str, item: _PlanItem, stage: str
+) -> None:
+    try:
+        info = os.lstat(leaf, dir_fd=parent_fd)
+    except OSError as exc:
+        raise BackupError(
+            f"[{stage}] GC target unavailable ({item.path}): {exc}"
+        ) from exc
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or (info.st_dev, info.st_ino) != item.identity
+        or info.st_size != item.size
+        or info.st_mtime_ns != item.modified
+    ):
+        raise BackupError(f"[{stage}] File changed during GC ({item.path})")
+
+
 def _execute_plan(root: Path, plan: list[_PlanItem], databases) -> None:
     """Recheck the complete snapshot before the first unlink, under all offline locks."""
     pending = _has_pending_inbox_files(root)
@@ -402,31 +464,42 @@ def _execute_plan(root: Path, plan: list[_PlanItem], databases) -> None:
         raise BackupError(pending)
     if os.path.lexists(root / JOURNAL):
         raise PendingRunMove("Pending run move during GC")
-    if set(root.glob("*.db")) != {path for _, path, _ in databases}:
-        raise BackupError("Project inventory changed during GC")
+    try:
+        current_dbs = {p for p in root.iterdir() if p.name.endswith(".db")}
+    except OSError as exc:
+        raise BackupError(f"[preflight] Cannot scan project inventory: {exc}") from exc
+    if current_dbs != {path for _, path, _ in databases}:
+        raise BackupError("[preflight] Project inventory changed during GC")
     for _, _, conn in databases:
         fs_ops.assert_no_active_writers(conn)
 
-    def verify(item: _PlanItem) -> Path:
-        path = fs_ops.safe_path(root / item.path)
-        try:
-            info = path.lstat()
-        except OSError as exc:
-            raise BackupError(f"GC target unavailable: {item.path}") from exc
-        if (
-            not stat.S_ISREG(info.st_mode)
-            or (info.st_dev, info.st_ino) != item.identity
-            or info.st_size != item.size
-            or info.st_mtime_ns != item.modified
-        ):
-            raise BackupError(f"File changed during GC: {item.path}")
-        return path
+    # Full preflight verification before unlinking the very first file.
+    for item in plan:
+        fs_ops.safe_path(root / item.path)
+        with _open_verified_parent(root, item.path, "preflight") as (parent_fd, leaf):
+            _verify_item_in_parent(parent_fd, leaf, item, "preflight")
 
-    for item in plan:
-        verify(item)
-    for item in plan:
-        if item.decision == "orphan":
-            verify(item).unlink()
+    orphans = [item for item in plan if item.decision == "orphan"]
+    deleted: list[str] = []
+    for idx, item in enumerate(orphans):
+        try:
+            fs_ops.safe_path(root / item.path)
+            with _open_verified_parent(root, item.path, "unlink") as (parent_fd, leaf):
+                _verify_item_in_parent(parent_fd, leaf, item, "unlink")
+                os.unlink(leaf, dir_fd=parent_fd)
+            deleted.append(item.path)
+        except (BackupError, OSError) as exc:
+            remaining = [o.path for o in orphans[idx + 1 :]]
+            err = BackupError(
+                f"[unlink] GC stopped on {item.path} "
+                f"(deleted={len(deleted)}, remaining={len(remaining)}): {exc}"
+            )
+            err.gc_progress = {  # type: ignore[attr-defined]
+                "deleted": list(deleted),
+                "failed": item.path,
+                "remaining": remaining,
+            }
+            raise err from exc
 
 
 def collect_garbage(
@@ -523,16 +596,40 @@ def collect_garbage(
             identities = _live_identities(root, live_paths)
 
             plan: list[_PlanItem] = []
-            root_device = root.stat().st_dev
+            try:
+                root_device = root.stat().st_dev
+            except OSError as exc:
+                raise BackupError(
+                    f"[root] Cannot stat data root {root}: {exc}"
+                ) from exc
+
+            scan_stats: dict[Path, os.stat_result] = {}
+            stats_token = _SCAN_STATS.set(scan_stats)
+            stack.callback(_SCAN_STATS.reset, stats_token)
 
             def inspect(
                 path: Path, category: str, protection: str | None = None
             ) -> None:
                 rel = path.relative_to(root).as_posix()
-                info = path.lstat()
+                enumerated = scan_stats.get(path)
+                try:
+                    safe = fs_ops.safe_path(path)
+                    info = safe.lstat()
+                except OSError as exc:
+                    raise BackupError(
+                        f"[plan] File unavailable during GC plan ({rel}): {exc}"
+                    ) from exc
                 identity = fs_ops.FileIdentity(info.st_dev, info.st_ino)
                 if not stat.S_ISREG(info.st_mode):
-                    raise BackupError(f"GC file changed: {rel}")
+                    raise BackupError(f"[plan] GC file changed ({rel})")
+                if enumerated is not None and (
+                    (info.st_dev, info.st_ino) != (enumerated.st_dev, enumerated.st_ino)
+                    or info.st_size != enumerated.st_size
+                    or info.st_mtime_ns != enumerated.st_mtime_ns
+                ):
+                    raise BackupError(
+                        f"[plan] File replaced between scan and plan ({rel})"
+                    )
                 if not info.st_ino or info.st_dev != root_device:
                     decision, reason = "unknown", "unverified-filesystem"
                 elif rel in live_paths or identity in identities:
@@ -594,31 +691,47 @@ def collect_garbage(
                         if p.is_dir() and not p.is_symlink():
                             candidate_dirs.append(p)
                 else:
-                    candidate_dirs = [
-                        p
-                        for p in sorted(artifacts_root.iterdir())
-                        if p.is_dir() and not p.is_symlink()
-                    ]
+                    try:
+                        candidate_dirs = [
+                            p
+                            for p in sorted(artifacts_root.iterdir())
+                            if p.is_dir() and not p.is_symlink()
+                        ]
+                    except OSError as exc:
+                        raise BackupError(
+                            f"[scan] Cannot scan {artifacts_root}: {exc}"
+                        ) from exc
                 for proj_dir in candidate_dirs:
                     blobs_dir = proj_dir / "blobs" / "sha256"
                     for path in _iter_regular_files_no_symlink(blobs_dir):
                         inspect(path, "artifacts")
 
             # 5. Stale / obsolete disposable sidecars in .visml-cache/
-            cache_dir = root / CACHE_DIRNAME
+            cache_dir = fs_ops.safe_path(root / CACHE_DIRNAME)
             if cache_dir.is_dir() and not cache_dir.is_symlink():
-                for entry in sorted(cache_dir.iterdir()):
+                try:
+                    with os.scandir(cache_dir) as entries:
+                        cache_entries = sorted(entries, key=lambda e: e.name)
+                except OSError as exc:
+                    raise BackupError(
+                        f"[cache-scan] Cannot scan {cache_dir}: {exc}"
+                    ) from exc
+                for cache_entry in cache_entries:
                     try:
-                        info = entry.lstat()
-                    except OSError:
-                        continue
+                        info = cache_entry.stat(follow_symlinks=False)
+                    except OSError as exc:
+                        raise BackupError(
+                            f"[cache-scan] Cannot inspect {cache_entry.path}: {exc}"
+                        ) from exc
                     if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
                         continue
+                    entry_path = Path(cache_entry.path)
+                    scan_stats[entry_path] = info
                     current = _is_live_sidecar(
-                        entry.name, live_rollout_digests, live_query_hashes
+                        cache_entry.name, live_rollout_digests, live_query_hashes
                     )
                     inspect(
-                        entry,
+                        entry_path,
                         "sidecars",
                         "current-or-unknown-cache" if current else None,
                     )

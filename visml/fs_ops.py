@@ -40,6 +40,8 @@ def file_identity(path: Path) -> FileIdentity | None:
         meta = safe_path(path).lstat()
     except FileNotFoundError:
         return None
+    except OSError as exc:
+        raise BackupError(f"Cannot inspect file identity: {path}: {exc}") from exc
     if not meta.st_ino or not (
         stat.S_ISREG(meta.st_mode) or stat.S_ISDIR(meta.st_mode)
     ):
