@@ -1,4 +1,5 @@
 import { draftStore } from '../../lib/draftDisk';
+import type { DraftSession } from '../../lib/ideaDraft';
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import {
   Api, type ConnectionStatus, type ExplorerPrefsRecord,
@@ -6,8 +7,10 @@ import {
   type Project, type ProjectEvent, type ProjectPatchRequest, type Run, type RunGroup,
 } from '../../lib/api';
 import {
-  isWorkspaceFocusView, metricEvidence, liveHref, parseLiveRoute, resolveWorkspaceTab, viewHref, viewTabKey,
-  type ArtifactSubTab, type LiveHrefOptions, type LiveRoute, type LiveSection, type WorkspaceTab,
+  isWorkspaceFocusView, metricEvidence, liveHref, parseLiveRoute, resolveDraftRecoveryTarget,
+  resolveWorkspaceTab, viewHref, viewTabKey,
+  type ArtifactSubTab, type IdeaCardJumpIntent, type LiveHrefOptions, type LiveRoute,
+  type LiveSection, type WorkspaceTab,
 } from '../../lib/liveRoute';
 import { OpenTabContext, type OpenTabApi, type TabTarget } from '../../lib/openTab';
 import { buildRunColorMap, runColor, shortRunLabel } from '../../lib/colors';
@@ -97,7 +100,7 @@ function NotebookAppShell({ api }: { api: Api }) {
   const drafts = draftStore(api);
   const alerts = useSyncExternalStore(drafts.subscribe, drafts.getAlerts);
   useEffect(() => {
-    if (!alerts.some(item => item.get().storageError && item.dirty)) return;
+    if (!alerts.some(item => item.hasUnpersistedEdits || item.get().diskState === 'read_failed')) return;
     const warn = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = true; };
     window.addEventListener('beforeunload', warn);
     return () => window.removeEventListener('beforeunload', warn);
@@ -128,7 +131,11 @@ function NotebookAppShell({ api }: { api: Api }) {
   const [lastWorkspaceTab, setLastWorkspaceTab] = useState<WorkspaceTab>('metrics');
   const [lastArtifactTab, setLastArtifactTab] = useState<ArtifactSubTab>('model');
   const [pendingIdeaNotePath, setPendingIdeaNotePath] = useState<string | null>(null);
-  const [pendingIdeaCardId, setPendingIdeaCardId] = useState<string | null>(null);
+  const [pendingIdeaCard, setPendingIdeaCard] = useState<IdeaCardJumpIntent | null>(null);
+  const ideaCardSeqRef = useRef(0);
+  const [queuedRecoverySession, setQueuedRecoverySession] = useState<DraftSession | null>(null);
+  const [recoveryModalSession, setRecoveryModalSession] = useState<DraftSession | null>(null);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [metricJump, setMetricJump] = useState<MetricJumpIntent | null>(null);
   const metricJumpSeqRef = useRef(0);
   const [episodeFilter, setEpisodeFilter] = useState<{ runId?: string | null; step?: number | null; episodeId?: string | null; rolloutTab?: 'traces' | 'samples' | null }>({});
@@ -309,7 +316,8 @@ function NotebookAppShell({ api }: { api: Api }) {
   function handleSelectProject(id: string) {
     setActiveGroupId(null);
     setPendingIdeaNotePath(null);
-    setPendingIdeaCardId(null);
+    setPendingIdeaCard(null);
+    setQueuedRecoverySession(null);
     ++metricJumpSeqRef.current;
     setMetricJump(null);
     // Navigate immediately so project switching never waits on a SQLite write lock.
@@ -427,7 +435,15 @@ function NotebookAppShell({ api }: { api: Api }) {
           && 'id' in resolved.data.frontmatter
           && typeof (resolved.data.frontmatter as { id?: unknown }).id === 'string'
         ) {
-          setPendingIdeaCardId((resolved.data.frontmatter as { id: string }).id);
+          const cardPath = 'path' in resolved.data && typeof resolved.data.path === 'string'
+            ? resolved.data.path
+            : null;
+          setPendingIdeaCard({
+            seq: ++ideaCardSeqRef.current,
+            projectId: targetProj,
+            cardId: (resolved.data.frontmatter as { id: string }).id,
+            cardPath,
+          });
         }
         navigateHash(targetProj, 'idea');
         return;
@@ -587,6 +603,98 @@ function NotebookAppShell({ api }: { api: Api }) {
     },
     [activeProjectId, resourceStore],
   );
+  const knownProjectIds = useMemo(
+    () => (projectsLoading && projects.length === 0 ? null : new Set(projects.map(p => p.id))),
+    [projects, projectsLoading],
+  );
+
+  const handleRecoverDraft = useCallback((session: DraftSession) => {
+    const { file } = session.get();
+    if (!file) {
+      setRecoveryModalSession(session);
+      return;
+    }
+    const resolution = resolveDraftRecoveryTarget({
+      frontmatterProject: file.frontmatter.project,
+      ownerProject: session.ownerProject,
+      openedProject: session.openedProject,
+      currentProjectId: projectId,
+      currentProjectCards: ideaSnapshot?.project === projectId ? ideaSnapshot.cards : null,
+      knownProjectIds,
+      cardId: session.cardId ?? file.frontmatter.id,
+      cardPath: session.cardPath ?? file.path,
+    });
+    if (resolution.reason === 'projects_loading') {
+      setQueuedRecoverySession(session);
+      return;
+    }
+    setQueuedRecoverySession(null);
+    if (!resolution.projectId) {
+      setRecoveryModalSession(session);
+      return;
+    }
+    setPendingIdeaCard({
+      seq: ++ideaCardSeqRef.current,
+      projectId: resolution.projectId,
+      cardId: resolution.cardId,
+      cardPath: resolution.cardPath,
+      sessionKey: session.key,
+    });
+    navigateHash(resolution.projectId, 'idea');
+  }, [projectId, ideaSnapshot, knownProjectIds, navigateHash]);
+
+  useEffect(() => {
+    if (!queuedRecoverySession || knownProjectIds === null) return;
+    handleRecoverDraft(queuedRecoverySession);
+  }, [queuedRecoverySession, knownProjectIds, handleRecoverDraft]);
+
+  const handleCopyDraft = useCallback(async (session: DraftSession) => {
+    const text = JSON.stringify(session.get().draft, null, 2);
+    try {
+      if (!navigator.clipboard?.writeText) throw new Error('Clipboard unavailable');
+      await navigator.clipboard.writeText(text);
+      setCopiedKey(session.key);
+      window.setTimeout(() => {
+        setCopiedKey(prev => (prev === session.key ? null : prev));
+      }, 2000);
+    } catch {
+      setRecoveryModalSession(session);
+    }
+  }, []);
+
+  const handleDownloadDraft = useCallback((session: DraftSession) => {
+    const { file, draft } = session.get();
+    const lines = [
+      `# ${draft.title || 'Untitled draft'}`,
+      '',
+      draft.hypothesis ? `## Hypothesis\n\n${draft.hypothesis}\n` : '',
+      draft.conclusion ? `## Conclusion\n\n${draft.conclusion}\n` : '',
+      draft.body ? `## Notes\n\n${draft.body}\n` : '',
+    ].filter(Boolean).join('\n');
+    const blob = new Blob([lines], { type: 'text/markdown;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const baseName = (file?.path.split('/').pop() || 'idea-draft.md').replace(/[^A-Za-z0-9._-]/g, '_');
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = baseName.endsWith('.md') ? baseName : `${baseName}.md`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+  }, []);
+
+  const handleConsumedIdeaCard = useCallback((seq: number) => {
+    setPendingIdeaCard(prev => (prev && prev.seq === seq ? null : prev));
+  }, []);
+
+  const handleMissingIdeaCard = useCallback((intent: IdeaCardJumpIntent) => {
+    setPendingIdeaCard(prev => (prev && prev.seq === intent.seq ? null : prev));
+    if (intent.sessionKey) {
+      const found = alerts.find(item => item.key === intent.sessionKey) ?? null;
+      if (found) setRecoveryModalSession(found);
+    }
+  }, [alerts]);
+
   const handleWorkspaceVisLink = useCallback((href: string) => {
     void handleVisLinkRef.current(href);
   }, []);
@@ -625,26 +733,21 @@ function NotebookAppShell({ api }: { api: Api }) {
           />
 
           {alerts.map(session => {
-            const { file, draft, conflict, error } = session.get();
+            const { file, draft, conflict, error, diskState } = session.get();
             if (!file) return null;
-            const targetProject =
-              (typeof file.frontmatter.project === 'string' && file.frontmatter.project.trim())
-              || session.project
-              || projectId;
             return (
-              <div key={session.key} role="alert" className="flex items-center gap-3 border-b px-4 py-2 text-xs">
-                <span className="truncate">{draft.title} · {conflict ? t('block.conflict') : error || t('block.diskError')}</span>
-                {targetProject && (
-                  <button className="underline" onClick={() => {
-                    if (typeof file.frontmatter.id === 'string' && file.frontmatter.id) {
-                      setPendingIdeaCardId(file.frontmatter.id);
-                    }
-                    navigateHash(targetProject, 'idea');
-                  }}>{t('block.recover')}</button>
+              <div key={session.key} role="alert" className="flex flex-wrap items-center gap-3 border-b px-4 py-2 text-xs">
+                <span className="truncate">
+                  {draft.title || file.path} · {conflict ? t('block.conflict') : diskState === 'read_failed' ? t('block.diskReadFailed') : error || t('block.diskError')}
+                </span>
+                {diskState === 'read_failed' && (
+                  <button className="underline" onClick={() => void session.retryStorage()}>{t('block.retryStorage')}</button>
                 )}
-                <button className="underline" onClick={() => {
-                  void navigator.clipboard?.writeText(JSON.stringify(draft, null, 2))?.catch(() => {});
-                }}>{t('block.copyDraft')}</button>
+                <button className="underline" onClick={() => handleRecoverDraft(session)}>{t('block.recover')}</button>
+                <button className="underline" onClick={() => void handleCopyDraft(session)}>
+                  {copiedKey === session.key ? t('block.copied') : t('block.copyDraft')}
+                </button>
+                <button className="underline" onClick={() => handleDownloadDraft(session)}>{t('block.downloadDraft')}</button>
               </div>
             );
           })}
@@ -785,8 +888,9 @@ function NotebookAppShell({ api }: { api: Api }) {
                             projects={projects}
                             initialNotePath={pendingIdeaNotePath}
                             onConsumedInitialNote={() => setPendingIdeaNotePath(null)}
-                            initialCardId={pendingIdeaCardId}
-                            onConsumedInitialCard={() => setPendingIdeaCardId(null)}
+                            initialCardIntent={pendingIdeaCard}
+                            onConsumedInitialCard={handleConsumedIdeaCard}
+                            onMissingInitialCard={handleMissingIdeaCard}
                             snapshot={ideaSnapshot}
                             groups={groups}
                             runColorMap={runColorMap}
@@ -852,6 +956,45 @@ function NotebookAppShell({ api }: { api: Api }) {
                   <Button variant="ghost" size="sm" onClick={() => setAboutOpen(false)}>{t('common.close')}</Button>
                 </div>
               </div>
+            </DialogContent>
+          </Dialog>
+
+          {/* Standalone Draft Recovery Dialog when card/project cannot be navigated to directly */}
+          <Dialog open={recoveryModalSession !== null} onOpenChange={open => { if (!open) setRecoveryModalSession(null); }}>
+            <DialogContent className="max-w-2xl">
+              <DialogHeader>
+                <DialogTitle className="truncate text-sm">
+                  {t('block.draftRecoveryTitle')}: {recoveryModalSession?.get().draft.title || recoveryModalSession?.cardPath || ''}
+                </DialogTitle>
+                <DialogDescription>{t('block.draftRecoveryMissing')}</DialogDescription>
+              </DialogHeader>
+              {recoveryModalSession && (
+                <div className="space-y-3 p-6">
+                  {recoveryModalSession.cardPath && (
+                    <div className="truncate font-mono-num text-xs text-[var(--ink-muted)]">
+                      {recoveryModalSession.cardPath}
+                    </div>
+                  )}
+                  <textarea
+                    readOnly
+                    rows={12}
+                    value={JSON.stringify(recoveryModalSession.get().draft, null, 2)}
+                    onFocus={e => e.currentTarget.select()}
+                    className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--code-bg)] p-3 font-mono-num text-xs leading-relaxed text-[var(--ink-primary)] focus:outline-none"
+                  />
+                  <div className="flex flex-wrap justify-end gap-2">
+                    <Button size="sm" variant="outline" onClick={() => void handleCopyDraft(recoveryModalSession)}>
+                      {copiedKey === recoveryModalSession.key ? t('block.copied') : t('block.copyDraft')}
+                    </Button>
+                    <Button size="sm" variant="outline" onClick={() => handleDownloadDraft(recoveryModalSession)}>
+                      {t('block.downloadDraft')}
+                    </Button>
+                    <Button size="sm" variant="ghost" onClick={() => setRecoveryModalSession(null)}>
+                      {t('common.close')}
+                    </Button>
+                  </div>
+                </div>
+              )}
             </DialogContent>
           </Dialog>
 

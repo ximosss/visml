@@ -28,6 +28,7 @@ import { RunStatusDot } from '../../components/notebook/StatusGlyph';
 import {
   MarkdownSplitReader, type MarkdownReaderMode,
 } from '../../components/notebook/MarkdownSplitReader';
+import { matchIdeaCard, type IdeaCardJumpIntent } from '../../lib/liveRoute';
 import { ThoughtBlockPeek } from './ThoughtBlockPeek';
 
 interface IdeaViewProps {
@@ -36,8 +37,9 @@ interface IdeaViewProps {
   projects?: Project[];
   initialNotePath?: string | null;
   onConsumedInitialNote?: () => void;
-  initialCardId?: string | null;
-  onConsumedInitialCard?: () => void;
+  initialCardIntent?: IdeaCardJumpIntent | null;
+  onConsumedInitialCard?: (seq: number) => void;
+  onMissingInitialCard?: (intent: IdeaCardJumpIntent) => void;
   snapshot: IdeaSnapshot | null;
   groups: RunGroup[];
   runColorMap?: Map<string, string>;
@@ -62,8 +64,9 @@ export function IdeaView({
   projects = [],
   initialNotePath,
   onConsumedInitialNote,
-  initialCardId,
+  initialCardIntent,
   onConsumedInitialCard,
+  onMissingInitialCard,
   snapshot,
   groups,
   runColorMap,
@@ -142,9 +145,10 @@ export function IdeaView({
     [snapshot],
   );
 
-  // Keep newNotePath synced when switching projects
+  // Keep newNotePath and open modal state synced when switching projects
   useEffect(() => {
     setNewNotePath(`projects/${projectId}/notes/note.md`);
+    setSelectedCardId(null);
     setSelectedNotePath(null);
     setNoteFile(null);
     setNoteDraft('');
@@ -277,13 +281,20 @@ export function IdeaView({
     onConsumedInitialNote?.();
   }, [initialNotePath, openNoteByPath, onConsumedInitialNote]);
 
-  // Open a requested Idea card directly (e.g., vis:// idea link)
+  // Open a requested Idea card only once the target project's snapshot is ready
+  // and the exact card (by path + id) is present, never consuming on a stale project.
   useEffect(() => {
-    if (!initialCardId) return;
-    setSection('blocks');
-    setSelectedCardId(initialCardId);
-    onConsumedInitialCard?.();
-  }, [initialCardId, onConsumedInitialCard]);
+    if (!initialCardIntent || initialCardIntent.projectId !== projectId) return;
+    if (!snapshot || snapshot.project !== projectId) return;
+    const matched = matchIdeaCard(snapshot.cards, initialCardIntent);
+    if (matched) {
+      setSection('blocks');
+      setSelectedCardId(matched.id);
+      onConsumedInitialCard?.(initialCardIntent.seq);
+    } else {
+      onMissingInitialCard?.(initialCardIntent);
+    }
+  }, [initialCardIntent, projectId, snapshot, onConsumedInitialCard, onMissingInitialCard]);
 
   // Auto-select first note in current project when opening Notes tab
   useEffect(() => {

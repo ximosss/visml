@@ -194,3 +194,218 @@ test('queued status transition runs after an in-flight flush unless that flush c
   assert.equal(conflictReqs.length, 1);
   assert.notEqual(remote.frontmatter.status, 'dropped');
 });
+
+test('all 14 decision queue scenarios block stale terminal transitions after any external update', async () => {
+  for (const decision of ['done', 'dropped']) {
+    for (const scenario of ['ordinary', 'same-field', 'other-field', 'other-status', 'body', 'network', 'direct']) {
+      let file = {
+        path: 'a.md', hash: 'a', text: '---\nid: aa\ntitle: Idea\n---\noriginal',
+        frontmatter: { id: 'aa', title: 'Idea', hypothesis: 'A', conclusion: 'first', status: 'doing' },
+      };
+      const calls = [];
+      const api = {
+        readNote: async () => file,
+        updateIdea: async r => {
+          calls.push([r.expected_hash, r.patch]);
+          if (calls.length === 1 && scenario !== 'ordinary') {
+            await Promise.resolve();
+            if (scenario === 'network') throw new Error('offline');
+            file = { ...file, hash: 'external', frontmatter: { ...file.frontmatter } };
+            if (scenario === 'same-field') file.frontmatter.hypothesis = 'external edit';
+            else if (scenario === 'body') file.text = '---\nid: aa\ntitle: Idea\n---\nnew evidence';
+            else if (scenario === 'other-status') file.frontmatter.status = decision === 'done' ? 'dropped' : 'done';
+            else file.frontmatter.conclusion = 'revised conclusion';
+            throw Object.assign(new Error('stale'), { status: 409 });
+          }
+          if (r.expected_hash !== file.hash) throw new Error('hash mismatch');
+          return file = { ...file, hash: `ack${calls.length}`, frontmatter: { ...file.frontmatter, ...r.patch } };
+        },
+      };
+      const s = new DraftSession(api, 'key', localDisk());
+      await s.open('a.md');
+      s.edit('hypothesis', 'local');
+      if (scenario === 'direct') await s.flush(decision);
+      else await Promise.all([s.flush(), s.flush(decision)]);
+
+      if (scenario === 'ordinary') {
+        assert.equal(file.frontmatter.status, decision, `${decision}/${scenario}`);
+        assert.equal(s.get().conflict, null, `${decision}/${scenario}`);
+      } else {
+        assert.notEqual(file.frontmatter.status, decision, `${decision}/${scenario} must not commit terminal status`);
+        assert.ok(
+          calls.every(([, patch]) => patch.status !== decision || scenario === 'direct'),
+          `${decision}/${scenario} must not replay terminal status`,
+        );
+        if (scenario !== 'network') {
+          assert.ok(s.get().conflict, `${decision}/${scenario} must surface review conflict`);
+        }
+      }
+    }
+  }
+});
+
+test('decision queue rejects opposite concurrent decision, deduplicates identical clicks, and invalidates if user edits after clicking', async () => {
+  let remote = {
+    path: 'card.md', hash: 'a', text: '---\nid: c1\ntitle: Idea\n---\nnotes',
+    frontmatter: { id: 'c1', title: 'Idea', hypothesis: 'A', conclusion: '', status: 'doing' },
+  };
+  const calls = [];
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  let gated = true;
+  const api = {
+    readNote: async () => remote,
+    updateIdea: async r => {
+      calls.push(r);
+      if (gated) { gated = false; await gate; }
+      return remote = { ...remote, hash: `h${calls.length}`, frontmatter: { ...remote.frontmatter, ...r.patch } };
+    },
+  };
+  const s = new DraftSession(api, 'k', localDisk());
+  await s.open('card.md');
+  s.edit('hypothesis', 'edited');
+  const pText = s.flush();
+  const pDone1 = s.flush('done');
+  const pDone2 = s.flush('done');
+  const pDrop = s.flush('dropped');
+  assert.equal(await pDrop, 'superseded');
+  // Editing after clicking 'done' invalidates the queued decision so the user confirms new text.
+  s.edit('conclusion', 'added after click');
+  release();
+  const [, o1, o2] = await Promise.all([pText, pDone1, pDone2]);
+  assert.equal(o1, 'needs_review');
+  assert.equal(o2, 'needs_review');
+  assert.equal(remote.frontmatter.status, 'doing');
+  assert.ok(s.get().conflict);
+});
+
+test('transient async or sync disk read failures never clobber existing local drafts and 3-way merge on recovery', async () => {
+  const { createIndexedDbDisk } = require('../.test-build/lib/draftDisk.js');
+
+  function makeFakeIdb(failFirstMode) {
+    const storeMap = new Map();
+    let armed = false;
+    let openCalls = 0;
+    let closedLateHandles = 0;
+    const openDb = () => {
+      if (armed) openCalls++;
+      if (armed && openCalls === 1 && failFirstMode === 'sync') {
+        throw Object.assign(new Error('one failure'), { name: 'SecurityError' });
+      }
+      const req = {
+        result: null,
+        error: null,
+        onupgradeneeded: null,
+        onsuccess: null,
+        onerror: null,
+        onblocked: null,
+      };
+      queueMicrotask(() => {
+        if (armed && openCalls === 1 && failFirstMode === 'async') {
+          req.error = Object.assign(new Error('one failure'), { name: 'UnknownError' });
+          req.onerror?.();
+          return;
+        }
+        if (armed && openCalls === 1 && failFirstMode === 'blocked_then_late_success') {
+          req.onblocked?.();
+          queueMicrotask(() => {
+            req.result = {
+              objectStoreNames: { contains: () => true },
+              close: () => { closedLateHandles++; },
+            };
+            req.onsuccess?.();
+          });
+          return;
+        }
+        const db = {
+          objectStoreNames: { contains: () => true },
+          createObjectStore: () => {},
+          close: () => {},
+          transaction: () => {
+            const tx = { oncomplete: null, onabort: null, onerror: null, error: null };
+            const objStore = {
+              get: id => {
+                const g = { result: storeMap.get(id), onsuccess: null };
+                queueMicrotask(() => { g.onsuccess?.(); });
+                return g;
+              },
+              put: (val, id) => { storeMap.set(id, structuredClone(val)); },
+              delete: id => { storeMap.delete(id); },
+            };
+            tx.objectStore = () => objStore;
+            queueMicrotask(() => { queueMicrotask(() => { tx.oncomplete?.(); }); });
+            return tx;
+          },
+        };
+        req.result = db;
+        req.onsuccess?.();
+      });
+      return req;
+    };
+    return {
+      newDisk: () => createIndexedDbDisk(openDb, () => 'tab-1'),
+      armFault: () => { armed = true; },
+      storeMap,
+      stats: () => ({ openCalls, closedLateHandles }),
+    };
+  }
+
+  const serverFile = {
+    path: 'card.md', hash: 'h0', text: '---\nid: c1\ntitle: Demo\n---\n',
+    frontmatter: { id: 'c1', title: 'Demo', hypothesis: 'server-H', conclusion: 'server-C', status: 'doing' },
+  };
+  const offlineApi = {
+    readNote: async () => serverFile,
+    updateIdea: async () => { throw new Error('offline'); },
+  };
+
+  for (const mode of ['control', 'async', 'sync', 'blocked_then_late_success']) {
+    const env = makeFakeIdb(mode);
+    // Pre-populate IndexedDB with unacknowledged edit A before reload.
+    await env.newDisk().write('card-key', {
+      base: serverFile,
+      draft: { title: 'Demo', hypothesis: 'A-unacknowledged', conclusion: 'server-C', body: '' },
+      review: false,
+    });
+    // Simulate same-tab reload with a fresh IndexedDB connection and fault injected on 1st open.
+    env.armFault();
+    const session = new DraftSession(offlineApi, 'card-key', env.newDisk());
+    await session.open('card.md');
+    if (mode !== 'control') {
+      assert.equal(session.get().diskState, 'read_failed');
+      assert.equal(session.get().storageError, true);
+      // Attempting flush while read_failed must NOT write to server or overwrite disk.
+      assert.equal(await session.flush(), 'failed');
+    }
+    // User now edits field B.
+    session.edit('conclusion', 'B-other-field');
+    await session.persisted();
+    assert.equal(session.get().draft.hypothesis, 'A-unacknowledged', `${mode} must keep A`);
+    assert.equal(session.get().draft.conclusion, 'B-other-field', `${mode} must keep B`);
+    assert.equal(session.get().storageError, false, `${mode} should clear warning after recovery`);
+    const persistedRecord = [...env.storeMap.values()][0];
+    assert.equal(persistedRecord.draft.hypothesis, 'A-unacknowledged', `${mode} disk must keep A`);
+    assert.equal(persistedRecord.draft.conclusion, 'B-other-field', `${mode} disk must keep B`);
+    if (mode === 'blocked_then_late_success') {
+      assert.equal(env.stats().closedLateHandles, 1);
+    }
+  }
+
+  // Same-field conflict between unread disk draft (A) and outage edit (A2) keeps both visible.
+  const conflictEnv = makeFakeIdb('async');
+  await conflictEnv.newDisk().write('card-key', {
+    base: serverFile,
+    draft: { title: 'Demo', hypothesis: 'A-from-disk', conclusion: 'server-C', body: '' },
+    review: false,
+  });
+  conflictEnv.armFault();
+  const sConflict = new DraftSession(offlineApi, 'card-key', conflictEnv.newDisk());
+  await sConflict.open('card.md');
+  assert.equal(sConflict.get().diskState, 'read_failed');
+  sConflict.edit('hypothesis', 'A-during-outage');
+  await sConflict.persisted();
+  assert.ok(sConflict.get().conflict);
+  assert.deepEqual(sConflict.get().conflicts, ['hypothesis']);
+  assert.equal(sConflict.get().draft.hypothesis, 'A-during-outage');
+  assert.equal(sConflict.get().recoveredDraft.hypothesis, 'A-from-disk');
+});
