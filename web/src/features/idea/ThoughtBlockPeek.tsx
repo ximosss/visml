@@ -416,6 +416,7 @@ function CardEditor({
               <div inert={decisionInFlight}>
                 <LiveMarkdownEditor
                   value={bodyDraft}
+                  notePath={card.path}
                   onChange={value => edit('body', value)}
                   onSave={() => { if (isDirty && !busy) void handleSaveDocument(); }}
                   onVisLink={onVisLink}

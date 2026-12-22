@@ -156,6 +156,14 @@ export interface NoteDeleteResult {
   deleted: boolean;
 }
 
+export interface NoteAssetUpload {
+  path: string;
+  relative_path: string;
+  sha256: string;
+  mime: string;
+  size_bytes: number;
+}
+
 export interface IdeaCreateRequest {
   title: string;
   hypothesis?: string;

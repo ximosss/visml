@@ -169,6 +169,14 @@
   border: 1px solid var(--border-subtle);
   margin: 0.75rem 0;
 }
+.prose-notebook .nb-img-blocked {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 6px;
+  background: var(--bg-subtle);
+  color: var(--ink-muted);
+  font-size: 0.8rem;
+}
 .prose-notebook input[type="checkbox"] {
   accent-color: var(--accent);
   margin-right: 0.4rem;

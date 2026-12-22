@@ -4,6 +4,7 @@ import { MarkdownView } from './MarkdownView';
 
 interface LiveMarkdownEditorProps {
   value: string;
+  notePath?: string;
   onChange: (next: string) => void;
   onSave?: () => void;
   onVisLink?: (href: string) => void;
@@ -165,6 +166,7 @@ function AutoSizeBlockInput({
  */
 export function LiveMarkdownEditor({
   value,
+  notePath,
   onChange,
   onSave,
   onVisLink,
@@ -351,7 +353,7 @@ export function LiveMarkdownEditor({
             }}
             className="rounded-md px-1.5 py-0.5 -mx-1.5 transition-colors hover:bg-[var(--bg-hover)]/45 [&_.prose-notebook>*:first-child]:mt-0 [&_.prose-notebook>*:last-child]:mb-0"
           >
-            <MarkdownView content={block} onVisLink={onVisLink} />
+            <MarkdownView content={block} notePath={notePath} onVisLink={onVisLink} />
           </div>
         );
       })}

@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { renderMarkdownToHtml } = require('../.test-build/lib/markdown.js');
+const { renderMarkdownToHtml, resolveMarkdownImageSrc } = require('../.test-build/lib/markdown.js');
 const { extractMarkdownHeadings } = require('../.test-build/lib/markdownOutline.js');
 
 test('renders inline and multi-line display KaTeX math inside bullets without italic mangling', () => {
@@ -82,4 +82,42 @@ test('heading IDs match extractMarkdownHeadings even with math in headings and s
   assert.ok(!html.includes('<script>'));
   assert.match(html, /#cc0000/);
   assert.match(html, /class="katex-error"/);
+});
+
+test('resolves local note images, vis:// media, and external URLs while blocking unsafe srcs', () => {
+  assert.equal(
+    resolveMarkdownImageSrc('assets/fig1.png', 'projects/my-proj/notes/report.md'),
+    '/api/vis/v1/notes-assets/projects/my-proj/notes/assets/fig1.png',
+  );
+  assert.equal(
+    resolveMarkdownImageSrc('./figures/loss curve.jpg', 'projects/my-proj/notes/report.md'),
+    '/api/vis/v1/notes-assets/projects/my-proj/notes/figures/loss%20curve.jpg',
+  );
+  assert.equal(
+    resolveMarkdownImageSrc('../shared/diagram.webp', 'projects/my-proj/notes/report.md'),
+    '/api/vis/v1/notes-assets/projects/my-proj/shared/diagram.webp',
+  );
+  assert.equal(
+    resolveMarkdownImageSrc('vis://my-proj/media/r1/10/frame.png', 'projects/my-proj/notes/report.md'),
+    '/api/vis/v1/projects/my-proj/media?path=r1%2F10%2Fframe.png',
+  );
+  assert.equal(
+    resolveMarkdownImageSrc('https://example.com/a.png', 'projects/my-proj/notes/report.md'),
+    'https://example.com/a.png',
+  );
+
+  // Security guards: escape traversal, .git, SVG, javascript:, data:
+  assert.equal(resolveMarkdownImageSrc('../../../../etc/passwd.png', 'projects/my-proj/notes/report.md'), null);
+  assert.equal(resolveMarkdownImageSrc('.git/secret.png', 'report.md'), null);
+  assert.equal(resolveMarkdownImageSrc('assets/xss.svg', 'projects/my-proj/notes/report.md'), null);
+  assert.equal(resolveMarkdownImageSrc('javascript:alert(1)', 'projects/my-proj/notes/report.md'), null);
+  assert.equal(resolveMarkdownImageSrc('data:image/svg+xml,<svg/>', 'projects/my-proj/notes/report.md'), null);
+
+  const html = renderMarkdownToHtml(
+    '![Loss](assets/loss.png "Step 100")\n\n![Blocked](assets/bad.svg)',
+    { notePath: 'projects/p/notes/report.md' },
+  );
+  assert.match(html, /<img src="\/api\/vis\/v1\/notes-assets\/projects\/p\/notes\/assets\/loss\.png" alt="Loss" title="Step 100" loading="lazy" decoding="async" \/>/);
+  assert.match(html, /<span class="nb-img-blocked">\[Image: Blocked\]<\/span>/);
+  assert.ok(!html.includes('bad.svg'));
 });

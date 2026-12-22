@@ -110,9 +110,12 @@ title: Reward collapse investigation
 EOF
 vis note rename --old projects/PROJECT/notes/draft.md --new projects/PROJECT/notes/findings.md
 vis note delete --path projects/PROJECT/notes/old.md
+vis note asset --file ./loss_curve.png --path projects/PROJECT/notes/findings.md
 ```
 
 When editing an existing note, read its `hash` via `vis note show` first and pass `--expected-hash HASH` so concurrent human edits raise a conflict (reload and merge) instead of being silently overwritten; omit `--expected-hash` only for new files or intentional direct overwrites.
+
+For **images in Markdown notes**, attach raster images (`png`, `jpg`, `webp`, `gif`, up to 10 MB) with `vis note asset --file IMAGE --path NOTE_PATH` (or save image files directly beside the note under `<data_dir>/notes/projects/PROJECT/notes/assets/`) and embed them using standard portable relative links like `![Loss curve](assets/<hash>.png)` so exported note folders remain self-contained in any Markdown viewer. Images are content-addressed on disk and excluded from automatic Git commits.
 
 ### Ideas (Hypotheses, Lineage & Conclusions)
 

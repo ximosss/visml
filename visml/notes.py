@@ -582,6 +582,148 @@ def _no_symlinks(name):
             raise ValueError("Symlink note paths cannot be modified")
 
 
+MAX_NOTE_ASSET_BYTES = 10 * 1024 * 1024
+_ALLOWED_ASSET_EXTS = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif"})
+
+
+def sniff_image_format(data: bytes) -> tuple[str, str]:
+    """Verify raster image magic bytes and return ``(ext, mime)``; fail closed on SVG/HTML/unknown."""
+    if len(data) < 12:
+        raise ValueError("Unsupported image format; expected PNG, JPEG, WebP, or GIF")
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return (".png", "image/png")
+    if data.startswith(b"\xff\xd8\xff"):
+        return (".jpg", "image/jpeg")
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return (".gif", "image/gif")
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return (".webp", "image/webp")
+    raise ValueError("Unsupported image format; expected PNG, JPEG, WebP, or GIF")
+
+
+def safe_asset_path(name: str) -> Path:
+    """Validate a relative raster image asset path inside ``<data_root>/notes``."""
+    if not name or len(name) > 1024 or "\\" in name:
+        raise ValueError("Expected a relative image asset path")
+    suffix = Path(name).suffix.lower()
+    if suffix not in _ALLOWED_ASSET_EXTS:
+        raise ValueError("Unsupported image asset extension")
+    if Path(name).is_absolute() or any(
+        part in (".", "..", ".git") for part in Path(name).parts
+    ):
+        raise ValueError("Note asset path escapes the notes repository")
+    path = (root() / name).resolve()
+    if not path.is_relative_to(root()):
+        raise ValueError("Note asset path escapes the notes repository")
+    return path
+
+
+def _no_asset_symlinks(name: str) -> None:
+    safe_asset_path(name)
+    base = root()
+    cur = base
+    for part in Path(name).parts:
+        cur /= part
+        if cur.is_symlink():
+            raise ValueError("Symlink note asset paths are not allowed")
+
+
+def save_note_asset(
+    data: bytes,
+    *,
+    note_path: str | None = None,
+    filename: str | None = None,
+) -> dict[str, Any]:
+    """Persist a verified raster image beside ``note_path`` (under ``assets/``) without bloating git."""
+    _ = filename
+    if not data:
+        raise ValueError("Empty image upload")
+    if len(data) > MAX_NOTE_ASSET_BYTES:
+        raise ValueError(
+            f"Image exceeds {MAX_NOTE_ASSET_BYTES // (1024 * 1024)} MB limit"
+        )
+    ext, mime = sniff_image_format(data)
+    digest = hashlib.sha256(data).hexdigest()
+
+    if note_path:
+        safe_path(note_path)
+        parent_rel = Path(note_path).parent
+        asset_dir_rel = (
+            parent_rel / "assets"
+            if str(parent_rel) not in ("", ".")
+            else Path("assets")
+        )
+    else:
+        asset_dir_rel = Path("assets")
+
+    stem = digest[:16]
+    rel = (asset_dir_rel / f"{stem}{ext}").as_posix()
+    with write_lock():
+        _no_asset_symlinks(rel)
+        target = safe_asset_path(rel)
+        if target.exists():
+            if target.is_symlink() or not target.is_file():
+                raise ValueError("Invalid existing note asset target")
+            existing = target.read_bytes()
+            if existing != data:
+                # Guard against theoretical 64-bit prefix collision with full digest name.
+                stem = digest
+                rel = (asset_dir_rel / f"{stem}{ext}").as_posix()
+                _no_asset_symlinks(rel)
+                target = safe_asset_path(rel)
+        if not target.exists():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            _no_asset_symlinks(rel)
+            target = safe_asset_path(rel)
+            fd, tmp = tempfile.mkstemp(prefix=".vis-asset-", dir=target.parent)
+            try:
+                with os.fdopen(fd, "wb") as handle:
+                    handle.write(data)
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(tmp, target)
+                dirfd = os.open(target.parent, os.O_DIRECTORY)
+                try:
+                    os.fsync(dirfd)
+                finally:
+                    os.close(dirfd)
+            finally:
+                if os.path.exists(tmp):
+                    os.unlink(tmp)
+    return {
+        "path": rel,
+        "relative_path": f"assets/{stem}{ext}",
+        "sha256": digest,
+        "mime": mime,
+        "size_bytes": len(data),
+    }
+
+
+def open_note_asset(name: str) -> tuple[int, int, str, int]:
+    """Safely open a verified raster image anywhere inside ``<data_root>/notes`` (no symlinks)."""
+    path = safe_asset_path(name)
+    _no_asset_symlinks(name)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(f"Note asset not found: {name}") from exc
+    except OSError as exc:
+        raise ValueError(f"Cannot open note asset: {name}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("Note asset must be a regular file")
+        if st.st_size <= 0 or st.st_size > MAX_NOTE_ASSET_BYTES:
+            raise ValueError("Note asset size out of bounds")
+        header = os.pread(fd, 16, 0)
+        _ext, mime = sniff_image_format(header)
+        return fd, int(st.st_size), mime, int(st.st_mtime_ns)
+    except Exception:
+        os.close(fd)
+        raise
+
+
 def create_card(project, title, hypothesis="", groups=None, parent=None):
     identity = uid("idea")
     fm = {

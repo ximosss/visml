@@ -4,12 +4,13 @@ import { renderMarkdownToHtml } from '../../lib/markdown';
 
 interface MarkdownViewProps {
   content: string;
+  notePath?: string;
   className?: string;
   onVisLink?: (href: string) => void;
 }
 
-export function MarkdownView({ content, className, onVisLink }: MarkdownViewProps) {
-  const html = useMemo(() => renderMarkdownToHtml(content || ''), [content]);
+export function MarkdownView({ content, notePath, className, onVisLink }: MarkdownViewProps) {
+  const html = useMemo(() => renderMarkdownToHtml(content || '', { notePath }), [content, notePath]);
 
   return (
     <div

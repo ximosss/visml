@@ -779,6 +779,83 @@ def create_app(
 
     route("/notes/{path:path}", "PUT", put_note_handler, c.NoteWrite)
     route("/notes/{path:path}", "DELETE", lambda req, path: notes.delete_note(path))
+
+    async def upload_note_asset(req):
+        raw_len = req.headers.get("content-length")
+        if raw_len is not None:
+            try:
+                if int(raw_len) > notes.MAX_NOTE_ASSET_BYTES:
+                    return JSONResponse(
+                        {
+                            "error": {
+                                "code": "too_large",
+                                "message": "Image exceeds 10 MB limit",
+                            }
+                        },
+                        status_code=413,
+                    )
+            except ValueError as exc:
+                raise ValueError("Invalid Content-Length header") from exc
+        chunks: list[bytes] = []
+        received = 0
+        async for chunk in req.stream():
+            received += len(chunk)
+            if received > notes.MAX_NOTE_ASSET_BYTES:
+                return JSONResponse(
+                    {
+                        "error": {
+                            "code": "too_large",
+                            "message": "Image exceeds 10 MB limit",
+                        }
+                    },
+                    status_code=413,
+                )
+            chunks.append(chunk)
+        data = b"".join(chunks)
+        note_path = req.query_params.get("note_path") or None
+        filename = req.query_params.get("filename") or None
+        return await run_in_threadpool(
+            notes.save_note_asset,
+            data,
+            note_path=note_path,
+            filename=filename,
+        )
+
+    def serve_note_asset(req, path):
+        fd, size, mime, mtime_ns = notes.open_note_asset(path)
+        etag = f'"{size:x}-{mtime_ns:x}"'
+        headers = {
+            "ETag": etag,
+            "Cache-Control": "private, max-age=60",
+            "X-Content-Type-Options": "nosniff",
+            "Content-Security-Policy": "default-src 'none'; img-src 'self'; sandbox",
+        }
+        if req.headers.get("if-none-match") == etag:
+            os.close(fd)
+            return Response(status_code=304, headers=headers)
+
+        def _stream(file_fd: int):
+            try:
+                with os.fdopen(file_fd, "rb") as handle:
+                    file_fd = -1
+                    while True:
+                        chunk = handle.read(65536)
+                        if not chunk:
+                            break
+                        yield chunk
+            finally:
+                if file_fd >= 0:
+                    os.close(file_fd)
+
+        return StreamingResponse(
+            _stream(fd),
+            status_code=200,
+            media_type=mime,
+            headers={**headers, "Content-Length": str(size)},
+        )
+
+    route("/notes-assets", "POST", upload_note_asset)
+    route("/notes-assets/{path:path}", "GET", serve_note_asset)
     route(
         "/projects/{p}/ideas",
         "POST",

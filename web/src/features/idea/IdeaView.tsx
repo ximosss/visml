@@ -1679,10 +1679,12 @@ export function IdeaView({
             {noteFile ? (
               <MarkdownSplitReader
                 value={noteDraft}
+                notePath={noteFile.path}
                 mode={noteReaderMode}
                 onChange={setNoteDraft}
                 onSave={() => { if (noteDirty && !savingNote) void handleSaveNote(); }}
                 onVisLink={onVisLink}
+                onUploadImage={file => api.uploadNoteAsset(file, { notePath: noteFile.path, filename: file.name })}
                 placeholder={t('block.markdownPlaceholder')}
               />
             ) : (

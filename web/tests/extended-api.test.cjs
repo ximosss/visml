@@ -96,3 +96,39 @@ test('binary media and resource fetchers encode paths and throw ApiError on fail
     err => err instanceof ApiError && err.status === 404,
   );
 });
+
+test('uploadNoteAsset posts raw image blob with encoded query params and maps errors', async t => {
+  const signal = new AbortController().signal;
+  const api = new Api();
+  const blob = new Blob([new Uint8Array([0x89, 0x50, 0x4e, 0x47])], { type: 'image/png' });
+
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    assert.equal(url, '/api/vis/v1/notes-assets?note_path=projects%2Fp%2Fnotes%2Freport.md&filename=loss+curve.png');
+    assert.equal(init.method, 'POST');
+    assert.equal(init.signal, signal);
+    assert.equal(init.headers['Content-Type'], 'image/png');
+    assert.equal(init.body, blob);
+    return Response.json({
+      path: 'projects/p/notes/assets/abcdef0123456789.png',
+      relative_path: 'assets/abcdef0123456789.png',
+      sha256: 'abcdef',
+      mime: 'image/png',
+      size_bytes: 4,
+    });
+  });
+  const uploaded = await api.uploadNoteAsset(
+    blob,
+    { notePath: 'projects/p/notes/report.md', filename: 'loss curve.png' },
+    signal,
+  );
+  assert.equal(uploaded.relative_path, 'assets/abcdef0123456789.png');
+
+  t.mock.method(globalThis, 'fetch', async () => Response.json(
+    { error: { code: 'invalid_request', message: 'Unsupported image format' } },
+    { status: 400 },
+  ));
+  await assert.rejects(
+    api.uploadNoteAsset(blob, { notePath: 'projects/p/notes/report.md' }, signal),
+    err => err instanceof ApiError && err.status === 400 && err.message.includes('Unsupported image format'),
+  );
+});

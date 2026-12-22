@@ -5,7 +5,7 @@ import type {
 import type {
   IdeaCard, IdeaCreateRequest, IdeaLineage,
   IdeaSnapshot, IdeaStatus, IdeaUpdateRequest,
-  NoteDeleteResult, NoteFile, NoteListItem, NoteSearchHit, NoteTreeEntry,
+  NoteAssetUpload, NoteDeleteResult, NoteFile, NoteListItem, NoteSearchHit, NoteTreeEntry,
   ProjectPatchRequest, RunGroup, RunGroupSaveRequest,
 } from './ideaTypes';
 import type {
@@ -196,6 +196,42 @@ export class Api {
 
   renameNote(oldPath: string, newPath: string, signal?: AbortSignal): Promise<NoteFile> {
     return this.request('/notes/rename', signal, { old_path: oldPath, new_path: newPath }, 'POST');
+  }
+
+  async uploadNoteAsset(
+    file: Blob,
+    options?: { notePath?: string; filename?: string },
+    signal?: AbortSignal,
+  ): Promise<NoteAssetUpload> {
+    const params = new URLSearchParams();
+    if (options?.notePath) params.set('note_path', options.notePath);
+    if (options?.filename) params.set('filename', options.filename);
+    const qs = params.toString();
+    const response = await fetch(`${base}/notes-assets${qs ? `?${qs}` : ''}`, {
+      method: 'POST',
+      headers: file.type ? { 'Content-Type': file.type } : undefined,
+      body: file,
+      signal,
+    });
+    if (!response.ok) {
+      let code = 'http_error';
+      let message = response.statusText || 'Image upload failed';
+      let details: unknown = null;
+      let requestId: string | null = response.headers.get('X-Request-ID');
+      try {
+        const payload = await response.json() as { error?: { code?: string; message?: string; details?: unknown; request_id?: string } };
+        if (payload?.error) {
+          code = payload.error.code || code;
+          message = payload.error.message || message;
+          details = payload.error.details ?? null;
+          requestId = payload.error.request_id ?? requestId;
+        }
+      } catch {
+        // fallback to statusText
+      }
+      throw new ApiError(response.status, code, message, details, requestId);
+    }
+    return response.json() as Promise<NoteAssetUpload>;
   }
 
   diagnostics(checkStorage = false, signal?: AbortSignal): Promise<DiagnosticsReport> {

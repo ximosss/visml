@@ -32,6 +32,21 @@ def request(method, path, payload=None):
         raise ValueError(exc.read().decode()) from None
 
 
+def request_bytes(method, path, data: bytes, content_type="application/octet-stream"):
+    base = os.environ.get("VISML_URL", "http://127.0.0.1:7861").rstrip("/")
+    req = Request(
+        base + "/api/vis/v1" + path,
+        data=data,
+        headers={"Content-Type": content_type},
+        method=method,
+    )
+    try:
+        with urlopen(req, timeout=60) as response:
+            return json.load(response)
+    except HTTPError as exc:
+        raise ValueError(exc.read().decode()) from None
+
+
 def _read_text_input(file_path: Path | None, text: str | None) -> str:
     if text is not None:
         return text
@@ -237,10 +252,12 @@ def parser():
     s.add_argument("--offline", action="store_true")
 
     s = sub.add_parser(
-        "note", help="List, read, write, rename, delete, or search Markdown notes"
+        "note",
+        help="List, read, write, rename, delete, search notes, or attach image assets",
     )
     s.add_argument(
-        "action", choices=["list", "show", "write", "rename", "delete", "search"]
+        "action",
+        choices=["list", "show", "write", "rename", "delete", "search", "asset"],
     )
     s.add_argument("--path")
     s.add_argument("--old", help="Source note path for rename (defaults to --path)")
@@ -592,6 +609,24 @@ def execute(a):
                     {"old_path": old_path, "new_path": a.new},
                 )
             )
+        if a.action == "asset":
+            if a.file is None:
+                raise ValueError("--file is required for note asset")
+            raw_bytes = (
+                sys.stdin.buffer.read() if str(a.file) == "-" else a.file.read_bytes()
+            )
+            filename = None if str(a.file) == "-" else a.file.name
+            if a.offline:
+                return notes.save_note_asset(
+                    raw_bytes, note_path=a.path, filename=filename
+                )
+            asset_params: dict[str, str] = {}
+            if a.path:
+                asset_params["note_path"] = a.path
+            if filename:
+                asset_params["filename"] = filename
+            qs = ("?" + urlencode(asset_params)) if asset_params else ""
+            return request_bytes("POST", "/notes-assets" + qs, raw_bytes)
         if not a.path:
             raise ValueError("--path is required")
         if a.action == "show":

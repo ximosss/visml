@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Link2, Unlink2 } from 'lucide-react';
+import { ImagePlus, Link2, Unlink2, X } from 'lucide-react';
 import { cn } from '../../lib/cn';
 import { useI18n } from '../../lib/i18n';
 import {
@@ -12,10 +12,12 @@ export type MarkdownReaderMode = 'preview' | 'split';
 
 interface MarkdownSplitReaderProps {
   value: string;
+  notePath?: string;
   mode: MarkdownReaderMode;
   onChange: (next: string) => void;
   onSave?: () => void;
   onVisLink?: (href: string) => void;
+  onUploadImage?: (file: File) => Promise<{ relative_path: string; path: string }>;
   placeholder?: string;
 }
 
@@ -33,10 +35,12 @@ function tickWidthClass(level: number, active: boolean): string {
  */
 export function MarkdownSplitReader({
   value,
+  notePath,
   mode,
   onChange,
   onSave,
   onVisLink,
+  onUploadImage,
   placeholder,
 }: MarkdownSplitReaderProps) {
   const { t } = useI18n();
@@ -45,10 +49,16 @@ export function MarkdownSplitReader({
   const [draggingDivider, setDraggingDivider] = useState(false);
   const [outlineHover, setOutlineHover] = useState(false);
   const [activeHeadingId, setActiveHeadingId] = useState<string | null>(null);
+  const [uploadingImage, setUploadingImage] = useState(false);
+  const [uploadError, setUploadError] = useState<string | null>(null);
+  const [dragOverEditor, setDragOverEditor] = useState(false);
 
   const containerRef = useRef<HTMLDivElement>(null);
   const editorRef = useRef<HTMLTextAreaElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
   const previewRef = useRef<HTMLDivElement>(null);
+  const valueRef = useRef(value);
+  valueRef.current = value;
   const scrollLockRef = useRef<'editor' | 'preview' | null>(null);
   const scrollTimerRef = useRef<number | null>(null);
 
@@ -185,6 +195,67 @@ export function MarkdownSplitReader({
     }
   }, [onSave, onChange, value]);
 
+  const handleUploadFiles = useCallback(async (files: File[]) => {
+    if (!onUploadImage || files.length === 0) return;
+    setUploadError(null);
+    setUploadingImage(true);
+    try {
+      const snippets: string[] = [];
+      for (const file of files) {
+        const uploaded = await onUploadImage(file);
+        const rawAlt = (file.name || 'image').replace(/\.[^.]+$/, '').replace(/[[\]()]/g, '').trim() || 'image';
+        snippets.push(`![${rawAlt}](${uploaded.relative_path})`);
+      }
+      const insertion = snippets.join('\n');
+      const el = editorRef.current;
+      const cur = valueRef.current;
+      const start = el ? el.selectionStart : cur.length;
+      const end = el ? el.selectionEnd : cur.length;
+      const prefix = start > 0 && cur[start - 1] !== '\n' ? '\n' : '';
+      const suffix = end < cur.length && cur[end] !== '\n' ? '\n' : '';
+      const inserted = `${prefix}${insertion}${suffix}`;
+      const next = `${cur.slice(0, start)}${inserted}${cur.slice(end)}`;
+      onChange(next);
+      requestAnimationFrame(() => {
+        if (!editorRef.current) return;
+        const pos = start + inserted.length;
+        editorRef.current.focus();
+        editorRef.current.selectionStart = pos;
+        editorRef.current.selectionEnd = pos;
+      });
+    } catch (err) {
+      setUploadError(err instanceof Error ? err.message : t('notes.imageUploadFailed'));
+    } finally {
+      setUploadingImage(false);
+    }
+  }, [onUploadImage, onChange, t]);
+
+  const handleEditorPaste = useCallback((event: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    if (!onUploadImage) return;
+    const items = Array.from(event.clipboardData?.items ?? []);
+    const imageFiles: File[] = [];
+    for (const item of items) {
+      if (item.kind === 'file' && item.type.startsWith('image/')) {
+        const file = item.getAsFile();
+        if (file) imageFiles.push(file);
+      }
+    }
+    if (imageFiles.length === 0) return;
+    event.preventDefault();
+    void handleUploadFiles(imageFiles);
+  }, [onUploadImage, handleUploadFiles]);
+
+  const handleEditorDrop = useCallback((event: React.DragEvent<HTMLDivElement>) => {
+    setDragOverEditor(false);
+    if (!onUploadImage) return;
+    const files = Array.from(event.dataTransfer?.files ?? []).filter(
+      file => file.type.startsWith('image/') || /\.(png|jpe?g|webp|gif)$/i.test(file.name),
+    );
+    if (files.length === 0) return;
+    event.preventDefault();
+    void handleUploadFiles(files);
+  }, [onUploadImage, handleUploadFiles]);
+
   const previewSurface = (
     <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden bg-[var(--bg-surface)]">
       {/* Codex-style left-edge floating tick-bar outline (expands on hover) */}
@@ -293,19 +364,19 @@ export function MarkdownSplitReader({
               {cardFrontmatter.hypothesis && (
                 <div className="space-y-1">
                   <div className="text-xs font-medium text-[var(--ink-muted)]">Hypothesis</div>
-                  <MarkdownView content={cardFrontmatter.hypothesis} onVisLink={onVisLink} />
+                  <MarkdownView content={cardFrontmatter.hypothesis} notePath={notePath} onVisLink={onVisLink} />
                 </div>
               )}
               {cardFrontmatter.conclusion && (
                 <div className="space-y-1">
                   <div className="text-xs font-medium text-[var(--ink-muted)]">Conclusion</div>
-                  <MarkdownView content={cardFrontmatter.conclusion} onVisLink={onVisLink} />
+                  <MarkdownView content={cardFrontmatter.conclusion} notePath={notePath} onVisLink={onVisLink} />
                 </div>
               )}
             </div>
           )}
           {bodyText ? (
-            <MarkdownView content={value} onVisLink={onVisLink} />
+            <MarkdownView content={value} notePath={notePath} onVisLink={onVisLink} />
           ) : !cardFrontmatter ? (
             <p className="text-sm text-[var(--ink-muted)]">{placeholder || t('common.empty')}</p>
           ) : null}
@@ -326,19 +397,76 @@ export function MarkdownSplitReader({
   return (
     <div ref={containerRef} className="flex min-h-0 flex-1 overflow-hidden">
       <div
-        className="flex min-h-0 min-w-0 flex-col overflow-hidden bg-[var(--code-bg)]"
+        className={cn(
+          'relative flex min-h-0 min-w-0 flex-col overflow-hidden bg-[var(--code-bg)]',
+          dragOverEditor && 'ring-2 ring-inset ring-[var(--accent)]',
+        )}
         style={{ width: `${splitRatio * 100}%` }}
+        onDragOver={e => {
+          if (!onUploadImage) return;
+          if (Array.from(e.dataTransfer?.types ?? []).includes('Files')) {
+            e.preventDefault();
+            if (!dragOverEditor) setDragOverEditor(true);
+          }
+        }}
+        onDragLeave={e => {
+          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+            setDragOverEditor(false);
+          }
+        }}
+        onDrop={handleEditorDrop}
       >
         <div className="flex h-7 shrink-0 items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-canvas)]/70 px-3 text-[11px] text-[var(--ink-muted)]">
-          <span className="font-medium">{t('notes.paneMarkdown')}</span>
+          <div className="flex items-center gap-2">
+            <span className="font-medium">{t('notes.paneMarkdown')}</span>
+            {onUploadImage && (
+              <>
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept="image/png,image/jpeg,image/webp,image/gif"
+                  multiple
+                  className="hidden"
+                  onChange={e => {
+                    const files = Array.from(e.target.files ?? []);
+                    e.target.value = '';
+                    if (files.length > 0) void handleUploadFiles(files);
+                  }}
+                />
+                <button
+                  type="button"
+                  disabled={uploadingImage}
+                  onClick={() => fileInputRef.current?.click()}
+                  title={t('notes.insertImage')}
+                  aria-label={t('notes.insertImage')}
+                  className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] disabled:opacity-50 cursor-pointer"
+                >
+                  <ImagePlus className="h-3 w-3" />
+                  <span>{uploadingImage ? t('notes.uploadingImage') : t('notes.insertImage')}</span>
+                </button>
+              </>
+            )}
+          </div>
           <span className="font-mono-num">{t('notes.lineCount', { n: lineCount })}</span>
         </div>
+        {uploadError && (
+          <div
+            className="flex shrink-0 items-center justify-between gap-2 px-3 py-1.5 text-[11px]"
+            style={{ background: 'var(--status-err-soft)', color: 'var(--status-err)' }}
+          >
+            <span className="truncate">{uploadError}</span>
+            <button type="button" onClick={() => setUploadError(null)} className="cursor-pointer">
+              <X className="h-3 w-3" />
+            </button>
+          </div>
+        )}
         <textarea
           ref={editorRef}
           value={value}
           onChange={e => onChange(e.target.value)}
           onScroll={handleEditorScroll}
           onKeyDown={handleEditorKeyDown}
+          onPaste={handleEditorPaste}
           spellCheck={false}
           placeholder={placeholder}
           className="h-full w-full flex-1 resize-none bg-transparent p-5 font-mono-num text-[13px] leading-[1.68] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] focus:outline-none"

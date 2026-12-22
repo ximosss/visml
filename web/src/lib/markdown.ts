@@ -122,6 +122,75 @@ const mathInlineExtension: TokenizerAndRendererExtension = {
 };
 
 let activeHeadingSlugger: ((rawText: string) => string) | null = null;
+let activeNotePath: string | undefined;
+
+const ALLOWED_IMAGE_EXT = /\.(png|jpe?g|webp|gif)$/i;
+
+function escapeHtmlAttr(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+/**
+ * Resolves a Markdown image `src` into a safe renderable URL:
+ * - `https://` / `http://` and `/api/vis/v1/...` pass through directly.
+ * - `vis://<project>/media/<rel_path>` maps to `/api/vis/v1/projects/<project>/media?path=<rel_path>`.
+ * - Relative raster image paths (`assets/fig.png`, `./figures/loss.png`, `../assets/fig.png`)
+ *   resolve against `notePath`'s parent directory into `/api/vis/v1/notes-assets/<resolved>`.
+ * - Unsafe schemes (`javascript:`, `data:`, `file:`), `.svg`, `.git`, and escaping `..` return `null`.
+ */
+export function resolveMarkdownImageSrc(rawHref: string, notePath?: string): string | null {
+  const href = (rawHref || '').trim();
+  if (!href) return null;
+  if (/^https?:\/\//i.test(href)) return href;
+  if (href.startsWith('/api/vis/v1/')) return href;
+
+  const visMedia = /^vis:\/\/([^/]+)\/media\/(.+)$/.exec(href);
+  if (visMedia) {
+    const project = decodeURIComponent(visMedia[1]);
+    const relPath = visMedia[2];
+    if (!project || !relPath) return null;
+    return `/api/vis/v1/projects/${encodeURIComponent(project)}/media?path=${encodeURIComponent(relPath)}`;
+  }
+
+  // Reject any other URI scheme (javascript:, data:, file:, vbscript:, etc.) or root-relative paths.
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(href) || href.startsWith('/') || href.includes('\\')) {
+    return null;
+  }
+
+  const cleanHref = href.split(/[?#]/, 1)[0];
+  if (!cleanHref || !ALLOWED_IMAGE_EXT.test(cleanHref)) {
+    return null;
+  }
+
+  const baseSegments = notePath
+    ? notePath.split('/').slice(0, -1).filter(Boolean)
+    : [];
+  const resolved: string[] = [...baseSegments];
+  for (const rawSeg of cleanHref.split('/')) {
+    if (!rawSeg || rawSeg === '.') continue;
+    let seg: string;
+    try {
+      seg = decodeURIComponent(rawSeg);
+    } catch {
+      return null;
+    }
+    if (seg === '..') {
+      if (resolved.length === 0) return null;
+      resolved.pop();
+      continue;
+    }
+    if (seg === '.git' || seg.includes('/') || seg.includes('\\')) {
+      return null;
+    }
+    resolved.push(seg);
+  }
+  if (resolved.length === 0) return null;
+  return `/api/vis/v1/notes-assets/${resolved.map(encodeURIComponent).join('/')}`;
+}
 
 const markdownEngine = new Marked({
   async: false,
@@ -140,21 +209,36 @@ markdownEngine.use({
       }
       return `<h${token.depth}>${inner}</h${token.depth}>\n`;
     },
+    image(token: Tokens.Image): string {
+      const resolved = resolveMarkdownImageSrc(token.href || '', activeNotePath);
+      const alt = token.text || '';
+      if (!resolved) {
+        const label = alt ? `[Image: ${alt}]` : '[Image]';
+        return `<span class="nb-img-blocked">${escapeHtmlAttr(label)}</span>`;
+      }
+      const titleAttr = token.title ? ` title="${escapeHtmlAttr(token.title)}"` : '';
+      return `<img src="${escapeHtmlAttr(resolved)}" alt="${escapeHtmlAttr(alt)}"${titleAttr} loading="lazy" decoding="async" />`;
+    },
   },
 });
 
 /**
- * Renders local Markdown with KaTeX math (`$...$`, `$$...$$`, `\(...\)`, `\[...\]`)
- * and deterministic H1–H4 heading IDs matching `extractMarkdownHeadings`.
+ * Renders local Markdown with KaTeX math (`$...$`, `$$...$$`, `\(...\)`, `\[...\]`),
+ * safe local/media image resolution, and deterministic H1–H4 heading IDs.
  */
-export function renderMarkdownToHtml(markdown: string): string {
+export function renderMarkdownToHtml(
+  markdown: string,
+  options?: { notePath?: string },
+): string {
   const stripped = stripYamlFrontmatter(markdown || '');
   activeHeadingSlugger = makeHeadingSlugger();
+  activeNotePath = options?.notePath;
   let raw: string;
   try {
     raw = String(markdownEngine.parse(stripped, { async: false }));
   } finally {
     activeHeadingSlugger = null;
+    activeNotePath = undefined;
   }
   // Strip raw <script> tags defensively for local markdown rendering.
   return raw.replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, '');
