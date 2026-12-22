@@ -947,6 +947,7 @@ export function NotebookChart({
           : {}),
         tooltip: {
           trigger: 'axis',
+          appendToBody: true,
           confine: true,
           backgroundColor: bgSurface,
           borderColor: borderDefault,

@@ -419,7 +419,9 @@ export function ArtifactsView({
                     <div className="mt-1 flex items-center gap-1.5">
                       <Badge variant="neutral">{selectedArtifact.type}</Badge>
                       <span className="font-mono-num text-[11px] text-[var(--ink-muted)]">
-                        {zh ? `${selectedArtifact.num_versions} 个版本` : `${selectedArtifact.num_versions} versions`}
+                        {zh
+                          ? `${selectedArtifact.num_versions} 个版本`
+                          : `${selectedArtifact.num_versions} ${selectedArtifact.num_versions === 1 ? 'version' : 'versions'}`}
                       </span>
                     </div>
                   </div>
@@ -443,9 +445,16 @@ export function ArtifactsView({
                     <dt className="text-[var(--ink-muted)]">{zh ? '大小' : 'Size'}</dt>
                     <dd>{formatArtifactBytes(selectedArtifact.size_bytes)}</dd>
                   </div>
-                  <div className="flex justify-between">
-                    <dt className="text-[var(--ink-muted)]">{zh ? '创建时间' : 'Created'}</dt>
-                    <dd className="truncate max-w-[160px]">{selectedArtifact.created_at ?? '—'}</dd>
+                  <div className="flex justify-between gap-2">
+                    <dt className="shrink-0 text-[var(--ink-muted)]">{zh ? '创建时间' : 'Created'}</dt>
+                    <dd
+                      className="truncate text-right"
+                      title={selectedArtifact.created_at ?? undefined}
+                    >
+                      {selectedArtifact.created_at
+                        ? selectedArtifact.created_at.replace('T', ' ').replace(/\.\d+(?:Z|\+00:00)?$/, '').replace(/Z$/, '')
+                        : '—'}
+                    </dd>
                   </div>
                 </dl>
 
@@ -696,13 +705,14 @@ export function ArtifactsView({
                             <button
                               type="button"
                               onClick={() => toggleLineageSelection({ kind: 'run', runId: r.id })}
-                              className="flex min-w-0 flex-1 items-center justify-between gap-2 text-left cursor-pointer"
+                              title={r.name || r.id}
+                              className="flex min-w-0 flex-1 flex-col gap-0.5 text-left cursor-pointer"
                             >
-                              <span className="flex min-w-0 items-center gap-2">
+                              <span className="flex min-w-0 items-center gap-1.5">
                                 <span className="h-2 w-2 shrink-0 rounded-full" style={{ background: runColorMap?.get(r.id) ?? runColor(r.id, runIndexMap.get(r.id) ?? idx) }} />
                                 <span className="truncate font-mono-num font-medium">{shortRunLabel(r.name, r.id)}</span>
                               </span>
-                              <span className="shrink-0 font-mono-num text-[10.5px] text-[var(--ink-muted)]">
+                              <span className="pl-3.5 font-mono-num text-[10.5px] text-[var(--ink-muted)]">
                                 {zh ? `${r.inputCount} 入 / ${r.outputCount} 出` : `${r.inputCount} in / ${r.outputCount} out`}
                               </span>
                             </button>

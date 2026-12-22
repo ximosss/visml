@@ -68,7 +68,7 @@ export function RunsVizPanelCard({
           onSetDragItem({ kind: 'viz', id: vp.id, fromSection: sectionName });
         }}
         onDragEnd={onEndDrag}
-        className="relative mb-1.5 flex min-h-[24px] select-none cursor-grab items-center justify-between gap-2 active:cursor-grabbing"
+        className="relative mb-1.5 flex min-h-[24px] select-none cursor-grab items-center justify-between gap-2 transition-[padding] duration-150 group-hover:pr-[152px] group-has-[:focus-visible]:pr-[152px] active:cursor-grabbing"
       >
         <div className="flex min-w-0 items-center gap-1">
           <GripVertical className="absolute -left-3 top-1/2 h-3 w-3 -translate-y-1/2 text-[var(--ink-muted)] opacity-0 transition-opacity group-hover:opacity-65" />
@@ -213,7 +213,7 @@ export function RunsLinePanelCard({
           );
         }}
         onDragEnd={onEndDrag}
-        className="relative mb-1.5 flex min-h-[24px] select-none cursor-grab items-center justify-between gap-2 active:cursor-grabbing"
+        className="relative mb-1.5 flex min-h-[24px] select-none cursor-grab items-center justify-between gap-2 transition-[padding] duration-150 group-hover:pr-[152px] group-has-[:focus-visible]:pr-[152px] active:cursor-grabbing"
       >
         <div className="flex min-w-0 items-center gap-1">
           <GripVertical className="absolute -left-3 top-1/2 h-3 w-3 -translate-y-1/2 text-[var(--ink-muted)] opacity-0 transition-opacity group-hover:opacity-65" />
