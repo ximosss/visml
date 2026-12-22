@@ -28,6 +28,7 @@ import shutil
 import sqlite3
 import stat
 import zlib
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -52,7 +53,7 @@ from visml.rollout_media import (
     parse_episode_blob_ref,
 )
 from visml.sidecar import CACHE_DIRNAME
-from visml.storage import data_root, digest, rotate_db_instance
+from visml.storage import data_root, detect_filesystem, digest, rotate_db_instance
 
 __all__ = ["collect_garbage"]
 
@@ -163,14 +164,12 @@ def _scan_db_references(
     # 3. Managed CAS resources (.visml-resources/sha256/...)
     if "vis_resources" in tables:
         for (payload,) in conn.execute("SELECT payload FROM vis_resources"):
-            if not isinstance(payload, str):
-                continue
             try:
                 record = json.loads(payload)
-            except (ValueError, RecursionError):
-                continue
+            except (TypeError, ValueError, RecursionError) as exc:
+                raise BackupError("Cannot determine live resource references") from exc
             if not isinstance(record, dict):
-                continue
+                raise BackupError("Invalid resource record")
             managed_path = record.get("managed_path")
             if isinstance(managed_path, str) and managed_path.startswith(
                 ".visml-resources/sha256/"
@@ -186,23 +185,24 @@ def _scan_db_references(
         canonical_proj = canonical_project_name(proj_id)
         canonical_set = live_artifacts_by_project.setdefault(canonical_proj, set())
         for (manifest_text,) in conn.execute("SELECT manifest FROM artifact_versions"):
-            if not isinstance(manifest_text, str):
-                continue
             try:
                 entries = json.loads(manifest_text)
-            except (ValueError, RecursionError):
-                continue
+            except (TypeError, ValueError, RecursionError) as exc:
+                raise BackupError("Cannot determine live artifact references") from exc
             if not isinstance(entries, list):
-                continue
+                raise BackupError("Invalid artifact manifest")
             for entry in entries:
-                if not isinstance(entry, dict) or "ref" in entry:
+                if not isinstance(entry, dict):
+                    raise BackupError("Invalid artifact entry")
+                if "ref" in entry:
                     continue
                 sha = entry.get("digest")
-                if isinstance(sha, str) and _SHA256_RE.fullmatch(sha):
-                    proj_set.add(f"artifacts/{proj_id}/blobs/sha256/{sha[:2]}/{sha}")
-                    canonical_set.add(
-                        f"artifacts/{canonical_proj}/blobs/sha256/{sha[:2]}/{sha}"
-                    )
+                if not isinstance(sha, str) or not _SHA256_RE.fullmatch(sha):
+                    raise BackupError("Invalid artifact digest")
+                proj_set.add(f"artifacts/{proj_id}/blobs/sha256/{sha[:2]}/{sha}")
+                canonical_set.add(
+                    f"artifacts/{canonical_proj}/blobs/sha256/{sha[:2]}/{sha}"
+                )
 
 
 def _iter_regular_files_no_symlink(base: Path) -> list[Path]:
@@ -217,13 +217,10 @@ def _iter_regular_files_no_symlink(base: Path) -> list[Path]:
         try:
             with os.scandir(current) as entries:
                 children = sorted(entries, key=lambda e: e.name)
-        except OSError:
-            continue
+        except OSError as exc:
+            raise BackupError(f"Cannot scan {current}") from exc
         for entry in children:
-            try:
-                info = entry.stat(follow_symlinks=False)
-            except OSError:
-                continue
+            info = entry.stat(follow_symlinks=False)
             if stat.S_ISLNK(info.st_mode):
                 continue
             p = Path(entry.path)
@@ -299,7 +296,7 @@ def _is_live_sidecar(
 
 def _has_pending_inbox_files(root: Path) -> str | None:
     """Return a reason if unreplayed inbox JSONL fragments or episode spools exist."""
-    inbox = root / "inbox"
+    inbox = fs_ops.safe_path(root / "inbox")
     if not inbox.exists() or inbox.is_symlink() or not inbox.is_dir():
         return None
     for path in _iter_regular_files_no_symlink(inbox):
@@ -375,6 +372,60 @@ def _remove_project_rollout_sidecars(root: Path, proj_id: str) -> None:
                 pass
 
 
+@dataclass(frozen=True)
+class _PlanItem:
+    category: str
+    path: str
+    decision: str
+    reason: str
+    identity: fs_ops.FileIdentity
+    size: int
+    modified: int
+
+    def describe(self) -> dict[str, Any]:
+        return dict(
+            category=self.category,
+            path=self.path,
+            decision=self.decision,
+            reason=self.reason,
+            bytes=self.size,
+        )
+
+
+def _execute_plan(root: Path, plan: list[_PlanItem], databases) -> None:
+    """Recheck the complete snapshot before the first unlink, under all offline locks."""
+    pending = _has_pending_inbox_files(root)
+    if pending:
+        raise BackupError(pending)
+    if os.path.lexists(root / JOURNAL):
+        raise PendingRunMove("Pending run move during GC")
+    if set(root.glob("*.db")) != {path for _, path, _ in databases}:
+        raise BackupError("Project inventory changed during GC")
+    for _, _, conn in databases:
+        fs_ops.assert_no_active_writers(conn)
+
+    def verify(item: _PlanItem) -> Path:
+        path = fs_ops.safe_path(root / item.path)
+        try:
+            info = path.lstat()
+        except OSError as exc:
+            raise BackupError(f"GC target unavailable: {item.path}") from exc
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or (info.st_dev, info.st_ino) != item.identity
+            or info.st_size != item.size
+            or info.st_mtime_ns != item.modified
+        ):
+            raise BackupError(f"File changed during GC: {item.path}")
+        return path
+
+    for item in plan:
+        verify(item)
+    for item in plan:
+        if item.decision == "orphan":
+            verify(item).unlink()
+
+
 def collect_garbage(
     project: str | None = None,
     *,
@@ -392,6 +443,13 @@ def collect_garbage(
         if not target_db.is_file():
             raise FileNotFoundError(f"Project not found: {project}")
 
+    filesystem = detect_filesystem(root)
+    if not dry_run and (
+        filesystem["is_network_fs"] or filesystem["fstype"] == "unknown"
+    ):
+        raise BackupError(
+            "Unverified filesystem identity: only GC preview (--dry-run) is available"
+        )
     with admission_lock(root, exclusive=True):
         marker = root / JOURNAL
         if marker.exists() or marker.is_symlink():
@@ -461,16 +519,45 @@ def collect_garbage(
                 live_paths.update(paths)
             identities = _live_identities(root, live_paths)
 
-            def referenced(path: Path, rel: str) -> bool:
-                return rel in live_paths or fs_ops.file_identity(path) in identities
+            plan: list[_PlanItem] = []
+            root_device = root.stat().st_dev
 
-            orphans: dict[str, list[tuple[Path, int]]] = {
-                "media": [],
-                "episode_blobs": [],
-                "resources": [],
-                "artifacts": [],
-                "sidecars": [],
-            }
+            def inspect(
+                path: Path, category: str, protection: str | None = None
+            ) -> None:
+                rel = path.relative_to(root).as_posix()
+                info = path.lstat()
+                identity = fs_ops.FileIdentity(info.st_dev, info.st_ino)
+                if not stat.S_ISREG(info.st_mode):
+                    raise BackupError(f"GC file changed: {rel}")
+                if not info.st_ino or info.st_dev != root_device:
+                    decision, reason = "unknown", "unverified-filesystem"
+                elif rel in live_paths or identity in identities:
+                    decision, reason = (
+                        "live",
+                        "reference" if rel in live_paths else "physical-alias",
+                    )
+                elif protection:
+                    decision = (
+                        "unknown" if protection == "unknown-console" else "protected"
+                    )
+                    reason = protection
+                else:
+                    decision, reason = (
+                        "orphan",
+                        "unreferenced" if category != "sidecars" else "obsolete-cache",
+                    )
+                plan.append(
+                    _PlanItem(
+                        category,
+                        rel,
+                        decision,
+                        reason,
+                        identity,
+                        info.st_size,
+                        info.st_mtime_ns,
+                    )
+                )
 
             # 1. Media sweep (scoped to project dir if requested, checked against GLOBAL live_media)
             media_base = (
@@ -480,24 +567,17 @@ def collect_garbage(
             )
             for path in _iter_regular_files_no_symlink(media_base):
                 rel = path.relative_to(root).as_posix()
-                if not referenced(path, rel) and not _native_protection(
-                    root, rel, console_ids
-                ):
-                    orphans["media"].append((path, path.lstat().st_size))
+                inspect(path, "media", _native_protection(root, rel, console_ids))
 
             # 2. Episode CAS blobs sweep (global CAS store)
             ep_blob_base = root / EPISODE_BLOB_DIRNAME / "sha256"
             for path in _iter_regular_files_no_symlink(ep_blob_base):
-                rel = path.relative_to(root).as_posix()
-                if not referenced(path, rel):
-                    orphans["episode_blobs"].append((path, path.lstat().st_size))
+                inspect(path, "episode_blobs")
 
             # 3. Managed resources sweep (global CAS store)
             res_base = root / ".visml-resources" / "sha256"
             for path in _iter_regular_files_no_symlink(res_base):
-                rel = path.relative_to(root).as_posix()
-                if not referenced(path, rel):
-                    orphans["resources"].append((path, path.lstat().st_size))
+                inspect(path, "resources")
 
             # 4. Artifact CAS blobs sweep (including `.partial.` upload leftovers)
             artifacts_root = fs_ops.safe_path(root / "artifacts")
@@ -519,9 +599,7 @@ def collect_garbage(
                 for proj_dir in candidate_dirs:
                     blobs_dir = proj_dir / "blobs" / "sha256"
                     for path in _iter_regular_files_no_symlink(blobs_dir):
-                        rel = path.relative_to(root).as_posix()
-                        if not referenced(path, rel):
-                            orphans["artifacts"].append((path, path.lstat().st_size))
+                        inspect(path, "artifacts")
 
             # 5. Stale / obsolete disposable sidecars in .visml-cache/
             cache_dir = root / CACHE_DIRNAME
@@ -533,15 +611,17 @@ def collect_garbage(
                         continue
                     if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
                         continue
-                    if not _is_live_sidecar(
+                    current = _is_live_sidecar(
                         entry.name, live_rollout_digests, live_query_hashes
-                    ):
-                        orphans["sidecars"].append((entry, info.st_size))
+                    )
+                    inspect(
+                        entry,
+                        "sidecars",
+                        "current-or-unknown-cache" if current else None,
+                    )
 
             if not dry_run:
-                for items in orphans.values():
-                    for path, _size in items:
-                        path.unlink(missing_ok=True)
+                _execute_plan(root, plan, project_dbs)
                 _prune_empty_dirs(root / "media")
                 _prune_empty_dirs(ep_blob_base)
                 _prune_empty_dirs(res_base)
@@ -618,17 +698,25 @@ def collect_garbage(
                 vacuumed_projects.append(pid)
 
             category_summary = {
-                name: {
-                    "files": len(items),
-                    "bytes": sum(sz for _, sz in items),
-                }
-                for name, items in orphans.items()
+                key: {"files": 0, "bytes": 0}
+                for key in (
+                    "media",
+                    "episode_blobs",
+                    "resources",
+                    "artifacts",
+                    "sidecars",
+                )
             }
+            for item in plan:
+                if item.decision == "orphan":
+                    category_summary[item.category]["files"] += 1
+                    category_summary[item.category]["bytes"] += item.size
             files_reclaimed = sum(v["files"] for v in category_summary.values())
             file_bytes_reclaimed = sum(v["bytes"] for v in category_summary.values())
 
             return {
                 "dry_run": dry_run,
+                "plan": [item.describe() for item in plan],
                 "project": project,
                 "vacuum_mode": "dry_run"
                 if dry_run
