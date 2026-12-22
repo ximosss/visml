@@ -45,8 +45,8 @@ _LITTLE_ENDIAN = sys.byteorder == "little"
 def ensure_schema(cursor: sqlite3.Cursor) -> None:
     """Create columnar index tables idempotently inside the caller's transaction.
 
-    Legacy v1 tables (lacking `format_version`) are dropped and recreated because
-    they could have been populated before duplicate-log_id projection fixes.
+    Rebuilds tables whose schema lacks `format_version` so corrupt or
+    incompatible metadata cannot poison columnar reads.
     """
     existing = cursor.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='vis_run_columnar_meta'"

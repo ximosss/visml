@@ -28,7 +28,6 @@ class RunTableSpec:
     on_move: RunMovePolicy = "copy"
     run_id_column: str = "run_id"
     generation: int = 1
-    legacy: bool = False
 
 
 @dataclass(frozen=True)
@@ -38,7 +37,6 @@ class ProjectionSpec:
     table: str
     owner: str
     generation: int = 1
-    legacy: bool = False
     run_id_column: str = "run_id"
 
 
@@ -291,7 +289,6 @@ DERIVED_PROJECTIONS: tuple[ProjectionSpec, ...] = tuple(
         table=spec.table,
         owner=spec.owner,
         generation=spec.generation,
-        legacy=spec.legacy,
         run_id_column=spec.run_id_column,
     )
     for spec in RUN_TABLE_SPECS
@@ -302,7 +299,6 @@ DERIVED_PROJECTIONS: tuple[ProjectionSpec, ...] = tuple(
 PROJECT_CACHE_TABLES: tuple[str, ...] = ()
 
 # Current algorithm/format generation for series projections.
-# v4 supersedes pre-fix v3 series checkpoints that could have been built from v1 columnar data.
 SERIES_PROJECTION_GENERATION = 4
 
 
@@ -372,7 +368,7 @@ def cleanup_run_tables(
 ) -> None:
     """Delete run-scoped factual and derived projection rows inside caller's transaction.
 
-    Missing tables (e.g. legacy or lazily-created projections not yet initialized in
+    Missing tables (e.g. lazily-created projections not yet initialized in
     this database) are safely skipped. Any error deleting from an existing table
     propagates so the caller rolls back the transaction cleanly.
     """

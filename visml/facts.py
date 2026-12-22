@@ -69,7 +69,7 @@ def query_mem_put(key: tuple[Any, ...], value: Any) -> None:
 
 
 def run_data_revisions(conn) -> dict[str, int]:
-    """Read per-run data revisions from an open transaction, with legacy fallback."""
+    """Read per-run data revisions from an open transaction (falling back for raw Trackio DBs)."""
     revisions = {
         r[0]: int(r[1])
         for r in conn.execute(

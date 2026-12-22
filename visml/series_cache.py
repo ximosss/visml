@@ -84,11 +84,6 @@ def connection(root: Path, *, write=False, timeout_ms=0):
                 scope TEXT, metric_key TEXT, revision INTEGER, last_id INTEGER,
                 payload BLOB, touched_at REAL NOT NULL DEFAULT 0,
                 UNIQUE(scope,metric_key))""")
-            cols = {row[1] for row in conn.execute("PRAGMA table_info(checkpoints)")}
-            if "touched_at" not in cols:
-                conn.execute(
-                    "ALTER TABLE checkpoints ADD COLUMN touched_at REAL NOT NULL DEFAULT 0"
-                )
         with conn:
             yield conn
 

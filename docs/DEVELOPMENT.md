@@ -60,12 +60,12 @@ Before removing a completed worktree, run `make clean` inside the worktree, then
 
 ---
 
-## 4. Schema Baseline, Versioning & Packaging
+## 4. Schema, Versioning & Packaging
 
-### Schema Baseline Policy
+### Schema Policy
 
-The first stable release defines a single clean `v1` baseline in `visml/storage.py::SCHEMA` validated by SHA-256 checksum in `vis_migrations`. Pre-release development databases (old v1–v7 schemas) are intentionally not migrated or supported—tests and users start from clean `v1` (or onboard raw upstream Trackio DBs). From this baseline forward:
-- Never edit the applied `v1` baseline DDL; append new migration versions (`v2`, `v3`, ...) for future schema changes.
+Project databases initialize from the `v1` baseline in `visml/storage.py::SCHEMA`, validated by SHA-256 checksum in `vis_migrations`:
+- Never edit applied migration DDL; append new migration versions (`v2`, `v3`, ...) for future schema changes.
 - Register every table with a `run_id` column in `visml/projections.py::RUN_TABLE_SPECS`.
 
 ### Versioning & Packaging

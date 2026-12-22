@@ -298,33 +298,6 @@ def _iter_dirty_source_rows_ordered(
 
 
 def populate(src, conn, reset):
-    # Ensure monotonic AUTOINCREMENT seq and generation-aware run_checkpoints so
-    # deleting/recreating the same run_id never matches stale sidecar rows or reuses FTS5 rowids.
-    ep_sql_row = conn.execute(
-        "SELECT sql FROM sqlite_master WHERE type='table' AND name='vis_episodes'"
-    ).fetchone()
-    cp_has_table = (
-        conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='run_checkpoints'"
-        ).fetchone()
-        is not None
-    )
-    cp_cols = (
-        {r[1] for r in conn.execute("PRAGMA table_info(run_checkpoints)")}
-        if cp_has_table
-        else set()
-    )
-    upgraded_schema = False
-    if (
-        ep_sql_row is not None and "AUTOINCREMENT" not in (ep_sql_row[0] or "").upper()
-    ) or (cp_has_table and "generation" not in cp_cols):
-        conn.execute("DROP TABLE IF EXISTS vis_episodes")
-        conn.execute("DROP TABLE IF EXISTS conversation_text")
-        conn.execute("DROP TABLE IF EXISTS conversation_text_fts")
-        conn.execute("DROP TABLE IF EXISTS run_checkpoints")
-        conn.execute("DROP TABLE IF EXISTS checkpoint")
-        upgraded_schema = True
-
     conn.execute("""CREATE TABLE IF NOT EXISTS vis_episodes(
         seq INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT UNIQUE,run_id TEXT,step INTEGER,split TEXT,sample_id TEXT,
         sampling_group TEXT,sample_index INTEGER,reward REAL,reward_components TEXT,status TEXT,
@@ -368,7 +341,7 @@ def populate(src, conn, reset):
         else (-1, -1)
     )
     old = conn.execute("SELECT revision,epoch FROM checkpoint").fetchone()
-    if not reset and not upgraded_schema and tracked and old and tuple(old) == stamp:
+    if not reset and tracked and old and tuple(old) == stamp:
         return
 
     run_tracked = (
@@ -394,7 +367,7 @@ def populate(src, conn, reset):
             and conn.execute("SELECT 1 FROM vis_episodes LIMIT 1").fetchone()
             is not None
         )
-        if reset or upgraded_schema or has_untracked_sidecar_rows:
+        if reset or has_untracked_sidecar_rows:
             conn.execute("DELETE FROM vis_episodes")
             conn.execute("DROP TABLE IF EXISTS conversation_text")
             conn.execute("DROP TABLE IF EXISTS conversation_text_fts")
@@ -511,27 +484,14 @@ def populate(src, conn, reset):
         conn.execute("INSERT INTO checkpoint VALUES(?,?)", stamp)
         return
 
-    # Legacy fallback (pre-vis_trace_run_clocks DBs).
-    if (
-        reset
-        or upgraded_schema
-        or not tracked
-        or not old
-        or old[1] != stamp[1]
-        or old[0] > stamp[0]
-    ):
-        conn.execute("DELETE FROM vis_episodes")
-        conn.execute("DROP TABLE IF EXISTS conversation_text")
-        conn.execute("DROP TABLE IF EXISTS conversation_text_fts")
-        conn.execute("DELETE FROM run_checkpoints")
-        rollout_index.invalidate_pages(conn)
+    # Untracked read-only raw Trackio DB: rebuild full snapshot cleanly.
+    conn.execute("DELETE FROM vis_episodes")
+    conn.execute("DROP TABLE IF EXISTS conversation_text")
+    conn.execute("DROP TABLE IF EXISTS conversation_text_fts")
+    conn.execute("DELETE FROM run_checkpoints")
+    rollout_index.invalidate_pages(conn)
     for table in sources:
-        native = table == "traces"
-        high = conn.execute(
-            "SELECT max(source_id) FROM vis_episodes WHERE (native_id IS NOT NULL)=?",
-            (native,),
-        ).fetchone()[0]
-        rows = _query_source_rows(src, table, after_rowid=high)
+        rows = _query_source_rows(src, table)
         _insert_source_rows(src, conn, table, rows)
     conn.execute("DELETE FROM checkpoint")
     conn.execute("INSERT INTO checkpoint VALUES(?,?)", stamp)
@@ -544,12 +504,6 @@ def populate_search(src, conn, reset):
     conn.execute(
         "CREATE VIRTUAL TABLE IF NOT EXISTS conversation_text_fts "
         "USING fts5(body, tokenize='trigram')"
-    )
-    has_payloads = (
-        src.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='vis_episode_payloads'"
-        ).fetchone()
-        is not None
     )
     after = conn.execute(
         "SELECT coalesce(max(rowid),0) FROM conversation_text_fts"
@@ -567,7 +521,7 @@ def populate_search(src, conn, reset):
                 "SELECT search_text FROM traces WHERE rowid=?", (source_id,)
             ).fetchone()
             text = row[0] if row and row[0] is not None else ""
-        elif has_payloads:
+        else:
             row = src.execute(
                 "SELECT e.payload, p.payload FROM vis_episodes e "
                 "LEFT JOIN vis_episode_payloads p ON p.episode_id = e.id "
@@ -590,12 +544,6 @@ def populate_search(src, conn, reset):
                 ).decode("utf-8")
             else:
                 text = ""
-        else:
-            row = src.execute(
-                "SELECT json_extract(payload,'$.messages','$.tool_events') FROM vis_episodes WHERE rowid=?",
-                (source_id,),
-            ).fetchone()
-            text = row[0] if row and row[0] is not None else ""
         conn.execute(
             "INSERT INTO conversation_text_fts(rowid, body) VALUES(?,?)",
             (seq, text.lower()),

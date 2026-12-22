@@ -1075,7 +1075,7 @@ def _read_catalog_header(conn, db_id: tuple[str, int]):
         )
     }
     # Only fall back to scanning `metrics` if `vis_data_revisions` is empty
-    # (pre-trigger legacy DBs); never scan `metrics` on the hot cache-hit path.
+    # (unmigrated raw Trackio DBs); never scan `metrics` on the hot cache-hit path.
     if not revisions and conn.execute("SELECT 1 FROM metrics LIMIT 1").fetchone():
         for (rid,) in conn.execute("SELECT DISTINCT run_id FROM metrics"):
             read_guard.check_cancelled()
@@ -1867,7 +1867,6 @@ def metric_query(
             }
 
         # Non-standard path (range filter, raw cursor pagination, or producer-scoped runs).
-        # v4 invalidates pre-fix v3 raw-cursor blobs whose statistics omitted prefix chunks.
         cache_key = "metrics:" + digest(
             [
                 "query-v4",

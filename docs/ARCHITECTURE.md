@@ -98,9 +98,8 @@ main.tsx
 
 ## 3. Key Invariants & Focus Areas
 
-1. **Clean v1 Schema Baseline, Immutability & Read-Only Safety (`visml/storage.py`)**:
-   - The first stable release starts from a single, clean `vis_migrations` **v1 baseline** (`SCHEMA`) and verifies its SHA-256 checksum on every database open (`storage.db()` and `migrate()`).
-   - **Pre-release development databases (old v1–v7 migration chains) are intentionally unsupported** and fail fast with a migration checksum mismatch rather than running legacy upgrade shims. Future schema additions after the v1 baseline must append new migration versions (`v2`, `v3`, ...) without editing applied DDL.
+1. **Schema Baseline, Immutability & Read-Only Safety (`visml/storage.py`)**:
+   - Project databases use the `vis_migrations` **v1** baseline (`SCHEMA`) and verify its SHA-256 checksum on every open (`storage.db()` and `migrate()`). Future schema additions must append new migration versions (`v2`, `v3`, ...) without editing applied DDL.
    - Trackio's `PRAGMA user_version` (`2`) is never altered; fresh project DBs enable `PRAGMA auto_vacuum = INCREMENTAL`; `db(..., readonly=True)` opens SQLite with `?mode=ro` + `PRAGMA query_only=ON`.
    - Network/FUSE filesystems (NFS, Lustre, SMB/CIFS, GPFS, cloud/VM FUSE mounts; stacked mountpoints handled in mount order) automatically disable SQLite mmap (`PRAGMA mmap_size=0`) and emit a `RuntimeWarning` (also overridable via `TRACKIO_SQLITE_MMAP_SIZE=0`). Because SQLite WAL `-shm` still uses shared memory mapping, production cluster storage should live on local disk/NVMe.
 2. **Run Table Lifecycle Manifest (`visml/projections.py`)**: Every table containing a `run_id` column must be declared in `RUN_TABLE_SPECS` with explicit `on_delete` and `on_move` policies. Both `delete_run_extensions()` and `run_moves.py` consume this manifest, and CI fails if a migration adds an undeclared `run_id` table.

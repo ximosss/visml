@@ -69,7 +69,7 @@ make build-web
 .venv/bin/vis serve     # http://127.0.0.1:7861
 ```
 
-> **Schema baseline**: This release uses a clean **v1** SQLite schema baseline with strict checksum verification (new projects and raw upstream Trackio DBs work out of the box; pre-release development v1–v7 DBs are not supported). For remote training machines, forward the loopback port over SSH (`ssh -L 7861:127.0.0.1:7861 ...`). See [SECURITY.md](SECURITY.md).
+> For remote training machines, forward the loopback port over SSH (`ssh -L 7861:127.0.0.1:7861 ...`). See [SECURITY.md](SECURITY.md).
 
 ## What it includes
 

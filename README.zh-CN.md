@@ -69,7 +69,7 @@ make build-web
 .venv/bin/vis serve     # http://127.0.0.1:7861
 ```
 
-> **Schema 基线说明**：本版本采用干净的 **v1** SQLite Schema 基线并执行严格校验和检查（新建项目库与原生上游 Trackio 库开箱即用；不兼容历史预发布开发版 v1–v7 数据库）。若在远程训练机上运行，请通过 SSH 转发回环端口（`ssh -L 7861:127.0.0.1:7861 ...`）。详见 [SECURITY.md](SECURITY.md)。
+> 若在远程训练机上运行，请通过 SSH 转发回环端口（`ssh -L 7861:127.0.0.1:7861 ...`）。详见 [SECURITY.md](SECURITY.md)。
 
 ## 核心功能
 

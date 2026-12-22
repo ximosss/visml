@@ -56,23 +56,11 @@ def ensure_committed_summary_table(conn: sqlite3.Connection) -> None:
             auto_summary TEXT NOT NULL DEFAULT '{}',
             stats TEXT NOT NULL DEFAULT '{}',
             manual_summary TEXT NOT NULL DEFAULT '{}',
-            deleted_keys TEXT NOT NULL DEFAULT '[]', mutation_seq INTEGER NOT NULL DEFAULT -1
+            deleted_keys TEXT NOT NULL DEFAULT '[]',
+            mutation_seq INTEGER NOT NULL DEFAULT -1
         )"""
     )
-
-    if not _has_sequence(conn):
-        # A pre-upgrade cursor has no proof of historical coverage.
-        conn.execute(
-            "ALTER TABLE vis_committed_summaries ADD COLUMN mutation_seq INTEGER NOT NULL DEFAULT -1"
-        )
     ensure_mutation_tracker(conn)
-
-
-def _has_sequence(conn):
-    return any(
-        row[1] == "mutation_seq"
-        for row in conn.execute("PRAGMA table_info(vis_committed_summaries)")
-    )
 
 
 def _fold_payload(
@@ -167,7 +155,7 @@ def _load_or_advance(
     existing = conn.execute(
         "SELECT * FROM vis_committed_summaries WHERE run_id=?", (run_id,)
     ).fetchone()
-    tracker_ok = persist or (bool(tracked_schema(conn)) and _has_sequence(conn))
+    tracker_ok = persist or bool(tracked_schema(conn))
     mutation = (
         conn.execute(
             "SELECT mutation_seq FROM vis_metrics_mutations WHERE run_id=?", (run_id,)
@@ -186,7 +174,6 @@ def _load_or_advance(
     if (
         tracker_ok
         and existing
-        and "mutation_seq" in existing.keys()
         and existing["mutation_seq"] == seq
         and existing["defs_hash"] == defs_hash
     ):
