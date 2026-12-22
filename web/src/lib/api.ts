@@ -164,7 +164,7 @@ export class Api {
     return this.request(`${projectPath(project)}/ideas`, signal, body, 'POST');
   }
 
-  updateIdea(body: IdeaUpdateRequest, signal?: AbortSignal): Promise<IdeaCard> {
+  updateIdea(body: IdeaUpdateRequest, signal?: AbortSignal): Promise<NoteFile> {
     return this.request('/ideas/properties', signal, body, 'PATCH');
   }
 

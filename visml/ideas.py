@@ -516,11 +516,13 @@ def create_card(
         )
 
 
-def update_card(name, patch, expected_hash=None, *, force=False):
-    """Patch editable frontmatter, preserving body/unknown metadata.
+def update_card(name, patch, expected_hash=None, *, force=False, body=None):
+    """Patch frontmatter and optionally replace the Markdown body in one CAS write.
 
     When expected_hash is omitted or force=True, writes directly without CAS gating.
     """
+    if body is not None and not isinstance(body, str):
+        raise ValueError("Expected a Markdown body")
     if not isinstance(patch, dict) or not patch or set(patch) - FIELDS:
         raise ValueError("Expected a nonempty patch of editable card properties")
     with _graph_lock():
@@ -535,7 +537,7 @@ def update_card(name, patch, expected_hash=None, *, force=False):
         _parent_check(fm, inventory)
         return notes.write_note(
             name,
-            _render(fm, note["body"]),
+            _render(fm, note["body"] if body is None else body),
             note["hash"] if (force or expected_hash is None) else expected_hash,
             force=force or expected_hash is None,
         )

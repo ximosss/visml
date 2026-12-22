@@ -121,6 +121,7 @@ class IdeaCreate(RequestModel):
 class IdeaPatch(RequestModel):
     path: str
     patch: dict
+    body: str | None = None
     expected_hash: str | None = None
     force: bool = False
 

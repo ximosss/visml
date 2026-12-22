@@ -4,7 +4,7 @@ import {
 } from 'lucide-react';
 import type { Api, IdeaStatus, NoteFile, RunGroup } from '../../lib/api';
 import type { ThoughtBlock } from '../../lib/thoughtBlocks';
-import { replaceNoteBody, splitFrontmatter } from '../../lib/boards';
+import { type IdeaDraft, readDraft, saveDraft } from '../../lib/ideaDraft';
 import { runColor, shortRunLabel } from '../../lib/colors';
 import { useI18n } from '../../lib/i18n';
 import { Badge } from '../../components/ui/badge';
@@ -75,57 +75,46 @@ export function ThoughtBlockPeek({
 }: ThoughtBlockPeekProps) {
   const { t } = useI18n();
   const [note, setNote] = useState<NoteFile | null>(null);
-  const [titleDraft, setTitleDraft] = useState('');
-  const [hypothesisDraft, setHypothesisDraft] = useState('');
-  const [conclusionDraft, setConclusionDraft] = useState('');
-  const [bodyDraft, setBodyDraft] = useState('');
+  const [draft, setDraft] = useState<IdeaDraft>({
+    title: '', hypothesis: '', conclusion: '', body: '',
+  });
+  const draftRef = useRef(draft);
+  const fileRef = useRef<NoteFile | null>(null);
+  const { title: titleDraft, hypothesis: hypothesisDraft, conclusion: conclusionDraft, body: bodyDraft } = draft;
+
+  function changeDraft(next: IdeaDraft) {
+    draftRef.current = next;
+    setDraft(next);
+  }
+
+  function edit(field: keyof IdeaDraft, value: string) {
+    changeDraft({ ...draftRef.current, [field]: value });
+  }
+
+  function acknowledge(file: NoteFile, saved: IdeaDraft) {
+    fileRef.current = file;
+    setNote(file);
+    changeDraft(saved);
+  }
+
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const cardPath = block?.card.path ?? null;
   const cardHash = block?.card.hash ?? null;
-  const loadedCardPathRef = useRef<string | null>(null);
-  const loadedCardHashRef = useRef<string | null>(null);
   const isDirtyRef = useRef(false);
   const savingRef = useRef(false);
 
   useEffect(() => {
-    if (!block || !cardPath) {
-      loadedCardPathRef.current = null;
-      loadedCardHashRef.current = null;
-      setNote(null);
-      setBodyDraft('');
-      return;
-    }
-    const switchedCard = loadedCardPathRef.current !== cardPath;
-    if (!switchedCard) {
-      // Avoid clobbering unsaved edits or re-fetching our own just-saved hash.
-      if (cardHash && cardHash === loadedCardHashRef.current) return;
-      if (isDirtyRef.current || savingRef.current) return;
-    } else {
-      // Immediately clear previous card's NoteFile so in-flight clicks cannot reuse Card A's hash/body.
-      loadedCardPathRef.current = cardPath;
-      loadedCardHashRef.current = null;
-      setNote(null);
-      setBodyDraft('');
-      setTitleDraft(asText(block.card.frontmatter.title));
-      setHypothesisDraft(asText(block.card.frontmatter.hypothesis));
-      setConclusionDraft(asText(block.card.frontmatter.conclusion));
-      setError(null);
-    }
-
+    if (!cardPath || cardHash === fileRef.current?.hash || isDirtyRef.current || savingRef.current) return;
     const ctrl = new AbortController();
+    const before = draftRef.current;
     api
       .readNote(cardPath, ctrl.signal)
       .then(file => {
-        if (ctrl.signal.aborted) return;
-        loadedCardPathRef.current = cardPath;
-        loadedCardHashRef.current = file.hash;
-        setNote(file);
-        setTitleDraft(asText(file.frontmatter.title));
-        setHypothesisDraft(asText(file.frontmatter.hypothesis));
-        setConclusionDraft(asText(file.frontmatter.conclusion));
-        setBodyDraft(splitFrontmatter(file.text).body);
+        if (ctrl.signal.aborted || savingRef.current || draftRef.current !== before) return;
+        acknowledge(file, readDraft(file));
+        setError(null);
       })
       .catch(err => {
         if (err instanceof Error && err.name === 'AbortError') return;
@@ -203,11 +192,8 @@ export function ThoughtBlockPeek({
   if (!block) return null;
   const { card } = block;
   const fm = card.frontmatter;
-  const cleanOriginalBody = note ? splitFrontmatter(note.text).body : '';
-  const bodyDirty = note ? bodyDraft !== cleanOriginalBody : false;
-  const savedTitle = typeof note?.frontmatter?.title === 'string' ? note.frontmatter.title : asText(fm.title);
-  const savedHypothesis = typeof note?.frontmatter?.hypothesis === 'string' ? note.frontmatter.hypothesis : asText(fm.hypothesis);
-  const savedConclusion = typeof note?.frontmatter?.conclusion === 'string' ? note.frontmatter.conclusion : asText(fm.conclusion);
+  const saved = note ? readDraft(note) : draft;
+  const bodyDirty = bodyDraft !== saved.body;
   const savedStatus: IdeaStatus =
     note && typeof note.frontmatter.status === 'string'
     && (note.frontmatter.status === 'idea' || note.frontmatter.status === 'doing' || note.frontmatter.status === 'done' || note.frontmatter.status === 'dropped')
@@ -221,9 +207,9 @@ export function ThoughtBlockPeek({
         : block.stage === 'review'
           ? 'review'
           : 'active';
-  const titleDirty = titleDraft.trim() !== '' && titleDraft.trim() !== savedTitle;
-  const hypothesisDirty = hypothesisDraft !== savedHypothesis;
-  const conclusionDirty = conclusionDraft !== savedConclusion;
+  const titleDirty = titleDraft.trim() !== '' && titleDraft.trim() !== saved.title;
+  const hypothesisDirty = hypothesisDraft !== saved.hypothesis;
+  const conclusionDirty = conclusionDraft !== saved.conclusion;
   const frontmatterDirty = titleDirty || hypothesisDirty || conclusionDirty;
   const isDirty = bodyDirty || frontmatterDirty;
   isDirtyRef.current = isDirty;
@@ -240,38 +226,12 @@ export function ThoughtBlockPeek({
     || relatedNotes.length > 0;
 
   async function handleSaveDocument(statusOverride?: IdeaStatus) {
-    if (!note || savingRef.current) return;
+    if (!fileRef.current || savingRef.current) return;
     savingRef.current = true;
     setBusy(true);
     setError(null);
     try {
-      let currentNote = note;
-      if (frontmatterDirty || statusOverride) {
-        const updatedCard = await api.updateIdea({
-          path: card.path,
-          expected_hash: currentNote.hash,
-          patch: {
-            ...(titleDirty ? { title: titleDraft.trim() } : {}),
-            ...(hypothesisDirty ? { hypothesis: hypothesisDraft } : {}),
-            ...(conclusionDirty ? { conclusion: conclusionDraft } : {}),
-            ...(statusOverride ? { status: statusOverride } : {}),
-          },
-        });
-        currentNote = await api.readNote(updatedCard.path);
-        // Commit updated hash immediately so a subsequent writeNote failure never leaves a stale hash.
-        loadedCardHashRef.current = currentNote.hash;
-        setNote(currentNote);
-      }
-      if (bodyDirty) {
-        const nextFull = replaceNoteBody(currentNote.text, bodyDraft);
-        currentNote = await api.writeNote(card.path, nextFull, currentNote.hash);
-        loadedCardHashRef.current = currentNote.hash;
-        setNote(currentNote);
-      }
-      setTitleDraft(asText(currentNote.frontmatter.title));
-      setHypothesisDraft(asText(currentNote.frontmatter.hypothesis));
-      setConclusionDraft(asText(currentNote.frontmatter.conclusion));
-      setBodyDraft(splitFrontmatter(currentNote.text).body);
+      await saveDraft(api, fileRef.current, () => draftRef.current, acknowledge, statusOverride);
       onChanged();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to save');
@@ -373,7 +333,8 @@ export function ThoughtBlockPeek({
             <input
               type="text"
               value={titleDraft}
-              onChange={e => setTitleDraft(e.target.value)}
+              disabled={!note}
+              onChange={e => edit('title', e.target.value)}
               onBlur={() => { if (titleDirty && !busy) void handleSaveDocument(); }}
               onKeyDown={e => {
                 if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
@@ -394,7 +355,8 @@ export function ThoughtBlockPeek({
                 <textarea
                   rows={2}
                   value={hypothesisDraft}
-                  onChange={e => setHypothesisDraft(e.target.value)}
+                  disabled={!note}
+                  onChange={e => edit('hypothesis', e.target.value)}
                   onBlur={() => { if (hypothesisDirty && !busy) void handleSaveDocument(); }}
                   onKeyDown={e => {
                     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
@@ -429,7 +391,8 @@ export function ThoughtBlockPeek({
                 <textarea
                   rows={2}
                   value={conclusionDraft}
-                  onChange={e => setConclusionDraft(e.target.value)}
+                  disabled={!note}
+                  onChange={e => edit('conclusion', e.target.value)}
                   onBlur={() => { if (conclusionDirty && !busy) void handleSaveDocument(); }}
                   onKeyDown={e => {
                     if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
@@ -464,7 +427,7 @@ export function ThoughtBlockPeek({
             ) : (
               <LiveMarkdownEditor
                 value={bodyDraft}
-                onChange={setBodyDraft}
+                onChange={value => edit('body', value)}
                 onSave={() => { if (isDirty && !busy) void handleSaveDocument(); }}
                 onVisLink={onVisLink}
                 placeholder={t('block.markdownPlaceholder')}

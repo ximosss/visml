@@ -790,7 +790,11 @@ def execute(a):
             expected_hash = payload.get("expected_hash")
             force = payload.get("force", expected_hash is None)
             return ideas.update_card(
-                payload["path"], payload["patch"], expected_hash, force=force
+                payload["path"],
+                payload["patch"],
+                expected_hash,
+                force=force,
+                body=payload.get("body"),
             )
         return request("PATCH", "/ideas/properties", payload)
     if cmd == "episode":

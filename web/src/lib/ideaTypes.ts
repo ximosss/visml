@@ -167,6 +167,7 @@ export interface IdeaCreateRequest {
 }
 
 export interface IdeaUpdateRequest {
+  body?: string;
   path: string;
   expected_hash?: string | null;
   force?: boolean;

@@ -797,9 +797,13 @@ def create_app(
     )
 
     def patch_idea_handler(req, path, patch, **kw):
-        if kw.get("force") or "expected_hash" not in kw or kw["expected_hash"] is None:
-            return ideas.update_card(path, patch, force=True)
-        return ideas.update_card(path, patch, kw["expected_hash"])
+        return ideas.update_card(
+            path,
+            patch,
+            kw.get("expected_hash"),
+            force=kw.get("force", False),
+            body=kw.get("body"),
+        )
 
     route("/ideas/properties", "PATCH", patch_idea_handler, c.IdeaPatch)
 

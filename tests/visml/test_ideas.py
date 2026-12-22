@@ -347,3 +347,15 @@ def test_moved_run_redirects_resolve_in_idea_cards_and_deduplicate(experiment):
     assert len(dest_cards) == 1
     assert dest_cards[0]["progress"]["run_count"] == 1
     assert len(dest_cards[0]["runs"]) == 1
+
+
+def test_combined_card_edit_checks_hash_once_and_preserves_external_edits(experiment):
+    card = ideas.create_card("test-project", "Combined")
+    edited = ideas.update_card(
+        card["path"], {"hypothesis": "A"}, card["hash"], body="Evidence\n"
+    )
+    assert edited["body"] == "Evidence\n"
+    assert edited["frontmatter"]["hypothesis"] == "A"
+    with pytest.raises(notes.Conflict):
+        ideas.update_card(card["path"], {"hypothesis": "B"}, card["hash"], body="Stale")
+    assert notes.read_note(card["path"])["hash"] == edited["hash"]
