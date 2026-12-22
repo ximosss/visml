@@ -105,7 +105,57 @@ export function IdeaView({
   const [createError, setCreateError] = useState<string | null>(null);
 
   // Notes sidebar, global navigation, VS Code preview/split/source reader & copy-to-project state
+  const DEFAULT_NOTES_SIDEBAR_WIDTH = 288;
+  const MIN_NOTES_SIDEBAR_WIDTH = 180;
+  const MAX_NOTES_SIDEBAR_WIDTH = 520;
+  const NOTES_SIDEBAR_WIDTH_KEY = 'visml:notes-sidebar-width';
   const [notesSidebarOpen, setNotesSidebarOpen] = useState(true);
+  const [notesSidebarWidth, setNotesSidebarWidth] = useState<number>(() => {
+    try {
+      const raw = window.localStorage.getItem(NOTES_SIDEBAR_WIDTH_KEY);
+      const parsed = raw ? Number(raw) : NaN;
+      if (Number.isFinite(parsed)) {
+        return Math.min(MAX_NOTES_SIDEBAR_WIDTH, Math.max(MIN_NOTES_SIDEBAR_WIDTH, Math.round(parsed)));
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return DEFAULT_NOTES_SIDEBAR_WIDTH;
+  });
+  const [draggingNotesSidebar, setDraggingNotesSidebar] = useState(false);
+  const notesSidebarDragRef = useRef<{ startX: number; startW: number } | null>(null);
+  const notesSidebarWidthRef = useRef(notesSidebarWidth);
+  notesSidebarWidthRef.current = notesSidebarWidth;
+
+  useEffect(() => {
+    if (!draggingNotesSidebar) return;
+    const onMove = (event: MouseEvent) => {
+      const drag = notesSidebarDragRef.current;
+      if (!drag) return;
+      const maxWidth = Math.min(MAX_NOTES_SIDEBAR_WIDTH, Math.max(MIN_NOTES_SIDEBAR_WIDTH, Math.floor(window.innerWidth * 0.55)));
+      const next = Math.min(maxWidth, Math.max(MIN_NOTES_SIDEBAR_WIDTH, Math.round(drag.startW + (event.clientX - drag.startX))));
+      setNotesSidebarWidth(next);
+    };
+    const onUp = () => {
+      notesSidebarDragRef.current = null;
+      setDraggingNotesSidebar(false);
+      try {
+        window.localStorage.setItem(NOTES_SIDEBAR_WIDTH_KEY, String(notesSidebarWidthRef.current));
+      } catch {
+        // ignore storage errors
+      }
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+    document.body.style.cursor = 'col-resize';
+    document.body.style.userSelect = 'none';
+    return () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+      document.body.style.cursor = '';
+      document.body.style.userSelect = '';
+    };
+  }, [draggingNotesSidebar]);
   const [notesScope, setNotesScope] = useState<'current' | 'global'>('current');
   const [allSystemNotes, setAllSystemNotes] = useState<NoteListItem[]>([]);
   const [globalNotesRev, setGlobalNotesRev] = useState(0);
@@ -1206,7 +1256,11 @@ export function IdeaView({
       {section === 'notes' && (
         <div className="flex min-h-0 flex-1 overflow-hidden">
           {notesSidebarOpen && (
-            <aside className="flex w-72 shrink-0 flex-col border-r border-[var(--border-subtle)] bg-[var(--bg-surface)]">
+            <>
+            <aside
+              style={{ width: notesSidebarWidth }}
+              className="flex shrink-0 flex-col bg-[var(--bg-surface)]"
+            >
               <div className="space-y-2.5 border-b border-[var(--border-subtle)] p-3">
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-medium text-[var(--ink-muted)]">{t('notes.sidebarTitle')}</span>
@@ -1441,6 +1495,34 @@ export function IdeaView({
                 )}
               </div>
             </aside>
+            <div
+              role="separator"
+              aria-orientation="vertical"
+              aria-label={t('notes.resizeSidebar')}
+              title={t('notes.resizeSidebar')}
+              onMouseDown={e => {
+                e.preventDefault();
+                notesSidebarDragRef.current = { startX: e.clientX, startW: notesSidebarWidth };
+                setDraggingNotesSidebar(true);
+              }}
+              onDoubleClick={() => {
+                setNotesSidebarWidth(DEFAULT_NOTES_SIDEBAR_WIDTH);
+                try {
+                  window.localStorage.setItem(NOTES_SIDEBAR_WIDTH_KEY, String(DEFAULT_NOTES_SIDEBAR_WIDTH));
+                } catch {
+                  // ignore storage errors
+                }
+              }}
+              className="group relative w-px shrink-0 cursor-col-resize bg-[var(--border-subtle)] transition-colors hover:bg-[var(--accent)]"
+            >
+              <div
+                className={cn(
+                  'absolute inset-y-0 -left-1 -right-1 z-20',
+                  draggingNotesSidebar && 'bg-[var(--accent)]/20',
+                )}
+              />
+            </div>
+            </>
           )}
 
           {/* Main Notes Reader / Split Editor Pane */}
@@ -1452,7 +1534,7 @@ export function IdeaView({
                     <PanelLeftOpen className="h-4 w-4" />
                   </Button>
                 )}
-                {noteFile && renamingInHeader && renamingNotePath === noteFile.path ? (
+                {noteFile && renamingInHeader && renamingNotePath === noteFile.path && (
                   <form
                     onSubmit={e => {
                       e.preventDefault();
@@ -1460,9 +1542,6 @@ export function IdeaView({
                     }}
                     className="flex min-w-0 items-center gap-1"
                   >
-                    <span className="hidden truncate font-mono-num text-xs text-[var(--ink-muted)] sm:inline">
-                      {noteFile.path.slice(0, noteFile.path.lastIndexOf('/') + 1)}
-                    </span>
                     <Input
                       value={renameNoteDraft}
                       onChange={e => setRenameNoteDraft(e.target.value)}
@@ -1480,23 +1559,6 @@ export function IdeaView({
                       <X className="h-3.5 w-3.5" />
                     </Button>
                   </form>
-                ) : (
-                  <>
-                    <span className="truncate font-mono-num text-xs text-[var(--ink-secondary)]">
-                      {noteFile?.path ?? t('notes.sidebarTitle')}
-                    </span>
-                    {noteFile && !isForeignNote && (
-                      <Button
-                        size="icon-sm"
-                        variant="ghost"
-                        onClick={() => startRenameNote(noteFile.path, true)}
-                        title={t('notes.renameNote')}
-                        aria-label={t('notes.renameNote')}
-                      >
-                        <Pencil className="h-3.5 w-3.5 text-[var(--ink-muted)]" />
-                      </Button>
-                    )}
-                  </>
                 )}
                 {noteDirty && (
                   <span
@@ -1523,6 +1585,18 @@ export function IdeaView({
                     >
                       <Save className="h-3.5 w-3.5" />
                       <span>{savingNote ? t('common.saving') : t('notes.saveChanges')}</span>
+                    </Button>
+                  )}
+
+                  {!isForeignNote && !renamingInHeader && (
+                    <Button
+                      size="icon-sm"
+                      variant="ghost"
+                      onClick={() => startRenameNote(noteFile.path, true)}
+                      title={t('notes.renameNote')}
+                      aria-label={t('notes.renameNote')}
+                    >
+                      <Pencil className="h-3.5 w-3.5 text-[var(--ink-muted)]" />
                     </Button>
                   )}
 

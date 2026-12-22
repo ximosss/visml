@@ -28,6 +28,7 @@
     "src/lib/colors.ts",
     "src/lib/i18nDict.ts",
     "src/lib/boards.ts",
+    "src/lib/markdown.ts",
     "src/lib/markdownOutline.ts",
     "src/lib/runExplorer.ts",
     "src/lib/tables.ts",

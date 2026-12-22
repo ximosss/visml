@@ -270,7 +270,7 @@ export function MarkdownSplitReader({
             : (headings.length > 1 ? 'py-8 pl-12 pr-10' : 'px-10 py-8'),
         )}
       >
-        <div className={cn('mx-auto', mode === 'split' ? 'max-w-[66ch]' : 'max-w-[74ch]')}>
+        <div className={cn('mx-auto', mode === 'split' ? 'max-w-none' : 'max-w-[92ch]')}>
           {frontmatterMeta.length > 0 && (
             <div className="mb-5 flex flex-wrap items-center gap-1.5 border-b border-[var(--border-subtle)] pb-3">
               {frontmatterMeta.map(entry => (

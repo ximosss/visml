@@ -24,6 +24,7 @@ export function splitMarkdownBlocks(markdown: string): string[] {
   const blocks: string[] = [];
   let buf: string[] = [];
   let inFence = false;
+  let mathDelim: '$$' | '\\[' | null = null;
 
   const flush = () => {
     if (buf.length > 0) {
@@ -34,7 +35,7 @@ export function splitMarkdownBlocks(markdown: string): string[] {
 
   for (const line of lines) {
     const trimmed = line.trim();
-    if (trimmed.startsWith('```') || trimmed.startsWith('~~~')) {
+    if (!mathDelim && (trimmed.startsWith('```') || trimmed.startsWith('~~~'))) {
       if (!inFence && buf.length > 0) flush();
       buf.push(line);
       inFence = !inFence;
@@ -44,6 +45,31 @@ export function splitMarkdownBlocks(markdown: string): string[] {
     if (inFence) {
       buf.push(line);
       continue;
+    }
+    if (mathDelim) {
+      buf.push(line);
+      if ((mathDelim === '$$' && trimmed.endsWith('$$')) || (mathDelim === '\\[' && trimmed.endsWith('\\]'))) {
+        mathDelim = null;
+        flush();
+      }
+      continue;
+    }
+    if (trimmed.startsWith('$$')) {
+      const closedOnSameLine = trimmed.length > 2 && trimmed.endsWith('$$');
+      if (!closedOnSameLine) {
+        if (buf.length > 0) flush();
+        buf.push(line);
+        mathDelim = '$$';
+        continue;
+      }
+    } else if (trimmed.startsWith('\\[')) {
+      const closedOnSameLine = trimmed.length > 2 && trimmed.endsWith('\\]');
+      if (!closedOnSameLine) {
+        if (buf.length > 0) flush();
+        buf.push(line);
+        mathDelim = '\\[';
+        continue;
+      }
     }
     if (trimmed === '') {
       flush();

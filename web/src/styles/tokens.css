@@ -250,6 +250,23 @@
   color: var(--ink-secondary);
   font-weight: 500;
 }
+.prose-notebook .katex {
+  font-size: 1.03em;
+  color: inherit;
+}
+.prose-notebook .nb-math-block,
+.prose-notebook .nb-math-display {
+  display: block;
+  overflow-x: auto;
+  overflow-y: hidden;
+  max-width: 100%;
+  margin: 0.7rem 0;
+  padding: 0.25rem 0;
+}
+.prose-notebook .nb-math-block > .katex-display,
+.prose-notebook .nb-math-display > .katex-display {
+  margin: 0;
+}
 
 /* Smooth Radix micro-animations */
 @keyframes nbFadeIn {

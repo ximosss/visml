@@ -34,6 +34,15 @@ export function makeHeadingSlugger(): (rawText: string) => string {
   };
 }
 
+/** Normalizes raw Markdown heading text for consistent outline labels and anchor slugs. */
+export function normalizeHeadingText(raw: string): string {
+  return raw
+    .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/[`*_~]/g, '')
+    .trim();
+}
+
 /** Extracts H1–H4 headings outside fenced code blocks for VS Code-style outline navigation. */
 export function extractMarkdownHeadings(markdown: string): MarkdownHeading[] {
   const body = stripYamlFrontmatter(markdown).replace(/\r\n/g, '\n');
@@ -52,11 +61,7 @@ export function extractMarkdownHeadings(markdown: string): MarkdownHeading[] {
     if (inFence) continue;
     const match = /^(#{1,4})\s+(.+?)\s*#*\s*$/.exec(line);
     if (!match) continue;
-    const text = match[2]
-      .replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1')
-      .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
-      .replace(/[`*_~]/g, '')
-      .trim();
+    const text = normalizeHeadingText(match[2]);
     if (!text) continue;
     headings.push({
       id: slug(text),
