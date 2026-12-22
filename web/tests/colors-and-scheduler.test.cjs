@@ -7,7 +7,10 @@ const {
   SERIES_PALETTE_LIGHT,
   buildGroupColorMap,
   buildRunColorMap,
+  formatCompactNumber,
 } = require('../.test-build/lib/colors.js');
+
+const { extractCardFrontmatterSummary } = require('../.test-build/lib/markdownOutline.js');
 
 const {
   HEAVY_RUN_BYTES_THRESHOLD,
@@ -36,6 +39,37 @@ test('SwanLab light and dark palettes have 16 distinct matte swatches and 10 Tie
   assert.equal(SERIES_PALETTE_DARK.length, 16);
   assert.equal(new Set(SERIES_PALETTE_LIGHT).size, 16);
   assert.equal(new Set(SERIES_PALETTE_DARK).size, 16);
+});
+
+test('formatCompactNumber scales billions, trillions, scientific notation, and tiny floats cleanly', () => {
+  assert.equal(formatCompactNumber(0), '0');
+  assert.equal(formatCompactNumber(Number.NaN), '—');
+  assert.equal(formatCompactNumber(Number.POSITIVE_INFINITY), '—');
+  assert.equal(formatCompactNumber(1.23456789e-9), '1.23e-9');
+  assert.equal(formatCompactNumber(0.70617, 5), '0.70617');
+  assert.equal(formatCompactNumber(49000), '49.0k');
+  assert.equal(formatCompactNumber(2_500_000), '2.5M');
+  assert.equal(formatCompactNumber(3_450_000_000), '3.45B');
+  assert.equal(formatCompactNumber(9_876_543_210_123.5), '9.88T');
+  assert.equal(formatCompactNumber(-15_000_000_000_000), '-15T');
+  assert.equal(formatCompactNumber(2.5e16), '2.50e+16');
+});
+
+test('extractCardFrontmatterSummary parses title, hypothesis, and conclusion for body-less card notes', () => {
+  const md = `---
+id: idea-1
+title: Check precision
+hypothesis: Floats roundtrip cleanly
+conclusion: Verified exact float64
+status: done
+---
+`;
+  assert.deepEqual(extractCardFrontmatterSummary(md), {
+    title: 'Check precision',
+    hypothesis: 'Floats roundtrip cleanly',
+    conclusion: 'Verified exact float64',
+  });
+  assert.equal(extractCardFrontmatterSummary('# Plain markdown\n\nNo frontmatter'), null);
 });
 
 test('visible-set priority prevents collisions on large 68-run projects', () => {

@@ -328,6 +328,9 @@ export function formatCompactNumber(value: number | null | undefined, digits = 3
   if (value === null || value === undefined || !Number.isFinite(value)) return '—';
   const abs = Math.abs(value);
   if (abs === 0) return '0';
+  if (abs >= 1e15) return value.toExponential(2);
+  if (abs >= 1e12) return `${Number((value / 1e12).toFixed(2))}T`;
+  if (abs >= 1e9) return `${Number((value / 1e9).toFixed(2))}B`;
   if (abs >= 1e6) return `${(value / 1e6).toFixed(1)}M`;
   if (abs >= 10000) return `${(value / 1000).toFixed(1)}k`;
   if (abs < 0.001) return value.toExponential(2);

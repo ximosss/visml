@@ -145,8 +145,11 @@ export function IdeaView({
     [snapshot],
   );
 
+  const [hasBoardsNote, setHasBoardsNote] = useState<boolean | null>(null);
+
   // Keep newNotePath and open modal state synced when switching projects
   useEffect(() => {
+    setHasBoardsNote(null);
     setNewNotePath(`projects/${projectId}/notes/note.md`);
     setSelectedCardKey(null);
     setSelectedNotePath(null);
@@ -154,8 +157,14 @@ export function IdeaView({
     setNoteDraft('');
   }, [projectId]);
 
-  // Load persisted project boards definition
+  // Load persisted project boards definition only when the board file exists (avoids 404 noise)
   useEffect(() => {
+    if (hasBoardsNote === null) return;
+    if (!hasBoardsNote) {
+      boardsHashRef.current = null;
+      setBoardsDoc(defaultProjectBoards());
+      return;
+    }
     const ctrl = new AbortController();
     boardsHashRef.current = null;
     api
@@ -172,7 +181,7 @@ export function IdeaView({
         }
       });
     return () => ctrl.abort();
-  }, [api, projectId]);
+  }, [api, projectId, hasBoardsNote]);
 
   const persistBoards = useCallback(async (nextDoc: ProjectBoardsDoc) => {
     setBoardsDoc(nextDoc);
@@ -183,6 +192,7 @@ export function IdeaView({
         boardsHashRef.current,
       );
       boardsHashRef.current = saved.hash;
+      setHasBoardsNote(true);
     } catch {
       try {
         const fresh = await api.readNote(boardsNotePath(projectId));
@@ -215,6 +225,8 @@ export function IdeaView({
       .listNotes(undefined, ctrl.signal)
       .then(list => {
         if (!ctrl.signal.aborted) {
+          const targetBoardPath = boardsNotePath(projectId);
+          setHasBoardsNote(list.some(n => n.path === targetBoardPath));
           setAllSystemNotes(list.filter(n => !isInternalBoardNote(n.path)));
         }
       })
@@ -371,6 +383,26 @@ export function IdeaView({
       setSavingNote(false);
     }
   }, [api, noteFile, noteDraft, onRefresh]);
+
+  // Debounced autosave for Notes edits so edits are not silently lost on reload
+  useEffect(() => {
+    if (section !== 'notes' || !noteFile || !noteDirty || savingNote || renamingBusy) return;
+    const timer = window.setTimeout(() => {
+      void handleSaveNote();
+    }, 1000);
+    return () => window.clearTimeout(timer);
+  }, [section, noteFile, noteDirty, savingNote, renamingBusy, handleSaveNote]);
+
+  // Guard reload/close while a note still has unsaved local edits
+  useEffect(() => {
+    if (!noteDirty) return;
+    const onBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = '';
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [noteDirty]);
 
   // VS Code keyboard shortcuts inside Notes view (Cmd/Ctrl+S, Cmd/Ctrl+\, Cmd/Ctrl+Shift+V)
   useEffect(() => {

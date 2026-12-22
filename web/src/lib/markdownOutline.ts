@@ -68,6 +68,28 @@ export function extractMarkdownHeadings(markdown: string): MarkdownHeading[] {
   return headings;
 }
 
+export interface CardFrontmatterSummary {
+  title?: string;
+  hypothesis?: string;
+  conclusion?: string;
+}
+
+/** Extracts Idea card title/hypothesis/conclusion from YAML frontmatter for previewing body-less card files. */
+export function extractCardFrontmatterSummary(markdown: string): CardFrontmatterSummary | null {
+  const match = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(markdown || '');
+  if (!match) return null;
+  const out: CardFrontmatterSummary = {};
+  for (const line of match[1].split(/\r?\n/)) {
+    const kv = /^(title|hypothesis|conclusion):\s*(.+?)\s*$/.exec(line);
+    if (!kv) continue;
+    const key = kv[1] as keyof CardFrontmatterSummary;
+    const rawVal = kv[2].replace(/^['"]|['"]$/g, '').trim();
+    if (!rawVal || rawVal === 'null' || rawVal === '""' || rawVal === "''") continue;
+    out[key] = rawVal;
+  }
+  return out.title || out.hypothesis || out.conclusion ? out : null;
+}
+
 /** Parses simple displayable scalar frontmatter fields for quiet preview badges (omits project, shown in header path). */
 export function extractPreviewFrontmatter(markdown: string): FrontmatterEntry[] {
   const match = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(markdown || '');

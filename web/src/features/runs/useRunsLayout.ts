@@ -155,9 +155,25 @@ export function useRunsLayout(editor: LayoutEditor) {
 
   useEffect(() => {
     if (!layoutLoaded || !saveSeq || conflict.current || edited.current <= saved.current) return;
+    if (delay.current <= 0) {
+      void persist();
+      return;
+    }
     const timer = window.setTimeout(() => { void persist(); }, delay.current);
     return () => window.clearTimeout(timer);
   }, [saveSeq, layoutLoaded, persist]);
+
+  // Warn on tab close/reload while layout edits are still pending or saving.
+  useEffect(() => {
+    const onBeforeUnload = (event: BeforeUnloadEvent) => {
+      if (edited.current > saved.current || write.current !== null) {
+        event.preventDefault();
+        event.returnValue = '';
+      }
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, []);
 
   // Flush pending layout edits whenever the enclosing view deactivates (keep-alive hide or tab hide).
   useOnDeactivate(() => {

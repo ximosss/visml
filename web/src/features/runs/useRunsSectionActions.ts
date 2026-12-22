@@ -133,7 +133,7 @@ export function useRunsSectionActions({
     if (!customSectionNames.includes(name) && !allSectionNames.includes(name)) {
       setCustomSectionNames(prev => [name, ...prev]);
       setSectionOrder(prev => [name, ...prev.filter(s => s !== name)]);
-      markLayoutDirty();
+      markLayoutDirty(0);
     }
   }
 
@@ -212,7 +212,7 @@ export function useRunsSectionActions({
       return changed ? next : prev;
     });
     setExpandedTarget(prev => (prev && prev.section === oldName ? { ...prev, section: newName } : prev));
-    markLayoutDirty();
+    markLayoutDirty(0);
   }
 
   function handleDeleteSection(sectionName: string) {
@@ -262,7 +262,7 @@ export function useRunsSectionActions({
       }
       return prev.filter(vp => (vp.section || DEFAULT_CUSTOM_SECTION) !== sectionName);
     });
-    markLayoutDirty();
+    markLayoutDirty(0);
   }
 
   function moveSummaryTableBy(sectionName: string, key: string, delta: -1 | 1) {
@@ -379,14 +379,14 @@ export function useRunsSectionActions({
     if (result.mode === 'create') {
       if (customPanelsCount + editedMetricPanels >= 500) return;
       setCustomPanels(prev => [...prev, { ...result.panel, custom: true, pinned: false, section: result.section }]);
-      markLayoutDirty();
+      markLayoutDirty(0);
       return;
     }
     if (result.mode === 'edit-custom-line') {
       setCustomPanels(prev =>
         prev.map(p => (p.id === result.panel.id ? { ...result.panel, custom: true, pinned: false, section: result.section } : p)),
       );
-      markLayoutDirty();
+      markLayoutDirty(0);
       return;
     }
     const origKey = result.originalKey ?? result.panel.metric_keys[0];
@@ -404,7 +404,7 @@ export function useRunsSectionActions({
           : prev,
       );
     }
-    markLayoutDirty();
+    markLayoutDirty(0);
   }
 
   function handleResetLoggedPanel(metricKey: string) {
@@ -414,7 +414,7 @@ export function useRunsSectionActions({
       next.delete(metricKey);
       return next;
     });
-    markLayoutDirty();
+    markLayoutDirty(0);
   }
 
   function handleSaveEditorVizPanel(result: {
@@ -432,12 +432,12 @@ export function useRunsSectionActions({
     if (result.mode === 'edit-viz') {
       setExpandedVizPanel(prev => (prev && prev.id === nextPanel.id ? nextPanel : prev));
     }
-    markLayoutDirty();
+    markLayoutDirty(0);
   }
 
   function handleHideLoggedMetric(metricKey: string) {
     setHiddenMetrics(prev => (prev.includes(metricKey) ? prev : [...prev, metricKey]));
-    markLayoutDirty();
+    markLayoutDirty(0);
   }
 
   function handleConfirmDelete() {
@@ -448,11 +448,11 @@ export function useRunsSectionActions({
     } else if (pendingDelete.kind === 'custom-line') {
       setCustomPanels(prev => prev.filter(p => p.id !== pendingDelete.id));
       setExpandedTarget(prev => (prev?.kind === 'custom' && prev.panelId === pendingDelete.id ? null : prev));
-      markLayoutDirty();
+      markLayoutDirty(0);
     } else if (pendingDelete.kind === 'viz') {
       setVizPanels(prev => prev.filter(p => p.id !== pendingDelete.id));
       setExpandedVizPanel(prev => (prev?.id === pendingDelete.id ? null : prev));
-      markLayoutDirty();
+      markLayoutDirty(0);
     } else if (pendingDelete.kind === 'section') {
       handleDeleteSection(pendingDelete.name);
     }
@@ -462,13 +462,13 @@ export function useRunsSectionActions({
   function handleRestoreHiddenMetric(metricKey: string) {
     setHiddenMetrics(prev => prev.filter(k => k !== metricKey));
     setHiddenUndo(prev => (prev?.key === metricKey ? null : prev));
-    markLayoutDirty();
+    markLayoutDirty(0);
   }
 
   function handleRestoreAllHiddenMetrics() {
     setHiddenMetrics([]);
     setHiddenUndo(null);
-    markLayoutDirty();
+    markLayoutDirty(0);
   }
 
   function handleClearAllPanelOverrides() {
@@ -491,7 +491,7 @@ export function useRunsSectionActions({
         pinned: false,
       })),
     );
-    markLayoutDirty();
+    markLayoutDirty(0);
   }
 
   return {

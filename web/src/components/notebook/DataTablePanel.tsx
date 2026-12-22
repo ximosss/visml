@@ -153,7 +153,11 @@ function renderCellContent(
     return <Badge variant={value ? 'ok' : 'neutral'}>{value ? 'true' : 'false'}</Badge>;
   }
   if (typeof value === 'number') {
-    return <span className="font-mono-num">{formatCompactNumber(value, 4)}</span>;
+    return (
+      <span className="font-mono-num" title={String(value)}>
+        {formatCompactNumber(value, opts.compact ? 5 : 6)}
+      </span>
+    );
   }
   if (typeof value === 'string') {
     return (

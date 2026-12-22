@@ -141,7 +141,27 @@ export function RunsView({
 }: RunsViewProps) {
   const { locale, t } = useI18n();
   const activityScope = useActivityScope();
-  const [viewMode, setViewMode] = useState<'explorer' | 'full-table'>('explorer');
+  const viewModeStorageKey = `visml:runs-view-mode:${projectId}`;
+  const [viewMode, setViewModeState] = useState<'explorer' | 'full-table'>(() => {
+    try {
+      return window.sessionStorage.getItem(`visml:runs-view-mode:${projectId}`) === 'full-table' ? 'full-table' : 'explorer';
+    } catch {
+      return 'explorer';
+    }
+  });
+  const setViewMode = useCallback((next: 'explorer' | 'full-table') => {
+    setViewModeState(next);
+    try {
+      window.sessionStorage.setItem(viewModeStorageKey, next);
+    } catch { /* ignore storage errors */ }
+  }, [viewModeStorageKey]);
+  useEffect(() => {
+    try {
+      setViewModeState(window.sessionStorage.getItem(viewModeStorageKey) === 'full-table' ? 'full-table' : 'explorer');
+    } catch {
+      setViewModeState('explorer');
+    }
+  }, [viewModeStorageKey]);
   const [internalWorkingSetIds, setInternalWorkingSetIds] = useState<Set<string> | null>(null);
   const workingSetIds = controlledWorkingSetIds !== undefined ? controlledWorkingSetIds : internalWorkingSetIds;
   const setWorkingSetIds = useCallback(
@@ -851,7 +871,7 @@ export function RunsView({
             onOpenNewSection={() => setNewSectionOpen(true)} onOpenAddPanel={() => openAddPanelDialog()}
             showSavingIndicator={layout.showSavingIndicator} appliedRange={appliedRange}
             onClearRange={() => { setAppliedRange(null); setRangeDraft(['', '']); }}
-            clickedStepJump={clickedStepJump} hasSampleTables={sampleTableEntries.length > 0}
+            clickedStepJump={clickedStepJump}
             onOpenRolloutsAt={onOpenRolloutsAt} onClearClickedStepJump={() => setClickedStepJump(null)}
             smoothing={layout.smoothing}
             onChangeSmoothing={(val, delayMs = 1500) => { layout.setSmoothing(val); layout.markLayoutDirty(delayMs); }}

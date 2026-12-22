@@ -250,6 +250,33 @@ export function RunTable({
   const extraCoreCols = fullWidth ? 4 : 2;
   const pageCount = Math.max(1, Math.ceil(total / PAGE_SIZE));
 
+  const duplicateConfigShorts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const key of activeConfigCols) {
+      const short = key.split('.').pop() ?? key;
+      counts.set(short, (counts.get(short) ?? 0) + 1);
+    }
+    return new Set([...counts.entries()].filter(([, n]) => n > 1).map(([k]) => k));
+  }, [activeConfigCols]);
+
+  const duplicateSummaryShorts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const key of activeSummaryCols) {
+      const short = key.split('/').pop() ?? key;
+      counts.set(short, (counts.get(short) ?? 0) + 1);
+    }
+    return new Set([...counts.entries()].filter(([, n]) => n > 1).map(([k]) => k));
+  }, [activeSummaryCols]);
+
+  const configHeaderLabel = (key: string) => {
+    const short = key.split('.').pop() ?? key;
+    return duplicateConfigShorts.has(short) ? key : short;
+  };
+  const summaryHeaderLabel = (key: string) => {
+    const short = key.split('/').pop() ?? key;
+    return duplicateSummaryShorts.has(short) ? key : short;
+  };
+
   const runColSpecs = useMemo<ColumnSpec[]>(() => {
     const specs: ColumnSpec[] = [
       { id: 'name', defaultWidth: fullWidth ? 260 : 190, minWidth: 120, maxWidth: 960 },
@@ -257,30 +284,32 @@ export function RunTable({
     ];
     if (fullWidth) {
       specs.push(
-        { id: 'rows', defaultWidth: 96, minWidth: 68, maxWidth: 240 },
+        { id: 'rows', defaultWidth: 112, minWidth: 76, maxWidth: 240 },
         { id: 'groups', defaultWidth: 150, minWidth: 84, maxWidth: 480 },
       );
     }
     for (const key of activeConfigCols) {
       const short = key.split('.').pop() ?? key;
+      const label = duplicateConfigShorts.has(short) ? key : short;
       specs.push({
         id: `cfg:${key}`,
-        defaultWidth: Math.min(220, Math.max(120, short.length * 7 + 36)),
+        defaultWidth: Math.min(220, Math.max(120, label.length * 7 + 36)),
         minWidth: 76,
         maxWidth: 640,
       });
     }
     for (const key of activeSummaryCols) {
       const short = key.split('/').pop() ?? key;
+      const label = duplicateSummaryShorts.has(short) ? key : short;
       specs.push({
         id: `sum:${key}`,
-        defaultWidth: Math.min(220, Math.max(124, short.length * 7 + 36)),
+        defaultWidth: Math.min(220, Math.max(124, label.length * 7 + 36)),
         minWidth: 76,
         maxWidth: 640,
       });
     }
     return specs;
-  }, [fullWidth, activeConfigCols, activeSummaryCols]);
+  }, [fullWidth, activeConfigCols, activeSummaryCols, duplicateConfigShorts, duplicateSummaryShorts]);
   const runColResize = useResizableColumns(runColSpecs, fullWidth ? 'runs:full' : 'runs:compact');
 
   return (
@@ -595,7 +624,7 @@ export function RunTable({
               {activeConfigCols.map(key => (
                 <ResizableTableHead key={`cfg:${key}`} colId={`cfg:${key}`} resize={runColResize} className="whitespace-nowrap" title={`config.${key}`}>
                   <button type="button" onClick={() => toggleSort(`cfg:${key}`)} className="inline-flex max-w-full items-center gap-1 truncate hover:text-[var(--ink-primary)] cursor-pointer">
-                    <span className="truncate">{key.split('.').pop() ?? key}</span>
+                    <span className="truncate">{configHeaderLabel(key)}</span>
                     {renderSortIcon(`cfg:${key}`)}
                   </button>
                 </ResizableTableHead>
@@ -603,7 +632,7 @@ export function RunTable({
               {activeSummaryCols.map(key => (
                 <ResizableTableHead key={`sum:${key}`} colId={`sum:${key}`} resize={runColResize} className="whitespace-nowrap" title={`summary.${key}`}>
                   <button type="button" onClick={() => toggleSort(`sum:${key}`)} className="inline-flex max-w-full items-center gap-1 truncate hover:text-[var(--ink-primary)] cursor-pointer">
-                    <span className="truncate">{key.split('/').pop() ?? key}</span>
+                    <span className="truncate">{summaryHeaderLabel(key)}</span>
                     {renderSortIcon(`sum:${key}`)}
                   </button>
                 </ResizableTableHead>

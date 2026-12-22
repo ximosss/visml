@@ -148,13 +148,13 @@ External coding agents (Codex, Claude Code, Antigravity, etc.) use [`.agents/ski
 
 ## 4. Notebook UI Overview
 
-- **FrontPage & Overview**: Switch recent projects, edit project brief/repo/primary metric/target/baseline run, and jump straight into Run Groups.
+- **FrontPage & Overview**: Switch recent projects, edit project name/brief/repo path, manage Run Groups, and jump straight into Workspace comparisons.
 - **Ideas & Notes (`#/p/{p}/idea`)**: Multi-board Thought Blocks (**Board / List / Lineage**) persisted in `projects/{p}/.visml-boards.md`, paired with a global/project Markdown tree, split reader, and live editor.
   - **Draft recovery**: Closing a card flushes edits without discarding the session. Unacknowledged content is stored in IndexedDB for same-tab reload recovery, scoped by data root, project and card. Reopen the card after a reload. Conflicting edits remain available for review. Disjoint field or line changes merge automatically, but stale accept/drop decisions require a fresh review. If browser storage is disabled, keep the tab open until saved.
   - **Human-in-the-loop review**: Idea cards surface structured **Hypothesis** & **Conclusion** fields with clickable `vis://` evidence pills, enter **Needs review** once linked runs complete, and support one-click **Accept & conclude** / **Drop** decisions with serialized CAS saves (combined frontmatter + Markdown body commit without losing edits typed while a save is in flight).
 - **Workspace (`#/p/{p}/workspace/{metrics|rollouts|artifacts}`)**:
   - **Shared 4-layer Run Explorer**: Group/Working Set scope → multi-rule filter/group/sort → hover Eye visibility & Solo Focus → Checkbox batch actions.
-  - **Metrics**: Auto-sectioned charts with SwanLab 16-color matte palette, drag-and-drop panel/section ordering, live-preview Panel Editor, inline summary tables, Seed Aggregate bands (adaptive display sampling with exact `peak_std` computed across all common observations in the selected range), cross-project `vis://` range/single-step jumps, and click-step jump to Rollouts.
+  - **Metrics**: Auto-sectioned charts with SwanLab 16-color matte palette, drag-and-drop panel/section ordering, live-preview Panel Editor, inline summary tables, Seed Aggregate bands (adaptive display sampling with exact `peak_std` computed across all common observations in the selected range), cross-project `vis://` range/single-step jumps (selectors address logged internal `step` indices), and click-step jump to Rollouts.
   - **Rollouts**: Unified `Traces` (raw verbatim collapsible Trace Viewer + token heatmaps) and `Samples` (lazy-loaded collapsible multimodal tables backed by hot/cold split `samples-v2` sidecars) with row-centric side-by-side comparison and live snapshot paging.
   - **Artifacts**: Local model/dataset versions, aliases, sizes, and run input/output lineage.
 - **Open in Tab**: Panels, tables, runs, traces, samples, and side-by-side comparisons open as self-contained URL tabs (`#/p/{p}/run/{r}`, `#/p/{p}/view/{kind}?...`) that survive browser refreshes.

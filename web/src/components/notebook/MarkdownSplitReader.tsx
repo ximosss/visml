@@ -3,7 +3,8 @@ import { Link2, Unlink2 } from 'lucide-react';
 import { cn } from '../../lib/cn';
 import { useI18n } from '../../lib/i18n';
 import {
-  extractMarkdownHeadings, extractPreviewFrontmatter, type MarkdownHeading,
+  extractCardFrontmatterSummary, extractMarkdownHeadings, extractPreviewFrontmatter,
+  stripYamlFrontmatter, type MarkdownHeading,
 } from '../../lib/markdownOutline';
 import { MarkdownView } from './MarkdownView';
 
@@ -53,6 +54,8 @@ export function MarkdownSplitReader({
 
   const lineCount = useMemo(() => (value ? value.split('\n').length : 1), [value]);
   const frontmatterMeta = useMemo(() => extractPreviewFrontmatter(value), [value]);
+  const cardFrontmatter = useMemo(() => extractCardFrontmatterSummary(value), [value]);
+  const bodyText = useMemo(() => stripYamlFrontmatter(value).trim(), [value]);
   const headings = useMemo<MarkdownHeading[]>(() => extractMarkdownHeadings(value), [value]);
 
   const updateActiveHeading = useCallback(() => {
@@ -185,7 +188,7 @@ export function MarkdownSplitReader({
   const previewSurface = (
     <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden bg-[var(--bg-surface)]">
       {/* Codex-style left-edge floating tick-bar outline (expands on hover) */}
-      {headings.length > 0 && (
+      {headings.length > 1 && (
         <div
           className="absolute left-2.5 top-1/2 z-20 -translate-y-1/2"
           onMouseEnter={() => setOutlineHover(true)}
@@ -263,8 +266,8 @@ export function MarkdownSplitReader({
         className={cn(
           'flex-1 overflow-y-auto',
           mode === 'split'
-            ? (headings.length > 0 ? 'py-6 pl-10 pr-6' : 'px-7 py-6')
-            : (headings.length > 0 ? 'py-8 pl-12 pr-10' : 'px-10 py-8'),
+            ? (headings.length > 1 ? 'py-6 pl-10 pr-6' : 'px-7 py-6')
+            : (headings.length > 1 ? 'py-8 pl-12 pr-10' : 'px-10 py-8'),
         )}
       >
         <div className={cn('mx-auto', mode === 'split' ? 'max-w-[66ch]' : 'max-w-[74ch]')}>
@@ -282,11 +285,30 @@ export function MarkdownSplitReader({
               ))}
             </div>
           )}
-          {value.trim() ? (
-            <MarkdownView content={value} onVisLink={onVisLink} />
-          ) : (
-            <p className="text-sm text-[var(--ink-muted)]">{placeholder || t('common.empty')}</p>
+          {cardFrontmatter && !bodyText && (
+            <div className="mb-5 space-y-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-subtle)]/45 p-4 text-sm">
+              {cardFrontmatter.title && (
+                <h1 className="text-lg font-semibold text-[var(--ink-primary)]">{cardFrontmatter.title}</h1>
+              )}
+              {cardFrontmatter.hypothesis && (
+                <div className="space-y-1">
+                  <div className="text-xs font-medium text-[var(--ink-muted)]">Hypothesis</div>
+                  <MarkdownView content={cardFrontmatter.hypothesis} onVisLink={onVisLink} />
+                </div>
+              )}
+              {cardFrontmatter.conclusion && (
+                <div className="space-y-1">
+                  <div className="text-xs font-medium text-[var(--ink-muted)]">Conclusion</div>
+                  <MarkdownView content={cardFrontmatter.conclusion} onVisLink={onVisLink} />
+                </div>
+              )}
+            </div>
           )}
+          {bodyText ? (
+            <MarkdownView content={value} onVisLink={onVisLink} />
+          ) : !cardFrontmatter ? (
+            <p className="text-sm text-[var(--ink-muted)]">{placeholder || t('common.empty')}</p>
+          ) : null}
         </div>
       </div>
     </div>
