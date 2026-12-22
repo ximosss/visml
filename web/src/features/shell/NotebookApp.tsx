@@ -1,4 +1,5 @@
-import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { draftStore } from '../../lib/draftDisk';
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import {
   Api, type ConnectionStatus, type ExplorerPrefsRecord,
   type IndexingProgress, type LayoutRecord, type Metric, type MetricJumpIntent,
@@ -123,6 +124,15 @@ function NotebookAppShell({ api }: { api: Api }) {
       translate(locale, key, params),
     [locale],
   );
+
+  const drafts = draftStore(api);
+  const alerts = useSyncExternalStore(drafts.subscribe, drafts.getAlerts);
+  useEffect(() => {
+    if (!alerts.some(item => item.get().storageError && item.dirty)) return;
+    const warn = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = true; };
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  }, [alerts]);
 
   // Global dialogs
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -680,6 +690,20 @@ function NotebookAppShell({ api }: { api: Api }) {
             }}
           />
 
+          {alerts.map(session => {
+            const { file, draft, conflict, error } = session.get();
+            if (!file) return null;
+            return (
+              <div key={session.key} role="alert" className="flex items-center gap-3 border-b px-4 py-2 text-xs">
+                <span className="truncate">{draft.title} · {conflict ? t('block.conflict') : error || t('block.diskError')}</span>
+                <button className="underline" onClick={() => {
+                  setPendingIdeaCardId(String(file.frontmatter.id));
+                  navigateHash(String(file.frontmatter.project), 'idea');
+                }}>{t('block.recover')}</button>
+                <button className="underline" onClick={() => void navigator.clipboard.writeText(JSON.stringify(draft, null, 2))}>{t('block.copyDraft')}</button>
+              </div>
+            );
+          })}
           <Suspense fallback={<div className="p-5 text-xs text-[var(--ink-muted)]" role="status">{t('common.loading')}</div>}>
             <main className="flex min-h-0 flex-1 overflow-hidden">
               <NotebookErrorBoundary key={projectId || 'home'}>

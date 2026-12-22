@@ -359,3 +359,28 @@ def test_combined_card_edit_checks_hash_once_and_preserves_external_edits(experi
     with pytest.raises(notes.Conflict):
         ideas.update_card(card["path"], {"hypothesis": "B"}, card["hash"], body="Stale")
     assert notes.read_note(card["path"])["hash"] == edited["hash"]
+
+
+def test_draft_scope_is_stable_and_not_a_path(experiment):
+    card = ideas.create_card("test-project", "Card")
+    first = ideas.cards("test-project")[0]["draft_scope"]
+    ideas.update_card(card["path"], {"title": "New title"}, card["hash"])
+    assert first and first == ideas.cards("test-project")[0]["draft_scope"]
+    assert str(notes.root()) not in first
+
+
+def test_write_ack_is_the_committed_revision(monkeypatch):
+    from contextlib import contextmanager
+
+    lock = notes.write_lock
+
+    @contextmanager
+    def concurrent_writer():
+        with lock():
+            yield
+        notes.safe_path("notes/ack.md").write_text("next writer")
+
+    monkeypatch.setattr(notes, "write_lock", concurrent_writer)
+    result = notes.write_note("notes/ack.md", "mine")
+    assert result["text"] == "mine"
+    assert notes.read_note("notes/ack.md")["text"] == "next writer"

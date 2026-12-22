@@ -150,6 +150,7 @@ External coding agents (Codex, Claude Code, Antigravity, etc.) use [`.agents/ski
 
 - **FrontPage & Overview**: Switch recent projects, edit project brief/repo/primary metric/target/baseline run, and jump straight into Run Groups.
 - **Ideas & Notes (`#/p/{p}/idea`)**: Multi-board Thought Blocks (**Board / List / Lineage**) persisted in `projects/{p}/.visml-boards.md`, paired with a global/project Markdown tree, split reader, and live editor.
+  - **Draft recovery**: Closing a card flushes edits without discarding the session. Unacknowledged content is stored in IndexedDB for same-tab reload recovery, scoped by data root, project and card. Reopen the card after a reload. Conflicting edits remain available for review. Disjoint field or line changes merge automatically, but stale accept/drop decisions require a fresh review. If browser storage is disabled, keep the tab open until saved.
   - **Human-in-the-loop review**: Idea cards surface structured **Hypothesis** & **Conclusion** fields with clickable `vis://` evidence pills, enter **Needs review** once linked runs complete, and support one-click **Accept & conclude** / **Drop** decisions with serialized CAS saves (combined frontmatter + Markdown body commit without losing edits typed while a save is in flight).
 - **Workspace (`#/p/{p}/workspace/{metrics|rollouts|artifacts}`)**:
   - **Shared 4-layer Run Explorer**: Group/Working Set scope → multi-rule filter/group/sort → hover Eye visibility & Solo Focus → Checkbox batch actions.

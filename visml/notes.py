@@ -441,7 +441,8 @@ def write_note(name, text, expected_hash=None, *, force=False):
                 os.unlink(tmp)
         _evict_note_cache(root(), name, path.relative_to(root()).as_posix())
         result = git_commit(path)
-    return {**read_note(name), **result}
+        # Acknowledge exactly this revision before the next writer enters.
+        return {**read_note(name), **result}
 
 
 def delete_note(name):

@@ -1,10 +1,11 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useSyncExternalStore } from 'react';
 import {
   CheckCircle2, FileText, Layers, Link2, RotateCcw, Save, XCircle,
 } from 'lucide-react';
-import type { Api, IdeaStatus, NoteFile, RunGroup } from '../../lib/api';
+import type { Api, IdeaStatus, RunGroup } from '../../lib/api';
 import type { ThoughtBlock } from '../../lib/thoughtBlocks';
-import { type IdeaDraft, readDraft, saveDraft } from '../../lib/ideaDraft';
+import { readDraft, type IdeaDraft } from '../../lib/ideaDraft';
+import { draftStore } from '../../lib/draftDisk';
 import { runColor, shortRunLabel } from '../../lib/colors';
 import { useI18n } from '../../lib/i18n';
 import { Badge } from '../../components/ui/badge';
@@ -60,7 +61,11 @@ interface UnifiedCardLink {
  * Humans edit title + freeform Markdown while agent-linked runs, cards, and notes
  * surface as clickable context pills.
  */
-export function ThoughtBlockPeek({
+export function ThoughtBlockPeek(props: ThoughtBlockPeekProps) {
+  return props.block ? <CardEditor {...props} block={props.block} /> : null;
+}
+
+function CardEditor({
   api,
   block,
   allBlocks,
@@ -72,56 +77,19 @@ export function ThoughtBlockPeek({
   onChanged,
   onOpenGroupInRuns,
   onVisLink,
-}: ThoughtBlockPeekProps) {
+}: ThoughtBlockPeekProps & { block: ThoughtBlock }) {
   const { t } = useI18n();
-  const [note, setNote] = useState<NoteFile | null>(null);
-  const [draft, setDraft] = useState<IdeaDraft>({
-    title: '', hypothesis: '', conclusion: '', body: '',
-  });
-  const draftRef = useRef(draft);
-  const fileRef = useRef<NoteFile | null>(null);
+  const { card } = block;
+  const session = draftStore(api).session(card);
+  const { file: note, draft, saving: busy, error, conflict, conflicts, storageError } =
+    useSyncExternalStore(session.subscribe, session.get);
   const { title: titleDraft, hypothesis: hypothesisDraft, conclusion: conclusionDraft, body: bodyDraft } = draft;
+  const edit = (key: keyof IdeaDraft, value: string) => session.edit(key, value);
 
-  function changeDraft(next: IdeaDraft) {
-    draftRef.current = next;
-    setDraft(next);
-  }
-
-  function edit(field: keyof IdeaDraft, value: string) {
-    changeDraft({ ...draftRef.current, [field]: value });
-  }
-
-  function acknowledge(file: NoteFile, saved: IdeaDraft) {
-    fileRef.current = file;
-    setNote(file);
-    changeDraft(saved);
-  }
-
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  const cardPath = block?.card.path ?? null;
-  const cardHash = block?.card.hash ?? null;
-  const isDirtyRef = useRef(false);
-  const savingRef = useRef(false);
-
-  useEffect(() => {
-    if (!cardPath || cardHash === fileRef.current?.hash || isDirtyRef.current || savingRef.current) return;
-    const ctrl = new AbortController();
-    const before = draftRef.current;
-    api
-      .readNote(cardPath, ctrl.signal)
-      .then(file => {
-        if (ctrl.signal.aborted || savingRef.current || draftRef.current !== before) return;
-        acknowledge(file, readDraft(file));
-        setError(null);
-      })
-      .catch(err => {
-        if (err instanceof Error && err.name === 'AbortError') return;
-        setError(err instanceof Error ? err.message : 'Failed to load card');
-      });
-    return () => ctrl.abort();
-  }, [api, cardPath, cardHash]);
+  useEffect(() => { void session.open(card.path); }, [session, card.path, card.hash]);
+  useEffect(() => () => {
+    if (session.dirty) void session.flush();
+  }, [session]);
 
   const groupNameMap = useMemo(() => {
     const map = new Map<string, string>();
@@ -189,8 +157,6 @@ export function ThoughtBlockPeek({
     return items;
   }, [block, allBlocks]);
 
-  if (!block) return null;
-  const { card } = block;
   const fm = card.frontmatter;
   const saved = note ? readDraft(note) : draft;
   const bodyDirty = bodyDraft !== saved.body;
@@ -212,7 +178,7 @@ export function ThoughtBlockPeek({
   const conclusionDirty = conclusionDraft !== saved.conclusion;
   const frontmatterDirty = titleDirty || hypothesisDirty || conclusionDirty;
   const isDirty = bodyDirty || frontmatterDirty;
-  isDirtyRef.current = isDirty;
+
 
   const hypothesisLinks = extractVisLinks(hypothesisDraft);
   const conclusionLinks = extractVisLinks(conclusionDraft);
@@ -226,19 +192,8 @@ export function ThoughtBlockPeek({
     || relatedNotes.length > 0;
 
   async function handleSaveDocument(statusOverride?: IdeaStatus) {
-    if (!fileRef.current || savingRef.current) return;
-    savingRef.current = true;
-    setBusy(true);
-    setError(null);
-    try {
-      await saveDraft(api, fileRef.current, () => draftRef.current, acknowledge, statusOverride);
-      onChanged();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to save');
-    } finally {
-      savingRef.current = false;
-      setBusy(false);
-    }
+    await session.flush(statusOverride);
+    if (!session.get().error && !session.get().conflict) onChanged();
   }
 
   return (
@@ -261,7 +216,7 @@ export function ThoughtBlockPeek({
               <Button
                 size="sm"
                 variant="ghost"
-                disabled={busy || !note}
+                disabled={busy || !note || !!conflict}
                 onMouseDown={e => e.preventDefault()}
                 onClick={() => void handleSaveDocument('doing')}
                 className="h-7 px-2 text-xs"
@@ -274,7 +229,7 @@ export function ThoughtBlockPeek({
               <Button
                 size="icon-sm"
                 variant="default"
-                disabled={busy || !note}
+                disabled={busy || !note || !!conflict}
                 onMouseDown={e => e.preventDefault()}
                 onClick={() => void handleSaveDocument()}
                 title={busy ? t('common.saving') : t('common.save')}
@@ -289,6 +244,21 @@ export function ThoughtBlockPeek({
         {/* Clean Single-Column Live Markdown Document Canvas */}
         <div className="flex-1 overflow-y-auto px-8 py-7 sm:px-12">
           <div className="mx-auto max-w-[65ch] space-y-5">
+            {storageError && <p role="alert">{t('block.diskError')}</p>}
+            {conflict && (
+              <section role="alert" className="space-y-2 rounded-lg border p-3 text-xs">
+                <strong>{t('block.conflict')}</strong>
+                <p>{t('block.recheck')}</p>
+                <pre className="max-h-44 overflow-auto whitespace-pre-wrap">{JSON.stringify({
+                  ...readDraft(conflict), status: conflict.frontmatter.status,
+                }, null, 2)}</pre>
+                {conflicts.length > 0 && <p>{conflicts.join(', ')}</p>}
+                <div className="flex gap-2">
+                  <Button size="sm" disabled={busy} onClick={() => void session.resolve('local').then(onChanged)}>{t('block.keepDraft')}</Button>
+                  <Button size="sm" disabled={busy} variant="outline" onClick={() => void session.resolve('remote').then(onChanged)}>{t('block.useRemote')}</Button>
+                </div>
+              </section>
+            )}
             {error && (
               <div className="rounded-xl px-3.5 py-2.5 text-xs" style={{ background: 'var(--status-err-soft)', color: 'var(--status-err)' }}>
                 {error}
@@ -305,7 +275,7 @@ export function ThoughtBlockPeek({
                   <Button
                     size="sm"
                     variant="default"
-                    disabled={busy || !note}
+                    disabled={busy || !note || !!conflict}
                     onMouseDown={e => e.preventDefault()}
                     onClick={() => void handleSaveDocument('done')}
                     className="h-7 px-2.5 text-xs"
@@ -316,7 +286,7 @@ export function ThoughtBlockPeek({
                   <Button
                     size="sm"
                     variant="outline"
-                    disabled={busy || !note}
+                    disabled={busy || !note || !!conflict}
                     onMouseDown={e => e.preventDefault()}
                     onClick={() => void handleSaveDocument('dropped')}
                     className="h-7 px-2.5 text-xs"

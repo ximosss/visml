@@ -91,6 +91,7 @@ export interface IdeaFrontmatter {
 }
 
 export interface IdeaCard {
+  draft_scope: string;
   path: string;
   hash: string;
   frontmatter: IdeaFrontmatter;
@@ -169,8 +170,7 @@ export interface IdeaCreateRequest {
 export interface IdeaUpdateRequest {
   body?: string;
   path: string;
-  expected_hash?: string | null;
-  force?: boolean;
+  expected_hash: string;
   patch: Partial<Pick<IdeaFrontmatter, 'title' | 'hypothesis' | 'status' | 'conclusion' | 'groups' | 'runs' | 'related_cards' | 'related_notes' | 'parent' | 'target_steps'>>;
 }
 

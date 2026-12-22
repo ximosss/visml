@@ -719,6 +719,7 @@ def _card(note, *, inventory=None, inventory_by_path=None):
         progress["fraction"] = None
     return {
         "path": note["path"],
+        "draft_scope": digest(str(notes.root().resolve())),
         "hash": note["hash"],
         "frontmatter": copy.deepcopy(fm),
         "id": fm.get("id"),
