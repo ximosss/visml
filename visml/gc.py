@@ -457,6 +457,25 @@ def _verify_item_in_parent(
         raise BackupError(f"[{stage}] File changed during GC ({item.path})")
 
 
+def _project_inventory(root: Path, stage: str) -> list[Path]:
+    # Exhaust the iterator here: a partial inventory is never a valid snapshot.
+    try:
+        return sorted(p for p in root.iterdir() if p.name.endswith(".db"))
+    except OSError as exc:
+        raise BackupError(
+            f"[{stage}] Cannot scan project inventory at {root}: {exc}"
+        ) from exc
+
+
+@contextlib.contextmanager
+def _gc_io_errors(root: Path):
+    """Keep uncategorized OS failures (including lock acquisition) in the GC error contract."""
+    try:
+        yield
+    except OSError as exc:
+        raise BackupError(f"GC filesystem error at {root}: {exc}") from exc
+
+
 def _execute_plan(root: Path, plan: list[_PlanItem], databases) -> None:
     """Recheck the complete snapshot before the first unlink, under all offline locks."""
     pending = _has_pending_inbox_files(root)
@@ -464,10 +483,7 @@ def _execute_plan(root: Path, plan: list[_PlanItem], databases) -> None:
         raise BackupError(pending)
     if os.path.lexists(root / JOURNAL):
         raise PendingRunMove("Pending run move during GC")
-    try:
-        current_dbs = {p for p in root.iterdir() if p.name.endswith(".db")}
-    except OSError as exc:
-        raise BackupError(f"[preflight] Cannot scan project inventory: {exc}") from exc
+    current_dbs = set(_project_inventory(root, "preflight"))
     if current_dbs != {path for _, path, _ in databases}:
         raise BackupError("[preflight] Project inventory changed during GC")
     for _, _, conn in databases:
@@ -526,7 +542,7 @@ def collect_garbage(
         raise BackupError(
             "Unverified filesystem identity: only GC preview (--dry-run) is available"
         )
-    with admission_lock(root, exclusive=True):
+    with _gc_io_errors(root), admission_lock(root, exclusive=True):
         marker = root / JOURNAL
         if marker.exists() or marker.is_symlink():
             raise PendingRunMove(
@@ -551,9 +567,7 @@ def collect_garbage(
 
             # Open and exclusively guard ALL top-level project DBs.
             project_dbs: list[tuple[str, Path, sqlite3.Connection]] = []
-            for entry in sorted(root.iterdir()):
-                if not entry.name.endswith(".db"):
-                    continue
+            for entry in _project_inventory(root, "scan"):
                 require_regular_file(entry)
                 try:
                     conn = fs_ops.open_sqlite(entry, "rw")

@@ -191,3 +191,46 @@ def test_gc_mid_unlink_failure_stops_and_reports_partial_progress(
     assert not files[0].exists()
     assert files[1].exists()
     assert extra.exists()
+
+
+@pytest.mark.parametrize(("dry_run", "fail_at"), [(True, 1), (False, 1), (False, 2)])
+def test_gc_inventory_failure_aborts_before_deletion(
+    isolated_storage, monkeypatch, dry_run, fail_at
+):
+    files = _files(isolated_storage)
+    root = Path(isolated_storage)
+    original = Path.iterdir
+    attempts = 0
+
+    def interrupted(path):
+        nonlocal attempts
+        if path == root:
+            attempts += 1
+            if attempts == fail_at:
+                yield root / "sample.db"
+                raise PermissionError("interrupted inventory")
+        yield from original(path)
+
+    monkeypatch.setattr(Path, "iterdir", interrupted)
+    with pytest.raises(backup.BackupError, match="project inventory") as exc:
+        gc.collect_garbage(dry_run=dry_run)
+    assert isinstance(exc.value.__cause__, PermissionError)
+    assert all(f.exists() for f in files)
+
+
+def test_gc_lock_permission_error_keeps_cause(isolated_storage, monkeypatch):
+    import os
+
+    files = _files(isolated_storage)
+    original = os.open
+
+    def denied(name, *args, **kwargs):
+        if name == Path(isolated_storage) / "service.lock":
+            raise PermissionError("cannot lock")
+        return original(name, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", denied)
+    with pytest.raises(backup.BackupError, match="cannot lock") as exc:
+        gc.collect_garbage()
+    assert isinstance(exc.value.__cause__, PermissionError)
+    assert all(f.exists() for f in files)
