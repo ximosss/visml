@@ -38,7 +38,7 @@ interface ThoughtBlockPeekProps {
   groups: RunGroup[];
   runColorMap?: Map<string, string>;
   onClose: () => void;
-  onSelectBlock: (cardId: string) => void;
+  onSelectBlock: (key: string) => void;
   onOpenNote: (path: string) => void;
   onChanged: () => void;
   onOpenGroupInRuns: (groupId: string) => void;
@@ -85,7 +85,7 @@ function CardEditor({
   const session = draftStore(api).session(card, projectId);
   const {
     file: note, draft, saving: busy, error, conflict, conflicts,
-    recoveredDraft, storageError, diskState,
+    recoveredDrafts, decisionInFlight, storageError, diskState,
   } = useSyncExternalStore(session.subscribe, session.get);
   const readBlocked = diskState === 'read_failed';
   const { title: titleDraft, hypothesis: hypothesisDraft, conclusion: conclusionDraft, body: bodyDraft } = draft;
@@ -117,10 +117,10 @@ function CardEditor({
     };
 
     if (fm.parent) {
-      const parentBlock = allBlocks.find(b => b.card.id === fm.parent);
+      const parentBlock = allBlocks.find(b => b.key === block.parentKey);
       if (parentBlock) {
         add({
-          key: `parent:${parentBlock.card.id}`,
+          key: `parent:${parentBlock.key}`,
           id: parentBlock.card.id,
           path: parentBlock.card.path,
           title: parentBlock.card.frontmatter.title || parentBlock.card.id,
@@ -131,11 +131,11 @@ function CardEditor({
       }
     }
 
-    for (const childId of block.childIds) {
-      const child = allBlocks.find(b => b.card.id === childId);
+    for (const childKey of block.childKeys) {
+      const child = allBlocks.find(b => b.key === childKey);
       if (child) {
         add({
-          key: `child:${child.card.id}`,
+          key: `child:${child.key}`,
           id: child.card.id,
           path: child.card.path,
           title: child.card.frontmatter.title || child.card.id,
@@ -264,12 +264,12 @@ function CardEditor({
                 <pre className="max-h-44 overflow-auto whitespace-pre-wrap">{JSON.stringify({
                   ...readDraft(conflict), status: conflict.frontmatter.status,
                 }, null, 2)}</pre>
-                {recoveredDraft && (
-                  <div className="space-y-1">
+                {recoveredDrafts.map((recoveredDraft, index) => (
+                  <div key={index} className="space-y-1">
                     <strong>{t('block.recoveredLocalDraft')}</strong>
                     <pre className="max-h-44 overflow-auto whitespace-pre-wrap">{JSON.stringify(recoveredDraft, null, 2)}</pre>
                   </div>
-                )}
+                ))}
                 {conflicts.length > 0 && <p>{conflicts.join(', ')}</p>}
                 <div className="flex gap-2">
                   <Button size="sm" disabled={busy} onClick={() => void session.resolve('local').then(() => { if (!session.get().error && !session.get().conflict) onChanged(); })}>{t('block.keepDraft')}</Button>
@@ -321,7 +321,7 @@ function CardEditor({
             <input
               type="text"
               value={titleDraft}
-              disabled={!note}
+              disabled={!note || decisionInFlight}
               onChange={e => edit('title', e.target.value)}
               onBlur={() => { if (titleDirty && !busy) void handleSaveDocument(); }}
               onKeyDown={e => {
@@ -343,7 +343,7 @@ function CardEditor({
                 <textarea
                   rows={2}
                   value={hypothesisDraft}
-                  disabled={!note}
+                  disabled={!note || decisionInFlight}
                   onChange={e => edit('hypothesis', e.target.value)}
                   onBlur={() => { if (hypothesisDirty && !busy) void handleSaveDocument(); }}
                   onKeyDown={e => {
@@ -379,7 +379,7 @@ function CardEditor({
                 <textarea
                   rows={2}
                   value={conclusionDraft}
-                  disabled={!note}
+                  disabled={!note || decisionInFlight}
                   onChange={e => edit('conclusion', e.target.value)}
                   onBlur={() => { if (conclusionDirty && !busy) void handleSaveDocument(); }}
                   onKeyDown={e => {
@@ -413,14 +413,16 @@ function CardEditor({
             {!note ? (
               <div className="h-40 animate-pulse rounded-xl bg-[var(--bg-subtle)]" />
             ) : (
-              <LiveMarkdownEditor
-                value={bodyDraft}
-                onChange={value => edit('body', value)}
-                onSave={() => { if (isDirty && !busy) void handleSaveDocument(); }}
-                onVisLink={onVisLink}
-                placeholder={t('block.markdownPlaceholder')}
-                minHeight={240}
-              />
+              <div inert={decisionInFlight}>
+                <LiveMarkdownEditor
+                  value={bodyDraft}
+                  onChange={value => edit('body', value)}
+                  onSave={() => { if (isDirty && !busy) void handleSaveDocument(); }}
+                  onVisLink={onVisLink}
+                  placeholder={t('block.markdownPlaceholder')}
+                  minHeight={240}
+                />
+              </div>
             )}
 
             {/* Linked Runs, Cards, and Notes */}
@@ -475,8 +477,9 @@ function CardEditor({
                             type="button"
                             disabled={item.missing}
                             onClick={() => {
-                              if (item.id && !item.crossProject && allBlocks.some(b => b.card.id === item.id)) {
-                                onSelectBlock(item.id);
+                              const target = allBlocks.find(b => b.card.path === item.path && b.card.id === item.id);
+                              if (target) {
+                                onSelectBlock(target.key);
                               } else if (item.path) {
                                 onOpenNote(item.path);
                               } else if (item.address) {

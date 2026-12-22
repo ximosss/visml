@@ -10,7 +10,7 @@ import type {
 } from '../../lib/api';
 import { buildThoughtBlocks, type ThoughtBlock } from '../../lib/thoughtBlocks';
 import {
-  boardsNotePath, buildGlobalNoteGroups, buildRenamedNotePath, defaultProjectBoards,
+  boardsNotePath, buildGlobalNoteGroups, cardKey, buildRenamedNotePath, defaultProjectBoards,
   extractNoteProject, isInternalBoardNote, parseBoardsNote, prepareCopiedNoteContent,
   resolveCardColumn, serializeBoardsNote, suggestCopyTargetPath,
   type BoardColumn, type GlobalNoteProjectGroup, type IdeaBoard, type NoteTreeNode,
@@ -77,8 +77,8 @@ export function IdeaView({
   const { t } = useI18n();
   const [section, setSection] = useState<'blocks' | 'notes'>('blocks');
   const [blockLayout, setBlockLayout] = useState<'board' | 'list' | 'lineage'>('board');
-  const [selectedCardId, setSelectedCardId] = useState<string | null>(null);
-  const [draggingCardId, setDraggingCardId] = useState<string | null>(null);
+  const [selectedCardKey, setSelectedCardKey] = useState<string | null>(null);
+  const [draggingCardKey, setDraggingCardKey] = useState<string | null>(null);
   const [boardError, setBoardError] = useState<string | null>(null);
 
   // Multi-board & custom columns state persisted via projects/{projectId}/.visml-boards.md
@@ -148,7 +148,7 @@ export function IdeaView({
   // Keep newNotePath and open modal state synced when switching projects
   useEffect(() => {
     setNewNotePath(`projects/${projectId}/notes/note.md`);
-    setSelectedCardId(null);
+    setSelectedCardKey(null);
     setSelectedNotePath(null);
     setNoteFile(null);
     setNoteDraft('');
@@ -246,8 +246,8 @@ export function IdeaView({
   );
 
   const activeBlock = useMemo(
-    () => (selectedCardId ? blocks.find(b => b.card.id === selectedCardId) ?? null : null),
-    [blocks, selectedCardId],
+    () => (selectedCardKey ? blocks.find(b => b.key === selectedCardKey) ?? null : null),
+    [blocks, selectedCardKey],
   );
 
   const openNoteByPath = useCallback((path: string) => {
@@ -289,7 +289,7 @@ export function IdeaView({
     const matched = matchIdeaCard(snapshot.cards, initialCardIntent);
     if (matched) {
       setSection('blocks');
-      setSelectedCardId(matched.id);
+      setSelectedCardKey(cardKey(matched));
       onConsumedInitialCard?.(initialCardIntent.seq);
     } else {
       onMissingInitialCard?.(initialCardIntent);
@@ -490,20 +490,21 @@ export function IdeaView({
         runs: runAddr?.trim() ? [runAddr.trim()] : [],
       });
       const createdId = created.id ?? created.frontmatter?.id;
+      const createdKey = createdId && cardKey({ id: createdId, path: created.path });
       const targetColId = colId ?? activeBoard.columns[0]?.id;
-      if (createdId && targetColId) {
+      if (createdKey && targetColId) {
         const targetCol = activeBoard.columns.find(c => c.id === targetColId);
         if (targetCol?.statusHint && targetCol.statusHint !== created.frontmatter.status) {
           await api.setIdeaStatus(created.path, targetCol.statusHint, created.hash).catch(() => {});
         }
         updateActiveBoard(b => ({
           ...b,
-          placements: { ...b.placements, [createdId]: targetColId },
+          placements: { ...b.placements, [createdKey]: targetColId },
         }));
       }
       setGlobalNotesRev(v => v + 1);
       onRefresh();
-      if (createdId) setSelectedCardId(createdId);
+      if (createdKey) setSelectedCardKey(createdKey);
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to create card';
       setCreateError(msg);
@@ -513,13 +514,13 @@ export function IdeaView({
     }
   }
 
-  async function handleMoveCardToColumn(cardId: string, columnId: string) {
-    const block = blocks.find(b => b.card.id === cardId);
+  async function handleMoveCardToColumn(key: string, columnId: string) {
+    const block = blocks.find(b => b.key === key);
     const col = activeBoard.columns.find(c => c.id === columnId);
     if (!block || !col) return;
     updateActiveBoard(b => ({
       ...b,
-      placements: { ...b.placements, [cardId]: columnId },
+      placements: { ...b.placements, [key]: columnId },
     }));
     if (col.statusHint && block.card.frontmatter.status !== col.statusHint) {
       try {
@@ -849,9 +850,9 @@ export function IdeaView({
                       key={col.id}
                       onDragOver={e => e.preventDefault()}
                       onDrop={() => {
-                        if (draggingCardId) {
-                          void handleMoveCardToColumn(draggingCardId, col.id);
-                          setDraggingCardId(null);
+                        if (draggingCardKey) {
+                          void handleMoveCardToColumn(draggingCardKey, col.id);
+                          setDraggingCardKey(null);
                         }
                       }}
                       className="w-[290px] shrink-0 space-y-2.5 rounded-xl p-1"
@@ -915,11 +916,11 @@ export function IdeaView({
                       <div className="min-h-[60px] space-y-2">
                         {items.map(block => (
                           <NotionThoughtCard
-                            key={block.card.id}
+                            key={block.key}
                             block={block}
                             runColorMap={runColorMap}
-                            onDragStart={() => setDraggingCardId(block.card.id)}
-                            onClick={() => setSelectedCardId(block.card.id)}
+                            onDragStart={() => setDraggingCardKey(block.key)}
+                            onClick={() => setSelectedCardKey(block.key)}
                           />
                         ))}
 
@@ -1025,13 +1026,13 @@ export function IdeaView({
                             (typeof fm.conclusion === 'string' && fm.conclusion.trim())
                             || (typeof fm.hypothesis === 'string' && fm.hypothesis.trim())
                             || '';
-                          const relCardsCount = (block.card.related_cards?.length ?? 0) + block.childIds.length + (fm.parent ? 1 : 0);
+                          const relCardsCount = (block.card.related_cards?.length ?? 0) + block.childKeys.length + (block.parentKey ? 1 : 0);
                           const relNotesCount = block.card.related_notes?.length ?? 0;
                           return (
                             <button
-                              key={block.card.id}
+                              key={block.key}
                               type="button"
-                              onClick={() => setSelectedCardId(block.card.id)}
+                              onClick={() => setSelectedCardKey(block.key)}
                               className="flex w-full items-center justify-between gap-4 px-4 py-3 text-left transition-colors hover:bg-[var(--bg-hover)]/65 cursor-pointer"
                             >
                               <div className="min-w-0 flex-1 space-y-0.5">
@@ -1096,15 +1097,15 @@ export function IdeaView({
                   ) : (
                     <div className="space-y-2 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5" style={{ boxShadow: 'var(--shadow-card)' }}>
                       {blocks
-                        .filter(b => !b.card.frontmatter.parent || !blocks.some(p => p.card.id === b.card.frontmatter.parent))
+                        .filter(b => !b.parentKey)
                         .map(root => (
                           <LineageBranch
-                            key={root.card.id}
+                            key={root.key}
                             block={root}
                             allBlocks={blocks}
                             runColorMap={runColorMap}
                             depth={0}
-                            onSelect={id => setSelectedCardId(id)}
+                            onSelect={setSelectedCardKey}
                             onOpenNote={openNoteByPath}
                             onVisLink={onVisLink}
                           />
@@ -1573,17 +1574,17 @@ export function IdeaView({
 
       {/* Minimalist Thought Card Modal (Agent-populated supplementary info) */}
       <ThoughtBlockPeek
-        key={activeBlock?.card.path}
+        key={activeBlock?.key}
         api={api}
         projectId={projectId}
         block={activeBlock}
         allBlocks={blocks}
         groups={groups}
         runColorMap={runColorMap}
-        onClose={() => setSelectedCardId(null)}
-        onSelectBlock={id => setSelectedCardId(id)}
+        onClose={() => setSelectedCardKey(null)}
+        onSelectBlock={setSelectedCardKey}
         onOpenNote={path => {
-          setSelectedCardId(null);
+          setSelectedCardKey(null);
           openNoteByPath(path);
         }}
         onChanged={() => {
@@ -1755,7 +1756,7 @@ function NotionThoughtCard({
     (typeof fm.conclusion === 'string' && fm.conclusion.trim())
     || (typeof fm.hypothesis === 'string' && fm.hypothesis.trim())
     || '';
-  const relCardsCount = (card.related_cards?.length ?? 0) + block.childIds.length + (fm.parent ? 1 : 0);
+  const relCardsCount = (card.related_cards?.length ?? 0) + block.childKeys.length + (block.parentKey ? 1 : 0);
   const relNotesCount = card.related_notes?.length ?? 0;
   const hasStageBadge = block.stage === 'review' || block.stage === 'concluded';
   const hasFooter = hasStageBadge || card.runs.length > 0 || relCardsCount > 0 || relNotesCount > 0 || card.cross_project;
@@ -2072,12 +2073,12 @@ function LineageBranch({
   allBlocks: ThoughtBlock[];
   runColorMap?: Map<string, string>;
   depth: number;
-  onSelect: (id: string) => void;
+  onSelect: (key: string) => void;
   onOpenNote: (path: string) => void;
   onVisLink: (href: string) => void;
 }) {
   const { t } = useI18n();
-  const children = allBlocks.filter(b => block.childIds.includes(b.card.id));
+  const children = allBlocks.filter(b => b.parentKey === block.key);
   const groupRefs = block.card.references.filter(r => r.kind === 'group');
   const relatedCards = (block.card.related_cards ?? []).filter(c => c.status === 'resolved');
   const relatedNotes = (block.card.related_notes ?? []).filter(n => n.status === 'resolved' && n.path);
@@ -2091,7 +2092,7 @@ function LineageBranch({
     <div style={{ paddingLeft: depth > 0 ? 22 : 0 }}>
       <button
         type="button"
-        onClick={() => onSelect(block.card.id)}
+        onClick={() => onSelect(block.key)}
         className="flex w-full items-center justify-between gap-3 rounded-lg px-3 py-2 text-left transition-colors hover:bg-[var(--bg-hover)] cursor-pointer"
       >
         <div className="min-w-0 flex-1">
@@ -2134,8 +2135,9 @@ function LineageBranch({
               key={rel.path || rel.ref}
               type="button"
               onClick={() => {
-                if (rel.id && !rel.cross_project && allBlocks.some(b => b.card.id === rel.id)) {
-                  onSelect(rel.id);
+                const target = allBlocks.find(b => b.card.path === rel.path && b.card.id === rel.id);
+                if (target) {
+                  onSelect(target.key);
                 } else if (rel.path) {
                   onOpenNote(rel.path);
                 }
@@ -2164,7 +2166,7 @@ function LineageBranch({
         <div className="ml-4 border-l border-[var(--border-default)] pl-1">
           {children.map(child => (
             <LineageBranch
-              key={child.card.id}
+              key={child.key}
               block={child}
               allBlocks={allBlocks}
               runColorMap={runColorMap}

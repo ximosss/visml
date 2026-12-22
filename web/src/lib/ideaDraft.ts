@@ -70,6 +70,7 @@ export interface DraftRecord {
   draft: IdeaDraft;
   review: boolean;
   editSeq?: number;
+  unresolved?: { fields: DraftField[]; recovered: IdeaDraft[] };
 }
 
 export type DiskWriteResult =
@@ -84,7 +85,6 @@ export interface DraftDisk {
 
 export type DiskState =
   | 'unread'
-  | 'reading'
   | 'confirmed_absent'
   | 'recovered'
   | 'read_failed'
@@ -98,6 +98,11 @@ export type SaveOutcome =
   | 'superseded'
   | 'noop';
 
+function isDraft(value: unknown): value is IdeaDraft {
+  return !!value && typeof value === 'object'
+    && fields.every(k => typeof (value as Record<string, unknown>)[k] === 'string');
+}
+
 export function isValidDraftRecord(value: unknown): value is DraftRecord {
   if (!value || typeof value !== 'object') return false;
   const r = value as Record<string, unknown>;
@@ -106,9 +111,12 @@ export function isValidDraftRecord(value: unknown): value is DraftRecord {
   const base = r.base as Record<string, unknown>;
   if (typeof base.path !== 'string' || typeof base.hash !== 'string' || typeof base.text !== 'string') return false;
   if (!base.frontmatter || typeof base.frontmatter !== 'object') return false;
-  if (!r.draft || typeof r.draft !== 'object') return false;
-  const d = r.draft as Record<string, unknown>;
-  return fields.every(k => typeof d[k] === 'string');
+  if (!isDraft(r.draft)) return false;
+  if (r.unresolved === undefined) return true;
+  if (!r.unresolved || typeof r.unresolved !== 'object') return false;
+  const conflict = r.unresolved as Record<string, unknown>;
+  return Array.isArray(conflict.fields) && conflict.fields.every(k => fields.includes(k))
+    && Array.isArray(conflict.recovered) && conflict.recovered.every(isDraft);
 }
 
 // Treat a change as a single contiguous line splice. Ambiguous or overlapping
@@ -149,7 +157,8 @@ export interface DraftState {
   error: string | null;
   conflict: NoteFile | null;
   conflicts: DraftField[];
-  recoveredDraft: IdeaDraft | null;
+  recoveredDrafts: IdeaDraft[];
+  decisionInFlight: boolean;
   storageError: boolean;
   diskState: DiskState;
   lastOutcome: SaveOutcome | null;
@@ -185,7 +194,8 @@ export class DraftSession {
     error: null,
     conflict: null,
     conflicts: [],
-    recoveredDraft: null,
+    recoveredDrafts: [],
+    decisionInFlight: false,
     storageError: false,
     diskState: 'unread',
     lastOutcome: null,
@@ -272,21 +282,25 @@ export class DraftSession {
     }
   }
 
-  private async writeDiskNow(seq: number): Promise<void> {
+  private async writeDiskNow(seq: number, allowCasRetry = true): Promise<void> {
     if (!this.canMutatePrimaryDisk()) return;
-    const { file, draft, conflict } = this.state;
+    const { file, draft, conflict, conflicts, recoveredDrafts } = this.state;
     const shouldStore = Boolean(file && (this.dirty || conflict || this.review));
     const record: DraftRecord | undefined = shouldStore && file
-      ? { rev: this.diskRev, base: file, draft, review: this.review, editSeq: this.editSeq }
+      ? {
+          rev: this.diskRev, base: conflict ?? file, draft, review: this.review, editSeq: this.editSeq,
+          ...(conflict ? { unresolved: { fields: conflicts, recovered: recoveredDrafts } } : {}),
+        }
       : undefined;
     try {
-      const result = await this.disk.write(this.key, record, this.diskRev >= 0 ? this.diskRev : undefined);
+      const result = await this.disk.write(this.key, record, this.diskRev);
       const casResult = result && typeof result === 'object' && 'ok' in result ? result : null;
       if (casResult && !casResult.ok) {
-        // Concurrent write to the same disk key detected: reconcile instead of clobbering.
-        if (casResult.current && isValidDraftRecord(casResult.current) && this.state.file) {
+        // Concurrent write to the same disk key detected: reconcile once instead of clobbering.
+        const remote = this.state.conflict ?? this.state.file;
+        if (allowCasRetry && casResult.current && isValidDraftRecord(casResult.current) && remote) {
           this.diskRev = typeof casResult.current.rev === 'number' ? casResult.current.rev : 0;
-          await this.reconcileWithDiskRecord(casResult.current, this.state.file, false);
+          await this.reconcileWithDiskRecord(casResult.current, remote, false, false);
         } else {
           this.update({ diskState: 'read_failed', storageError: true });
         }
@@ -318,8 +332,13 @@ export class DraftSession {
     this.writes = this.writes.then(() => this.writeDiskNow(seq));
   }
 
-  private async reconcileWithDiskRecord(rec: DraftRecord, remote: NoteFile, migrateFromLegacy: boolean) {
-    if (rec.base.frontmatter.id !== remote.frontmatter.id) {
+  private async reconcileWithDiskRecord(
+    rec: DraftRecord,
+    remote: NoteFile,
+    migrateFromLegacy: boolean,
+    allowCasRetry = true,
+  ) {
+    if (rec.base.path !== remote.path || rec.base.frontmatter.id !== remote.frontmatter.id) {
       this.update({
         diskState: 'read_failed',
         storageError: true,
@@ -330,43 +349,49 @@ export class DraftSession {
     const remoteDraft = readDraft(remote);
     const diskRebased = mergeDrafts(readDraft(rec.base), rec.draft, remoteDraft);
     const displayBase = this.outageBase ?? remoteDraft;
-    const hasOutageEdits = !draftsEqual(this.state.draft, displayBase);
+    const hasOutageEdits = this.state.file && !draftsEqual(this.state.draft, displayBase);
 
     let finalDraft = diskRebased.draft;
-    let conflicts: DraftField[] = [...diskRebased.conflicts];
-    let recoveredDraft: IdeaDraft | null = null;
+    const conflicts = new Set([
+      ...this.state.conflicts, ...(rec.unresolved?.fields ?? []), ...diskRebased.conflicts,
+    ]);
+    const recoveredDrafts: IdeaDraft[] = [];
+    const recover = (draft: IdeaDraft) => {
+      if (!recoveredDrafts.some(other => draftsEqual(other, draft))) recoveredDrafts.push(draft);
+    };
+    this.state.recoveredDrafts.forEach(recover);
+    rec.unresolved?.recovered.forEach(recover);
 
     if (hasOutageEdits) {
       const combined = mergeDrafts(displayBase, this.state.draft, diskRebased.draft);
       finalDraft = combined.draft;
-      conflicts = [...new Set([...conflicts, ...combined.conflicts])];
-      if (combined.conflicts.length > 0) {
-        recoveredDraft = diskRebased.draft;
-      }
+      combined.conflicts.forEach(field => conflicts.add(field));
+      if (combined.conflicts.length) recover(diskRebased.draft);
     }
 
-    const blocked = rec.review || this.review || conflicts.length > 0;
+    const blocked = rec.review || this.review || !!rec.unresolved || !!this.state.conflict || conflicts.size > 0;
     this.review = rec.review || this.review;
     this.outageBase = null;
     this.diskRev = migrateFromLegacy ? -1 : (typeof rec.rev === 'number' ? rec.rev : 0);
     this.storageFailures = 0;
     this.update({
-      file: blocked ? rec.base : remote,
+      file: remote,
       draft: finalDraft,
       conflict: blocked ? remote : null,
-      conflicts,
-      recoveredDraft,
+      conflicts: [...conflicts],
+      recoveredDrafts,
       diskState: blocked ? 'conflict' : 'recovered',
       storageError: false,
       error: null,
     });
-    await this.writeDiskNow(this.editSeq);
+    await this.writeDiskNow(this.editSeq, allowCasRetry);
     if (migrateFromLegacy && this.legacyKey && this.legacyKey !== this.key && !this.state.storageError) {
-      await this.disk.write(this.legacyKey, undefined).catch(() => {});
+      await this.disk.write(this.legacyKey, undefined, rec.rev ?? 0).catch(() => {});
     }
   }
 
   retryStorage(): Promise<void> {
+    if (!this.state.file && this.cardPath) return this.open(this.cardPath);
     if (this.state.diskState !== 'read_failed' && !this.state.storageError) {
       return this.writes;
     }
@@ -381,7 +406,8 @@ export class DraftSession {
           return;
         }
         if (res.record) {
-          const remote = this.state.file ?? res.record.base;
+          const remote = this.state.conflict ?? this.state.file;
+          if (!remote) return;
           await this.reconcileWithDiskRecord(res.record, remote, res.fromLegacy);
           if (!this.state.conflict && this.dirty && !this.running) {
             clearTimeout(this.timer);
@@ -414,20 +440,14 @@ export class DraftSession {
     this.cardPath = path;
     if (this.running || this.state.conflict) return;
     const generation = ++this.version;
+    let diskRecord: DraftRecord | undefined;
+    let fromLegacy = false;
     try {
-      let diskRecord: DraftRecord | undefined;
-      let fromLegacy = false;
       if (this.state.diskState === 'unread' || this.state.diskState === 'read_failed') {
-        const prevDiskState = this.state.diskState;
-        this.state = { ...this.state, diskState: 'reading' };
+        // A concurrent open must also read disk until the winning generation
+        // has verified its record. Never treat an in-progress read as absence.
         const res = await this.readFromDisk();
-        if (generation !== this.version) {
-          // Restore previous disk state if interrupted so we never stick in 'reading'.
-          if (this.state.diskState === 'reading') {
-            this.state = { ...this.state, diskState: prevDiskState };
-          }
-          return;
-        }
+        if (generation !== this.version) return;
         if (!res.ok) {
           this.storageFailures = isQuotaOrPermissionError(res.err)
             ? MAX_AUTO_STORAGE_RETRIES
@@ -437,19 +457,9 @@ export class DraftSession {
           diskRecord = res.record;
           fromLegacy = res.fromLegacy;
           this.storageFailures = 0;
-          if (diskRecord) {
-            this.diskRev = fromLegacy ? -1 : (typeof diskRecord.rev === 'number' ? diskRecord.rev : 0);
-            if (!this.state.file) {
-              this.review = diskRecord.review;
-              this.state = {
-                ...this.state,
-                file: diskRecord.base,
-                draft: diskRecord.draft,
-                diskState: 'recovered',
-                storageError: false,
-              };
-            }
-          } else {
+          // Do not expose a stored revision as the live card before checking
+          // its identity and rebasing any unresolved changes against the server.
+          if (!diskRecord) {
             this.diskRev = -1;
             this.state = { ...this.state, diskState: 'confirmed_absent', storageError: false };
           }
@@ -467,12 +477,12 @@ export class DraftSession {
         this.externalEpoch++;
       }
 
-      if (diskRecord && this.state.file && this.state.diskState === 'reading') {
-        await this.reconcileWithDiskRecord(diskRecord, remote, fromLegacy);
-        return;
-      }
-      if (diskRecord && this.outageBase) {
-        await this.reconcileWithDiskRecord(diskRecord, remote, fromLegacy);
+      if (diskRecord) {
+        const record = diskRecord;
+        this.writes = this.writes.then(async () => {
+          if (generation === this.version) await this.reconcileWithDiskRecord(record, remote, fromLegacy);
+        });
+        await this.writes;
         return;
       }
 
@@ -491,21 +501,20 @@ export class DraftSession {
 
       if (this.state.file && (this.dirty || this.review)) {
         this.rebase(remote);
-        if (fromLegacy && this.legacyKey && this.legacyKey !== this.key) {
-          const legacy = this.legacyKey;
-          this.writes = this.writes.then(async () => {
-            if (!this.state.storageError) {
-              await this.disk.write(legacy, undefined).catch(() => {});
-            }
-          });
-        }
       } else {
         this.update({ file: remote, draft: readDraft(remote), error: null });
       }
     } catch (e) {
       if (generation === this.version) {
-        if (this.state.diskState === 'reading') {
-          this.update({ diskState: 'read_failed', storageError: true, error: message(e) });
+        // Keep a verified ordinary draft editable offline. An unresolved record
+        // must wait for the actual remote version before offering resolution.
+        if (diskRecord && !diskRecord.unresolved && !diskRecord.review && !this.state.file
+          && diskRecord.base.path === path && (!this.cardId || diskRecord.base.frontmatter.id === this.cardId)) {
+          this.diskRev = fromLegacy ? -1 : diskRecord.rev ?? 0;
+          this.update({
+            file: diskRecord.base, draft: diskRecord.draft, diskState: 'recovered',
+            storageError: false, error: message(e),
+          });
         } else {
           this.update({ error: message(e) });
         }
@@ -514,6 +523,7 @@ export class DraftSession {
   }
 
   edit(key: DraftField, value: string) {
+    if (this.state.decisionInFlight) return false;
     this.editSeq++;
     this.update({ draft: { ...this.state.draft, [key]: value } });
     clearTimeout(this.timer);
@@ -523,17 +533,18 @@ export class DraftSession {
       if (this.storageFailures < MAX_AUTO_STORAGE_RETRIES) {
         void this.retryStorage();
       }
-      return;
+      return true;
     }
     this.persist();
     if (!this.state.conflict && !this.running) {
       this.timer = setTimeout(() => void this.flush(), 1200);
     }
+    return true;
   }
 
   private rebase(remote: NoteFile) {
     const { file, draft } = this.state;
-    if (!file || file.frontmatter.id !== remote.frontmatter.id) {
+    if (!file || file.path !== remote.path || file.frontmatter.id !== remote.frontmatter.id) {
       throw new Error('Card identity changed. Recover the local draft before continuing.');
     }
     const merged = mergeDrafts(readDraft(file), draft, readDraft(remote));
@@ -544,7 +555,7 @@ export class DraftSession {
       error: null,
       conflict: blocked ? remote : null,
       conflicts: merged.conflicts,
-      recoveredDraft: null,
+      recoveredDrafts: [],
       diskState: blocked ? 'conflict' : this.state.diskState,
     });
     this.persist();
@@ -561,7 +572,7 @@ export class DraftSession {
       draft: choice === 'local' ? draft : readDraft(conflict),
       conflict: null,
       conflicts: [],
-      recoveredDraft: null,
+      recoveredDrafts: [],
       error: null,
       diskState: this.state.diskState === 'conflict' ? 'recovered' : this.state.diskState,
     });
@@ -586,6 +597,7 @@ export class DraftSession {
     }
 
     if (status) {
+      if (this.state.decisionInFlight) return Promise.resolve('superseded');
       if (this.pendingDecision) {
         if (this.pendingDecision.targetStatus === status) {
           return new Promise<SaveOutcome>(resolve => {
@@ -712,16 +724,20 @@ export class DraftSession {
       return 'needs_review';
     }
 
+    // Ordinary saves follow new typing. A decision covers exactly the snapshot
+    // reviewed at dispatch, never a follow-up edit under the terminal status.
+    const reviewed = this.state.draft;
+    this.update({ decisionInFlight: true });
     try {
-      await saveDraft(this.api, current, () => this.state.draft, (next, draft) => {
+      await saveDraft(this.api, current, () => reviewed, (next, draft) => {
         if (next.frontmatter.id !== current.frontmatter.id) {
           this.externalEpoch++;
           throw new Error('Card identity changed during review save.');
         }
-        this.update({ file: next, draft });
+        this.update({ file: next, draft: this.state.draft === reviewed ? draft : this.state.draft });
         this.persist();
       }, intent.targetStatus);
-      return 'committed';
+      return this.state.conflict ? 'conflict' : 'committed';
     } catch (e) {
       this.externalEpoch++;
       if ((e as { status?: number })?.status !== 409) {
@@ -741,6 +757,8 @@ export class DraftSession {
         this.update({ error: message(readErr) });
         return 'failed';
       }
+    } finally {
+      this.update({ decisionInFlight: false });
     }
   }
 }

@@ -648,8 +648,15 @@ function NotebookAppShell({ api }: { api: Api }) {
     handleRecoverDraft(queuedRecoverySession);
   }, [queuedRecoverySession, knownProjectIds, handleRecoverDraft]);
 
+  const formatRecoveryJson = useCallback((session: DraftSession) => {
+    const { draft, recoveredDrafts } = session.get();
+    return recoveredDrafts.length > 0
+      ? JSON.stringify({ draft, recoveredDrafts }, null, 2)
+      : JSON.stringify(draft, null, 2);
+  }, []);
+
   const handleCopyDraft = useCallback(async (session: DraftSession) => {
-    const text = JSON.stringify(session.get().draft, null, 2);
+    const text = formatRecoveryJson(session);
     try {
       if (!navigator.clipboard?.writeText) throw new Error('Clipboard unavailable');
       await navigator.clipboard.writeText(text);
@@ -660,16 +667,25 @@ function NotebookAppShell({ api }: { api: Api }) {
     } catch {
       setRecoveryModalSession(session);
     }
-  }, []);
+  }, [formatRecoveryJson]);
 
   const handleDownloadDraft = useCallback((session: DraftSession) => {
-    const { file, draft } = session.get();
+    const { file, draft, recoveredDrafts } = session.get();
+    const formatSections = (d: typeof draft) => [
+      d.hypothesis ? `## Hypothesis\n\n${d.hypothesis}\n` : '',
+      d.conclusion ? `## Conclusion\n\n${d.conclusion}\n` : '',
+      d.body ? `## Notes\n\n${d.body}\n` : '',
+    ].filter(Boolean);
     const lines = [
       `# ${draft.title || 'Untitled draft'}`,
       '',
-      draft.hypothesis ? `## Hypothesis\n\n${draft.hypothesis}\n` : '',
-      draft.conclusion ? `## Conclusion\n\n${draft.conclusion}\n` : '',
-      draft.body ? `## Notes\n\n${draft.body}\n` : '',
+      ...formatSections(draft),
+      ...recoveredDrafts.flatMap((rec, idx) => [
+        `---`,
+        `# Recovered Draft ${idx + 1}: ${rec.title || 'Untitled draft'}`,
+        '',
+        ...formatSections(rec),
+      ]),
     ].filter(Boolean).join('\n');
     const blob = new Blob([lines], { type: 'text/markdown;charset=utf-8' });
     const url = URL.createObjectURL(blob);
@@ -978,7 +994,7 @@ function NotebookAppShell({ api }: { api: Api }) {
                   <textarea
                     readOnly
                     rows={12}
-                    value={JSON.stringify(recoveryModalSession.get().draft, null, 2)}
+                    value={formatRecoveryJson(recoveryModalSession)}
                     onFocus={e => e.currentTarget.select()}
                     className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--code-bg)] p-3 font-mono-num text-xs leading-relaxed text-[var(--ink-primary)] focus:outline-none"
                   />

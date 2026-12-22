@@ -543,7 +543,7 @@ export function OverviewView({
             <div className="divide-y divide-[var(--border-subtle)] rounded-xl border border-[var(--border-subtle)]">
               {highlightedBlocks.map(block => (
                 <button
-                  key={block.card.id}
+                  key={block.key}
                   type="button"
                   onClick={onOpenIdea}
                   className="flex w-full items-center justify-between gap-4 px-4 py-3 text-left transition-colors hover:bg-[var(--bg-hover)]/65 cursor-pointer"

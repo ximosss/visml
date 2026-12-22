@@ -82,6 +82,11 @@ export function parseBoardsNote(text: string | null | undefined): ProjectBoardsD
   }
 }
 
+// A project snapshot can include linked cards with the same frontmatter ID.
+export function cardKey(card: Pick<IdeaCard, 'path' | 'id'>): string {
+  return JSON.stringify([card.path, card.id]);
+}
+
 /**
  * Resolves which column a card belongs to on a given board.
  * On the primary (first) board, unplaced cards auto-map by statusHint or fall back to the first column.
@@ -94,7 +99,7 @@ export function resolveCardColumn(
 ): string | null {
   if (board.columns.length === 0) return null;
   const colIds = new Set(board.columns.map(c => c.id));
-  const explicit = board.placements[card.id];
+  const explicit = board.placements[cardKey(card)] ?? board.placements[card.id];
   if (explicit && colIds.has(explicit)) return explicit;
   if (!isPrimaryBoard) return null;
   const byHint = board.columns.find(c => c.statusHint === card.frontmatter.status);

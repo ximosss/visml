@@ -40,3 +40,20 @@ test('Thought Block stage derivation surfaces completed doing runs for verdict',
   assert.equal(blocks[1].stage, 'review');
   assert.equal(blocks[2].stage, 'backlog');
 });
+
+test('same-ID cards in different projects keep separate selection, placement and lineage', () => {
+  const { cardKey, resolveCardColumn } = require('../.test-build/lib/boards.js');
+  const { matchIdeaCard } = require('../.test-build/lib/liveRoute.js');
+  const a = makeCard('dup', 'doing');
+  const b = makeCard('dup', 'doing', { source_project: 'other', cross_project: true, path: 'projects/other/cards/dup.md' });
+  const child = makeCard('child', 'doing', { frontmatter: { parent: 'dup', status: 'doing' } });
+  const blocks = buildThoughtBlocks([b, a, child]);
+  assert.equal(matchIdeaCard([a, b], { cardId: 'dup' }), null);
+  const selected = matchIdeaCard([a, b], { cardId: 'dup', cardPath: b.path });
+  assert.equal(blocks.find(block => block.key === cardKey(selected)).card, b);
+  assert.deepEqual(blocks.find(x => x.card === a).childKeys, [cardKey(child)]);
+  assert.deepEqual(blocks.find(x => x.card === b).childKeys, []);
+  const board = { columns: [{ id: 'one' }, { id: 'two' }], placements: { dup: 'one', [cardKey(b)]: 'two' } };
+  assert.equal(resolveCardColumn(board, a, false), 'one');
+  assert.equal(resolveCardColumn(board, b, false), 'two');
+});

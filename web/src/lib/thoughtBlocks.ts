@@ -1,3 +1,4 @@
+import { cardKey } from './boards';
 import type { IdeaCard } from './ideaTypes';
 
 /**
@@ -11,7 +12,9 @@ export interface ThoughtBlock {
   card: IdeaCard;
   code: string; // Stable short display code like THO-01
   stage: ThoughtStage;
-  childIds: string[];
+  key: string;
+  parentKey: string | null;
+  childKeys: string[];
 }
 
 export function deriveThoughtStage(card: IdeaCard): { stage: ThoughtStage } {
@@ -31,24 +34,38 @@ export function deriveThoughtStage(card: IdeaCard): { stage: ThoughtStage } {
 }
 
 export function buildThoughtBlocks(cards: IdeaCard[]): ThoughtBlock[] {
-  const childrenMap = new Map<string, string[]>();
+  // Bare parent IDs are scoped to their source project. Ambiguous IDs
+  // cannot establish a safe link, even when one card happens to sort first.
+  const byOwner = new Map<string, string | null>();
+  for (const card of cards) {
+    const ref = JSON.stringify([card.source_project, card.id]);
+    byOwner.set(ref, byOwner.has(ref) ? null : cardKey(card));
+  }
+  const parents = new Map<string, string>();
+  const children = new Map<string, string[]>();
   for (const card of cards) {
     const parent = card.frontmatter.parent;
-    if (typeof parent === 'string' && parent) {
-      const list = childrenMap.get(parent) ?? [];
-      list.push(card.id);
-      childrenMap.set(parent, list);
-    }
+    if (!parent) continue;
+    const parentKey = byOwner.get(JSON.stringify([card.source_project, parent]));
+    const key = cardKey(card);
+    if (!parentKey || parentKey === key) continue;
+    parents.set(key, parentKey);
+    const list = children.get(parentKey) ?? [];
+    list.push(key);
+    children.set(parentKey, list);
   }
 
   const sorted = [...cards].sort((a, b) => a.id.localeCompare(b.id));
   return sorted.map((card, idx) => {
     const { stage } = deriveThoughtStage(card);
+    const key = cardKey(card);
     return {
       card,
+      key,
       code: `THO-${String(idx + 1).padStart(2, '0')}`,
       stage,
-      childIds: childrenMap.get(card.id) ?? [],
+      parentKey: parents.get(key) ?? null,
+      childKeys: children.get(key) ?? [],
     };
   });
 }

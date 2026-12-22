@@ -407,5 +407,165 @@ test('transient async or sync disk read failures never clobber existing local dr
   assert.ok(sConflict.get().conflict);
   assert.deepEqual(sConflict.get().conflicts, ['hypothesis']);
   assert.equal(sConflict.get().draft.hypothesis, 'A-during-outage');
-  assert.equal(sConflict.get().recoveredDraft.hypothesis, 'A-from-disk');
+  assert.equal(sConflict.get().recoveredDrafts[0].hypothesis, 'A-from-disk');
+});
+
+test('same-field outage conflicts survive reloads until explicitly resolved', async () => {
+  const disk = localDisk();
+  let remote = initial;
+  const requests = [];
+  const api = {
+    readNote: async () => remote,
+    updateIdea: async req => {
+      requests.push(req);
+      return remote = { ...remote, hash: 'saved', frontmatter: { ...remote.frontmatter, ...req.patch } };
+    },
+  };
+  await disk.write('k', { base: initial, draft: { ...readDraft(initial), hypothesis: 'A1' }, review: false });
+  let fail = true;
+  const fault = { ...disk, async read(key) {
+    if (fail) { fail = false; throw new Error('offline'); }
+    return disk.read(key);
+  }};
+  const first = new DraftSession(api, 'k', fault);
+  await first.open(initial.path);
+  first.edit('hypothesis', 'A2');
+  await first.persisted();
+  assert.ok(first.get().conflict);
+  remote = { ...initial, hash: 'changed', frontmatter: { ...initial.frontmatter, conclusion: 'new evidence' } };
+  for (let i = 0; i < 2; i++) {
+    const next = new DraftSession(api, 'k', disk);
+    await next.open(initial.path);
+    await next.persisted();
+    assert.ok(next.get().conflict);
+    assert.deepEqual(next.get().conflicts, ['hypothesis']);
+    assert.equal(next.get().recoveredDrafts[0].hypothesis, 'A1');
+    assert.equal(next.get().draft.hypothesis, 'A2');
+    assert.equal(next.get().draft.conclusion, 'new evidence');
+    assert.equal(await next.flush(), 'conflict');
+    assert.equal(await next.flush('done'), 'conflict');
+    assert.equal(requests.length, 0);
+    if (i === 1) {
+      assert.equal(await next.resolve('local'), 'committed');
+      assert.deepEqual(requests[0].patch, { hypothesis: 'A2' });
+      assert.equal(requests[0].expected_hash, 'changed');
+      await next.persisted();
+      assert.equal(await disk.read('k'), undefined);
+    }
+  }
+});
+
+test('a decision locks the reviewed snapshot only during dispatch and unlocks on failure', async () => {
+  for (const status of ['done', 'dropped']) {
+    for (const reject of [true, false]) {
+      const calls = [];
+      let release;
+      const gate = new Promise(resolve => { release = resolve; });
+      const api = { readNote: async () => initial, updateIdea: async req => {
+        calls.push(req);
+        await gate;
+        if (reject) throw new Error('offline');
+        return { ...initial, hash: 'ack', frontmatter: { ...initial.frontmatter, ...req.patch } };
+      }};
+      const s = new DraftSession(api, 'k', localDisk());
+      await s.open(initial.path);
+      const pending = s.flush(status);
+      assert.equal(s.get().decisionInFlight, true);
+      assert.equal(s.edit('conclusion', 'not reviewed'), false);
+      assert.equal(s.get().draft.conclusion, '');
+      release();
+      assert.equal(await pending, reject ? 'failed' : 'committed');
+      assert.equal(s.get().decisionInFlight, false);
+      assert.equal(calls.length, 1);
+    }
+  }
+});
+
+test('another outage preserves all conflicting versions, including after a failed remote read', async () => {
+  const disk = localDisk();
+  const draft = readDraft(initial);
+  const api = { readNote: async () => initial };
+  await disk.write('k', { base: initial, draft: { ...draft, hypothesis: 'first' }, review: false });
+  for (const hypothesis of ['second', 'third']) {
+    let failed = false;
+    const s = new DraftSession(api, 'k', { ...disk, read: async key => {
+      if (!failed) { failed = true; throw new Error('cannot open'); }
+      return disk.read(key);
+    }});
+    await s.open(initial.path);
+    s.edit('hypothesis', hypothesis);
+    await s.persisted();
+  }
+  const before = await disk.read('k');
+  const s = new DraftSession({ readNote: async () => { throw new Error('offline'); } }, 'k', disk);
+  await s.open(initial.path);
+  assert.notEqual(await s.flush(), 'committed');
+  await s.persisted();
+  assert.deepEqual(await disk.read('k'), before);
+  const fresh = new DraftSession(api, 'k', disk);
+  await fresh.open(initial.path);
+  assert.equal(fresh.get().draft.hypothesis, 'third');
+  assert.deepEqual(fresh.get().recoveredDrafts.map(d => d.hypothesis).sort(), ['first', 'second']);
+  assert.equal(await fresh.resolve('remote'), 'committed');
+  await fresh.persisted();
+  assert.equal(await disk.read('k'), undefined);
+});
+
+test('malformed persisted conflicts and mismatched paths cannot be overwritten', async () => {
+  for (const extra of [
+    { unresolved: { fields: ['body'], recovered: [{ body: 123 }] } },
+    { base: { ...initial, path: 'other/card.md' } },
+  ]) {
+    const record = { base: initial, draft: { ...readDraft(initial), hypothesis: 'prior' }, review: false, ...extra };
+    const disk = localDisk();
+    await disk.write('k', record);
+    const s = new DraftSession({ readNote: async () => initial }, 'k', disk);
+    await s.open(initial.path);
+    assert.equal(s.get().diskState, 'read_failed');
+    assert.equal(await s.flush('done'), 'failed');
+    await s.persisted();
+    assert.deepEqual(await disk.read('k'), record);
+  }
+});
+
+test('overlapping opens cannot bypass an unresolved local record', async () => {
+  const disk = localDisk();
+  const draft = readDraft(initial);
+  await disk.write('k', {
+    base: initial, draft: { ...draft, hypothesis: 'second' }, review: false,
+    unresolved: { fields: ['hypothesis'], recovered: [{ ...draft, hypothesis: 'first' }] },
+  });
+  const s = new DraftSession({ readNote: async () => initial }, 'k', disk);
+  await Promise.all([s.open(initial.path), s.open(initial.path)]);
+  assert.equal(await s.flush(), 'conflict');
+  assert.equal(s.get().draft.hypothesis, 'second');
+  assert.equal(s.get().recoveredDrafts[0].hypothesis, 'first');
+});
+
+test('an ordinary offline draft remains accessible while the server cannot be reached', async () => {
+  const disk = localDisk();
+  await disk.write('k', { base: initial, draft: { ...readDraft(initial), body: 'offline notes' }, review: false });
+  const s = new DraftSession({ readNote: async () => { throw new Error('offline'); } }, 'k', disk);
+  await s.open(initial.path);
+  assert.equal(s.get().draft.body, 'offline notes');
+  assert.match(s.get().error, /offline/);
+});
+
+test('repeated CAS mismatches fail closed without unbounded recursion', async () => {
+  let writes = 0;
+  const current = { rev: 1, base: initial, draft: { ...readDraft(initial), hypothesis: 'other-tab' }, review: false };
+  const disk = {
+    read: async () => undefined,
+    write: async () => {
+      writes++;
+      return { ok: false, current };
+    },
+  };
+  const s = new DraftSession({ readNote: async () => initial }, 'k', disk);
+  await s.open(initial.path);
+  s.edit('hypothesis', 'mine');
+  await s.persisted();
+  assert.equal(writes, 2);
+  assert.equal(s.get().diskState, 'read_failed');
+  assert.equal(s.get().storageError, true);
 });

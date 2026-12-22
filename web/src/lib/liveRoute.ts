@@ -37,7 +37,8 @@ export function matchIdeaCard<T extends Pick<IdeaCard, 'id' | 'path'>>(
     return byPath;
   }
   if (intent.cardId) {
-    return cards.find(c => c.id === intent.cardId) ?? null;
+    const matches = cards.filter(c => c.id === intent.cardId);
+    return matches.length === 1 ? matches[0] : null;
   }
   return null;
 }
