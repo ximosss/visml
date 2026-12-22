@@ -392,12 +392,20 @@ def test_gc_protects_multimodal_save_console_media_project_and_rejects_inbox(
 
     # 3. Native Trackio console log for live run vs deleted run
     live_console = (
-        root / "media" / "media" / "live-run" / "console-20260101-abc-0000.log"
+        root
+        / "media"
+        / "media"
+        / "live-run"
+        / f"console-20260101-{hashlib.sha256(b'r-live').hexdigest()}-0000.log"
     )
     live_console.parent.mkdir(parents=True, exist_ok=True)
     live_console.write_text("hello live\n", encoding="utf-8")
     orphan_console = (
-        root / "media" / "media" / "deleted-run" / "console-20260101-def-0000.log"
+        root
+        / "media"
+        / "media"
+        / "deleted-run"
+        / f"console-20260101-{hashlib.sha256(b'deleted-run').hexdigest()}-0000.log"
     )
     orphan_console.parent.mkdir(parents=True, exist_ok=True)
     orphan_console.write_text("hello dead\n", encoding="utf-8")

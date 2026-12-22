@@ -16,6 +16,7 @@ import sqlite3
 import stat
 import sys
 from pathlib import Path, PurePosixPath
+from typing import NamedTuple
 
 from visml.admission import BackupError, alive, safe_path
 from visml.sidecar import CACHE_DIRNAME
@@ -24,6 +25,26 @@ MAX_FILES = 100_000
 MAX_BYTES = 20 * 1024**3
 MAX_MANIFEST_BYTES = 16 * 1024**2
 CHUNK = 1024 * 1024
+
+
+class FileIdentity(NamedTuple):
+    """Usable only for a single, quiescent filesystem snapshot."""
+
+    device: int
+    inode: int
+
+
+def file_identity(path: Path) -> FileIdentity | None:
+    """Missing references cannot alias an existing entry. Fail on lookup errors."""
+    try:
+        meta = safe_path(path).lstat()
+    except FileNotFoundError:
+        return None
+    if not meta.st_ino or not (
+        stat.S_ISREG(meta.st_mode) or stat.S_ISDIR(meta.st_mode)
+    ):
+        raise BackupError(f"Unreliable file identity: {path}")
+    return FileIdentity(meta.st_dev, meta.st_ino)
 
 
 def is_within(path: Path, root: Path) -> bool:

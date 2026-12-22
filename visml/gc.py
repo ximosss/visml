@@ -98,35 +98,24 @@ def _scan_db_references(
     live_episode_blobs: set[str],
     live_resources: set[str],
     live_artifacts_by_project: dict[str, set[str]],
-    live_run_dirs_by_project: dict[str, set[str]],
-    moved_console_ids: dict[str, set[str]],
+    console_ids: dict[fs_ops.FileIdentity, set[str]],
 ) -> None:
     tables = sqlite_tables(conn)
-    canonical_proj = canonical_project_name(proj_id)
-    run_dirs = live_run_dirs_by_project.setdefault(canonical_proj, set())
-
-    # 0. Track live run names / IDs for native Trackio console logs under media/<proj>/<run>/
-    if "configs" in tables:
-        cfg_cols = {row[1] for row in conn.execute('PRAGMA table_info("configs")')}
-        select_cols = [c for c in ("run_name", "run_id") if c in cfg_cols]
-        if select_cols:
-            sql_cols = ", ".join(f'"{c}"' for c in select_cols)
-            for row in conn.execute(f"SELECT {sql_cols} FROM configs"):
-                for val in row:
-                    if isinstance(val, str) and val:
-                        run_dirs.add(val)
-    if "vis_run_state" in tables:
-        for (rid,) in conn.execute("SELECT run_id FROM vis_run_state"):
-            if isinstance(rid, str) and rid:
-                run_dirs.add(rid)
-
-    # Native console chunks stay under the original display name on move.
-    # Their filenames include the hash of the immutable source run ID.
-    if "vis_run_redirects" in tables:
-        moved_console_ids.setdefault(canonical_proj, set()).update(
-            hashlib.sha256(rid.encode()).hexdigest()
-            for (rid,) in conn.execute("SELECT run_id FROM vis_run_redirects")
-        )
+    # The project directory can itself have a case or Unicode alias. The
+    # immutable run ID survives renames, nested display names and redirects.
+    directory = fs_ops.file_identity(root / "media" / canonical_project_name(proj_id))
+    if directory is not None:
+        owners = console_ids.setdefault(directory, set())
+        for table in ("configs", "vis_run_state", "vis_run_redirects"):
+            if table not in tables:
+                continue
+            columns = {r[1] for r in conn.execute(f'PRAGMA table_info("{table}")')}
+            if "run_id" in columns:
+                owners.update(
+                    hashlib.sha256(rid.encode()).hexdigest()
+                    for (rid,) in conn.execute(f'SELECT run_id FROM "{table}"')
+                    if rid
+                )
 
     for table, fields in MEDIA_COLUMNS:
         if table not in tables:
@@ -326,31 +315,47 @@ def _has_pending_inbox_files(root: Path) -> str | None:
     return None
 
 
-def _is_preserved_native_media(
+def _native_protection(
+    root: Path,
     rel: str,
-    live_run_dirs_by_project: dict[str, set[str]],
-    moved_console_ids: dict[str, set[str]],
-) -> bool:
-    """Protect `trackio.save()` project files and native console logs for live runs."""
+    console_ids: dict[fs_ops.FileIdentity, set[str]],
+) -> str | None:
     parts = rel.split("/")
-    # Expected layout: media/<canonical_project>/...
-    if len(parts) < 3 or parts[0] != "media":
-        return False
-    cproj = parts[1]
+    if len(parts) < 3:
+        return None
+    project_dir = root / "media" / parts[1]
     # save(project=...) is valid even before the first run creates a DB.
-    if parts[2] == "files":
-        return True
-    filename = parts[-1]
-    if (
-        len(parts) >= 4
-        and filename.startswith(CONSOLE_FILE_PREFIX)
-        and filename.endswith(CONSOLE_FILE_SUFFIX)
+    if parts[2] == "files" or (
+        parts[2].casefold() == "files"
+        and fs_ops.file_identity(project_dir / parts[2])
+        == fs_ops.file_identity(project_dir / "files")
     ):
-        if "/".join(parts[2:-1]) in live_run_dirs_by_project.get(cproj, ()):
-            return True
-        fields = filename.rsplit("-", 2)
-        return len(fields) == 3 and fields[1] in moved_console_ids.get(cproj, ())
-    return False
+        return "sdk-save"
+    filename = parts[-1]
+    if filename.startswith(CONSOLE_FILE_PREFIX) and filename.endswith(
+        CONSOLE_FILE_SUFFIX
+    ):
+        fields = filename.removesuffix(CONSOLE_FILE_SUFFIX).rsplit("-", 2)
+        if (
+            len(fields) != 3
+            or not _SHA256_RE.fullmatch(fields[1])
+            or not fields[2].isdigit()
+        ):
+            return "unknown-console"
+        directory = fs_ops.file_identity(project_dir)
+        if directory is not None and fields[1] in console_ids.get(directory, set()):
+            return "live-console"
+    return None
+
+
+def _live_identities(root: Path, paths: set[str]) -> set[fs_ops.FileIdentity]:
+    result = set()
+    for rel in paths:
+        fs_ops.validate_member_path(rel)
+        identity = fs_ops.file_identity(root / rel)
+        if identity is not None:
+            result.add(identity)
+    return result
 
 
 def _remove_project_rollout_sidecars(root: Path, proj_id: str) -> None:
@@ -431,8 +436,7 @@ def collect_garbage(
             live_episode_blobs: set[str] = set()
             live_resources: set[str] = set()
             live_artifacts_by_project: dict[str, set[str]] = {}
-            live_run_dirs_by_project: dict[str, set[str]] = {}
-            moved_console_ids: dict[str, set[str]] = {}
+            console_ids: dict[fs_ops.FileIdentity, set[str]] = {}
             live_rollout_digests: set[str] = set()
             live_query_hashes: set[str] = set()
 
@@ -449,9 +453,16 @@ def collect_garbage(
                     live_episode_blobs,
                     live_resources,
                     live_artifacts_by_project,
-                    live_run_dirs_by_project,
-                    moved_console_ids,
+                    console_ids,
                 )
+
+            live_paths = live_media | live_episode_blobs | live_resources
+            for paths in live_artifacts_by_project.values():
+                live_paths.update(paths)
+            identities = _live_identities(root, live_paths)
+
+            def referenced(path: Path, rel: str) -> bool:
+                return rel in live_paths or fs_ops.file_identity(path) in identities
 
             orphans: dict[str, list[tuple[Path, int]]] = {
                 "media": [],
@@ -469,8 +480,8 @@ def collect_garbage(
             )
             for path in _iter_regular_files_no_symlink(media_base):
                 rel = path.relative_to(root).as_posix()
-                if rel not in live_media and not _is_preserved_native_media(
-                    rel, live_run_dirs_by_project, moved_console_ids
+                if not referenced(path, rel) and not _native_protection(
+                    root, rel, console_ids
                 ):
                     orphans["media"].append((path, path.lstat().st_size))
 
@@ -478,14 +489,14 @@ def collect_garbage(
             ep_blob_base = root / EPISODE_BLOB_DIRNAME / "sha256"
             for path in _iter_regular_files_no_symlink(ep_blob_base):
                 rel = path.relative_to(root).as_posix()
-                if rel not in live_episode_blobs:
+                if not referenced(path, rel):
                     orphans["episode_blobs"].append((path, path.lstat().st_size))
 
             # 3. Managed resources sweep (global CAS store)
             res_base = root / ".visml-resources" / "sha256"
             for path in _iter_regular_files_no_symlink(res_base):
                 rel = path.relative_to(root).as_posix()
-                if rel not in live_resources:
+                if not referenced(path, rel):
                     orphans["resources"].append((path, path.lstat().st_size))
 
             # 4. Artifact CAS blobs sweep (including `.partial.` upload leftovers)
@@ -507,10 +518,9 @@ def collect_garbage(
                     ]
                 for proj_dir in candidate_dirs:
                     blobs_dir = proj_dir / "blobs" / "sha256"
-                    live_set = live_artifacts_by_project.get(proj_dir.name, set())
                     for path in _iter_regular_files_no_symlink(blobs_dir):
                         rel = path.relative_to(root).as_posix()
-                        if rel not in live_set:
+                        if not referenced(path, rel):
                             orphans["artifacts"].append((path, path.lstat().st_size))
 
             # 5. Stale / obsolete disposable sidecars in .visml-cache/
