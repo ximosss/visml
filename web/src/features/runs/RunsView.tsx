@@ -21,7 +21,7 @@ import type { PanelChartHandle } from '../../components/notebook/PanelCharts';
 import { PanelEditorDialog, type PanelEditorMode } from '../../components/notebook/PanelEditorDialog';
 import { CollapsibleTableSection } from '../../components/notebook/DataTablePanel';
 import { SampleRowsCompareDialog } from '../../components/notebook/RowCompareDialog';
-import type { ViewTarget } from '../../lib/liveRoute';
+import { metricJumpSelection, type ViewTarget } from '../../lib/liveRoute';
 import { resolvePanelRuns } from '../../lib/metricScheduler';
 import { indexSectionPages, planViewport, type DragItem } from '../../lib/sectionPages';
 import { useSectionViewport } from './useSectionViewport';
@@ -378,25 +378,13 @@ export function RunsView({
       next.delete(rawSection);
       return next;
     });
-    if (metricJump.range || (metricJump.step !== null && metricJump.step !== undefined)) {
-      if (layout.xAxis !== 'step') {
-        layout.setXAxis('step');
-      }
-      if (metricJump.range && metricJump.range[0] < metricJump.range[1]) {
-        setAppliedRange(metricJump.range);
-        setRangeDraft([String(metricJump.range[0]), String(metricJump.range[1])]);
-      } else {
-        setAppliedRange(null);
-        setRangeDraft(['', '']);
-      }
-      if (metricJump.step !== null && metricJump.step !== undefined) {
-        setClickedStepJump({ step: metricJump.step, runId: metricJump.runId ?? undefined });
-      } else {
-        setClickedStepJump(null);
-      }
-    } else {
-      setClickedStepJump(null);
-    }
+    // A link replaces the previous selection, including an unbounded or
+    // single-step link. A singleton range requests the exact observation.
+    const { applied, draft, clicked } = metricJumpSelection(metricJump);
+    if (applied && layout.xAxis !== 'step') layout.setXAxis('step');
+    setAppliedRange(applied);
+    setRangeDraft(draft);
+    setClickedStepJump(clicked);
     setExpandedTarget({ kind: 'logged', metricKey: mk, section: targetSection });
     onConsumedMetricJump?.();
   }, [metricJump, projectId, layout.layoutLoaded, catalog, onConsumedMetricJump]);

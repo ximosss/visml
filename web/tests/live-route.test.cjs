@@ -73,3 +73,15 @@ test('malformed view tabs fall back to overview', () => {
     assert.deepEqual(parseLiveRoute(hash), { project: '', page: 'overview' });
   }
 });
+
+test('metric links replace both range fields and the clicked step, including zero', () => {
+  const { metricJumpSelection } = require('../.test-build/lib/liveRoute.js');
+  const target = { runId: 'r', projectId: 'p', metricKey: 'loss', seq: 1 };
+  assert.deepEqual(metricJumpSelection({ ...target, range: [10, 20] }), {
+    applied: [10, 20], draft: ['10', '20'], clicked: null,
+  });
+  assert.deepEqual(metricJumpSelection(target), { applied: null, draft: ['', ''], clicked: null });
+  assert.deepEqual(metricJumpSelection({ ...target, step: 0 }), {
+    applied: [0, 0], draft: ['0', '0'], clicked: { step: 0, runId: 'r' },
+  });
+});

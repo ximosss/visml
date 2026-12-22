@@ -1,3 +1,14 @@
+import type { MetricJumpIntent } from './extendedTypes';
+
+export function metricJumpSelection({ range, step, runId }: MetricJumpIntent) {
+  const applied: [number, number] | null = range ?? (step == null ? null : [step, step]);
+  return {
+    applied,
+    draft: [String(applied?.[0] ?? ''), String(applied?.[1] ?? '')] as [string, string],
+    clicked: step == null ? null : { step, runId: runId ?? undefined },
+  };
+}
+
 export type WorkspaceTab = 'metrics' | 'rollouts' | 'artifacts';
 export type ArtifactSubTab = 'model' | 'dataset' | 'lineage';
 export type LiveSection =
