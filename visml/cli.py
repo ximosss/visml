@@ -156,6 +156,11 @@ def parser():
     s.add_argument("--axis", default="step", choices=["step", "timestamp", "defined"])
     s.add_argument("--max-points", type=int, default=1000)
     s.add_argument("--range", type=float, nargs=2, metavar=("START", "END"))
+    s.add_argument(
+        "--partial-metrics",
+        action="store_true",
+        help="Skip ineligible metrics instead of failing the whole aggregation",
+    )
     s.add_argument("--offline", action="store_true")
 
     s = sub.add_parser("group", help="List or manage run groups")
@@ -678,7 +683,10 @@ def execute(a):
                 x_axis=a.axis,
                 max_points=a.max_points,
                 x_range=a.range,
+                partial_metrics=a.partial_metrics,
             )
+        if a.partial_metrics:
+            cmp_payload["partial_metrics"] = True
         return request(
             "POST",
             f"/projects/{_seg(a.project)}/groups/{_seg(a.group)}/aggregate",

@@ -140,6 +140,7 @@ export function RunsView({
   focus = null,
 }: RunsViewProps) {
   const { locale, t } = useI18n();
+  const zh = locale === 'zh-CN';
   const activityScope = useActivityScope();
   const viewModeStorageKey = `visml:runs-view-mode:${projectId}`;
   const [viewMode, setViewModeState] = useState<'explorer' | 'full-table'>(() => {
@@ -267,7 +268,9 @@ export function RunsView({
   }, [controlledSelectedRunIds, activeGroup, runs]);
 
   useEffect(() => { hoverBus.emit(null); }, [selectedRunIds, hoverBus]);
-  useEffect(() => { if (!activeGroupId) setAggregateEnabled(false); }, [activeGroupId]);
+  useEffect(() => {
+    if (!activeGroup?.replicate_key) setAggregateEnabled(false);
+  }, [activeGroup?.id, activeGroup?.replicate_key]);
   useEffect(() => { setSidebarMatchedRunIds(null); }, [projectId]);
   useEffect(() => {
     const timer = window.setTimeout(() => setCatalogEnabled(true), 220);
@@ -443,13 +446,34 @@ export function RunsView({
   ), [sectionCardSlices, layout.collapsedSections, visibleSections, scrollDirection]);
 
   const chartPanels: PanelQuery[] = [];
-  if (expandedMetric && !target) chartPanels.push({ ...expandedMetric.spec, priority: 0 });
+  const eligibleSeedBandKeysSet = new Set<string>();
+  const registerEligibleSeedBand = (panel: LayoutPanel | undefined, keys: string[], axis: XAxis, priority: 0 | 1) => {
+    const effGroupAgg = panel?.group_agg ?? 'none';
+    if (
+      priority === 0
+      && axis === layout.xAxis
+      && keys.length === 1
+      && !panel?.x_metric
+      && effGroupAgg === 'none'
+    ) {
+      eligibleSeedBandKeysSet.add(keys[0]);
+    }
+  };
+  if (expandedMetric && !target) {
+    chartPanels.push({ ...expandedMetric.spec, priority: 0 });
+    if (expandedMetric.kind === 'logged') {
+      registerEligibleSeedBand(expandedMetric.panel, expandedMetric.keys, expandedMetric.spec.axis, 0);
+    }
+  }
   if (!focus) {
     for (const { page, priority } of viewport.requests) {
       for (const panel of page.pageCustomLines) chartPanels.push(panelQuery(panel, panel.metric_keys, priority));
       for (const metric of page.pageMetrics) {
         const panel = layout.autoPanels.get(metric.key);
-        chartPanels.push(panelQuery(panel, panel?.metric_keys?.length ? panel.metric_keys : [metric.key], priority));
+        const keys = panel?.metric_keys?.length ? panel.metric_keys : [metric.key];
+        const q = panelQuery(panel, keys, priority);
+        chartPanels.push(q);
+        registerEligibleSeedBand(panel, keys, q.axis, priority);
       }
     }
   }
@@ -469,7 +493,7 @@ export function RunsView({
     runs.map(r => [r.id, { label: shortRunLabel(r.name, r.id), color: runColorMap.get(r.id) ?? runColor(r.id, undefined, theme) }]),
   ), [runs, runColorMap, theme]);
 
-  const allMetricKeysNeeded = [...new Set(chartPanels.filter(p => p.priority === 0 && p.axis === layout.xAxis).flatMap(p => p.keys))];
+  const allMetricKeysNeeded = [...eligibleSeedBandKeysSet];
   const aggregateKeysTruncated = allMetricKeysNeeded.length > 30;
   const aggregateKeys = JSON.stringify(allMetricKeysNeeded.slice(0, 30));
   const desiredMaxPoints = focus || (expandedMetric && !target) ? 512 : layout.pointAggregation === 'full' ? 450 : 250;
@@ -536,17 +560,27 @@ export function RunsView({
     let seedBand: NotebookBandSeries | undefined;
     if (
       !exact && allowReplicateSeedBand && keys.length === 1 && !panel?.x_metric
-      && effGroupAgg === 'none' && aggregateEnabled && spec.axis === layout.xAxis
-      && layout.xAxis !== 'record' && !aggRangeIncompatible
+      && effGroupAgg === 'none' && aggregateEnabled && Boolean(activeGroup?.replicate_key)
+      && spec.axis === layout.xAxis && layout.xAxis !== 'record' && !aggRangeIncompatible
+      && aggregateResult?.group_id === activeGroup?.id
       && aggregateResult?.x_axis === layout.xAxis && aggByMetric.has(keys[0])
     ) {
       const aggMetric = aggByMetric.get(keys[0]);
       if (aggMetric) {
-        seedBand = {
-          label: `${activeGroup?.name ?? t('runs.fieldGroup')} (${t('metrics.agg.mean')} ± ${t('metrics.shading.std')}, n=${aggregateResult?.replicates.length ?? 0})`,
-          color: '#2563eb',
-          points: aggMetric.points.filter(p => p.mean !== null).map(p => ({ x: p.x, mean: p.mean as number, std: p.std, n: p.n })),
-        };
+        const finitePts = aggMetric.points
+          .filter(p => p.mean !== null)
+          .map(p => ({ x: p.x, mean: p.mean as number, std: p.std, n: p.n }));
+        if (finitePts.length > 0) {
+          const repCount = aggregateResult?.replicates.length ?? 0;
+          const summaryLabel = repCount > 1
+            ? `${t('metrics.agg.mean')} ± ${t('metrics.shading.std')}, n=${repCount}`
+            : `${t('metrics.agg.mean')}, n=${repCount}`;
+          seedBand = {
+            label: `${activeGroup?.name ?? t('runs.fieldGroup')} (${summaryLabel})`,
+            color: '#2563eb',
+            points: finitePts,
+          };
+        }
       }
     }
     const { chartSeries, bandSeries, hasNaN, isBar, barItems } = buildChartData({
@@ -575,7 +609,7 @@ export function RunsView({
 
   useEffect(() => {
     const aggRangeIncompatible = layout.xAxis === 'timestamp' && layout.relativeTime && Boolean(appliedRange);
-    if (!aggregateEnabled || !activeGroup || layout.xAxis === 'record' || aggregateKeys === '[]' || aggRangeIncompatible) {
+    if (!aggregateEnabled || !activeGroup?.replicate_key || layout.xAxis === 'record' || aggregateKeys === '[]' || aggRangeIncompatible) {
       setAggregateResult(null);
       setAggregateError(null);
       return;
@@ -603,20 +637,42 @@ export function RunsView({
           settled = true;
           setAggregateResult(res);
           const notices: string[] = [];
-          if (res.skipped_metrics && res.skipped_metrics.length > 0) {
+          if (res.warnings && res.warnings.length > 0) {
+            notices.push(res.warnings.join('; '));
+          }
+          const noOverlapKeys = res.metrics
+            .filter(m => m.common_x_count === 0)
+            .map(m => m.metric_key);
+          if (noOverlapKeys.length > 0) {
             notices.push(
-              `Skipped ${res.skipped_metrics.length} ineligible metric(s): ${res.skipped_metrics.map(s => s.metric_key).join(', ')}`,
+              zh
+                ? `无共同横轴交集（保留单实验曲线）：${noOverlapKeys.join(', ')}`
+                : `No overlapping x points (showing individual runs): ${noOverlapKeys.join(', ')}`,
+            );
+          }
+          if (res.skipped_metrics && res.skipped_metrics.length > 0) {
+            const details = res.skipped_metrics
+              .map(s => (s.reason ? `${s.metric_key} (${s.reason})` : s.metric_key))
+              .join(', ');
+            notices.push(
+              zh
+                ? `已跳过 ${res.skipped_metrics.length} 个不可聚合指标：${details}`
+                : `Skipped ${res.skipped_metrics.length} ineligible metric(s): ${details}`,
             );
           }
           if (aggregateKeysTruncated) {
-            notices.push('Showing seed bands for the first 30 visible metrics. Collapse sections or filter to inspect others.');
+            notices.push(
+              zh
+                ? '仅展示前 30 个可见指标的种子聚合带；折叠分区或筛选以查看其他指标。'
+                : 'Showing seed bands for the first 30 visible metrics. Collapse sections or filter to inspect others.',
+            );
           }
           setAggregateError(notices.length > 0 ? notices.join(' · ') : null);
         })
         .catch(err => {
           if (nextCtrl.signal.aborted) return;
           setAggregateResult(null);
-          setAggregateError(err instanceof Error ? err.message : 'Seed aggregation failed');
+          setAggregateError(err instanceof Error ? err.message : (zh ? '种子聚合失败' : 'Seed aggregation failed'));
         })
         .finally(() => {
           if (ctrl === nextCtrl) ctrl = null;

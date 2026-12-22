@@ -1165,6 +1165,7 @@ export function NotebookChart({
       });
     });
     bandSeries.forEach((band, idx) => {
+      if (!band.points.some(p => Number.isFinite(p.x) && Number.isFinite(p.mean))) return;
       items.push({
         key: `b:${idx}:${band.label}`,
         label: band.label,

@@ -416,8 +416,18 @@ def _sample_minmax_dicts(items: list[dict], budget: int, y_key: str) -> list[dic
     return result
 
 
+def _coerce_large_mixed_ints(values):
+    """Promote mixed INTEGER/REAL sequences beyond 2**53 to exact ints (all floats there are integral)."""
+    has_large_int = any(isinstance(v, int) and abs(v) > (1 << 53) for v in values)
+    if has_large_int and any(isinstance(v, float) for v in values):
+        if all(isinstance(v, int) or v.is_integer() for v in values):
+            return [int(v) for v in values]
+    return values
+
+
 def _unit_channel(values):
     """Normalize a finite channel without overflowing at opposite extremes."""
+    values = _coerce_large_mixed_ints(values)
     lo, hi = min(values), max(values)
     if lo == hi:
         return []
@@ -444,12 +454,13 @@ def _sample_seed_band(points: list[dict], budget: int) -> list[dict]:
         return [points[0]] if budget == 1 else [points[0], points[-1]]
 
     read_guard.check_cancelled()
-    xs = [p["x"] for p in points]
+    xs = _coerce_large_mixed_ints([p["x"] for p in points])
     mean = [p["mean"] for p in points]
     spread = [p["std"] or 0 for p in points]
+    has_spread = any(spread)
     # A common factor keeps edge sums finite without changing their order.
-    low = [m * 0.5 - s * 0.5 for m, s in zip(mean, spread)]
-    high = [m * 0.5 + s * 0.5 for m, s in zip(mean, spread)]
+    low = [m * 0.5 - s * 0.5 for m, s in zip(mean, spread)] if has_spread else mean
+    high = [m * 0.5 + s * 0.5 for m, s in zip(mean, spread)] if has_spread else mean
     chosen = {0, n - 1}
     for values, extreme in (
         (spread, max),
@@ -462,7 +473,8 @@ def _sample_seed_band(points: list[dict], budget: int) -> list[dict]:
         if len(chosen) == budget:
             return [points[i] for i in sorted(chosen)]
 
-    channels = [c for c in map(_unit_channel, (mean, spread, low, high)) if c]
+    raw_channels = (mean, spread, low, high) if has_spread else (mean,)
+    channels = [c for c in map(_unit_channel, raw_channels) if c]
     queue: list[tuple[float, int, int, int, int, int]] = []
 
     def enqueue(left: int, right: int, depth: int) -> None:
