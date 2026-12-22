@@ -36,6 +36,7 @@ import {
 } from './runsViewTypes';
 
 export interface ExpandedMetricPanelBodyProps {
+  evidence: boolean;
   expandedMetric: ExpandedMetricInfo;
   view: BuiltLineChartView;
   expandedScope?: MetricScope;
@@ -63,6 +64,7 @@ export interface ExpandedMetricPanelBodyProps {
 }
 
 export function ExpandedMetricPanelBody({
+  evidence,
   expandedMetric,
   view,
   expandedScope,
@@ -124,7 +126,7 @@ export function ExpandedMetricPanelBody({
                   onClose();
                   onClearClickedStepJump();
                   onOpenRolloutsAt({
-                    step,
+                    step, runId: clickedStepJump.runId,
                     rolloutTab: hasSampleTables ? 'samples' : 'traces',
                   });
                 }}
@@ -143,7 +145,7 @@ export function ExpandedMetricPanelBody({
               }
               onCsv={() => downloadCsvFile(expandedMetric.title, seriesToCsv(view.chartSeries, view.bandSeries, view.xLabel))}
             />
-            <OpenInTabButton
+            {!evidence && <OpenInTabButton
               separated
               target={
                 expandedMetric.kind === 'logged'
@@ -152,7 +154,7 @@ export function ExpandedMetricPanelBody({
               }
               title={expandedMetric.title}
               onOpened={onClose}
-            />
+            />}
           </div>
         </div>
       </DialogHeader>
@@ -253,6 +255,7 @@ export function ExpandedMetricPanelBody({
                       {expandedMetric.spec.axis === 'defined'
                         ? (expandedScope?.axes[s.run_id]?.[mk]?.replace(/^_step$/, t('metrics.axis.step')) || t('metrics.axis.step'))
                         : t(`metrics.axis.${expandedMetric.spec.axis}` as const)}
+                      {evidence && s.points.length === 1 && <span title={String(s.points[0].record_id)}> {s.points[0].step}</span>}
                     </TableCell>
                     <TableCell className="truncate font-mono-num text-xs">{s.points.length} / {s.original_count}</TableCell>
                     <TableCell className="truncate font-mono-num text-xs">{formatCompactNumber(s.statistics.min, 5)}</TableCell>

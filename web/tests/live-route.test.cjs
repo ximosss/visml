@@ -85,3 +85,46 @@ test('metric links replace both range fields and the clicked step, including zer
     applied: [0, 0], draft: ['0', '0'], clicked: { step: 0, runId: 'r' },
   });
 });
+
+test('evidence uses resolved observations per run, never an interval between unrelated maxima', () => {
+  const { metricEvidence } = require('../.test-build/lib/liveRoute.js');
+  const result = { project:'p', kind:'group_metric', id:'group', metric_key:'loss', selector:'max',
+    data:{ x_axis:'step', series:[12,83].map((step,i) => ({
+      metric_key:'loss',run_id:'r'+i, points:[{x:step,step,y:i+1,record_id:step+1}],
+      original_count:100, statistics:{mean:0}, resolved_selector:step,
+    })) }};
+  const evidence=metricEvidence(result,3);
+  assert.equal(evidence.range,null);
+  assert.equal(evidence.step,null);
+  assert.deepEqual(evidence.series.map(s=>s.points[0].record_id),[13,84]);
+  assert.deepEqual(evidence.series.map(s=>s.statistics.mean),[1,2]);
+  assert.deepEqual(evidence.series.map(s=>s.original_count),[1,1]);
+  assert.equal(result.data.series[0].original_count,100);
+});
+
+test('evidence selector semantics are independent of layout and prior selection', () => {
+  const { metricEvidence } = require('../.test-build/lib/liveRoute.js');
+  for(const kind of ['run_metric','group_metric','metric']) {
+    for(const [selector,range,step] of [[null,null,null],['0',[0,0],0],['15',[15,15],15],
+      ['15..15',[15,15],15],['10..20',[10,20],null],['max',[7,7],7],['min',[7,7],7],['final',[7,7],7]]) {
+      const jump=metricEvidence({project:'other',kind,id:'a',metric_key:'x',selector,
+        data:{x_axis:'step',series:[{run_id:'r',metric_key:'x',points:[{step:step??5,y:3}]}]}},9);
+      assert.deepEqual(jump.range,range);
+      assert.equal(jump.step,step);
+      assert.equal(jump.runId,kind==='run_metric'?'a':undefined);
+      assert.equal(jump.groupId,kind==='group_metric'?'a':undefined);
+    }
+  }
+});
+
+test('range is part of each panel query identity, including explicit unbounded queries',()=>{
+  const {normalizePriorityPanels,pickNextMetricTasks}=require('../.test-build/lib/metricScheduler.js');
+  const scopesRequested=normalizePriorityPanels([[0,0],null,[4,6]].map(range=>({
+    axis:'step',smooth:0,keys:['reward'],range,
+  })),['r']);
+  assert.equal(new Set(scopesRequested.map(s=>s.scope)).size,3);
+  const tasks=pickNextMetricTasks({scopesRequested,loadedRunRevs:new Map(),inFlightRunKeys:new Set(),
+    primaryAxis:'timestamp',range:[1,3],desiredMaxPoints:200,maxTasks:5,allowPriority1:true});
+  assert.deepEqual(tasks.map(t=>t.body.range),[[0,0],null,[4,6]]);
+  assert.equal(new Set(tasks.map(t=>t.taskKey)).size,3);
+});

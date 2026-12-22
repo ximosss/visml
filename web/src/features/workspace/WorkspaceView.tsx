@@ -167,25 +167,6 @@ export const WorkspaceView = memo(function WorkspaceView({
     }
   }, [project.id, runs]);
 
-  // Ensure a vis:// run_metric jump target run is visible in the Explorer selection
-  useEffect(() => {
-    if (!metricJump || metricJump.projectId !== project.id) return;
-    const targetRunId = metricJump.runId;
-    if (!targetRunId) return;
-    setWorkingSetIds(prev => {
-      if (!prev || prev.has(targetRunId)) return prev;
-      const next = new Set(prev);
-      next.add(targetRunId);
-      return next;
-    });
-    setSelectedRunIds(prev => {
-      if (prev.has(targetRunId)) return prev;
-      const next = new Set(prev);
-      next.add(targetRunId);
-      return next;
-    });
-  }, [metricJump, project.id]);
-
   // Keep shared selection synced with runs & activeGroup
   useEffect(() => {
     const prevGid = previousGroup.current;

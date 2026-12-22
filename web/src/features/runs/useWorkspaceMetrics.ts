@@ -159,8 +159,6 @@ export function useWorkspaceMetrics(
 
   const desiredRef = useRef<{
     projectId: string;
-    axis: XAxis;
-    range: [number, number] | null;
     desiredMaxPoints: number;
     envKey: string;
     scopesRequested: NormalizedScopeRequest[];
@@ -169,8 +167,6 @@ export function useWorkspaceMetrics(
     runRevisions?: ReadonlyMap<string, number>;
   }>({
     projectId,
-    axis,
-    range,
     desiredMaxPoints,
     envKey,
     scopesRequested,
@@ -180,8 +176,6 @@ export function useWorkspaceMetrics(
   });
   desiredRef.current = {
     projectId,
-    axis,
-    range,
     desiredMaxPoints,
     envKey,
     scopesRequested,
@@ -520,8 +514,6 @@ export function useWorkspaceMetrics(
           backoffUntil: backoffUntilRef.current,
           nowMs,
           runRevisions: target.runRevisions,
-          primaryAxis: target.axis,
-          range: target.range,
           desiredMaxPoints: target.desiredMaxPoints,
           rowCounts: target.runRowCounts,
           byteCounts: target.runByteCounts,
@@ -569,8 +561,6 @@ export function useWorkspaceMetrics(
             backoffUntil: backoffUntilRef.current,
             nowMs,
             runRevisions: target.runRevisions,
-            primaryAxis: target.axis,
-            range: target.range,
             desiredMaxPoints: target.desiredMaxPoints,
             rowCounts: target.runRowCounts,
             byteCounts: target.runByteCounts,

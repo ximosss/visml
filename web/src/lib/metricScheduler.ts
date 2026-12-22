@@ -9,6 +9,7 @@ export interface MetricScope {
 }
 
 export interface PanelQuerySpec {
+  range?: [number, number] | null;
   keys: string[];
   axis: XAxis;
   smooth: number;
@@ -25,6 +26,7 @@ export interface NormalizedKeyNeed {
 }
 
 export interface NormalizedScopeRequest {
+  range: [number, number] | null;
   scope: string;
   axis: XAxis;
   smooth: number;
@@ -43,7 +45,7 @@ export interface PlannedMetricTask {
 export const HEAVY_RUN_ROW_THRESHOLD = 20_000;
 export const HEAVY_RUN_BYTES_THRESHOLD = 8 * 1024 * 1024; // 8 MB raw metrics JSON
 
-export const metricScopeKey = (axis: XAxis, smooth: number) => JSON.stringify([axis, smooth]);
+export const metricScopeKey = (axis: XAxis, smooth: number, range: [number, number] | null = null) => JSON.stringify([axis, smooth, range]);
 
 export const scopeMetricId = (scope: string, metricKey: string) => `${scope}\u0000${metricKey}`;
 
@@ -61,6 +63,7 @@ export function normalizePriorityPanels(
     {
       axis: XAxis;
       smooth: number;
+      range: [number, number] | null;
       p0Order: string[];
       p1Order: string[];
       keyMeta: Map<string, { priority: MetricPriority; list: string[]; seen: Set<string> }>;
@@ -71,12 +74,13 @@ export function normalizePriorityPanels(
     const panelRuns = panel.runIds ?? defaultRuns;
     if (panelRuns.length === 0) continue;
     const priority: MetricPriority = panel.priority ?? 0;
-    const scope = metricScopeKey(panel.axis, panel.smooth);
+    const scope = metricScopeKey(panel.axis, panel.smooth, panel.range);
     let entry = byScope.get(scope);
     if (!entry) {
       entry = {
         axis: panel.axis,
         smooth: panel.smooth,
+        range: panel.range ?? null,
         p0Order: [],
         p1Order: [],
         keyMeta: new Map(),
@@ -120,7 +124,7 @@ export function normalizePriorityPanels(
       const meta = v.keyMeta.get(key);
       if (meta) items.push({ key, runIds: meta.list, priority: meta.priority });
     }
-    out.push({ scope, axis: v.axis, smooth: v.smooth, items });
+    out.push({ scope, axis: v.axis, smooth: v.smooth, range: v.range, items });
   }
   return out;
 }
@@ -193,8 +197,6 @@ export function pickNextMetricTasks(opts: {
   backoffUntil?: ReadonlyMap<string, number>;
   nowMs?: number;
   runRevisions?: ReadonlyMap<string, number>;
-  primaryAxis: XAxis;
-  range: [number, number] | null;
   desiredMaxPoints: number;
   rowCounts?: ReadonlyMap<string, number>;
   byteCounts?: ReadonlyMap<string, number>;
@@ -208,8 +210,6 @@ export function pickNextMetricTasks(opts: {
     backoffUntil,
     nowMs = Date.now(),
     runRevisions,
-    primaryAxis,
-    range,
     desiredMaxPoints,
     rowCounts,
     byteCounts,
@@ -284,7 +284,7 @@ export function pickNextMetricTasks(opts: {
                 max_points: batch.maxPoints,
                 x_axis: spec.axis,
                 smooth: spec.smooth,
-                range: spec.axis === primaryAxis ? range : null,
+                range: spec.range,
               },
               targetRevs,
             });

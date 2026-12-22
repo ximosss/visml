@@ -6,7 +6,7 @@ import {
   type Project, type ProjectEvent, type ProjectPatchRequest, type Run, type RunGroup,
 } from '../../lib/api';
 import {
-  isWorkspaceFocusView, liveHref, parseLiveRoute, resolveWorkspaceTab, viewHref, viewTabKey,
+  isWorkspaceFocusView, metricEvidence, liveHref, parseLiveRoute, resolveWorkspaceTab, viewHref, viewTabKey,
   type ArtifactSubTab, type LiveHrefOptions, type LiveRoute, type LiveSection, type WorkspaceTab,
 } from '../../lib/liveRoute';
 import { OpenTabContext, type OpenTabApi, type TabTarget } from '../../lib/openTab';
@@ -60,37 +60,6 @@ function routeTabTarget(route: LiveRoute): TabTarget | null {
   if (route.page === 'run' && route.runId) return { kind: 'run', runId: route.runId };
   if (route.page === 'view' && route.view) return route.view;
   return null;
-}
-
-function parseMetricJumpSelector(
-  selector?: string | null,
-  data?: unknown,
-): { range: [number, number] | null; step: number | null } {
-  if (selector && /^\d+(?:\.\.\d+)?$/.test(selector)) {
-    const parts = selector.split('..').map(Number);
-    if (parts.length === 2 && Number.isFinite(parts[0]) && Number.isFinite(parts[1])) {
-      const lo = Math.min(parts[0], parts[1]);
-      const hi = Math.max(parts[0], parts[1]);
-      return { range: [lo, hi], step: lo === hi ? lo : null };
-    }
-    if (parts.length === 1 && Number.isFinite(parts[0])) {
-      return { range: [parts[0], parts[0]], step: parts[0] };
-    }
-  }
-  if (data && typeof data === 'object' && 'series' in data && Array.isArray((data as { series?: unknown }).series)) {
-    const steps: number[] = [];
-    for (const item of (data as { series: Array<{ resolved_selector?: unknown }> }).series) {
-      if (typeof item?.resolved_selector === 'number' && Number.isInteger(item.resolved_selector)) {
-        steps.push(item.resolved_selector);
-      }
-    }
-    if (steps.length > 0) {
-      const lo = Math.min(...steps);
-      const hi = Math.max(...steps);
-      return { range: [lo, hi], step: lo === hi ? lo : null };
-    }
-  }
-  return { range: null, step: null };
 }
 
 export function NotebookApp() {
@@ -341,6 +310,7 @@ function NotebookAppShell({ api }: { api: Api }) {
     setActiveGroupId(null);
     setPendingIdeaNotePath(null);
     setPendingIdeaCardId(null);
+    ++metricJumpSeqRef.current;
     setMetricJump(null);
     // Navigate immediately so project switching never waits on a SQLite write lock.
     navigateHash(id, 'overview');
@@ -411,10 +381,12 @@ function NotebookAppShell({ api }: { api: Api }) {
   }, [projectId, currentTabKey]);
 
   async function handleVisLink(href: string) {
+    const seq = ++metricJumpSeqRef.current;
     let decoded = href;
     try { decoded = decodeURI(href); } catch { /* keep raw */ }
     try {
-      const resolved = await api.resolve({ address: decoded });
+      const resolved = await api.resolve({ address: decoded, max_points: 512 });
+      if (seq !== metricJumpSeqRef.current) return;
       const targetProj = resolved.project;
       if (resolved.kind === 'run' && resolved.id) {
         if (targetProj !== projectId) navigateHash(targetProj, 'workspace', { workspaceTab: 'metrics' });
@@ -431,47 +403,8 @@ function NotebookAppShell({ api }: { api: Api }) {
         navigateHash(targetProj, 'workspace', { workspaceTab: 'rollouts' });
         return;
       }
-      if (resolved.kind === 'run_metric' && resolved.id && resolved.metric_key) {
-        const { range, step } = parseMetricJumpSelector(resolved.selector, resolved.data);
-        metricJumpSeqRef.current += 1;
-        setActiveGroupId(null);
-        setInspectRunId(null);
-        setMetricJump({
-          seq: metricJumpSeqRef.current,
-          projectId: targetProj,
-          metricKey: resolved.metric_key,
-          runId: resolved.id,
-          range,
-          step,
-        });
-        navigateHash(targetProj, 'workspace', { workspaceTab: 'metrics' });
-        return;
-      }
-      if (resolved.kind === 'group_metric' && resolved.id && resolved.metric_key) {
-        const { range, step } = parseMetricJumpSelector(resolved.selector, resolved.data);
-        metricJumpSeqRef.current += 1;
-        setActiveGroupId(resolved.id);
-        setMetricJump({
-          seq: metricJumpSeqRef.current,
-          projectId: targetProj,
-          metricKey: resolved.metric_key,
-          groupId: resolved.id,
-          range,
-          step,
-        });
-        navigateHash(targetProj, 'workspace', { workspaceTab: 'metrics' });
-        return;
-      }
-      if (resolved.kind === 'metric' && resolved.metric_key) {
-        const { range, step } = parseMetricJumpSelector(resolved.selector, resolved.data);
-        metricJumpSeqRef.current += 1;
-        setMetricJump({
-          seq: metricJumpSeqRef.current,
-          projectId: targetProj,
-          metricKey: resolved.metric_key,
-          range,
-          step,
-        });
+      if (['run_metric', 'group_metric', 'metric'].includes(resolved.kind)) {
+        setMetricJump(metricEvidence(resolved, seq));
         navigateHash(targetProj, 'workspace', { workspaceTab: 'metrics' });
         return;
       }
@@ -506,6 +439,7 @@ function NotebookAppShell({ api }: { api: Api }) {
           : JSON.stringify(resolved.data, null, 2),
       });
     } catch (err) {
+      if (seq !== metricJumpSeqRef.current) return;
       setResolvedModal({
         title: decoded,
         content: err instanceof Error ? err.message : 'Unable to resolve address',

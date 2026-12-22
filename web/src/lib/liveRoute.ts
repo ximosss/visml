@@ -1,4 +1,5 @@
-import type { MetricJumpIntent } from './extendedTypes';
+import type { MetricQueryResult } from './coreTypes';
+import type { MetricJumpIntent, ResolveResult } from './extendedTypes';
 
 export function metricJumpSelection({ range, step, runId }: MetricJumpIntent) {
   const applied: [number, number] | null = range ?? (step == null ? null : [step, step]);
@@ -6,6 +7,36 @@ export function metricJumpSelection({ range, step, runId }: MetricJumpIntent) {
     applied,
     draft: [String(applied?.[0] ?? ''), String(applied?.[1] ?? '')] as [string, string],
     clicked: step == null ? null : { step, runId: runId ?? undefined },
+  };
+}
+
+// /resolve already selected the observations in a single read snapshot.
+// Preserve each run's record IDs, even if its extrema occur at different steps.
+export function metricEvidence(result: ResolveResult, seq: number): MetricJumpIntent {
+  const { project, kind, selector, metric_key: key, id } = result;
+  const data = result.data as MetricQueryResult;
+  if (!key || !Array.isArray(data?.series) || data.x_axis !== 'step') throw new Error('Invalid metric resolution');
+  const dynamic = selector === 'min' || selector === 'max' || selector === 'final';
+  const series = data.series.filter(s => s.metric_key === key && s.points.length).map(s => {
+    if (!dynamic) return s;
+    const value = s.points[0].y;
+    return { ...s, original_count: 1, downsampled: false,
+      statistics: { count: value === null ? 0 : 1, min: value, mean: value, max: value } };
+  });
+  if (!series.length) throw new Error('No observations for address');
+  let range: [number, number] | null = null;
+  if (selector && !dynamic) {
+    const [lo, hi = lo] = selector.split('..').map(Number);
+    if (![lo, hi].every(Number.isSafeInteger) || lo > hi) throw new Error('Invalid metric step');
+    range = [lo, hi];
+  } else if (dynamic) {
+    const first = series[0].points[0].step;
+    if (series.every(s => s.points[0].step === first)) range = [first, first];
+  }
+  return {
+    seq, projectId: project, metricKey: key, selector, series, range,
+    runId: kind === 'run_metric' ? id : undefined, groupId: kind === 'group_metric' ? id : undefined,
+    step: range && range[0] === range[1] ? range[0] : null,
   };
 }
 

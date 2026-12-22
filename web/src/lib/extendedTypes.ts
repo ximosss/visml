@@ -582,6 +582,8 @@ export interface ResolveRequest {
 }
 
 export interface MetricJumpIntent {
+  series: MetricQueryResult['series'];
+  selector?: string | null;
   seq: number;
   projectId: string;
   metricKey: string;

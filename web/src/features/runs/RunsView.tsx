@@ -26,7 +26,7 @@ import { resolvePanelRuns } from '../../lib/metricScheduler';
 import { indexSectionPages, planViewport, type DragItem } from '../../lib/sectionPages';
 import { useSectionViewport } from './useSectionViewport';
 import { RunExplorerSidebar } from './RunExplorerSidebar';
-import { metricScopeKey, useWorkspaceMetrics, type PanelQuery } from './useWorkspaceMetrics';
+import { metricScopeKey, useWorkspaceMetrics, type MetricScope, type PanelQuery } from './useWorkspaceMetrics';
 import { RunCompareDialog } from './RunCompareDialog';
 import { RunsToolbar } from './RunsToolbar';
 import { RunsSectionList } from './RunsSectionList';
@@ -337,57 +337,34 @@ export function RunsView({
   const pickedSummaryRowIds = useMemo(() => new Set(Object.keys(pickedSummaryRows)), [pickedSummaryRows]);
   layout.allSectionNamesRef.current = allSectionNames;
 
-  const jumpProtectedSectionsRef = useRef<Set<string>>(new Set());
   const needsAutoCollapse = layout.layoutLoaded && !layout.autoCollapseAppliedRef.current && allSectionNames.length > 4;
   useEffect(() => {
     if (!layout.layoutLoaded || layout.autoCollapseAppliedRef.current || allSectionNames.length === 0) return;
     layout.autoCollapseAppliedRef.current = true;
     if (allSectionNames.length > 4) {
       layout.setCollapsedSections(
-        new Set(allSectionNames.slice(3).filter(sec => !jumpProtectedSectionsRef.current.has(sec))),
+        new Set(allSectionNames.slice(3)),
       );
     }
   }, [layout.layoutLoaded, allSectionNames]);
 
+  const [evidence, setEvidence] = useState<MetricJumpIntent | null>(null);
   const consumedJumpSeqRef = useRef(0);
   useEffect(() => {
-    if (
-      !metricJump
-      || metricJump.projectId !== projectId
-      || !layout.layoutLoaded
-      || metricJump.seq === consumedJumpSeqRef.current
-    ) return;
+    if (!metricJump || metricJump.projectId !== projectId || focus ||
+        metricJump.seq === consumedJumpSeqRef.current) return;
     consumedJumpSeqRef.current = metricJump.seq;
-    const mk = metricJump.metricKey;
-    setViewMode('explorer');
-    if (layout.search && !mk.toLowerCase().includes(layout.search.trim().toLowerCase())) {
-      layout.setSearch('');
-    }
-    layout.setHiddenMetrics(prev => (prev.includes(mk) ? prev.filter(item => item !== mk) : prev));
-    const rawSection =
-      layout.autoPanels.get(mk)?.section
-      || catalog.find(m => m.key === mk)?.section
-      || (mk.includes('/') ? mk.split('/')[0] : 'metrics');
-    const targetSection = layout.sectionRenames[rawSection] || rawSection;
-    jumpProtectedSectionsRef.current.add(rawSection);
-    jumpProtectedSectionsRef.current.add(targetSection);
-    layout.setCollapsedSections(prev => {
-      if (!prev.has(targetSection) && !prev.has(rawSection)) return prev;
-      const next = new Set(prev);
-      next.delete(targetSection);
-      next.delete(rawSection);
-      return next;
-    });
-    // A link replaces the previous selection, including an unbounded or
-    // single-step link. A singleton range requests the exact observation.
-    const { applied, draft, clicked } = metricJumpSelection(metricJump);
-    if (applied && layout.xAxis !== 'step') layout.setXAxis('step');
-    setAppliedRange(applied);
-    setRangeDraft(draft);
-    setClickedStepJump(clicked);
-    setExpandedTarget({ kind: 'logged', metricKey: mk, section: targetSection });
+    setEvidence(metricJump);
+    setClickedStepJump(metricJumpSelection(metricJump).clicked);
     onConsumedMetricJump?.();
-  }, [metricJump, projectId, layout.layoutLoaded, catalog, onConsumedMetricJump]);
+  }, [metricJump, projectId, focus, onConsumedMetricJump]);
+  const target = evidence?.projectId === projectId && !focus ? evidence : null;
+  function closeExpanded() {
+    if (target) {
+      setEvidence(null);
+      setClickedStepJump(null);
+    } else setExpandedTarget(null);
+  }
 
   // Panel query & viewport scheduling
   function panelQuery(panel: LayoutPanel | undefined, keys: string[], priority: 0 | 1 = 0): PanelQuery {
@@ -396,7 +373,7 @@ export function RunsView({
     const effMaxRuns = panel?.max_runs ?? layout.maxRuns;
     const effGroupAgg: PanelGroupAggMode = panel?.group_agg ?? 'none';
     const runIds = resolveRunsForPanel(queryKeys, effMaxRuns, effGroupAgg !== 'none' || aggregateEnabled);
-    return { keys: queryKeys, axis, smooth: 0, runIds, priority };
+    return { keys: queryKeys, axis, range: panelRange(axis), smooth: 0, runIds, priority };
   }
   function panelRange(axis: XAxis) {
     return axis === layout.xAxis ? appliedRange : null;
@@ -404,6 +381,14 @@ export function RunsView({
 
   const focusPanelTarget = focus?.kind === 'panel' && focus.panel !== 'viz' ? focus : null;
   const expandedMetric: ExpandedMetricInfo | null = (() => {
+    if (target) {
+      const keys = [target.metricKey];
+      return {
+        kind: 'logged', metricKey: target.metricKey, section: '', keys, panel: undefined,
+        title: target.metricKey + (target.selector ? '@' + target.selector : ''),
+        spec: { keys, axis: 'step', range: target.range, smooth: 0, runIds: target.series.map(s => s.run_id) },
+      };
+    }
     const resolved = focusPanelTarget
       ? focusPanelTarget.panel === 'logged'
         ? { kind: 'logged' as const, metricKey: focusPanelTarget.id, section: '' }
@@ -438,7 +423,7 @@ export function RunsView({
   ), [sectionCardSlices, layout.collapsedSections, visibleSections, scrollDirection]);
 
   const chartPanels: PanelQuery[] = [];
-  if (expandedMetric) chartPanels.push({ ...expandedMetric.spec, priority: 0 });
+  if (expandedMetric && !target) chartPanels.push({ ...expandedMetric.spec, priority: 0 });
   if (!focus) {
     for (const { page, priority } of viewport.requests) {
       for (const panel of page.pageCustomLines) chartPanels.push(panelQuery(panel, panel.metric_keys, priority));
@@ -466,7 +451,7 @@ export function RunsView({
 
   const allMetricKeysNeeded = [...new Set(chartPanels.filter(p => p.priority === 0 && p.axis === layout.xAxis).flatMap(p => p.keys))];
   const aggregateKeys = JSON.stringify(allMetricKeysNeeded.slice(0, 30));
-  const desiredMaxPoints = focus || expandedMetric ? 512 : layout.pointAggregation === 'full' ? 450 : 250;
+  const desiredMaxPoints = focus || (expandedMetric && !target) ? 512 : layout.pointAggregation === 'full' ? 450 : 250;
   const {
     scopes, loading: loadingMetrics, error: metricError, refresh: refreshMetrics, isKeyPending,
   } = useWorkspaceMetrics(
@@ -475,8 +460,11 @@ export function RunsView({
     layout.xAxis, appliedRange, metricsRevision, desiredMaxPoints,
     runRowCountMap, effectiveRunRevisions, runByteCountMap,
   );
-  function metricScope(panel: PanelQuery) {
-    return { scope: scopes?.get(metricScopeKey(panel.axis, panel.smooth)) };
+  function metricScope(panel: PanelQuery): { scope?: MetricScope } {
+    if (target && panel === expandedMetric?.spec) {
+      return { scope: { series: new Map([[target.metricKey, target.series]]), axes: {} } };
+    }
+    return { scope: scopes?.get(metricScopeKey(panel.axis, panel.smooth, panel.range)) };
   }
 
   const aggByMetric = useMemo(() => {
@@ -508,12 +496,13 @@ export function RunsView({
     allowReplicateSeedBand = false,
   ): BuiltLineChartView {
     const { scope } = metricScope(spec);
-    const effSmooth = panel?.smooth ?? layout.smoothing;
+    const exact = !!target && spec === expandedMetric?.spec;
+    const effSmooth = exact ? 0 : panel?.smooth ?? layout.smoothing;
     const effSmoothMethod = panel?.smooth_method ?? layout.smoothMethod;
     const effMaxRuns = panel?.max_runs ?? layout.maxRuns;
     const effGroupAgg: PanelGroupAggMode = panel?.group_agg ?? 'none';
     const panelTargetRuns = spec.runIds ?? resolveRunsForPanel(keys, effMaxRuns, effGroupAgg !== 'none' || aggregateEnabled);
-    const pending = isKeyPending(metricScopeKey(spec.axis, spec.smooth), spec.keys, panelTargetRuns);
+    const pending = !exact && isKeyPending(metricScopeKey(spec.axis, spec.smooth, spec.range), spec.keys, panelTargetRuns);
     const isRelTime = !panel?.x_metric && spec.axis === 'timestamp' && layout.relativeTime;
     const xAxisFormat: XAxisFormatMode = !panel?.x_metric && spec.axis === 'timestamp'
       ? (layout.relativeTime ? 'relative_time' : 'wall_time')
@@ -525,7 +514,7 @@ export function RunsView({
 
     let seedBand: NotebookBandSeries | undefined;
     if (
-      allowReplicateSeedBand && keys.length === 1 && !panel?.x_metric
+      !exact && allowReplicateSeedBand && keys.length === 1 && !panel?.x_metric
       && effGroupAgg === 'none' && aggregateEnabled && spec.axis === layout.xAxis
       && layout.xAxis !== 'record' && !aggRangeIncompatible
       && aggregateResult?.x_axis === layout.xAxis && aggByMetric.has(keys[0])
@@ -541,14 +530,14 @@ export function RunsView({
     }
     const { chartSeries, bandSeries, hasNaN, isBar, barItems } = buildChartData({
       series: scope?.series, keys, panel, runIds: panelTargetRuns, seedBand,
-      transform: { relative: isRelTime, sampling: layout.pointAggregation, smoothing: effSmooth, method: effSmoothMethod },
+      transform: { relative: isRelTime, sampling: exact ? 'full' : layout.pointAggregation, smoothing: effSmooth, method: effSmoothMethod },
       grouping: { runGroupBy: layout.runGroupBy, groupShading: layout.groupShading, runByIdMap, groupNameMap },
       colors: { theme, groupColorMap, runColorMap, runLabelMap },
     });
     return {
       chartSeries, bandSeries, pending, isBar, barItems, hasNaN, xAxisFormat,
       logX: panel?.log_x ?? false,
-      logY: panel?.log_y ?? layout.logY,
+      logY: !exact && (panel?.log_y ?? layout.logY),
       xMin: panel?.x_min ?? null,
       xMax: panel?.x_max ?? null,
       yMin: panel?.y_min ?? null,
@@ -556,7 +545,7 @@ export function RunsView({
       xLabel: panel?.x_label || (panel?.x_metric ? prettyMetricTitle(panel.x_metric) : resolveXAxisLabel(spec, keys[0])),
       yLabel: panel?.y_label,
       chartStyle: panel?.chart_style ?? 'line',
-      ignoreOutliers: panel?.ignore_outliers ?? layout.ignoreOutliers,
+      ignoreOutliers: !exact && (panel?.ignore_outliers ?? layout.ignoreOutliers),
       showLegend: panel?.show_legend ?? (keys.length > 1 || layout.showLegend),
       legendPosition: panel?.legend_position ?? 'south',
       fontSize: panel?.font_size ?? 'auto',
@@ -718,26 +707,27 @@ export function RunsView({
       view={buildLineChartView(expandedMetric.panel, expandedMetric.keys, expandedMetric.spec, true)}
       expandedScope={metricScope(expandedMetric.spec).scope}
       focus={Boolean(focus)}
-      smoothing={layout.smoothing}
-      metricError={metricError}
-      loadingMetrics={loadingMetrics}
+      evidence={!!target}
+      smoothing={target ? 0 : layout.smoothing}
+      metricError={target ? null : metricError}
+      loadingMetrics={!target && loadingMetrics}
       theme={theme}
       tooltipMode={layout.tooltipMode}
       hoverBus={hoverBus}
-      panelRange={panelRange}
+      panelRange={target ? () => target.range ?? null : panelRange}
       runColorMap={runColorMap}
       runLabelMap={runLabelMap}
       clickedStepJump={clickedStepJump}
       hasSampleTables={sampleTableEntries.length > 0}
       expandedChartHandleRef={expandedChartHandleRef}
       expandedBarHandleRef={expandedBarHandleRef}
-      onClose={() => setExpandedTarget(null)}
+      onClose={closeExpanded}
       onClearClickedStepJump={() => setClickedStepJump(null)}
       onSetClickedStepJump={setClickedStepJump}
       onOpenRolloutsAt={onOpenRolloutsAt}
       onOpenRunPage={onOpenRunPage}
       onInspectRun={onInspectRun}
-      onLegendClick={handleLegendClick}
+      onLegendClick={target ? () => {} : handleLegendClick}
     />
   ) : null;
 
@@ -950,7 +940,7 @@ export function RunsView({
         onDismissHiddenUndo={() => setHiddenUndo(null)}
       />
 
-      <Dialog open={!focus && expandedMetric !== null} onOpenChange={open => { if (!open) setExpandedTarget(null); }}>
+      <Dialog open={!focus && expandedMetric !== null} onOpenChange={open => { if (!open) closeExpanded(); }}>
         <DialogContent className="max-w-5xl" onOpenAutoFocus={e => e.preventDefault()}>
           {!focus && expandedMetricBody}
         </DialogContent>
