@@ -46,8 +46,10 @@ from visml.admission import (
 )
 from visml.rollout_media import (
     EPISODE_BLOB_DIRNAME,
+    MEDIA_COLUMNS,
     decode_episode_blob,
     episode_blob_relpath,
+    media_paths,
     parse_episode_blob_ref,
 )
 from visml.sidecar import CACHE_DIRNAME
@@ -76,54 +78,15 @@ def _normalize_media_rel(raw_path: str) -> str | None:
     return rel
 
 
-def _walk_media_refs(value: Any, live_media: set[str], depth: int = 0) -> None:
-    if depth > 48:
-        return
-    if isinstance(value, dict):
-        tag = value.get("_type")
-        if isinstance(tag, str) and tag.startswith("trackio."):
-            fp = value.get("file_path")
-            if isinstance(fp, str):
-                rel = _normalize_media_rel(fp)
-                if rel is not None:
-                    live_media.add(rel)
-        elif tag == "vis.media":
-            mp = value.get("path")
-            if isinstance(mp, str):
-                rel = _normalize_media_rel(mp)
-                if rel is not None:
-                    live_media.add(rel)
-        elif value.get("type") == "media":
-            mp = value.get("path")
-            if isinstance(mp, str):
-                rel = _normalize_media_rel(mp)
-                if rel is not None:
-                    live_media.add(rel)
-        for child in value.values():
-            _walk_media_refs(child, live_media, depth + 1)
-    elif isinstance(value, list):
-        for child in value:
-            _walk_media_refs(child, live_media, depth + 1)
-
-
 def _scan_json_text_for_media(text: Any, live_media: set[str]) -> None:
-    if isinstance(text, (bytes, memoryview)):
-        raw = bytes(text)
-        if b"file_path" not in raw and b"media" not in raw:
-            return
-        try:
-            text = raw.decode("utf-8")
-        except UnicodeDecodeError:
-            return
-    if not isinstance(text, str):
-        return
-    if "file_path" not in text and "media" not in text:
-        return
     try:
-        parsed = json.loads(text)
-    except (ValueError, RecursionError):
-        return
-    _walk_media_refs(parsed, live_media)
+        for path in media_paths(text):
+            rel = _normalize_media_rel(path)
+            if rel is None:
+                raise ValueError("Invalid media path")
+            live_media.add(rel)
+    except (ValueError, RecursionError) as exc:
+        raise BackupError("Cannot determine live media from project JSON") from exc
 
 
 def _scan_db_references(
@@ -135,6 +98,7 @@ def _scan_db_references(
     live_resources: set[str],
     live_artifacts_by_project: dict[str, set[str]],
     live_run_dirs_by_project: dict[str, set[str]],
+    moved_console_ids: dict[str, set[str]],
 ) -> None:
     tables = sqlite_tables(conn)
     canonical_proj = canonical_project_name(proj_id)
@@ -155,12 +119,15 @@ def _scan_db_references(
             if isinstance(rid, str) and rid:
                 run_dirs.add(rid)
 
-    # 1. Trackio native media in metrics / system_metrics / traces / pending_uploads
-    for table, fields in (
-        ("metrics", ("metrics",)),
-        ("system_metrics", ("metrics",)),
-        ("traces", ("messages", "metadata", "spans")),
-    ):
+    # Native console chunks stay under the original display name on move.
+    # Their filenames include the hash of the immutable source run ID.
+    if "vis_run_redirects" in tables:
+        moved_console_ids.setdefault(canonical_proj, set()).update(
+            hashlib.sha256(rid.encode()).hexdigest()
+            for (rid,) in conn.execute("SELECT run_id FROM vis_run_redirects")
+        )
+
+    for table, fields in MEDIA_COLUMNS:
         if table not in tables:
             continue
         columns = {row[1] for row in conn.execute(f'PRAGMA table_info("{table}")')}
@@ -180,15 +147,6 @@ def _scan_db_references(
                     rel = _normalize_media_rel(fp)
                     if rel is not None:
                         live_media.add(rel)
-
-    # 2. Vis-ML episodes metadata & cold payloads (inline or C1 CAS pointers)
-    if "vis_episodes" in tables:
-        ep_cols = {row[1] for row in conn.execute('PRAGMA table_info("vis_episodes")')}
-        for field in ("metadata", "summary", "media_json", "payload"):
-            if field not in ep_cols:
-                continue
-            for (val,) in conn.execute(f'SELECT "{field}" FROM vis_episodes'):
-                _scan_json_text_for_media(val, live_media)
 
     if "vis_episode_payloads" in tables:
         for (raw,) in conn.execute("SELECT payload FROM vis_episode_payloads"):
@@ -257,7 +215,8 @@ def _scan_db_references(
 
 def _iter_regular_files_no_symlink(base: Path) -> list[Path]:
     """Return sorted regular files under `base`, never traversing or yielding symlinks."""
-    if not base.exists() or base.is_symlink() or not base.is_dir():
+    fs_ops.safe_path(base)
+    if not base.is_dir():
         return []
     found: list[Path] = []
     stack = [base]
@@ -286,7 +245,8 @@ def _iter_regular_files_no_symlink(base: Path) -> list[Path]:
 
 def _prune_empty_dirs(base: Path) -> None:
     """Remove empty real subdirectories under `base` (never removing `base` itself)."""
-    if not base.exists() or base.is_symlink() or not base.is_dir():
+    fs_ops.safe_path(base)
+    if not base.is_dir():
         return
     dirs: list[Path] = []
     stack = [base]
@@ -365,8 +325,8 @@ def _has_pending_inbox_files(root: Path) -> str | None:
 
 def _is_preserved_native_media(
     rel: str,
-    live_canonical_projects: set[str],
     live_run_dirs_by_project: dict[str, set[str]],
+    moved_console_ids: dict[str, set[str]],
 ) -> bool:
     """Protect `trackio.save()` project files and native console logs for live runs."""
     parts = rel.split("/")
@@ -374,19 +334,19 @@ def _is_preserved_native_media(
     if len(parts) < 3 or parts[0] != "media":
         return False
     cproj = parts[1]
-    if cproj not in live_canonical_projects:
-        return False
-    # `trackio.save()` stores project-level uploaded files under `media/<proj>/files/**`
+    # save(project=...) is valid even before the first run creates a DB.
     if parts[2] == "files":
         return True
-    # Native Trackio console logs live at `media/<proj>/<run>/console-*.log`
+    filename = parts[-1]
     if (
-        len(parts) == 4
-        and parts[2] in live_run_dirs_by_project.get(cproj, ())
-        and parts[3].startswith(CONSOLE_FILE_PREFIX)
-        and parts[3].endswith(CONSOLE_FILE_SUFFIX)
+        len(parts) >= 4
+        and filename.startswith(CONSOLE_FILE_PREFIX)
+        and filename.endswith(CONSOLE_FILE_SUFFIX)
     ):
-        return True
+        if "/".join(parts[2:-1]) in live_run_dirs_by_project.get(cproj, ()):
+            return True
+        fields = filename.rsplit("-", 2)
+        return len(fields) == 3 and fields[1] in moved_console_ids.get(cproj, ())
     return False
 
 
@@ -450,9 +410,7 @@ def collect_garbage(
             # Open and exclusively guard ALL top-level project DBs.
             project_dbs: list[tuple[str, Path, sqlite3.Connection]] = []
             for entry in sorted(root.iterdir()):
-                if not entry.name.endswith(".db") or entry.name.startswith(
-                    "vis-move-journal"
-                ):
+                if not entry.name.endswith(".db"):
                     continue
                 require_regular_file(entry)
                 try:
@@ -471,12 +429,11 @@ def collect_garbage(
             live_resources: set[str] = set()
             live_artifacts_by_project: dict[str, set[str]] = {}
             live_run_dirs_by_project: dict[str, set[str]] = {}
-            live_canonical_projects: set[str] = set()
+            moved_console_ids: dict[str, set[str]] = {}
             live_rollout_digests: set[str] = set()
             live_query_hashes: set[str] = set()
 
             for proj_id, _db_path, conn in project_dbs:
-                live_canonical_projects.add(canonical_project_name(proj_id))
                 live_rollout_digests.add(digest(proj_id))
                 live_query_hashes.add(
                     hashlib.sha256(proj_id.encode("utf-8")).hexdigest()[:16]
@@ -490,6 +447,7 @@ def collect_garbage(
                     live_resources,
                     live_artifacts_by_project,
                     live_run_dirs_by_project,
+                    moved_console_ids,
                 )
 
             orphans: dict[str, list[tuple[Path, int]]] = {
@@ -509,7 +467,7 @@ def collect_garbage(
             for path in _iter_regular_files_no_symlink(media_base):
                 rel = path.relative_to(root).as_posix()
                 if rel not in live_media and not _is_preserved_native_media(
-                    rel, live_canonical_projects, live_run_dirs_by_project
+                    rel, live_run_dirs_by_project, moved_console_ids
                 ):
                     orphans["media"].append((path, path.lstat().st_size))
 
@@ -528,8 +486,8 @@ def collect_garbage(
                     orphans["resources"].append((path, path.lstat().st_size))
 
             # 4. Artifact CAS blobs sweep (including `.partial.` upload leftovers)
-            artifacts_root = root / "artifacts"
-            if artifacts_root.is_dir() and not artifacts_root.is_symlink():
+            artifacts_root = fs_ops.safe_path(root / "artifacts")
+            if artifacts_root.is_dir():
                 if project is not None:
                     candidate_dirs = []
                     for name in dict.fromkeys(

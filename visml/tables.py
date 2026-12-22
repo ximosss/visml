@@ -18,6 +18,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import zlib
 from pathlib import Path
 from typing import Any
 
@@ -27,10 +28,12 @@ from trackio.utils import canonical_project_name
 from visml import facts, read_guard, rollout_index
 from visml.rollout_media import (
     ALL_MEDIA_MIME,
+    MEDIA_COLUMNS,
     clean_json,
     decode_episode_blob,
     encode_episode_blob,
     is_media_dict,
+    media_paths,
     normalize_media,
 )
 from visml.sidecar import sidecar_dir
@@ -1208,138 +1211,79 @@ def query_tables(
 
 
 _BORROWED_MEDIA_LOCK = threading.Lock()
-_BORROWED_MEDIA_CACHE: dict[tuple[str, str, int, int, int, str], bool] = {}
+# Cache a row locator, never an authorization decision. SQLite WAL commits
+# need not change the main DB file, and a second run may share the same file.
+_BORROWED_MEDIA_CACHE: dict[tuple[str, str], tuple[str, str, int | str]] = {}
 _BORROWED_MEDIA_CACHE_MAX = 512
 
 
-def _json_contains_media_ref(value: Any, target: str, depth: int = 0) -> bool:
-    if depth > 48:
-        return False
-    if isinstance(value, dict):
-        tag = value.get("_type")
-        if isinstance(tag, str) and tag.startswith("trackio."):
-            if value.get("file_path") == target:
-                return True
-        elif tag == "vis.media" or value.get("type") == "media":
-            if value.get("path") == target:
-                return True
-        for child in value.values():
-            if _json_contains_media_ref(child, target, depth + 1):
-                return True
-    elif isinstance(value, list):
-        for child in value:
-            if _json_contains_media_ref(child, target, depth + 1):
-                return True
-    return False
-
-
-def _text_references_media(raw: Any, target: str) -> bool:
-    if isinstance(raw, (bytes, memoryview)):
-        raw_bytes = bytes(raw)
-        if target.encode("utf-8") not in raw_bytes:
-            return False
-        try:
-            text = raw_bytes.decode("utf-8")
-        except UnicodeDecodeError:
-            return False
-    elif isinstance(raw, str):
-        if target not in raw:
-            return False
-        text = raw
-    else:
-        return False
-    try:
-        parsed = json.loads(text)
-    except (ValueError, RecursionError):
-        return False
-    return _json_contains_media_ref(parsed, target)
-
-
 def _project_references_borrowed_media(project: str, relative_path: str) -> bool:
-    """Return True iff `project.db` explicitly references `relative_path`.
-
-    Authorizes borrowed cross-project media (e.g. after `vis move-run` or inside a
-    standalone imported project bundle) without exposing unmoved source runs and
-    without requiring the original source project DB to exist.
-    """
+    """Verify the reference in the current snapshot, even on a cache hit."""
     from visml.admission import validate_project_id
     from visml.storage import project_path
 
     try:
         validate_project_id(project)
-        db_file = project_path(project)
-        st = os.stat(db_file)
-    except (ValueError, FileNotFoundError, OSError):
-        return False
+        key = (str(project_path(project)), relative_path)
+        with _BORROWED_MEDIA_LOCK:
+            cached = _BORROWED_MEDIA_CACHE.get(key)
+        root = data_root()
 
-    cache_key = (
-        str(db_file),
-        project,
-        st.st_ino,
-        st.st_mtime_ns,
-        st.st_size,
-        relative_path,
-    )
-    with _BORROWED_MEDIA_LOCK:
-        cached = _BORROWED_MEDIA_CACHE.get(cache_key)
-    if cached is not None:
-        return cached
+        def matches(table, raw):
+            read_guard.check_cancelled()
+            try:
+                if table == "vis_episode_payloads":
+                    raw = decode_episode_blob(raw, root=root)
+                return relative_path in media_paths(raw)
+            except (OSError, ValueError, RecursionError, zlib.error):
+                return False
 
-    found = False
-    root = data_root()
-    try:
         with db(project, readonly=True, streaming_scan=True) as conn:
+            conn.execute("BEGIN")
             tables = {
                 row[0]
                 for row in conn.execute(
                     "SELECT name FROM sqlite_master WHERE type='table'"
                 )
             }
+            if cached and cached[0] in tables:
+                table, field, row_id = cached
+                pk = "episode_id" if table == "vis_episode_payloads" else "rowid"
+                row = conn.execute(
+                    f'SELECT "{field}" FROM "{table}" WHERE {pk}=?', (row_id,)
+                ).fetchone()
+                if row is not None and matches(table, row[0]):
+                    return True
             for table, fields in (
-                ("metrics", ("metrics",)),
-                ("system_metrics", ("metrics",)),
-                ("traces", ("messages", "metadata", "spans")),
-                ("vis_episodes", ("metadata", "summary", "media_json", "payload")),
+                *MEDIA_COLUMNS,
+                ("vis_episode_payloads", ("payload",)),
             ):
                 if table not in tables:
                     continue
                 cols = {row[1] for row in conn.execute(f'PRAGMA table_info("{table}")')}
+                pk = "episode_id" if table == "vis_episode_payloads" else "rowid"
                 for field in fields:
                     if field not in cols:
                         continue
-                    for (val,) in conn.execute(
-                        f'SELECT "{field}" FROM "{table}" '
-                        f'WHERE instr(CAST("{field}" AS TEXT), ?) > 0',
-                        (relative_path,),
-                    ):
-                        read_guard.check_cancelled()
-                        if _text_references_media(val, relative_path):
-                            found = True
-                            break
-                    if found:
-                        break
-                if found:
-                    break
-            if not found and "vis_episode_payloads" in tables:
-                for (raw,) in conn.execute("SELECT payload FROM vis_episode_payloads"):
-                    read_guard.check_cancelled()
-                    if raw is None:
-                        continue
-                    try:
-                        decoded = decode_episode_blob(raw, root=root)
-                    except Exception:
-                        continue
-                    if _text_references_media(decoded, relative_path):
-                        found = True
-                        break
+                    # Search all other possible owners if the original row went away.
+                    sql = f'SELECT {pk}, "{field}" FROM "{table}"'
+                    args: tuple[str, ...] = ()
+                    if table != "vis_episode_payloads":
+                        sql += f' WHERE instr(CAST("{field}" AS TEXT), ?) > 0 OR instr(CAST("{field}" AS TEXT), ?) > 0'
+                        args = (relative_path, "\\")
+                    for row_id, raw in conn.execute(sql, args):
+                        if matches(table, raw):
+                            with _BORROWED_MEDIA_LOCK:
+                                if (
+                                    len(_BORROWED_MEDIA_CACHE)
+                                    >= _BORROWED_MEDIA_CACHE_MAX
+                                ):
+                                    _BORROWED_MEDIA_CACHE.clear()
+                                _BORROWED_MEDIA_CACHE[key] = (table, field, row_id)
+                            return True
     except (FileNotFoundError, ValueError, sqlite3.Error, OSError):
         return False
-
-    with _BORROWED_MEDIA_LOCK:
-        if len(_BORROWED_MEDIA_CACHE) >= _BORROWED_MEDIA_CACHE_MAX:
-            _BORROWED_MEDIA_CACHE.clear()
-        _BORROWED_MEDIA_CACHE[cache_key] = found
-    return found
+    return False
 
 
 def _safe_media_parts(project: str, relative_path: str) -> list[str]:

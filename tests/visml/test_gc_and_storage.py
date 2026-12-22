@@ -594,3 +594,134 @@ def test_corrupt_episode_cas_blob_rejected_by_gc_and_move_and_checksum_enforced(
     with pytest.raises(RuntimeError, match="migration checksum mismatch"):
         with storage.db("corrupt-dst", readonly=True):
             pass
+
+
+def _image_episode(root, project, padding=0):
+    run = trackio.init(
+        project=project, id="train1", name="exp", auto_log_cpu=False, auto_log_gpu=False
+    )
+    run.log({"loss": 1.0})
+    run.finish()
+    rel = f"{project}/exp/image.png"
+    image = root / "media" / rel
+    image.parent.mkdir(parents=True, exist_ok=True)
+    image.write_bytes(_png_bytes())
+    episodes.record_episode(
+        project,
+        "train1",
+        step=0,
+        sample_id="frame",
+        messages=[
+            {
+                "turn": 0,
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": "frame"
+                        + base64.b64encode(os.urandom(padding)).decode(),
+                    },
+                    {"type": "media", "kind": "image", "path": rel},
+                ],
+            }
+        ],
+    )
+    return rel
+
+
+def test_gc_protects_journal_named_project_sdk_save_and_moved_console(
+    isolated_storage, tmp_path
+):
+    root = Path(isolated_storage)
+    config = tmp_path / "config.yaml"
+    config.write_text("lr: 0.01")
+    trackio.save(config, project="configonly")
+    assert not (root / "configonly.db").exists()
+    saved = next(
+        p for p in (root / "media" / "configonly").rglob("*.yaml") if p.is_file()
+    )
+    project = "vis-move-journal-demo"
+    rel = _image_episode(root, project)
+    report = gc.collect_garbage(dry_run=True)
+    assert project in report["projects_scanned"]
+    assert report["categories"]["media"]["files"] == 0
+    gc.collect_garbage()
+    assert (root / "media" / rel).read_bytes() == _png_bytes()
+    assert saved.read_text() == "lr: 0.01"
+
+    # The console directory is keyed by display name, its filename by run ID.
+    digest = hashlib.sha256(b"train1").hexdigest()
+    log = (root / "media" / rel).with_name(f"console-20260101-{digest}-0000.log")
+    log.write_text("training")
+    tracking.create_project("dest")
+    run_moves.move_run(project, "train1", "dest", offline=True)
+    gc.collect_garbage(project)
+    assert log.read_text() == "training"
+
+
+@pytest.mark.parametrize("padding", [0, 2048, 80000], ids=["inline", "zlib", "cas"])
+def test_moved_episode_image_in_standalone_bundle(
+    isolated_storage, tmp_path, monkeypatch, padding
+):
+    root = Path(isolated_storage)
+    rel = _image_episode(root, "src", padding)
+    tracking.create_project("dest")
+    run_moves.move_run("src", "train1", "dest", offline=True)
+    bundle = tmp_path / "dest.tar"
+    project_bundle.export_project("dest", bundle, data_dir=root)
+    imported = tmp_path / "imported"
+    project_bundle.import_project(bundle, imported)
+    assert not (imported / "src.db").exists()
+    monkeypatch.setattr("trackio.utils.TRACKIO_DIR", str(imported))
+    assert tables.read_media("dest", rel)[0] == _png_bytes()
+
+
+def test_borrowed_media_revalidates_wal_only_changes(isolated_storage):
+    from trackio.sqlite_storage import SQLiteStorage
+
+    root = Path(isolated_storage)
+    rel = _image_episode(root, "src")
+    tracking.create_project("dest")
+    run_moves.move_run("src", "train1", "dest", offline=True)
+    db = root / "dest.db"
+    with sqlite3.connect(db) as reader:
+        reader.execute("PRAGMA journal_mode=WAL")
+        reader.execute("BEGIN")
+        assert reader.execute(
+            "SELECT count(*) FROM vis_episode_payloads"
+        ).fetchone() == (1,)
+        assert tables.read_media("dest", rel)[0] == _png_bytes()
+        before = db.stat()
+        assert SQLiteStorage.delete_run("dest", "exp", run_id="train1")
+        assert db.stat().st_mtime_ns == before.st_mtime_ns
+        with pytest.raises(ValueError, match="belong"):
+            tables.read_media("dest", rel)
+
+        # A subsequent WAL-only insert grants access again without a checkpoint.
+        run = trackio.init(
+            project="dest", id="second", auto_log_cpu=False, auto_log_gpu=False
+        )
+        run.log({"img": {"_type": "trackio.image", "file_path": rel}})
+        run.finish()
+        assert db.stat().st_mtime_ns == before.st_mtime_ns
+        assert tables.read_media("dest", rel)[0] == _png_bytes()
+
+
+@pytest.mark.parametrize(
+    "subdir", ["media", ".visml-blobs", ".visml-resources", "artifacts/p/blobs"]
+)
+def test_scoped_gc_rejects_symlink_ancestors_before_sweep(
+    isolated_storage, tmp_path, subdir
+):
+    root = Path(isolated_storage)
+    tracking.create_project("p")
+    outside = tmp_path / "outside"
+    foreign = outside / ("p" if subdir == "media" else "sha256") / "keep"
+    foreign.parent.mkdir(parents=True)
+    foreign.write_bytes(b"external")
+    link = root / subdir
+    link.parent.mkdir(parents=True, exist_ok=True)
+    link.symlink_to(outside, target_is_directory=True)
+    with pytest.raises(backup.BackupError, match="Symlink"):
+        gc.collect_garbage("p")
+    assert foreign.read_bytes() == b"external"

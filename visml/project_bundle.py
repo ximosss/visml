@@ -24,13 +24,17 @@ import re
 import shutil
 import sqlite3
 import tempfile
+import zlib
 from pathlib import Path
 
 from visml import backup, fs_ops
 from visml.admission import BackupError
 from visml.rollout_media import (
     EPISODE_BLOB_DIRNAME,
+    MEDIA_COLUMNS,
+    decode_episode_blob,
     episode_blob_relpath,
+    media_paths,
     parse_episode_blob_ref,
 )
 
@@ -193,66 +197,32 @@ def _native_media_files(conn, root, project, dependencies):
     selected: set[str] = set()
     tables = _tables(conn)
 
-    def walk(value, source, depth=0):
-        if depth > 40:
-            raise ProjectBundleError("Native media nesting exceeds limit")
-        if isinstance(value, dict):
-            kind, file = value.get("_type"), value.get("file_path")
-            if (
-                isinstance(kind, str)
-                and kind.startswith("trackio.")
-                and file is not None
-            ):
-                if not isinstance(file, str):
-                    raise ProjectBundleError("Invalid native media path")
-                name = "media/" + file
-                fs_ops.validate_member_path(name)
-                path = fs_ops.safe_path(root / name)
-                if fs_ops.is_excluded_name(name) or not path.is_file():
-                    raise ProjectBundleError("Missing or excluded native media")
-                selected.add(name)
-                if not name.startswith(f"media/{project}/"):
-                    dependencies.add(("borrowed-native-media", source, name))
-                if len(selected) > 100000:
-                    raise ProjectBundleError("Too many referenced media files")
-            for child in value.values():
-                walk(child, source, depth + 1)
-        elif isinstance(value, list):
-            for child in value:
-                walk(child, source, depth + 1)
-
-    for table, fields in (
-        ("metrics", ("metrics",)),
-        ("system_metrics", ("metrics",)),
-        ("traces", ("messages", "metadata", "spans")),
-    ):
+    for table, fields in (*MEDIA_COLUMNS, ("vis_episode_payloads", ("payload",))):
         if table not in tables:
             continue
         columns = {row[1] for row in conn.execute(f'PRAGMA table_info("{table}")')}
         for field in fields:
             if field not in columns:
                 continue
-            for row in conn.execute(f'SELECT "{field}" FROM "{table}"'):
-                text = row[0]
-                if isinstance(text, bytes):
-                    if b'"file_path"' not in text or b"trackio." not in text:
-                        continue
-                    try:
-                        text = text.decode("utf-8")
-                    except UnicodeDecodeError as exc:
-                        raise ProjectBundleError(
-                            "Invalid native media JSON bytes"
-                        ) from exc
-                if (
-                    not isinstance(text, str)
-                    or '"file_path"' not in text
-                    or "trackio." not in text
-                ):
-                    continue
+            for (raw,) in conn.execute(f'SELECT "{field}" FROM "{table}"'):
                 try:
-                    walk(json.loads(text), table)
-                except (ValueError, TypeError, RecursionError) as exc:
-                    raise ProjectBundleError("Invalid native media metadata") from exc
+                    if table == "vis_episode_payloads":
+                        raw = decode_episode_blob(raw, root=root)
+                    for file in media_paths(raw):
+                        name = "media/" + file
+                        fs_ops.validate_member_path(name)
+                        path = fs_ops.safe_path(root / name)
+                        if fs_ops.is_excluded_name(name) or not path.is_file():
+                            raise ProjectBundleError("Missing or excluded native media")
+                        selected.add(name)
+                        if not name.startswith(f"media/{project}/"):
+                            dependencies.add(("borrowed-native-media", table, name))
+                        if len(selected) > 100000:
+                            raise ProjectBundleError("Too many referenced media files")
+                except (ValueError, OSError, RecursionError, zlib.error) as exc:
+                    raise ProjectBundleError(
+                        f"Invalid media in {table}: {exc}"
+                    ) from exc
     return selected
 
 

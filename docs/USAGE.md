@@ -201,4 +201,6 @@ vis doctor --check-storage
 
 - Backups exclude `.visml-cache/` (rebuilt automatically on demand).
 - `vis gc` scans every project database in the data root before sweeping orphaned `media/`, `.visml-blobs/sha256/`, `.visml-resources/sha256/`, `artifacts/<project>/blobs/sha256/` (including `.partial.` uploads), and stale `.visml-cache/` sidecars so cross-project borrowed media from `move-run` is never deleted, then runs `PRAGMA incremental_vacuum` (or full `VACUUM` with `--full-vacuum`).
+- GC keeps files written by `trackio.save(project=...)` even before a project database exists. Native console logs remain under the source project while a move redirect identifies the run.
+- Standalone bundles include media referenced by moved episodes, including compressed and externalized payloads. Keep the source media directory available until export completes.
 - Run moves leave multi-hop `vis://` redirects and reserve deleted destination IDs to prevent silent reuse.

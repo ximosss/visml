@@ -94,6 +94,7 @@ from visml.admission import (
 from visml.rollout_media import (
     decode_episode_blob,
     episode_blob_relpath,
+    media_reference,
     parse_episode_blob_ref,
 )
 from visml.storage import dumps
@@ -273,11 +274,12 @@ def _dependencies(value, root, dependencies):
             _dependencies(item, root, dependencies)
     elif isinstance(value, dict):
         paths = []
-        if isinstance(value.get("_type"), str) and value["_type"].startswith(
-            "trackio."
-        ):
-            if value.get("file_path"):
-                paths.append("media/" + value["file_path"])
+        try:
+            media = media_reference(value)
+        except ValueError as exc:
+            raise RunMoveError(str(exc)) from exc
+        if media is not None:
+            paths.append("media/" + media)
         if value.get("managed_path"):
             paths.append(value["managed_path"])
         for name in paths:
