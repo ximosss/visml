@@ -56,7 +56,7 @@ _MIGRATED_DBS_MAX = 512
 
 _FS_DETECT_LOCK = threading.Lock()
 _FS_DETECT_CACHE: dict[int, dict[str, Any]] = {}
-_FS_WARNED_DEVS: set[int] = set()
+_FS_WARNED_DEVS: set[int | str] = set()
 _NETWORK_FS_TYPES = frozenset(
     {
         "nfs",
@@ -68,6 +68,7 @@ _NETWORK_FS_TYPES = frozenset(
         "smb3",
         "smbfs",
         "afs",
+        "kafs",
         "ceph",
         "gpfs",
         "glusterfs",
@@ -87,6 +88,8 @@ _NETWORK_FS_TYPES = frozenset(
         "afpfs",
         "osxfuse",
         "macfuse",
+        "virtiofs",
+        "drvfs",
     }
 )
 _NETWORK_FS_PREFIXES = (
@@ -103,6 +106,18 @@ _NETWORK_FS_PREFIXES = (
     "fuse.glusterfs",
     "fuse.ceph",
     "fuse.lustre",
+    "fuse.juicefs",
+    "fuse.mountpoint-s3",
+    "fuse.blobfuse",
+    "fuse.ossfs",
+    "fuse.goofys",
+    "fuse.moosefs",
+    "fuse.mfs",
+    "fuse.beegfs",
+    "fuse.wekafs",
+    "fuse.davfs",
+    "fuse.grpcfuse",
+    "fuse.osxfs",
 )
 
 
@@ -113,50 +128,85 @@ def _is_network_fstype(fstype: str) -> bool:
     return norm in _NETWORK_FS_TYPES or norm.startswith(_NETWORK_FS_PREFIXES)
 
 
-def _detect_mount_fstype(target: Path) -> tuple[str, str | None]:
-    resolved_str = str(target)
+def _unescape_proc_mount_path(raw: str) -> str:
+    return (
+        raw.replace("\\040", " ")
+        .replace("\\011", "\t")
+        .replace("\\012", "\n")
+        .replace("\\134", "\\")
+    )
+
+
+def _mount_matches(resolved_str: str, mp: str) -> bool:
+    return (
+        resolved_str == mp or mp == "/" or resolved_str.startswith(mp.rstrip("/") + "/")
+    )
+
+
+def _parse_proc_mounts(content: str, resolved_str: str) -> tuple[str, str | None]:
     best_mp: str | None = None
     best_fs = "unknown"
+    for line in content.splitlines():
+        parts = line.split()
+        if len(parts) < 3:
+            continue
+        mp = _unescape_proc_mount_path(parts[1])
+        fstype = parts[2]
+        if _mount_matches(resolved_str, mp):
+            # Later entries at the same mountpoint shadow earlier ones (e.g. autofs -> nfs4).
+            if best_mp is None or len(mp) >= len(best_mp):
+                best_mp = mp
+                best_fs = fstype
+    return best_fs, best_mp
+
+
+def _parse_darwin_mount(content: str, resolved_str: str) -> tuple[str, str | None]:
+    best_mp: str | None = None
+    best_fs = "unknown"
+    for line in content.splitlines():
+        paren_idx = line.rfind(" (")
+        if paren_idx < 0:
+            continue
+        prefix = line[:paren_idx]
+        opts = line[paren_idx + 2 :].rstrip(")")
+        fstype = opts.split(",", 1)[0].strip()
+        # Scan all `" on /"` boundaries so source names containing `" on "` do not truncate `mp`.
+        search_from = 0
+        matched_mp: str | None = None
+        while True:
+            idx = prefix.find(" on /", search_from)
+            if idx < 0:
+                break
+            cand_mp = prefix[idx + 4 :]
+            if _mount_matches(resolved_str, cand_mp):
+                matched_mp = cand_mp
+            search_from = idx + 4
+        if matched_mp is not None and (
+            best_mp is None or len(matched_mp) >= len(best_mp)
+        ):
+            best_mp = matched_mp
+            best_fs = fstype
+    return best_fs, best_mp
+
+
+def _detect_mount_fstype(target: Path) -> tuple[str, str | None]:
+    resolved_str = str(target)
     if sys.platform.startswith("linux"):
         try:
             with open("/proc/mounts", encoding="utf-8", errors="replace") as handle:
-                for line in handle:
-                    parts = line.split()
-                    if len(parts) < 3:
-                        continue
-                    mp = parts[1].replace("\\040", " ").replace("\\011", "\t")
-                    fstype = parts[2]
-                    if resolved_str == mp or (
-                        mp == "/" or resolved_str.startswith(mp.rstrip("/") + "/")
-                    ):
-                        if best_mp is None or len(mp) > len(best_mp):
-                            best_mp = mp
-                            best_fs = fstype
+                return _parse_proc_mounts(handle.read(), resolved_str)
         except OSError:
-            pass
-        return best_fs, best_mp
+            return "unknown", None
     if sys.platform == "darwin":
+        mount_cmd = "/sbin/mount" if os.path.exists("/sbin/mount") else "mount"
         try:
             out = subprocess.check_output(
-                ["mount"], text=True, stderr=subprocess.DEVNULL, timeout=2
+                [mount_cmd], text=True, stderr=subprocess.DEVNULL, timeout=2
             )
-            for line in out.splitlines():
-                on_idx = line.find(" on ")
-                paren_idx = line.rfind(" (")
-                if on_idx < 0 or paren_idx <= on_idx:
-                    continue
-                mp = line[on_idx + 4 : paren_idx]
-                opts = line[paren_idx + 2 :].rstrip(")")
-                fstype = opts.split(",", 1)[0].strip()
-                if resolved_str == mp or (
-                    mp == "/" or resolved_str.startswith(mp.rstrip("/") + "/")
-                ):
-                    if best_mp is None or len(mp) > len(best_mp):
-                        best_mp = mp
-                        best_fs = fstype
+            return _parse_darwin_mount(out, resolved_str)
         except (OSError, subprocess.SubprocessError):
-            pass
-    return best_fs, best_mp
+            return "unknown", None
+    return "unknown", None
 
 
 def detect_filesystem(path: Path | None = None) -> dict[str, Any]:
@@ -179,10 +229,11 @@ def detect_filesystem(path: Path | None = None) -> dict[str, Any]:
         "is_network_fs": _is_network_fstype(fstype),
         "mount_point": mount_point,
     }
-    with _FS_DETECT_LOCK:
-        if len(_FS_DETECT_CACHE) >= 128:
-            _FS_DETECT_CACHE.clear()
-        _FS_DETECT_CACHE[dev] = info
+    if fstype != "unknown":
+        with _FS_DETECT_LOCK:
+            if len(_FS_DETECT_CACHE) >= 128:
+                _FS_DETECT_CACHE.clear()
+            _FS_DETECT_CACHE[dev] = info
     return dict(info)
 
 
@@ -400,6 +451,19 @@ END;
 """
 
 
+_SCHEMA_CHECKSUM = hashlib.sha256(SCHEMA.encode()).hexdigest()
+
+
+def _configured_mmap_size() -> int:
+    raw = os.environ.get("TRACKIO_SQLITE_MMAP_SIZE")
+    if raw is None or not raw.strip():
+        return 268435456
+    try:
+        return max(0, int(raw.strip()))
+    except ValueError:
+        return 268435456
+
+
 def dumps(value) -> str:
     return json.dumps(
         value,
@@ -536,19 +600,25 @@ def db(
             st_dev = 0
         db_key = (str(path), st_ino)
 
-        fs_info = detect_filesystem(path.parent)
+        fs_info = detect_filesystem(path)
         is_network_fs = bool(fs_info.get("is_network_fs"))
         if is_network_fs:
+            warn_key: int | str = (
+                st_dev
+                if st_dev != 0
+                else (fs_info.get("mount_point") or str(path.parent))
+            )
             should_warn = False
             with _FS_DETECT_LOCK:
-                if st_dev not in _FS_WARNED_DEVS:
-                    _FS_WARNED_DEVS.add(st_dev)
+                if warn_key not in _FS_WARNED_DEVS:
+                    _FS_WARNED_DEVS.add(warn_key)
                     should_warn = True
             if should_warn:
                 warnings.warn(
                     f"Vis-ML data directory ({path.parent}) is on a network filesystem "
                     f"({fs_info.get('fstype')}); disabling SQLite mmap (mmap_size=0). "
-                    "For best reliability and speed on clusters, place TRACKIO_DIR on local NVMe.",
+                    "SQLite WAL -shm still uses shared memory mapping; for best reliability "
+                    "and speed on clusters, place TRACKIO_DIR on local NVMe.",
                     RuntimeWarning,
                     stacklevel=2,
                 )
@@ -578,34 +648,61 @@ def db(
             conn.execute("PRAGMA mmap_size=0")
         else:
             conn.execute("PRAGMA cache_size=-64000")
-            conn.execute("PRAGMA mmap_size=268435456")
+            conn.execute(f"PRAGMA mmap_size={_configured_mmap_size()}")
         try:
             if not already_migrated:
-                has_v1 = bool(
+                has_migrations = bool(
                     conn.execute(
                         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='vis_migrations'"
                     ).fetchone()
-                    and conn.execute(
-                        "SELECT 1 FROM vis_migrations WHERE version=1"
-                    ).fetchone()
                 )
-                if not has_v1:
+                prev_v1 = (
+                    conn.execute(
+                        "SELECT checksum FROM vis_migrations WHERE version=1"
+                    ).fetchone()
+                    if has_migrations
+                    else None
+                )
+                migrated_ok = True
+                if prev_v1 is not None:
+                    if prev_v1[0] != _SCHEMA_CHECKSUM:
+                        raise RuntimeError(
+                            "Vis-ML migration checksum mismatch; do not edit applied migrations"
+                        )
+                else:
                     if readonly:
                         # One-time onboarding for an unmigrated raw Trackio DB when writable;
                         # never mutates an already-initialized DB on read paths.
-                        wconn = sqlite3.connect(path, timeout=timeout_s)
                         try:
-                            wconn.execute(f"PRAGMA busy_timeout={int(busy_timeout_ms)}")
-                            wconn.execute("BEGIN IMMEDIATE")
-                            migrate(wconn)
-                            wconn.commit()
-                        finally:
-                            wconn.close()
+                            wconn = sqlite3.connect(path, timeout=timeout_s)
+                        except sqlite3.OperationalError as exc:
+                            if (
+                                "readonly" in str(exc).lower()
+                                or "unable to open" in str(exc).lower()
+                            ):
+                                migrated_ok = False
+                            else:
+                                raise
+                        else:
+                            try:
+                                wconn.execute(
+                                    f"PRAGMA busy_timeout={int(busy_timeout_ms)}"
+                                )
+                                wconn.execute("BEGIN IMMEDIATE")
+                                migrate(wconn)
+                                wconn.commit()
+                            except sqlite3.OperationalError as exc:
+                                if "readonly" in str(exc).lower():
+                                    migrated_ok = False
+                                else:
+                                    raise
+                            finally:
+                                wconn.close()
                     else:
                         conn.execute("BEGIN IMMEDIATE")
                         migrate(conn)
                         conn.commit()
-                if st_ino != 0:
+                if migrated_ok and st_ino != 0:
                     with _MIGRATED_LOCK:
                         if len(_MIGRATED_DBS) >= _MIGRATED_DBS_MAX:
                             _MIGRATED_DBS.clear()

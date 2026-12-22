@@ -160,7 +160,10 @@ def _report_admitted(*, check_storage=False, max_databases=500, max_inbox_files=
             try:
                 with lock.open("r", encoding="utf-8", errors="ignore") as handle:
                     try:
-                        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        # Use LOCK_SH on an O_RDONLY fd: Linux NFS returns EBADF for
+                        # LOCK_EX on read-only descriptors, and LOCK_SH still conflicts
+                        # with an active LOCK_EX holder without racing startup.
+                        fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
                         fcntl.flock(handle, fcntl.LOCK_UN)
                     except BlockingIOError:
                         service = "running"
@@ -174,7 +177,8 @@ def _report_admitted(*, check_storage=False, max_databases=500, max_inbox_files=
     if fs_info.get("is_network_fs"):
         warnings_list.append(
             f"Data directory resides on network filesystem ({fs_info.get('fstype')}); "
-            "SQLite mmap is disabled (mmap_size=0). Move TRACKIO_DIR to local disk/NVMe for cluster training."
+            "SQLite mmap is disabled (mmap_size=0), though SQLite WAL -shm still uses "
+            "shared memory mapping. Move TRACKIO_DIR to local disk/NVMe for cluster training."
         )
     return {
         "data_dir": str(root),

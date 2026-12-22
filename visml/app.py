@@ -1190,12 +1190,18 @@ def create_app(
     }
 
     def _resolve_web_dist() -> Path | None:
-        candidates: list[Path] = []
         override = os.environ.get("VISML_WEB_DIST")
         if override:
-            candidates.append(Path(override))
+            try:
+                resolved = Path(override).expanduser().resolve()
+            except OSError:
+                return None
+            return resolved if (resolved / "index.html").is_file() else None
         pkg_dir = Path(__file__).resolve().parent
-        candidates.append(pkg_dir.parent / "web" / "dist")
+        candidates: list[Path] = []
+        # Only probe sibling `web/dist` when running from a source checkout.
+        if (pkg_dir.parent / "pyproject.toml").is_file():
+            candidates.append(pkg_dir.parent / "web" / "dist")
         candidates.append(pkg_dir / "_web_dist")
         for cand in candidates:
             try:
@@ -1210,10 +1216,12 @@ def create_app(
         dist_root: Path, parts: list[str], *, max_bytes: int = 32 * 1024 * 1024
     ) -> tuple[bytes, str] | None:
         if not parts or any(
-            seg in ("", ".", "..") or "\\" in seg or "\x00" in seg for seg in parts
+            seg in ("", ".", "..") or "/" in seg or "\\" in seg or "\x00" in seg
+            for seg in parts
         ):
             return None
         dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+        leaf_flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0)
         try:
             fd = os.open(dist_root, os.O_RDONLY | os.O_DIRECTORY)
         except OSError:
@@ -1227,7 +1235,7 @@ def create_app(
                 os.close(fd)
                 fd = nxt
             try:
-                file_fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd)
+                file_fd = os.open(parts[-1], leaf_flags, dir_fd=fd)
             except OSError:
                 return None
         finally:
@@ -1295,33 +1303,41 @@ def create_app(
             },
         )
 
-    async def serve_spa_root_file(request):
-        dist = _resolve_web_dist()
-        if dist is None:
-            return Response("Not found", status_code=404)
-        filename = request.url.path.lstrip("/")
-        if "/" in filename or not filename:
-            return Response("Not found", status_code=404)
-        found = await run_in_threadpool(_read_dist_file, dist, [filename])
-        if found is None:
-            return Response("Not found", status_code=404)
-        data, mime = found
-        return Response(
-            content=data,
-            media_type=mime,
-            headers={
-                "Cache-Control": "public, max-age=3600",
-                "X-Content-Type-Options": "nosniff",
-            },
-        )
+    def _make_spa_root_file_handler(filename: str):
+        async def _handler(request):
+            dist = _resolve_web_dist()
+            if dist is None:
+                return Response("Not found", status_code=404)
+            found = await run_in_threadpool(_read_dist_file, dist, [filename])
+            if found is None:
+                return Response("Not found", status_code=404)
+            data, mime = found
+            return Response(
+                content=data,
+                media_type=mime,
+                headers={
+                    "Cache-Control": "public, max-age=3600",
+                    "X-Content-Type-Options": "nosniff",
+                },
+            )
+
+        return _handler
 
     routes.extend(
         [
             Route("/", serve_spa_index, methods=["GET"]),
             Route("/index.html", serve_spa_index, methods=["GET"]),
             Route("/assets/{rel_path:path}", serve_spa_asset, methods=["GET"]),
-            Route("/favicon.svg", serve_spa_root_file, methods=["GET"]),
-            Route("/favicon.ico", serve_spa_root_file, methods=["GET"]),
+            Route(
+                "/favicon.svg",
+                _make_spa_root_file_handler("favicon.svg"),
+                methods=["GET"],
+            ),
+            Route(
+                "/favicon.ico",
+                _make_spa_root_file_handler("favicon.ico"),
+                methods=["GET"],
+            ),
         ]
     )
 

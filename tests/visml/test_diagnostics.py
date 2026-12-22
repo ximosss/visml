@@ -127,5 +127,133 @@ def test_vis_serve_hosts_static_spa_and_blocks_traversal(
         # Symlinks and path traversal are rejected; unknown API routes remain 404.
         assert client.get("/assets/leak.js").status_code == 404
         assert client.get("/assets/../secret.txt").status_code == 404
+        assert client.get("/assets/%2e%2e/secret.txt").status_code == 404
         assert client.get("/api/vis/v1/does-not-exist").status_code == 404
         assert client.get("/version").status_code == 200
+
+    # Explicit invalid VISML_WEB_DIST fails closed (503) instead of falling back.
+    monkeypatch.setenv("VISML_WEB_DIST", str(tmp_path / "does-not-exist"))
+    with TestClient(create_app(lock=False), base_url="http://localhost") as client:
+        assert client.get("/").status_code == 503
+
+
+def test_mount_parsers_shadowed_mounts_env_mmap_and_transient_cache(
+    experiment, tmp_path, monkeypatch
+):
+    from visml import storage
+
+    # Linux /proc/mounts: stacked autofs + nfs4 at identical mountpoint must pick nfs4,
+    # and octal escapes (\040, \134) must be decoded.
+    proc_mounts = (
+        "rootfs / rootfs rw 0 0\n"
+        "/dev/nvme0n1 / ext4 rw,relatime 0 0\n"
+        "systemd-1 /mnt/shared\\040data autofs rw 0 0\n"
+        "server:/export /mnt/shared\\040data nfs4 rw,vers=4.2 0 0\n"
+    )
+    assert storage._parse_proc_mounts(proc_mounts, "/mnt/shared data/visml") == (
+        "nfs4",
+        "/mnt/shared data",
+    )
+    assert storage._parse_proc_mounts(proc_mounts, "/tmp/local") == ("ext4", "/")
+
+    # macOS mount output: source containing " on " must not truncate mount point.
+    darwin_mounts = (
+        "/dev/disk3s1 on / (apfs, sealed, local)\n"
+        "//user@nas/Data on NAS on /Volumes/Data on NAS (smbfs, nodev, nosuid)\n"
+    )
+    assert storage._parse_darwin_mount(darwin_mounts, "/Volumes/Data on NAS/visml") == (
+        "smbfs",
+        "/Volumes/Data on NAS",
+    )
+
+    # Extended FUSE/cloud/VM fstypes are classified as network FS.
+    for fs in (
+        "fuse.juicefs",
+        "fuse.mountpoint-s3",
+        "fuse.blobfuse2",
+        "virtiofs",
+        "drvfs",
+    ):
+        assert storage._is_network_fstype(fs) is True
+    assert storage._is_network_fstype("apfs") is False
+
+    # Transient unknown detection must NOT be permanently cached.
+    storage._FS_DETECT_CACHE.clear()
+    calls = {"n": 0}
+
+    def flaky_detect(_resolved):
+        calls["n"] += 1
+        return ("unknown", None) if calls["n"] == 1 else ("apfs", "/")
+
+    monkeypatch.setattr(storage, "_detect_mount_fstype", flaky_detect)
+    first = storage.detect_filesystem(tmp_path)
+    second = storage.detect_filesystem(tmp_path)
+    assert first["fstype"] == "unknown"
+    assert second["fstype"] == "apfs"
+    assert calls["n"] == 2
+
+    # TRACKIO_SQLITE_MMAP_SIZE=0 override works even on local FS.
+    monkeypatch.setenv("TRACKIO_SQLITE_MMAP_SIZE", "0")
+    with storage.db("test-project", readonly=True) as conn:
+        assert conn.execute("PRAGMA mmap_size").fetchone()[0] == 0
+
+
+def test_hatch_build_hook_skips_editable_and_reuses_sdist_prebuilt_dist(
+    tmp_path, monkeypatch
+):
+    import sys
+    import types
+
+    if "hatchling.builders.hooks.plugin.interface" not in sys.modules:
+        pkg = types.ModuleType("hatchling")
+        builders = types.ModuleType("hatchling.builders")
+        hooks = types.ModuleType("hatchling.builders.hooks")
+        plugin = types.ModuleType("hatchling.builders.hooks.plugin")
+        iface = types.ModuleType("hatchling.builders.hooks.plugin.interface")
+
+        class _BuildHookInterface:
+            root: str = ""
+
+        iface.BuildHookInterface = _BuildHookInterface  # type: ignore[attr-defined]
+        for mod_name, mod in (
+            ("hatchling", pkg),
+            ("hatchling.builders", builders),
+            ("hatchling.builders.hooks", hooks),
+            ("hatchling.builders.hooks.plugin", plugin),
+            ("hatchling.builders.hooks.plugin.interface", iface),
+        ):
+            monkeypatch.setitem(sys.modules, mod_name, mod)
+        monkeypatch.delitem(sys.modules, "hatch_build", raising=False)
+
+    from hatch_build import CustomBuildHook
+
+    hook = CustomBuildHook.__new__(CustomBuildHook)
+    hook.root = str(tmp_path)
+    (tmp_path / "web").mkdir()
+    (tmp_path / "web" / "package.json").write_text('{"name":"web"}', encoding="utf-8")
+    (tmp_path / "web" / "dist").mkdir()
+    (tmp_path / "web" / "dist" / "index.html").write_text(
+        "<html></html>", encoding="utf-8"
+    )
+
+    # Editable installs must NOT force_include a stale static snapshot.
+    editable_data: dict = {}
+    hook.initialize("editable", editable_data)
+    assert "force_include" not in editable_data
+
+    # Standard wheel build includes web/dist -> visml/_web_dist.
+    wheel_data: dict = {}
+    hook.initialize("standard", wheel_data)
+    assert (
+        wheel_data["force_include"][str(tmp_path / "web" / "dist")] == "visml/_web_dist"
+    )
+
+    # sdist-to-wheel offline build: prebuilt visml/_web_dist already present without web/dist.
+    (tmp_path / "web" / "dist" / "index.html").unlink()
+    (tmp_path / "visml" / "_web_dist").mkdir(parents=True)
+    (tmp_path / "visml" / "_web_dist" / "index.html").write_text(
+        "<html>prebuilt</html>", encoding="utf-8"
+    )
+    sdist_wheel_data: dict = {}
+    hook.initialize("standard", sdist_wheel_data)
+    assert "force_include" not in sdist_wheel_data

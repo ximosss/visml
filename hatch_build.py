@@ -24,12 +24,15 @@ class CustomBuildHook(BuildHookInterface):
         force_env: str,
         label: str,
         build_hint: str,
+        prebuilt_index: Path | None = None,
     ) -> Path | None:
         if not (frontend / "package.json").is_file():
             return None
         dist_dir = frontend / "dist"
         dist_index = dist_dir / "index.html"
-        if not dist_index.is_file() or os.environ.get(force_env) == "1":
+        force_rebuild = os.environ.get(force_env) == "1"
+        has_prebuilt = prebuilt_index is not None and prebuilt_index.is_file()
+        if (not dist_index.is_file() and not has_prebuilt) or force_rebuild:
             if os.environ.get("SKIP_FRONTEND_BUILD") != "1":
                 if not shutil.which("npm"):
                     raise RuntimeError(
@@ -38,7 +41,7 @@ class CustomBuildHook(BuildHookInterface):
                         f"`{build_hint}`, or set SKIP_FRONTEND_BUILD=1 only if dist/ "
                         "was produced another way."
                     )
-                _run_npm(["ci"], str(frontend))
+                _run_npm(["ci", "--include=dev"], str(frontend))
                 _run_npm(["run", "build"], str(frontend))
         return dist_dir if dist_index.is_file() else None
 
@@ -50,13 +53,22 @@ class CustomBuildHook(BuildHookInterface):
             label="Trackio dashboard",
             build_hint="cd trackio/frontend && npm ci && npm run build",
         )
+        packaged_web = root / "visml" / "_web_dist"
         web_dist = self._build_frontend_dir(
             root / "web",
             force_env="VISML_WEB_FORCE_REBUILD",
             label="Vis-ML Web UI",
             build_hint="cd web && npm ci && npm run build",
+            prebuilt_index=packaged_web / "index.html",
         )
-        if web_dist is not None:
+        # Never inject a static snapshot into editable installs (they serve `web/dist`
+        # live from the source checkout), and never duplicate `visml/_web_dist` when
+        # building a wheel from an sdist that already bundles it inside `visml/`.
+        if (
+            version != "editable"
+            and web_dist is not None
+            and not (packaged_web / "index.html").is_file()
+        ):
             build_data.setdefault("force_include", {})[str(web_dist)] = (
                 "visml/_web_dist"
             )
