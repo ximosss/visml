@@ -218,6 +218,9 @@ export function RolloutsView({
   }>({ rc: [], sc: [], statuses: [] });
   const [baselineEmptyTracesProject, setBaselineEmptyTracesProject] = useState<string | null>(null);
   const autoTabResolvedProjectRef = useRef<string | null>(initialRolloutTab || initialEpisodeId ? projectId : null);
+  const pendingStepAutoSwitchRef = useRef<number | null>(
+    initialStep !== null && initialStep !== undefined && !initialRolloutTab && !initialEpisodeId ? initialStep : null,
+  );
   const traceTbodyRef = useRef<HTMLTableSectionElement | null>(null);
   const lastTraceTbodyHeightRef = useRef<number>(0);
   const [traceLimitNotice, setTraceLimitNotice] = useState(false);
@@ -287,8 +290,12 @@ export function RolloutsView({
       setTraceFilters(prev => [rule, ...prev.filter(r => r.field !== 'step')]);
       setSampleFilters(prev => [rule, ...prev.filter(r => r.field !== 'step')]);
       setOffset(0);
+      if (!initialRolloutTab && !initialEpisodeId) {
+        pendingStepAutoSwitchRef.current = initialStep;
+        setRolloutTab('traces');
+      }
     }
-  }, [initialStep]);
+  }, [initialStep, initialRolloutTab, initialEpisodeId]);
 
   useEffect(() => {
     if (initialEpisodeId) {
@@ -452,6 +459,17 @@ export function RolloutsView({
             ? { rc: [...rcSet].sort(), sc: [...scSet].sort(), statuses: [...stSet] }
             : prev;
         });
+      }
+      if (pendingStepAutoSwitchRef.current !== null) {
+        const hasMatchingStepFilter = traceFilters.some(
+          r => r.field === 'step' && r.op === 'eq' && r.value === String(pendingStepAutoSwitchRef.current),
+        );
+        if (hasMatchingStepFilter) {
+          pendingStepAutoSwitchRef.current = null;
+          if (page.total === 0) {
+            setRolloutTab('samples');
+          }
+        }
       }
       if (isUnfilteredAllRunsTraceQuery && autoTabResolvedProjectRef.current !== projectId) {
         if (page.total > 0) {

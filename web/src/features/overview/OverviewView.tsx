@@ -20,6 +20,7 @@ import {
   DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger,
 } from '../../components/ui/dropdown-menu';
 import { Input, Textarea } from '../../components/ui/input';
+import { Popover, PopoverContent, PopoverTrigger } from '../../components/ui/popover';
 import { Select } from '../../components/ui/select';
 import { RunStatusDot } from '../../components/notebook/StatusGlyph';
 
@@ -124,7 +125,7 @@ export function OverviewView({
     () => (showAllGroups ? groups : groups.slice(0, INITIAL_VISIBLE_GROUPS)),
     [groups, showAllGroups],
   );
-  const topMemberRuns = useMemo(() => runs.slice(0, 8), [runs]);
+  const runById = useMemo(() => new Map(runs.map(r => [r.id, r])), [runs]);
 
   const recentRuns = useMemo(() => {
     return [...runs]
@@ -362,7 +363,7 @@ export function OverviewView({
               <div className="mt-1 font-mono-num text-xl font-semibold text-[var(--ink-primary)]">
                 {artifacts.length}
               </div>
-              <div className="mt-1 truncate font-mono-num text-xs text-[var(--ink-muted)]">
+              <div className="mt-1 font-mono-num text-[11px] leading-tight text-[var(--ink-muted)]">
                 {t('overview.statModelsDatasets', { m: models.length, d: datasets.length })}
               </div>
             </div>
@@ -400,6 +401,11 @@ export function OverviewView({
               <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                 {visibleGroups.map(group => {
                   const memberSet = new Set(group.runs);
+                  const memberRuns = group.runs
+                    .map(rid => runById.get(rid))
+                    .filter((r): r is Run => Boolean(r));
+                  const shownMembers = memberRuns.slice(0, 6);
+                  const hiddenMemberCount = Math.max(0, memberRuns.length - shownMembers.length);
                   return (
                     <div
                       key={group.id}
@@ -422,26 +428,62 @@ export function OverviewView({
                           <ArrowRight className="h-3 w-3" />
                         </Button>
                       </div>
-                      {topMemberRuns.length > 0 && (
-                        <div className="flex flex-wrap gap-1 border-t border-[var(--border-subtle)] pt-2">
-                          {topMemberRuns.map(r => {
-                            const inGroup = memberSet.has(r.id);
-                            return (
+                      {runs.length > 0 && (
+                        <div className="flex flex-wrap items-center gap-1 border-t border-[var(--border-subtle)] pt-2">
+                          {shownMembers.map(r => (
+                            <button
+                              key={r.id}
+                              type="button"
+                              onClick={() => void handleToggleGroupMember(group, r.id)}
+                              title={locale === 'zh-CN' ? `点击从分组移除 ${r.name || r.id}` : `Click to remove ${r.name || r.id} from group`}
+                              className="inline-flex max-w-full items-center gap-1 rounded-md border border-[var(--accent)] bg-[var(--accent-soft)] px-1.5 py-0.5 font-mono-num text-xs text-[var(--accent)] transition-colors hover:opacity-85 cursor-pointer"
+                            >
+                              <Check className="h-3 w-3 shrink-0" />
+                              <span className="truncate">{r.name || r.id}</span>
+                            </button>
+                          ))}
+                          {hiddenMemberCount > 0 && (
+                            <span className="rounded-md bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono-num text-xs text-[var(--ink-muted)]">
+                              +{hiddenMemberCount}
+                            </span>
+                          )}
+                          <Popover>
+                            <PopoverTrigger asChild>
                               <button
-                                key={r.id}
                                 type="button"
-                                onClick={() => void handleToggleGroupMember(group, r.id)}
-                                className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 font-mono-num text-xs transition-colors cursor-pointer ${
-                                  inGroup
-                                    ? 'border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--accent)]'
-                                    : 'border-[var(--border-subtle)] text-[var(--ink-muted)] hover:border-[var(--border-default)]'
-                                }`}
+                                aria-label={locale === 'zh-CN' ? `管理 ${group.name} 分组实验` : `Manage runs in ${group.name}`}
+                                className="inline-flex items-center gap-1 rounded-md border border-dashed border-[var(--border-default)] px-1.5 py-0.5 font-mono-num text-xs text-[var(--ink-muted)] transition-colors hover:border-[var(--accent)] hover:text-[var(--ink-primary)] cursor-pointer"
                               >
-                                {inGroup ? <Check className="h-3 w-3 shrink-0" /> : <Plus className="h-3 w-3 shrink-0" />}
-                                <span>{r.name || r.id}</span>
+                                <Plus className="h-3 w-3 shrink-0" />
+                                <span>{locale === 'zh-CN' ? '管理成员' : 'Manage'}</span>
                               </button>
-                            );
-                          })}
+                            </PopoverTrigger>
+                            <PopoverContent align="start" className="w-64 space-y-1.5 p-2 text-xs">
+                              <div className="px-1 font-medium text-[var(--ink-secondary)]">
+                                {locale === 'zh-CN' ? `分组「${group.name}」成员 (${group.runs.length})` : `${group.name} members (${group.runs.length})`}
+                              </div>
+                              <div className="max-h-52 space-y-0.5 overflow-y-auto">
+                                {runs.map(r => {
+                                  const inGroup = memberSet.has(r.id);
+                                  return (
+                                    <button
+                                      key={r.id}
+                                      type="button"
+                                      onClick={() => void handleToggleGroupMember(group, r.id)}
+                                      className={`flex w-full items-center gap-1.5 rounded-md px-2 py-1 text-left font-mono-num text-xs transition-colors cursor-pointer ${
+                                        inGroup
+                                          ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
+                                          : 'text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]'
+                                      }`}
+                                    >
+                                      {inGroup ? <Check className="h-3 w-3 shrink-0" /> : <Plus className="h-3 w-3 shrink-0 opacity-60" />}
+                                      <span className="truncate">{r.name || r.id}</span>
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            </PopoverContent>
+                          </Popover>
                         </div>
                       )}
                     </div>

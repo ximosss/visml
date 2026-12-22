@@ -802,9 +802,16 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
   );
 
   const compareCandidateIds = useMemo(() => {
+    if (checkedIds.size >= 2) {
+      const ordered = filteredRuns.filter(r => checkedIds.has(r.id)).map(r => r.id);
+      if (ordered.length >= 2) return ordered;
+      const scoped = scopedRuns.filter(r => checkedIds.has(r.id)).map(r => r.id);
+      if (scoped.length >= 2) return scoped;
+      return [...checkedIds];
+    }
     const active = canvasPipeline.matchedRuns.filter(r => selectedRunIds.has(r.id)).map(r => r.id);
     return active.length >= 2 ? active : scopedRuns.map(r => r.id);
-  }, [canvasPipeline.matchedRuns, selectedRunIds, scopedRuns]);
+  }, [checkedIds, filteredRuns, canvasPipeline.matchedRuns, selectedRunIds, scopedRuns]);
 
   // Checkbox state over currently shown (filtered) runs
   const checkedInShownCount = useMemo(
@@ -1244,7 +1251,7 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
           onClick={() => onInspectRun(run.id)}
           title={isEmpty ? `${fullName} · ${t('runs.emptyRunHint')}` : fullName}
           className={cn(
-            'min-w-0 flex-1 truncate text-left text-xs transition-colors cursor-pointer',
+            'min-w-0 flex-1 truncate text-left text-xs transition-[color,padding] cursor-pointer group-hover:pr-[116px] group-focus-within:pr-[116px]',
             eyeVisible ? 'text-[var(--ink-primary)] font-medium' : 'text-[var(--ink-muted)] line-through decoration-[var(--ink-muted)]/40',
           )}
         >
@@ -1285,7 +1292,7 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
         )}
 
         {/* Hover Actions: [Eye] [Show only (Working Set)] [Remove from WS] [Add to group] [Inspect] [Pin] */}
-        <div className="pointer-events-none absolute right-1 top-1/2 flex -translate-y-1/2 items-center gap-0.5 rounded-md bg-[var(--bg-hover)] py-0.5 pl-2 opacity-0 shadow-[-10px_0_12px_var(--bg-hover)] transition-opacity group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100">
+        <div className="pointer-events-none absolute right-1 top-1/2 z-10 flex -translate-y-1/2 items-center gap-0.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1 py-0.5 opacity-0 shadow-sm transition-opacity group-focus-within:pointer-events-auto group-focus-within:opacity-100 group-hover:pointer-events-auto group-hover:opacity-100">
           <button
             type="button"
             onClick={() => onToggleRun(run.id)}
@@ -1965,6 +1972,20 @@ export const RunExplorerSidebar = memo(function RunExplorerSidebar({
                     <Focus className="h-3 w-3" />
                     <span>{t('runs.showOnlyChecked')}</span>
                   </Button>
+                  {checkedIds.size === 2 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const pair = compareCandidateIds.slice(0, 2);
+                        if (pair.length === 2) onOpenCompare([pair[0], pair[1]]);
+                      }}
+                      title={t('runs.compare')}
+                      aria-label={t('runs.compare')}
+                      className="inline-flex h-6 w-6 items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)] cursor-pointer"
+                    >
+                      <GitCompare className="h-3 w-3" />
+                    </button>
+                  )}
                   {hasActiveWorkingSet && (
                     <Button
                       type="button"

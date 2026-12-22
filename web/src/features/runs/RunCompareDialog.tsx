@@ -73,8 +73,14 @@ export function RunCompareDialog({
 
   const [leftId, setLeftId] = useState(initialLeftId ?? runs[0]?.id ?? '');
   const [rightId, setRightId] = useState(initialRightId ?? runs[1]?.id ?? runs[0]?.id ?? '');
-  const [xAxis, setXAxis] = useState<'step' | 'defined' | 'timestamp'>('step');
+  const [xAxis, setXAxis] = useState<'step' | 'defined' | 'timestamp'>('defined');
   const [includeCode, setIncludeCode] = useState(false);
+
+  useEffect(() => {
+    if (!open) return;
+    if (initialLeftId) setLeftId(initialLeftId);
+    if (initialRightId) setRightId(initialRightId);
+  }, [open, initialLeftId, initialRightId]);
   const [selectedMetrics, setSelectedMetrics] = useState<string[]>([]);
   const [metricQuery, setMetricQuery] = useState('');
   const [result, setResult] = useState<RunCompareResult | null>(null);
@@ -84,9 +90,9 @@ export function RunCompareDialog({
   const numericMetrics = useMemo(() => catalog.filter(m => m.numeric), [catalog]);
   const configDiffSpecs = useMemo<ColumnSpec[]>(
     () => [
-      { id: 'key', defaultWidth: 260, minWidth: 120, maxWidth: 800 },
-      { id: 'left', defaultWidth: 260, minWidth: 110, maxWidth: 800 },
-      { id: 'right', defaultWidth: 260, minWidth: 110, maxWidth: 800 },
+      { id: 'key', defaultWidth: 210, minWidth: 110, maxWidth: 800 },
+      { id: 'left', defaultWidth: 230, minWidth: 110, maxWidth: 800 },
+      { id: 'right', defaultWidth: 230, minWidth: 110, maxWidth: 800 },
     ],
     [],
   );
@@ -94,11 +100,11 @@ export function RunCompareDialog({
 
   const metricDiffSpecs = useMemo<ColumnSpec[]>(
     () => [
-      { id: 'metric', defaultWidth: 240, minWidth: 120, maxWidth: 800 },
-      { id: 'def', defaultWidth: 110, minWidth: 80, maxWidth: 260 },
-      { id: 'left', defaultWidth: 120, minWidth: 80, maxWidth: 320 },
-      { id: 'right', defaultWidth: 120, minWidth: 80, maxWidth: 320 },
-      { id: 'delta', defaultWidth: 150, minWidth: 96, maxWidth: 360 },
+      { id: 'metric', defaultWidth: 190, minWidth: 110, maxWidth: 800 },
+      { id: 'def', defaultWidth: 96, minWidth: 76, maxWidth: 260 },
+      { id: 'left', defaultWidth: 108, minWidth: 76, maxWidth: 320 },
+      { id: 'right', defaultWidth: 108, minWidth: 76, maxWidth: 320 },
+      { id: 'delta', defaultWidth: 148, minWidth: 96, maxWidth: 360 },
       { id: 'common', defaultWidth: 116, minWidth: 80, maxWidth: 260 },
     ],
     [],

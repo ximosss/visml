@@ -34,7 +34,6 @@ export interface RunsToolbarProps {
   appliedRange: [number, number] | null;
   onClearRange: () => void;
   clickedStepJump: { step: number; runId?: string } | null;
-  hasSampleTables: boolean;
   onOpenRolloutsAt?: (opts: { runId?: string | null; step?: number | null; rolloutTab?: 'traces' | 'samples' | null }) => void;
   onClearClickedStepJump: () => void;
   smoothing: number;
@@ -82,7 +81,6 @@ export function RunsToolbar({
   appliedRange,
   onClearRange,
   clickedStepJump,
-  hasSampleTables,
   onOpenRolloutsAt,
   onClearClickedStepJump,
   smoothing,
@@ -199,15 +197,17 @@ export function RunsToolbar({
               type="button"
               onClick={() => {
                 const step = clickedStepJump.step;
+                const runId = clickedStepJump.runId ?? null;
                 onClearClickedStepJump();
                 onOpenRolloutsAt({
+                  runId,
                   step,
-                  rolloutTab: hasSampleTables ? 'samples' : 'traces',
+                  rolloutTab: null,
                 });
               }}
               className="inline-flex items-center gap-1 font-mono-num font-medium cursor-pointer"
             >
-              <span>{t(hasSampleTables ? 'metrics.inspectSamplesAtStep' : 'metrics.inspectRolloutsAtStep', { step: clickedStepJump.step })}</span>
+              <span>{t('metrics.inspectRolloutsAtStep', { step: clickedStepJump.step })}</span>
               <ArrowUpRight className="h-3.5 w-3.5" />
             </button>
             <button
@@ -299,7 +299,7 @@ export function RunsToolbar({
                       onChangeSmoothing(n, 1500);
                     }
                   }}
-                  className="h-7 w-14 text-center font-mono-num text-xs"
+                  className="h-7 w-[68px] shrink-0 px-1.5 text-center font-mono-num text-xs"
                 />
               </div>
             </div>
@@ -342,7 +342,7 @@ export function RunsToolbar({
                     const v = Math.max(1, Math.min(200, Math.round(Number(e.target.value) || 1)));
                     onChangeMaxRuns(v);
                   }}
-                  className="h-7 w-14 text-center font-mono-num text-xs"
+                  className="h-7 w-[68px] shrink-0 px-1.5 text-center font-mono-num text-xs"
                 />
               </div>
               <Slider

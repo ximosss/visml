@@ -4,11 +4,12 @@ import {
   RefreshCw, Search, Terminal,
 } from 'lucide-react';
 import type {
-  Api, Metric, MetricQueryResult, RunArtifactsResult, RunConsoleResult, RunDetail,
+  Api, MediaRef, Metric, MetricQueryResult, RunArtifactsResult, RunConsoleResult, RunDetail,
   RunResourceRecord, RunSystemLogsResult, XAxis,
 } from '../../lib/api';
 import { formatCompactNumber } from '../../lib/colors';
 import { formatBytes, planMetricBatches } from '../../lib/panelBank';
+import { isMediaRef, isMediaRefList } from '../../lib/tables';
 import { useI18n } from '../../lib/i18n';
 import { Badge } from '../../components/ui/badge';
 import { Button } from '../../components/ui/button';
@@ -30,6 +31,7 @@ import {
 } from '../../components/ui/table';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '../../components/ui/tabs';
 import { DiffView } from '../../components/notebook/DiffView';
+import { MediaAsset } from '../../components/notebook/MediaAsset';
 import { NotebookChart } from '../../components/notebook/NotebookChart';
 import { SystemMetricsGrid } from '../../components/notebook/PanelCharts';
 import { OpenInTabButton } from '../../components/notebook/OpenInTabButton';
@@ -109,6 +111,7 @@ function RunDetailBody({
   const [sysLogs, setSysLogs] = useState<RunSystemLogsResult | null>(null);
   const [artifacts, setArtifacts] = useState<RunArtifactsResult | null>(null);
   const [resources, setResources] = useState<RunResourceRecord[] | null>(null);
+  const [nativeMedia, setNativeMedia] = useState<Array<{ key: string; step: number | null; media: MediaRef }> | null>(null);
   const [previewUrls, setPreviewUrls] = useState<Record<string, string>>({});
   const mediaUrls = useRef(new Map<string, string>());
   const mediaAbort = useRef<AbortController | null>(null);
@@ -224,17 +227,42 @@ function RunDetailBody({
           if (err instanceof Error && err.name === 'AbortError') return;
           setSubError(err instanceof Error ? err.message : (zhRef.current ? '读取产物失败' : 'Failed to load artifacts'));
         });
-    } else if (tab === 'resources' && !resources) {
-      api
-        .runResources(projectId, runId, ctrl.signal)
-        .then(res => { if (!ctrl.signal.aborted) setResources(res); })
-        .catch(err => {
-          if (err instanceof Error && err.name === 'AbortError') return;
-          setSubError(err instanceof Error ? err.message : (zhRef.current ? '读取资源记录失败' : 'Failed to load resources'));
-        });
+    } else if (tab === 'resources' && (!resources || !nativeMedia)) {
+      if (!resources) {
+        api
+          .runResources(projectId, runId, ctrl.signal)
+          .then(res => { if (!ctrl.signal.aborted) setResources(res); })
+          .catch(err => {
+            if (err instanceof Error && err.name === 'AbortError') return;
+            setSubError(err instanceof Error ? err.message : (zhRef.current ? '读取资源记录失败' : 'Failed to load resources'));
+          });
+      }
+      if (!nativeMedia) {
+        api
+          .queryTables(projectId, { run_ids: [runId], limit: 60 }, ctrl.signal)
+          .then(res => {
+            if (ctrl.signal.aborted) return;
+            const found: Array<{ key: string; step: number | null; media: MediaRef }> = [];
+            for (const item of res.items) {
+              for (const [col, val] of Object.entries(item.cells ?? {})) {
+                if (isMediaRef(val)) {
+                  found.push({ key: col === 'media' ? item.key : `${item.key}.${col}`, step: item.step, media: val });
+                } else if (isMediaRefList(val)) {
+                  for (const m of val) {
+                    found.push({ key: col === 'media' ? item.key : `${item.key}.${col}`, step: item.step, media: m });
+                  }
+                }
+              }
+            }
+            setNativeMedia(found);
+          })
+          .catch(() => {
+            if (!ctrl.signal.aborted) setNativeMedia([]);
+          });
+      }
     }
     return () => ctrl.abort();
-  }, [api, projectId, runId, tab, consoleStream, revision, artifacts, resources, systemAfter]);
+  }, [api, projectId, runId, tab, consoleStream, revision, artifacts, resources, nativeMedia, systemAfter]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -342,6 +370,10 @@ function RunDetailBody({
     return zh ? '步数' : 'Step';
   };
 
+  const visibleSummaryCount = Object.keys(detail.summary).filter(k => !k.startsWith('_')).length;
+  const visibleConfigCount = Object.keys(detail.config).filter(k => !k.startsWith('_')).length;
+  const totalMediaCount = (resources?.length ?? 0) + (nativeMedia?.length ?? 0);
+
   return (
     <div className="space-y-5">
       {/* Provenance summary */}
@@ -418,8 +450,8 @@ function RunDetailBody({
       <Tabs value={tab} onValueChange={setTab}>
         <TabsList className="flex-wrap">
           <TabsTrigger value="charts">{zh ? `曲线 (${runMetrics.length})` : `Charts (${runMetrics.length})`}</TabsTrigger>
-          <TabsTrigger value="summary">{zh ? `摘要 (${Object.keys(detail.summary).length})` : `Summary (${Object.keys(detail.summary).length})`}</TabsTrigger>
-          <TabsTrigger value="config">{zh ? `配置 (${Object.keys(detail.config).length})` : `Config (${Object.keys(detail.config).length})`}</TabsTrigger>
+          <TabsTrigger value="summary">{zh ? `摘要 (${visibleSummaryCount})` : `Summary (${visibleSummaryCount})`}</TabsTrigger>
+          <TabsTrigger value="config">{zh ? `配置 (${visibleConfigCount})` : `Config (${visibleConfigCount})`}</TabsTrigger>
           <TabsTrigger value="system">{zh ? '系统指标' : 'System'}</TabsTrigger>
           <TabsTrigger value="console">{zh ? '日志' : 'Console'}</TabsTrigger>
           <TabsTrigger value="diff">{zh ? '代码差异' : 'Diff'}</TabsTrigger>
@@ -726,15 +758,34 @@ function RunDetailBody({
         <TabsContent value="resources" className="mt-3 space-y-4">
           <div className="space-y-2">
             <div className="text-xs font-medium text-[var(--ink-muted)]">
-              {zh ? `媒体与文件 (${resources?.length ?? 0})` : `Media & Files (${resources?.length ?? 0})`}
+              {zh ? `媒体与文件 (${totalMediaCount})` : `Media & Files (${totalMediaCount})`}
             </div>
-            {!resources ? (
+            {!resources && !nativeMedia ? (
               <div className="h-16 animate-pulse rounded-xl bg-[var(--bg-subtle)]" />
-            ) : resources.length === 0 ? (
+            ) : totalMediaCount === 0 ? (
               <p className="text-xs text-[var(--ink-muted)]">
                 {zh ? '暂无媒体或文件记录' : 'No media or files recorded'}
               </p>
             ) : (
+              <div className="space-y-2">
+                {nativeMedia && nativeMedia.length > 0 && (
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                    {nativeMedia.map((entry, idx) => (
+                      <div key={`${entry.key}-${entry.step ?? 'na'}-${idx}`} className="space-y-1.5 rounded-xl border border-[var(--border-subtle)] p-3 text-xs">
+                        <div className="flex items-center justify-between gap-2 font-mono-num">
+                          <span className="truncate font-medium text-[var(--ink-primary)]" title={entry.key}>{entry.key}</span>
+                          {entry.step !== null && (
+                            <span className="shrink-0 text-[11px] text-[var(--ink-muted)]">
+                              {zh ? `第 ${entry.step} 步` : `step ${entry.step}`}
+                            </span>
+                          )}
+                        </div>
+                        <MediaAsset api={api} projectId={projectId} runId={runId} media={entry.media} compact />
+                      </div>
+                    ))}
+                  </div>
+                )}
+                {resources && resources.length > 0 && (
               <div className="divide-y divide-[var(--border-subtle)] rounded-xl border border-[var(--border-subtle)] text-xs font-mono-num">
                 {resources.map(res => {
                   const rType = resourceType(res);
@@ -781,6 +832,8 @@ function RunDetailBody({
                     </div>
                   );
                 })}
+              </div>
+                )}
               </div>
             )}
           </div>
@@ -979,6 +1032,36 @@ export function RunWorkspacePage({
   );
 }
 
+function formatStructuredKvValue(value: unknown, zh: boolean): string {
+  if (typeof value === 'number') return formatCompactNumber(value, 4);
+  if (typeof value === 'string') return value;
+  if (value === null || value === undefined) return '—';
+  if (typeof value === 'boolean') return String(value);
+  if (typeof value === 'object' && !Array.isArray(value)) {
+    const obj = value as Record<string, unknown>;
+    const typeTag = typeof obj._type === 'string' ? obj._type : '';
+    if (typeTag === 'trackio.table') {
+      const rows = Array.isArray(obj._value) ? obj._value.length : null;
+      return rows !== null
+        ? (zh ? `表格 (${rows} 行)` : `Table (${rows} rows)`)
+        : (zh ? '表格' : 'Table');
+    }
+    if (typeTag === 'trackio.image' || (typeTag === 'vis.media' && obj.kind === 'image')) {
+      return typeof obj.caption === 'string' && obj.caption ? `${zh ? '图片' : 'Image'}: ${obj.caption}` : (zh ? '图片' : 'Image');
+    }
+    if (typeTag === 'trackio.audio' || (typeTag === 'vis.media' && obj.kind === 'audio')) {
+      return zh ? '音频' : 'Audio';
+    }
+    if (typeTag === 'trackio.video' || (typeTag === 'vis.media' && obj.kind === 'video')) {
+      return zh ? '视频' : 'Video';
+    }
+    if (typeTag === 'trackio.trace') {
+      return zh ? '轨迹 Trace' : 'Trace';
+    }
+  }
+  return JSON.stringify(value);
+}
+
 function KeyValueGrid({
   data,
   filter = '',
@@ -1007,9 +1090,9 @@ function KeyValueGrid({
             <span className="truncate text-[var(--ink-secondary)]" title={key}>{key}</span>
             <span
               className="max-w-[200px] shrink-0 truncate font-mono-num font-medium text-[var(--ink-primary)]"
-              title={typeof value === 'string' ? value : JSON.stringify(value)}
+              title={typeof value === 'string' ? value : typeof value === 'number' ? String(value) : JSON.stringify(value)}
             >
-              {typeof value === 'number' ? formatCompactNumber(value, 4) : typeof value === 'string' ? value : JSON.stringify(value)}
+              {formatStructuredKvValue(value, zh)}
             </span>
           </div>
         ))}
