@@ -209,8 +209,13 @@ export function MarkdownSplitReader({
       const insertion = snippets.join('\n');
       const el = editorRef.current;
       const cur = valueRef.current;
-      const start = el ? el.selectionStart : cur.length;
-      const end = el ? el.selectionEnd : cur.length;
+      const fmMatch = /^---\r?\n[\s\S]*?\r?\n---\r?\n?/.exec(cur);
+      const minInsertPos = fmMatch ? fmMatch[0].length : 0;
+      const rawStart = el ? el.selectionStart : cur.length;
+      const rawEnd = el ? el.selectionEnd : cur.length;
+      // Avoid inserting image Markdown above/inside YAML frontmatter when clicking toolbar before focusing body.
+      const start = rawStart < minInsertPos ? (rawStart === 0 && rawEnd === 0 ? cur.length : minInsertPos) : rawStart;
+      const end = rawEnd < start ? start : rawEnd;
       const prefix = start > 0 && cur[start - 1] !== '\n' ? '\n' : '';
       const suffix = end < cur.length && cur[end] !== '\n' ? '\n' : '';
       const inserted = `${prefix}${insertion}${suffix}`;
