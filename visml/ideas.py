@@ -148,13 +148,18 @@ class _InventorySnapshot:
 
 _INV_LOCK = threading.Lock()
 _INV_CACHE: _InventorySnapshot | None = None
-_INV_RACY_NS = 0 if sys.platform == "darwin" else 10_000_000
+_INV_RACY_NS = 0 if sys.platform == "darwin" else 20_000_000
+
+
+def _effective_inv_racy_ns(base_str: str) -> int:
+    return max(_INV_RACY_NS, notes.racy_stat_window_ns(Path(base_str)))
 
 
 def _inventory_is_racy(snap: _InventorySnapshot) -> bool:
-    if _INV_RACY_NS <= 0:
+    window_ns = _effective_inv_racy_ns(snap.sig[0])
+    if window_ns <= 0:
         return False
-    return any((snap.cached_at_ns - entry[3]) < _INV_RACY_NS for entry in snap.sig[1])
+    return any((snap.cached_at_ns - entry[3]) < window_ns for entry in snap.sig[1])
 
 
 def _inventory_snapshot() -> _InventorySnapshot:
@@ -166,6 +171,10 @@ def _inventory_snapshot() -> _InventorySnapshot:
     if cached is not None and cached.sig == sig and not _inventory_is_racy(cached):
         return cached
 
+    # Sample timestamp BEFORE reading any file content so racy-clean checks prove
+    # reads started strictly after coarse kernel mtime ticks finished.
+    read_started_ns = time.time_ns()
+    window_ns = _effective_inv_racy_ns(sig[0])
     prev_by_sig = (
         cached.by_sig if (cached is not None and cached.sig[0] == sig[0]) else {}
     )
@@ -180,7 +189,7 @@ def _inventory_snapshot() -> _InventorySnapshot:
         if (
             reused is not None
             and reused[0] == fsig
-            and (_INV_RACY_NS <= 0 or (prev_cached_at - mtime_ns) >= _INV_RACY_NS)
+            and (window_ns <= 0 or (prev_cached_at - mtime_ns) >= window_ns)
         ):
             note = reused[1]
         else:
@@ -198,14 +207,18 @@ def _inventory_snapshot() -> _InventorySnapshot:
     for note in all_notes:
         fm = note["frontmatter"]
         owner = fm.get("project")
-        owner_key = owner if isinstance(owner, str) else None
-        by_owner_mut.setdefault(owner_key, []).append(note)
-        if owner_key is not None and (fm.get("groups") or fm.get("runs")):
-            foreign_refs.append(note)
+        # Preserve `owner in (None, project)` semantics: non-string YAML scalars
+        # (e.g. `project: 2026` parsed as int) must NOT be bucketed under `None`.
+        if owner is None:
+            by_owner_mut.setdefault(None, []).append(note)
+        elif isinstance(owner, str):
+            by_owner_mut.setdefault(owner, []).append(note)
+            if fm.get("groups") or fm.get("runs"):
+                foreign_refs.append(note)
 
     snap = _InventorySnapshot(
         sig=sig,
-        cached_at_ns=time.time_ns(),
+        cached_at_ns=read_started_ns,
         notes=tuple(all_notes),
         by_path=by_path,
         by_sig=by_sig,
@@ -215,7 +228,8 @@ def _inventory_snapshot() -> _InventorySnapshot:
     )
     if notes.tree_signature() == sig:
         with _INV_LOCK:
-            _INV_CACHE = snap
+            if _INV_CACHE is None or _INV_CACHE.cached_at_ns <= read_started_ns:
+                _INV_CACHE = snap
     return snap
 
 
@@ -763,18 +777,31 @@ def external_dependencies(
                     target = _reference(value, kind)
                     req_p = target["project"]
                     if kind == "run":
+                        hops: list[dict[str, Any]] = []
                         try:
-                            final_p, final_id, _ = follow_run_redirects(
+                            final_p, final_id, hops = follow_run_redirects(
                                 req_p, target["id"]
                             )
                         except (FileNotFoundError, ValueError):
                             final_p, final_id = req_p, target["id"]
-                        if project in (req_p, final_p):
-                            visible = True
-                        if req_p != project:
-                            card_runs.append((req_p, target["id"]))
-                        if final_p != project:
-                            card_runs.append((final_p, final_id))
+                        hop_pairs: list[tuple[str, str]] = [
+                            (req_p, target["id"]),
+                            (final_p, final_id),
+                        ]
+                        for hop in hops:
+                            sp = hop.get("source_project")
+                            sr = hop.get("source_run_id")
+                            tp = hop.get("target_project")
+                            tr = hop.get("target_run_id")
+                            if isinstance(sp, str) and isinstance(sr, str):
+                                hop_pairs.append((sp, sr))
+                            if isinstance(tp, str) and isinstance(tr, str):
+                                hop_pairs.append((tp, tr))
+                        for hp, hid in hop_pairs:
+                            if hp == project:
+                                visible = True
+                            elif hp:
+                                card_runs.append((hp, hid))
                     else:
                         if req_p == project:
                             visible = True
@@ -784,7 +811,7 @@ def external_dependencies(
                     pass
         if visible:
             src_proj = fm.get("project")
-            if isinstance(src_proj, str) and src_proj != project:
+            if isinstance(src_proj, str) and src_proj and src_proj != project:
                 run_deps.setdefault(src_proj, set())
                 group_deps.setdefault(src_proj, set())
             for ext_p, rid in card_runs:

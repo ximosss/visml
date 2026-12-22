@@ -22,12 +22,15 @@ from typing import Any
 import yaml
 
 from visml.admission import Conflict
-from visml.storage import data_root, uid
+from visml.storage import data_root, detect_filesystem, uid
 
 _NOTE_CACHE_LOCK = threading.Lock()
 _NOTE_CACHE_MAX = 4096
-# Guard against same-size in-place overwrites within a single coarse kernel mtime tick on Linux.
-_RACY_STAT_NS = 0 if sys.platform == "darwin" else 10_000_000
+# Guard against same-size in-place overwrites within a single coarse kernel mtime tick.
+# 20ms covers HZ=100 (10ms) Linux kernels with margin; macOS uses APFS (ns precision) or
+# falls back to a 2s window on coarser filesystems (HFS+, FAT, SMB, NFS, FUSE).
+_RACY_STAT_NS = 0 if sys.platform == "darwin" else 20_000_000
+_COARSE_FS_RACY_NS = 2_000_000_000
 # Key: (resolved_notes_root, rel_posix_path)
 # Value: (stat_sig, cached_at_ns, parsed_record)
 _NOTE_CACHE: dict[
@@ -36,14 +39,42 @@ _NOTE_CACHE: dict[
 ] = {}
 
 
+def racy_stat_window_ns(path: Path | None = None) -> int:
+    """Return the racy-clean mtime window (ns) for `path` (default `<data_root>/notes`)."""
+    if _RACY_STAT_NS > 0:
+        return _RACY_STAT_NS
+    if sys.platform == "darwin":
+        fs_info = detect_filesystem((data_root() / "notes") if path is None else path)
+        fstype = str(fs_info.get("fstype") or "").strip().lower()
+        if fstype == "apfs":
+            return 0
+        return _COARSE_FS_RACY_NS
+    return 0
+
+
 def _stat_key(st: os.stat_result) -> tuple[int, int, int, int, int]:
     return (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size)
 
 
-def _is_racy_stat(sig: tuple[int, int, int, int, int], cached_at_ns: int) -> bool:
-    if _RACY_STAT_NS <= 0:
+def _is_racy_stat(
+    sig: tuple[int, int, int, int, int],
+    cached_at_ns: int,
+    window_ns: int,
+) -> bool:
+    if window_ns <= 0:
         return False
-    return (cached_at_ns - sig[2]) < _RACY_STAT_NS
+    return (cached_at_ns - sig[2]) < window_ns
+
+
+def tree_signature_is_racy(
+    sig: tuple[str, tuple[tuple[str, int, int, int, int, int], ...]],
+    observed_at_ns: int,
+) -> bool:
+    """Return True if any file in `sig` was modified too close to `observed_at_ns`."""
+    window_ns = racy_stat_window_ns(Path(sig[0]))
+    if window_ns <= 0:
+        return False
+    return any((observed_at_ns - entry[3]) < window_ns for entry in sig[1])
 
 
 def _clone_note(record: dict[str, Any]) -> dict[str, Any]:
@@ -200,12 +231,13 @@ def _read_note_cached(
     base = root() if notes_root is None else notes_root
     cache_key = (str(base), name)
     if known_stat is not None:
+        window_ns = racy_stat_window_ns(base)
         with _NOTE_CACHE_LOCK:
             hit = _NOTE_CACHE.get(cache_key)
         if (
             hit is not None
             and hit[0] == known_stat
-            and not _is_racy_stat(hit[0], hit[1])
+            and not _is_racy_stat(hit[0], hit[1], window_ns)
         ):
             return _clone_note(hit[2])
     return read_note(name)
@@ -226,10 +258,18 @@ def read_note(name):
         raise ValueError("Note exceeds 2 MB")
     sig = _stat_key(st)
     cache_key = (str(base), name)
+    window_ns = racy_stat_window_ns(base)
     with _NOTE_CACHE_LOCK:
         hit = _NOTE_CACHE.get(cache_key)
-    if hit is not None and hit[0] == sig and not _is_racy_stat(hit[0], hit[1]):
+    if (
+        hit is not None
+        and hit[0] == sig
+        and not _is_racy_stat(hit[0], hit[1], window_ns)
+    ):
         return _clone_note(hit[2])
+    # Capture timestamp BEFORE reading so racy-clean checks prove reading started
+    # strictly after the file's coarse mtime tick elapsed.
+    read_started_ns = time.time_ns()
     text = path.read_text()
     try:
         fm, body = parse(text)
@@ -244,16 +284,17 @@ def read_note(name):
         "body": body,
         "parse_error": error,
     }
-    now_ns = time.time_ns()
     try:
         after_sig = _stat_key(path.stat())
     except OSError:
         after_sig = None
     if after_sig == sig:
         with _NOTE_CACHE_LOCK:
-            if len(_NOTE_CACHE) >= _NOTE_CACHE_MAX:
-                _NOTE_CACHE.clear()
-            _NOTE_CACHE[cache_key] = (sig, now_ns, record)
+            existing = _NOTE_CACHE.get(cache_key)
+            if existing is None or existing[1] <= read_started_ns:
+                if len(_NOTE_CACHE) >= _NOTE_CACHE_MAX:
+                    _NOTE_CACHE.clear()
+                _NOTE_CACHE[cache_key] = (sig, read_started_ns, record)
     return _clone_note(record)
 
 
@@ -398,7 +439,7 @@ def write_note(name, text, expected_hash=None, *, force=False):
         finally:
             if os.path.exists(tmp):
                 os.unlink(tmp)
-        _evict_note_cache(root(), name)
+        _evict_note_cache(root(), name, path.relative_to(root()).as_posix())
         result = git_commit(path)
     return {**read_note(name), **result}
 

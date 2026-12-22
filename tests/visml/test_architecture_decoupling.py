@@ -15,8 +15,10 @@ from __future__ import annotations
 
 import ast
 import json
+import os
 import sqlite3
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from pathlib import Path
@@ -1823,10 +1825,13 @@ def test_note_cache_avoids_rereads_on_scalar_ticks_and_external_unreferenced_run
     ideas.create_card("active-proj", "Cross ref", runs=["vis://ext-src/run/linked"])
     other_dir = notes.root() / "projects" / "other-notes" / "notes"
     other_dir.mkdir(parents=True, exist_ok=True)
+    past = time.time() - 5.0
     for i in range(120):
-        (other_dir / f"note-{i}.md").write_text(
-            f"---\nproject: other-notes\ntitle: Note {i}\n---\nBody {i}\n"
-        )
+        p = other_dir / f"note-{i}.md"
+        p.write_text(f"---\nproject: other-notes\ntitle: Note {i}\n---\nBody {i}\n")
+        os.utime(p, (past, past))
+    for p in notes.root().rglob("*.md"):
+        os.utime(p, (past, past))
 
     # Warm caches once.
     baseline = subscriptions.state("active-proj")["sections"]
@@ -1868,3 +1873,68 @@ def test_note_cache_avoids_rereads_on_scalar_ticks_and_external_unreferenced_run
     with patch.object(notes, "read_note", wraps=notes.read_note) as read_spy:
         _ = ideas.snapshot("active-proj")
         assert read_spy.call_count == 1
+
+
+def test_racy_stat_cache_invalidation_non_string_project_and_multihop_deps(
+    isolated_storage, monkeypatch
+):
+    """Verify racy-stat protection across notes/ideas/subscriptions, non-string YAML
+    `project:` isolation, and multi-hop redirect dependency tracking."""
+    from visml import ideas, notes, run_moves, subscriptions
+    from visml import tracking as t
+
+    for proj in ("obs-proj", "hop-a", "hop-b", "hop-c"):
+        t.create_project(proj)
+
+    # 1. Non-string YAML project (int 2026) must NOT leak into obs-proj's notes/file_tree.
+    weird = notes.root() / "weird-int-proj.md"
+    weird.write_text("---\nproject: 2026\ntitle: Int Project\n---\nBody\n")
+    snap = ideas.snapshot("obs-proj")
+    assert all(f["path"] != "weird-int-proj.md" for f in snap["files"])
+    assert all(n["path"] != "weird-int-proj.md" for n in notes.list_notes("obs-proj"))
+
+    # 2. Multi-hop redirect hop-a -> hop-b -> hop-c must track intermediate hop-b!
+    import trackio
+
+    root_dir = Path(isolated_storage).resolve()
+    hop_run = trackio.init(
+        project="hop-a",
+        id="r-hop",
+        name="r-hop",
+        auto_log_cpu=False,
+        auto_log_gpu=False,
+    )
+    hop_run.log({"loss": 1.0}, step=0)
+    hop_run.finish()
+    run_moves.move_run("hop-a", "r-hop", "hop-b", data_dir=root_dir, offline=True)
+    run_moves.move_run("hop-b", "r-hop", "hop-c", data_dir=root_dir, offline=True)
+    ideas.create_card("obs-proj", "Multi hop", runs=["vis://hop-a/run/r-hop"])
+    deps = ideas.external_dependencies("obs-proj")
+    assert {"hop-a", "hop-b", "hop-c"} <= set(deps.keys())
+
+    # 3. Simulate Linux racy-stat window: same-size, same-mtime in-place overwrite must NOT
+    #    be served stale by notes.read_note or subscriptions.state().
+    monkeypatch.setattr(notes, "_RACY_STAT_NS", 5_000_000_000)
+    monkeypatch.setattr(ideas, "_INV_RACY_NS", 5_000_000_000)
+    racy_file = notes.root() / "projects" / "obs-proj" / "racy.md"
+    racy_file.parent.mkdir(parents=True, exist_ok=True)
+    racy_file.write_text("---\nproject: obs-proj\ntitle: AAAA\n---\nBody\n")
+    st0 = racy_file.stat()
+
+    first_state = subscriptions.state("obs-proj")["sections"]
+    assert (
+        notes.read_note("projects/obs-proj/racy.md")["frontmatter"]["title"] == "AAAA"
+    )
+
+    # Overwrite in-place with identical byte length AND identical mtime (coarse kernel tick).
+    with open(racy_file, "r+", encoding="utf-8") as fh:
+        fh.seek(0)
+        fh.write("---\nproject: obs-proj\ntitle: BBBB\n---\nBody\n")
+    os.utime(racy_file, ns=(st0.st_atime_ns, st0.st_mtime_ns))
+
+    assert (
+        notes.read_note("projects/obs-proj/racy.md")["frontmatter"]["title"] == "BBBB"
+    )
+    second_state = subscriptions.state("obs-proj")["sections"]
+    assert second_state["notes"] != first_state["notes"]
+    assert second_state["ideas"] != first_state["ideas"]
