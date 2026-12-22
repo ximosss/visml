@@ -124,6 +124,7 @@ export interface GroupAggregateRequest {
   x_axis?: 'step' | 'timestamp' | 'defined';
   max_points?: number;
   x_range?: [number, number] | null;
+  partial_metrics?: boolean;
 }
 
 export interface GroupAggregatePoint {
@@ -170,6 +171,7 @@ export interface GroupAggregateResult {
   x_axis: string;
   alignment: string;
   warnings: string[];
+  skipped_metrics?: { metric_key: string; reason: string }[];
 }
 
 export type SmoothMethod = 'ema' | 'running_avg' | 'gaussian';

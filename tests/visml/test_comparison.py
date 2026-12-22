@@ -392,3 +392,68 @@ def test_sampling_metadata_and_exact_statistics_are_independent_of_budget():
         assert all(p in full["points"] for p in metric["points"])
         if budget >= 30:
             assert {3, 6} <= {p["x"] for p in metric["points"]}
+
+
+def test_partial_metrics_mode_isolates_ineligible_metrics_while_preserving_strict_default():
+    for seed, rid in enumerate(("s0", "s1")):
+        run = trackio.init(
+            project=PROJECT,
+            id=rid,
+            config={"seed": seed, "lr": 1e-3},
+            auto_log_cpu=False,
+            auto_log_gpu=False,
+        )
+        run.define_metric("reward", step_metric="epoch", summary="max")
+        run.define_metric("train/loss", step_metric="epoch", summary="min")
+        for ep in range(1, 5):
+            run.log(
+                {
+                    "epoch": ep,
+                    "reward": ep * 10 + seed,
+                    "train/loss": 1.0 / ep + seed * 0.1,
+                }
+            )
+        run.finish()
+    gid = group("s0", "s1")
+
+    # Strict default API rejects unknown/undefined `epoch` metric.
+    with pytest.raises(ValueError, match="Unknown/different metric definitions: epoch"):
+        comparison.aggregate_group(
+            PROJECT, gid, metric_keys=["reward", "epoch", "train/loss"], x_axis="step"
+        )
+
+    # Explicit partial_metrics mode returns eligible metrics identically and reports skipped ones.
+    solo = comparison.aggregate_group(
+        PROJECT, gid, metric_keys=["reward", "train/loss"], x_axis="step"
+    )
+    partial = comparison.aggregate_group(
+        PROJECT,
+        gid,
+        metric_keys=["reward", "epoch", "train/loss"],
+        x_axis="step",
+        partial_metrics=True,
+    )
+    assert partial["metrics"] == solo["metrics"]
+    assert len(partial["skipped_metrics"]) == 1
+    assert partial["skipped_metrics"][0]["metric_key"] == "epoch"
+    assert (
+        "Unknown/different metric definitions"
+        in partial["skipped_metrics"][0]["reason"]
+    )
+
+    # Group-level errors (e.g. non-replicate config mismatch) still fail the whole request.
+    run_bad = trackio.init(
+        project=PROJECT,
+        id="s2",
+        config={"seed": 2, "lr": 2e-3},
+        auto_log_cpu=False,
+        auto_log_gpu=False,
+    )
+    run_bad.log({"reward": 1})
+    run_bad.finish()
+    bad_gid = tracking.save_group(PROJECT, "seeds-mismatch", replicate_key="seed")["id"]
+    tracking.update_group_runs(PROJECT, bad_gid, add=["s0", "s2"])
+    with pytest.raises(ValueError, match="Replicate definition conflict"):
+        comparison.aggregate_group(
+            PROJECT, bad_gid, metric_keys=["reward"], partial_metrics=True
+        )

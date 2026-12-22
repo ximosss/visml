@@ -730,6 +730,7 @@ def aggregate_group(
     x_axis: str = "step",
     max_points: int = 1000,
     x_range: tuple[float, float] | list[float] | None = None,
+    partial_metrics: bool = False,
 ) -> dict:
     """Aggregate one run per distinct config[replicate_key]; never producers as seeds.
 
@@ -797,82 +798,91 @@ def aggregate_group(
                 "Replicate definition conflict: non-replicate config differs"
             )
         metrics = []
+        skipped_metrics = []
         for key in metric_keys:
-            definitions = [_definition(run, key) for run in runs]
-            if (
-                any(d["status"] != "known" for d in definitions)
-                or len({dumps(d) for d in definitions}) != 1
-            ):
-                raise ValueError(f"Unknown/different metric definitions: {key}")
-            maps, coverage = [], []
-            for run, definition in zip(runs, definitions):
-                points, counts = _points(conn, run["id"], key, x_axis, definition)
-                mapping = _unique(points)
-                maps.append(mapping)
-                coverage.append(
-                    {"run_id": run["id"], **counts, "finite_points": len(mapping)}
+            try:
+                definitions = [_definition(run, key) for run in runs]
+                if (
+                    any(d["status"] != "known" for d in definitions)
+                    or len({dumps(d) for d in definitions}) != 1
+                ):
+                    raise ValueError(f"Unknown/different metric definitions: {key}")
+                maps, coverage = [], []
+                for run, definition in zip(runs, definitions):
+                    points, counts = _points(conn, run["id"], key, x_axis, definition)
+                    mapping = _unique(points)
+                    maps.append(mapping)
+                    coverage.append(
+                        {"run_id": run["id"], **counts, "finite_points": len(mapping)}
+                    )
+                common_all = sorted(set.intersection(*(set(m) for m in maps)))
+                common = (
+                    [x for x in common_all if x_range[0] <= x <= x_range[1]]
+                    if x_range is not None
+                    else common_all
                 )
-            common_all = sorted(set.intersection(*(set(m) for m in maps)))
-            common = (
-                [x for x in common_all if x_range[0] <= x <= x_range[1]]
-                if x_range is not None
-                else common_all
-            )
-            full_points = [{"x": x, **_stats([m[x] for m in maps])} for x in common]
-            sampled_points = _sample_seed_band(full_points, max_points)
-            is_downsampled = len(full_points) > max_points
-            summaries = [r["summary"].get(key) for r in runs]
-            metrics.append(
-                {
-                    "metric_key": key,
-                    "definition": definitions[0],
-                    "common_x_count": len(full_points),
-                    "total_common_x_count": len(common_all),
-                    "x_bounds": [common[0], common[-1]] if common else None,
-                    "downsampled": is_downsampled,
-                    "truncated": is_downsampled,
-                    "mean_summary": _stats(
-                        [pt["mean"] for pt in full_points if pt["mean"] is not None]
-                    ),
-                    "final_common": full_points[-1] if full_points else None,
-                    "peak_std": max(
-                        (pt for pt in full_points if pt["std"] is not None),
-                        key=lambda pt: pt["std"],
-                        default=None,
-                    ),
-                    "sampling": {
-                        "method": "adaptive_band_v1",
-                        "original_count": len(full_points),
-                        "returned_count": len(sampled_points),
-                        "budget": max_points,
+                full_points = [{"x": x, **_stats([m[x] for m in maps])} for x in common]
+                sampled_points = _sample_seed_band(full_points, max_points)
+                is_downsampled = len(full_points) > max_points
+                summaries = [r["summary"].get(key) for r in runs]
+                metrics.append(
+                    {
+                        "metric_key": key,
+                        "definition": definitions[0],
+                        "common_x_count": len(full_points),
+                        "total_common_x_count": len(common_all),
+                        "x_bounds": [common[0], common[-1]] if common else None,
                         "downsampled": is_downsampled,
-                    },
-                    "points": sampled_points,
-                    "coverage": [
-                        {**c, "excluded_noncommon_x": len(m) - len(common_all)}
-                        for c, m in zip(coverage, maps)
-                    ],
-                    "stored_summary": {
-                        **_stats([v for v in summaries if _number(v)]),
-                        "missing_or_nonnumeric": sum(not _number(v) for v in summaries),
-                        "semantics": "one stored summary per run; reducer defined by metric definition",
-                    },
-                }
-            )
-        return _bounded(
-            {
-                "group_id": group_id,
-                "replicate_key": replicate_key,
-                "replicates": [
-                    {"value": seed, "run_id": rid} for seed, rid in seeds.items()
-                ],
-                "runs": runs,
-                "metrics": metrics,
-                "x_axis": x_axis,
-                "alignment": "exact_common_x_no_interpolation",
-                "limits": _limits(max_points),
-                "warnings": ["Single replicate: sample std unavailable"]
-                if len(runs) == 1
-                else [],
-            }
-        )
+                        "truncated": is_downsampled,
+                        "mean_summary": _stats(
+                            [pt["mean"] for pt in full_points if pt["mean"] is not None]
+                        ),
+                        "final_common": full_points[-1] if full_points else None,
+                        "peak_std": max(
+                            (pt for pt in full_points if pt["std"] is not None),
+                            key=lambda pt: pt["std"],
+                            default=None,
+                        ),
+                        "sampling": {
+                            "method": "adaptive_band_v1",
+                            "original_count": len(full_points),
+                            "returned_count": len(sampled_points),
+                            "budget": max_points,
+                            "downsampled": is_downsampled,
+                        },
+                        "points": sampled_points,
+                        "coverage": [
+                            {**c, "excluded_noncommon_x": len(m) - len(common_all)}
+                            for c, m in zip(coverage, maps)
+                        ],
+                        "stored_summary": {
+                            **_stats([v for v in summaries if _number(v)]),
+                            "missing_or_nonnumeric": sum(
+                                not _number(v) for v in summaries
+                            ),
+                            "semantics": "one stored summary per run; reducer defined by metric definition",
+                        },
+                    }
+                )
+            except ValueError as exc:
+                if not partial_metrics:
+                    raise
+                skipped_metrics.append({"metric_key": key, "reason": str(exc)})
+        payload = {
+            "group_id": group_id,
+            "replicate_key": replicate_key,
+            "replicates": [
+                {"value": seed, "run_id": rid} for seed, rid in seeds.items()
+            ],
+            "runs": runs,
+            "metrics": metrics,
+            "x_axis": x_axis,
+            "alignment": "exact_common_x_no_interpolation",
+            "limits": _limits(max_points),
+            "warnings": ["Single replicate: sample std unavailable"]
+            if len(runs) == 1
+            else [],
+        }
+        if partial_metrics:
+            payload["skipped_metrics"] = skipped_metrics
+        return _bounded(payload)

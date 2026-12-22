@@ -450,6 +450,7 @@ export function RunsView({
   ), [runs, runColorMap, theme]);
 
   const allMetricKeysNeeded = [...new Set(chartPanels.filter(p => p.priority === 0 && p.axis === layout.xAxis).flatMap(p => p.keys))];
+  const aggregateKeysTruncated = allMetricKeysNeeded.length > 30;
   const aggregateKeys = JSON.stringify(allMetricKeysNeeded.slice(0, 30));
   const desiredMaxPoints = focus || (expandedMetric && !target) ? 512 : layout.pointAggregation === 'full' ? 450 : 250;
   const {
@@ -574,12 +575,23 @@ export function RunsView({
           metric_keys: JSON.parse(aggregateKeys) as string[],
           x_axis: aggAxis,
           max_points: 1000,
+          partial_metrics: true,
           ...(appliedRange ? { x_range: appliedRange } : {}),
         }, nextCtrl.signal)
         .then(res => {
           if (nextCtrl.signal.aborted) return;
           settled = true;
           setAggregateResult(res);
+          const notices: string[] = [];
+          if (res.skipped_metrics && res.skipped_metrics.length > 0) {
+            notices.push(
+              `Skipped ${res.skipped_metrics.length} ineligible metric(s): ${res.skipped_metrics.map(s => s.metric_key).join(', ')}`,
+            );
+          }
+          if (aggregateKeysTruncated) {
+            notices.push('Showing seed bands for the first 30 visible metrics. Collapse sections or filter to inspect others.');
+          }
+          setAggregateError(notices.length > 0 ? notices.join(' · ') : null);
         })
         .catch(err => {
           if (nextCtrl.signal.aborted) return;
@@ -605,7 +617,7 @@ export function RunsView({
       unsub();
       stopFetch();
     };
-  }, [api, projectId, activityScope, aggregateEnabled, activeGroup, layout.xAxis, layout.relativeTime, appliedRange, revision, aggregateKeys]);
+  }, [api, projectId, activityScope, aggregateEnabled, activeGroup, layout.xAxis, layout.relativeTime, appliedRange, revision, aggregateKeys, aggregateKeysTruncated]);
 
   function toggleRun(id: string) {
     hoverBus.emit(null);

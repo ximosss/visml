@@ -154,6 +154,7 @@ class GroupAggregate(RequestModel):
     x_axis: Literal["step", "timestamp", "defined"] = "step"
     max_points: int = Field(default=1000, ge=1, le=10000)
     x_range: tuple[float, float] | None = None
+    partial_metrics: bool = False
 
 
 class EpisodeWrite(RequestModel):
