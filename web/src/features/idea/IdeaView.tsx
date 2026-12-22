@@ -1564,6 +1564,7 @@ export function IdeaView({
       <ThoughtBlockPeek
         key={activeBlock?.card.path}
         api={api}
+        projectId={projectId}
         block={activeBlock}
         allBlocks={blocks}
         groups={groups}

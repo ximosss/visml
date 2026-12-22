@@ -134,3 +134,63 @@ test('markdown merges disjoint line edits, overlapping rewrites require review',
   assert.deepEqual(merged.conflicts,[]);
   assert.deepEqual(mergeDrafts(base,local,{...base,body:'conflict\ntwo\nthree'}).conflicts,['body']);
 });
+
+test('queued status transition runs after an in-flight flush unless that flush conflicts', async () => {
+  let remote = initial;
+  const requests = [];
+  let releaseFirst;
+  const firstStarted = new Promise(resolve => { releaseFirst = resolve; });
+  let blockFirst = true;
+  const api = {
+    readNote: async () => remote,
+    updateIdea: async req => {
+      requests.push(req);
+      if (blockFirst) {
+        blockFirst = false;
+        await firstStarted;
+      }
+      if (req.expected_hash !== remote.hash) throw Object.assign(new Error('changed'), { status: 409 });
+      return remote = { ...remote, hash: `h${requests.length}`, frontmatter: { ...remote.frontmatter, ...req.patch } };
+    },
+  };
+  const s = new DraftSession(api, 'key', localDisk());
+  await s.open(initial.path);
+  s.edit('hypothesis', 'edited');
+  const first = s.flush();
+  const second = s.flush('done');
+  releaseFirst();
+  await Promise.all([first, second]);
+  assert.deepEqual(requests.map(r => [r.expected_hash, r.patch]), [
+    ['a', { hypothesis: 'edited' }],
+    ['h1', { status: 'done' }],
+  ]);
+
+  // If an in-flight text flush hits an unresolved conflict, a queued status must NOT replay.
+  let releaseConflict;
+  const conflictGate = new Promise(resolve => { releaseConflict = resolve; });
+  let blockConflict = true;
+  const conflictReqs = [];
+  const conflictApi = {
+    readNote: async () => remote,
+    updateIdea: async req => {
+      conflictReqs.push(req);
+      if (blockConflict) {
+        blockConflict = false;
+        await conflictGate;
+      }
+      if (req.expected_hash !== remote.hash) throw Object.assign(new Error('changed'), { status: 409 });
+      return remote = { ...remote, hash: 'ok', frontmatter: { ...remote.frontmatter, ...req.patch } };
+    },
+  };
+  const s2 = new DraftSession(conflictApi, 'key2', localDisk());
+  await s2.open(initial.path);
+  s2.edit('hypothesis', 'mine');
+  remote = { ...remote, hash: 'ext', frontmatter: { ...remote.frontmatter, hypothesis: 'theirs' } };
+  const f1 = s2.flush();
+  const f2 = s2.flush('dropped');
+  releaseConflict();
+  await Promise.all([f1, f2]);
+  assert.ok(s2.get().conflict);
+  assert.equal(conflictReqs.length, 1);
+  assert.notEqual(remote.frontmatter.status, 'dropped');
+});

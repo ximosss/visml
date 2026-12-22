@@ -32,6 +32,7 @@ function asText(value: unknown): string {
 
 interface ThoughtBlockPeekProps {
   api: Api;
+  projectId?: string;
   block: ThoughtBlock | null;
   allBlocks: ThoughtBlock[];
   groups: RunGroup[];
@@ -67,6 +68,7 @@ export function ThoughtBlockPeek(props: ThoughtBlockPeekProps) {
 
 function CardEditor({
   api,
+  projectId,
   block,
   allBlocks,
   groups,
@@ -80,7 +82,7 @@ function CardEditor({
 }: ThoughtBlockPeekProps & { block: ThoughtBlock }) {
   const { t } = useI18n();
   const { card } = block;
-  const session = draftStore(api).session(card);
+  const session = draftStore(api).session(card, projectId);
   const { file: note, draft, saving: busy, error, conflict, conflicts, storageError } =
     useSyncExternalStore(session.subscribe, session.get);
   const { title: titleDraft, hypothesis: hypothesisDraft, conclusion: conclusionDraft, body: bodyDraft } = draft;
@@ -254,8 +256,8 @@ function CardEditor({
                 }, null, 2)}</pre>
                 {conflicts.length > 0 && <p>{conflicts.join(', ')}</p>}
                 <div className="flex gap-2">
-                  <Button size="sm" disabled={busy} onClick={() => void session.resolve('local').then(onChanged)}>{t('block.keepDraft')}</Button>
-                  <Button size="sm" disabled={busy} variant="outline" onClick={() => void session.resolve('remote').then(onChanged)}>{t('block.useRemote')}</Button>
+                  <Button size="sm" disabled={busy} onClick={() => void session.resolve('local').then(() => { if (!session.get().error && !session.get().conflict) onChanged(); })}>{t('block.keepDraft')}</Button>
+                  <Button size="sm" disabled={busy} variant="outline" onClick={() => void session.resolve('remote').then(() => { if (!session.get().error && !session.get().conflict) onChanged(); })}>{t('block.useRemote')}</Button>
                 </div>
               </section>
             )}

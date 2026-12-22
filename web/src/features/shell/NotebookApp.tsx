@@ -627,14 +627,24 @@ function NotebookAppShell({ api }: { api: Api }) {
           {alerts.map(session => {
             const { file, draft, conflict, error } = session.get();
             if (!file) return null;
+            const targetProject =
+              (typeof file.frontmatter.project === 'string' && file.frontmatter.project.trim())
+              || session.project
+              || projectId;
             return (
               <div key={session.key} role="alert" className="flex items-center gap-3 border-b px-4 py-2 text-xs">
                 <span className="truncate">{draft.title} · {conflict ? t('block.conflict') : error || t('block.diskError')}</span>
+                {targetProject && (
+                  <button className="underline" onClick={() => {
+                    if (typeof file.frontmatter.id === 'string' && file.frontmatter.id) {
+                      setPendingIdeaCardId(file.frontmatter.id);
+                    }
+                    navigateHash(targetProject, 'idea');
+                  }}>{t('block.recover')}</button>
+                )}
                 <button className="underline" onClick={() => {
-                  setPendingIdeaCardId(String(file.frontmatter.id));
-                  navigateHash(String(file.frontmatter.project), 'idea');
-                }}>{t('block.recover')}</button>
-                <button className="underline" onClick={() => void navigator.clipboard.writeText(JSON.stringify(draft, null, 2))}>{t('block.copyDraft')}</button>
+                  void navigator.clipboard?.writeText(JSON.stringify(draft, null, 2))?.catch(() => {});
+                }}>{t('block.copyDraft')}</button>
               </div>
             );
           })}

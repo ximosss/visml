@@ -3,13 +3,20 @@ import { DraftSession, type DraftDisk } from './ideaDraft';
 
 // sessionStorage is copied into a duplicated tab. Give every new navigation
 // its own writer, retaining the key only for a reload of this document.
+function randomId() {
+  if (typeof crypto.randomUUID === 'function') return crypto.randomUUID();
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
+}
+
 let owner: string | undefined;
 function tabId() {
   if (!owner) {
     const key = 'visml-draft-owner';
     const navigation = performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming | undefined;
     const previous = navigation?.type === 'reload' && sessionStorage.getItem(key);
-    owner = previous || crypto.randomUUID();
+    owner = previous || randomId();
     sessionStorage.setItem(key, owner);
   }
   return owner;
@@ -21,9 +28,22 @@ async function transaction(key: string, mode: IDBTransactionMode, record?: unkno
   const db = await (connection ??= new Promise<IDBDatabase>((resolve, reject) => {
     const request = indexedDB.open('visml-idea-drafts', 1);
     request.onupgradeneeded = () => request.result.createObjectStore('drafts');
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error);
-    request.onblocked = () => reject(new Error('Draft database blocked'));
+    request.onsuccess = () => {
+      const opened = request.result;
+      opened.onversionchange = () => {
+        opened.close();
+        connection = undefined;
+      };
+      resolve(opened);
+    };
+    request.onerror = () => {
+      connection = undefined;
+      reject(request.error);
+    };
+    request.onblocked = () => {
+      connection = undefined;
+      reject(new Error('Draft database blocked'));
+    };
   }));
   return new Promise<Awaited<ReturnType<DraftDisk['read']>>>((resolve, reject) => {
     const tx = db.transaction('drafts', mode);
@@ -48,7 +68,7 @@ export class IdeaDraftStore {
     return () => { this.listeners.delete(listener); };
   };
   getAlerts = () => this.alerts;
-  session(card: IdeaCard) {
+  session(card: IdeaCard, projectId?: string) {
     const key = JSON.stringify([card.draft_scope, card.source_project, card.id]);
     let session = this.sessions.get(key);
     if (!session) {
@@ -62,6 +82,7 @@ export class IdeaDraftStore {
         this.listeners.forEach(fn => fn());
       });
     }
+    session.project = card.source_project || projectId || session.project;
     return session;
   }
 }

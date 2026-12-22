@@ -122,6 +122,7 @@ export class DraftSession {
   private pending?: Promise<void>;
   private writes = Promise.resolve();
   private review = false;
+  project: string | null = null;
 
   constructor(private api: Client, readonly key: string, private disk: DraftDisk) {}
 
@@ -206,7 +207,12 @@ export class DraftSession {
 
   flush(status?: IdeaStatus): Promise<void> {
     clearTimeout(this.timer);
-    if (this.pending) return this.pending;
+    if (this.pending) {
+      if (!status) return this.pending;
+      return this.pending.then(() => {
+        if (!this.state.error && !this.state.conflict) return this.flush(status);
+      });
+    }
     if (!this.state.file || this.state.conflict || (!this.dirty && !status)) return Promise.resolve();
     this.update({ saving: true, error: null });
     this.pending = this.save(status).catch(e => this.update({ error: message(e) })).finally(() => {
