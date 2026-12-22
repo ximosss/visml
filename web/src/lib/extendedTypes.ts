@@ -149,6 +149,13 @@ export interface GroupAggregateResult {
     mean_summary?: RunCompareMetricStats;
     final_common?: GroupAggregatePoint | null;
     peak_std?: GroupAggregatePoint | null;
+    sampling?: {
+      method: 'adaptive_band_v1';
+      original_count: number;
+      returned_count: number;
+      budget: number;
+      downsampled: boolean;
+    };
     points: GroupAggregatePoint[];
     stored_summary: {
       n: number;

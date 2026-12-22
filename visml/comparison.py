@@ -8,6 +8,7 @@ without interpolation, carry-forward or imputation. std is sample std (n=1 => No
 from __future__ import annotations
 
 import contextlib
+import heapq
 import json
 import math
 import os
@@ -415,36 +416,97 @@ def _sample_minmax_dicts(items: list[dict], budget: int, y_key: str) -> list[dic
     return result
 
 
-def _sample_seed_band(points: list[dict], budget: int) -> list[dict]:
-    """Keep endpoints, mean extrema, peak spread and both visible band edges.
+def _unit_channel(values):
+    """Normalize a finite channel without overflowing at opposite extremes."""
+    lo, hi = min(values), max(values)
+    if lo == hi:
+        return []
+    span = hi - lo
+    # A mixed INTEGER/REAL pair beyond 2**53 can compare unequal but
+    # subtract to zero. At that magnitude all representable floats are integral.
+    if not span:
+        return _unit_channel([int(v) for v in values])
+    if not math.isfinite(span):
+        return _unit_channel([v * 0.5 for v in values])
+    return [(v - lo) / span for v in values]
 
-    With too few slots for all five extrema, prefer a varying spread over a
-    redundant mean point. The exact peak is also returned outside the chart.
+
+def _sample_seed_band(points: list[dict], budget: int) -> list[dict]:
+    """Best-first refinement of the mean, spread and visible band edges.
+
+    Return original observations only. Interpolation estimates display error,
+    never a missing observation or a statistic. Ties favor wider intervals.
     """
-    if len(points) <= budget:
+    n = len(points)
+    if n <= budget:
         return points
     if budget <= 2:
         return [points[0]] if budget == 1 else [points[0], points[-1]]
-    if points[0]["std"] is None:
-        return _sample_minmax_dicts(points, budget, "mean")
-    buckets = max(1, (budget - 2) // 5)
-    chosen = {0, len(points) - 1}
-    for i in range(buckets):
-        start = 1 + i * (len(points) - 2) // buckets
-        end = 1 + (i + 1) * (len(points) - 2) // buckets
-        indices = range(start, end)
-        peak = max(indices, key=lambda j: points[j]["std"])
-        if points[peak]["std"] > min(points[j]["std"] for j in indices):
-            chosen.add(peak)
-        for idx in (
-            min(indices, key=lambda j: points[j]["mean"]),
-            max(indices, key=lambda j: points[j]["mean"]),
-            min(indices, key=lambda j: points[j]["mean"] - points[j]["std"]),
-            max(indices, key=lambda j: points[j]["mean"] + points[j]["std"]),
-        ):
-            if len(chosen) < budget:
-                chosen.add(idx)
-    return [points[j] for j in sorted(chosen)]
+
+    read_guard.check_cancelled()
+    xs = [p["x"] for p in points]
+    mean = [p["mean"] for p in points]
+    spread = [p["std"] or 0 for p in points]
+    # A common factor keeps edge sums finite without changing their order.
+    low = [m * 0.5 - s * 0.5 for m, s in zip(mean, spread)]
+    high = [m * 0.5 + s * 0.5 for m, s in zip(mean, spread)]
+    chosen = {0, n - 1}
+    for values, extreme in (
+        (spread, max),
+        (mean, min),
+        (mean, max),
+        (low, min),
+        (high, max),
+    ):
+        chosen.add(values.index(extreme(values)))
+        if len(chosen) == budget:
+            return [points[i] for i in sorted(chosen)]
+
+    channels = [c for c in map(_unit_channel, (mean, spread, low, high)) if c]
+    queue: list[tuple[float, int, int, int, int, int]] = []
+
+    def enqueue(left: int, right: int, depth: int) -> None:
+        if right - left <= 1:
+            return
+        read_guard.check_cancelled()
+        middle = (left + right) // 2
+        pivot, error = middle, 0.0
+        # Bound repeated scans on adversarial curves with highly skewed splits.
+        # After 16 levels, every other level halves the remaining interval.
+        if channels and (depth < 16 or depth % 2):
+            x0 = xs[left]
+            span = xs[right] - x0
+            if not span:
+                x0 = int(x0)
+                span = int(xs[right]) - x0
+            scaled = not math.isfinite(span)
+            if scaled:
+                x0 *= 0.5
+                span = xs[right] * 0.5 - x0
+            segments = [(c, c[left], c[right] - c[left]) for c in channels]
+            for i in range(left + 1, right):
+                if i % 4096 == 0:
+                    read_guard.check_cancelled()
+                t = ((xs[i] * 0.5 if scaled else xs[i]) - x0) / span
+                for c, start, delta in segments:
+                    deviation = abs(c[i] - (start + t * delta))
+                    if deviation > error or (
+                        deviation == error and abs(i - middle) < abs(pivot - middle)
+                    ):
+                        pivot, error = i, deviation
+            if error < 1e-12:
+                pivot, error = middle, 0.0
+        heapq.heappush(queue, (-error, left - right, left, right, pivot, depth))
+
+    anchors = sorted(chosen)
+    for left, right in zip(anchors, anchors[1:]):
+        enqueue(left, right, 0)
+    while len(chosen) < budget:
+        _, _, left, right, pivot, depth = heapq.heappop(queue)
+        chosen.add(pivot)
+        enqueue(left, pivot, depth + 1)
+        enqueue(pivot, right, depth + 1)
+    return [points[i] for i in sorted(chosen)]
 
 
 def _git(repo, args, limit):
@@ -778,6 +840,13 @@ def aggregate_group(
                         key=lambda pt: pt["std"],
                         default=None,
                     ),
+                    "sampling": {
+                        "method": "adaptive_band_v1",
+                        "original_count": len(full_points),
+                        "returned_count": len(sampled_points),
+                        "budget": max_points,
+                        "downsampled": is_downsampled,
+                    },
                     "points": sampled_points,
                     "coverage": [
                         {**c, "excluded_noncommon_x": len(m) - len(common_all)}

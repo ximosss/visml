@@ -363,3 +363,32 @@ def test_flat_mean_preserves_seed_spread_and_exact_peak_under_tiny_budget():
         if budget >= 3:
             assert metric["peak_std"] in points
             assert (points[0]["x"], points[-1]["x"]) == (0, 99)
+
+
+def test_sampling_metadata_and_exact_statistics_are_independent_of_budget():
+    for seed, rid in enumerate(("a", "b")):
+        make_run(rid, seed, [(i, seed if i in (3, 6) else 0.5) for i in range(50)])
+    gid = group("a", "b")
+
+    def fetch(budget):
+        return comparison.aggregate_group(
+            PROJECT, gid, metric_keys=["loss"], x_axis="defined", max_points=budget
+        )["metrics"][0]
+
+    full = fetch(50)
+    for budget in (1, 2, 3, 30, 50, 100):
+        metric = fetch(budget)
+        assert metric["sampling"] == {
+            "method": "adaptive_band_v1",
+            "original_count": 50,
+            "returned_count": min(50, budget),
+            "budget": budget,
+            "downsampled": budget < 50,
+        }
+        assert all(
+            metric[k] == full[k]
+            for k in ("peak_std", "mean_summary", "final_common", "coverage")
+        )
+        assert all(p in full["points"] for p in metric["points"])
+        if budget >= 30:
+            assert {3, 6} <= {p["x"] for p in metric["points"]}
