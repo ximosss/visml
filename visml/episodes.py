@@ -37,6 +37,7 @@ import orjson
 
 from visml import read_guard, rollout_index, trace_index
 from visml.import_codec import open_local, unique_object
+from visml.media_refs import episode_media_path
 from visml.projections import ensure_rollout_trackers
 from visml.rollout_media import decode_episode_blob, encode_episode_blob
 from visml.storage import StaleWrite, data_root, db, digest, dumps
@@ -53,7 +54,6 @@ MAX_CONTENT_PARTS = 64
 MAX_PAGE_SIZE = 500
 _STREAM_PACK_MIN_TOKENS = 256
 STATUSES = ("normal", "error", "timeout", "truncated")
-MEDIA_KINDS = ("image", "audio", "video")
 
 
 def _pack_streams(streams: dict[str, list[float]]) -> dict[str, str]:
@@ -158,18 +158,7 @@ def _validate_media_part(part):
         {"path", "resource_id", "mime", "caption", "meta"},
         "media part",
     )
-    if part["kind"] not in MEDIA_KINDS:
-        raise ValueError(f"media kind must be one of {MEDIA_KINDS}")
-    if "path" not in part and "resource_id" not in part:
-        raise ValueError("media part requires path or resource_id")
-    if "path" in part and part["path"] is not None:
-        raw_path = _text(part["path"], "media.path", maximum=2048)
-        if (
-            "\\" in raw_path
-            or "\x00" in raw_path
-            or any(seg in ("", ".", "..") for seg in raw_path.split("/"))
-        ):
-            raise ValueError("Unsafe media.path")
+    episode_media_path(part)
     if "resource_id" in part and part["resource_id"] is not None:
         _text(part["resource_id"], "media.resource_id")
     if "mime" in part and part["mime"] is not None:

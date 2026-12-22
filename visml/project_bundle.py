@@ -29,12 +29,11 @@ from pathlib import Path
 
 from visml import backup, fs_ops
 from visml.admission import BackupError
+from visml.media_refs import MEDIA_FIELDS, media_paths
 from visml.rollout_media import (
     EPISODE_BLOB_DIRNAME,
-    MEDIA_COLUMNS,
     decode_episode_blob,
     episode_blob_relpath,
-    media_paths,
     parse_episode_blob_ref,
 )
 
@@ -197,7 +196,7 @@ def _native_media_files(conn, root, project, dependencies):
     selected: set[str] = set()
     tables = _tables(conn)
 
-    for table, fields in (*MEDIA_COLUMNS, ("vis_episode_payloads", ("payload",))):
+    for table, fields in MEDIA_FIELDS.items():
         if table not in tables:
             continue
         columns = {row[1] for row in conn.execute(f'PRAGMA table_info("{table}")')}
@@ -208,7 +207,7 @@ def _native_media_files(conn, root, project, dependencies):
                 try:
                     if table == "vis_episode_payloads":
                         raw = decode_episode_blob(raw, root=root)
-                    for file in media_paths(raw):
+                    for file in media_paths(table, field, raw):
                         name = "media/" + file
                         fs_ops.validate_member_path(name)
                         path = fs_ops.safe_path(root / name)

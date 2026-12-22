@@ -44,12 +44,11 @@ from visml.admission import (
     sqlite_tables,
     validate_project_id,
 )
+from visml.media_refs import MEDIA_COLUMNS, media_paths
 from visml.rollout_media import (
     EPISODE_BLOB_DIRNAME,
-    MEDIA_COLUMNS,
     decode_episode_blob,
     episode_blob_relpath,
-    media_paths,
     parse_episode_blob_ref,
 )
 from visml.sidecar import CACHE_DIRNAME
@@ -78,9 +77,11 @@ def _normalize_media_rel(raw_path: str) -> str | None:
     return rel
 
 
-def _scan_json_text_for_media(text: Any, live_media: set[str]) -> None:
+def _scan_json_text_for_media(
+    table: str, field: str, text: Any, live_media: set[str]
+) -> None:
     try:
-        for path in media_paths(text):
+        for path in media_paths(table, field, text):
             rel = _normalize_media_rel(path)
             if rel is None:
                 raise ValueError("Invalid media path")
@@ -135,7 +136,7 @@ def _scan_db_references(
             if field not in columns:
                 continue
             for (val,) in conn.execute(f'SELECT "{field}" FROM "{table}"'):
-                _scan_json_text_for_media(val, live_media)
+                _scan_json_text_for_media(table, field, val, live_media)
 
     if "pending_uploads" in tables:
         pu_cols = {
@@ -166,7 +167,9 @@ def _scan_db_references(
                 raise BackupError(
                     f"Corrupt or unreadable episode blob in {proj_id}: {exc}"
                 ) from exc
-            _scan_json_text_for_media(decoded, live_media)
+            _scan_json_text_for_media(
+                "vis_episode_payloads", "payload", decoded, live_media
+            )
 
     # 3. Managed CAS resources (.visml-resources/sha256/...)
     if "vis_resources" in tables:

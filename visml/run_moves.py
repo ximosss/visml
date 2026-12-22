@@ -91,10 +91,10 @@ from visml.admission import (
 from visml.admission import (
     validate_project_id as _project,
 )
+from visml.media_refs import MEDIA_FIELDS, media_paths
 from visml.rollout_media import (
     decode_episode_blob,
     episode_blob_relpath,
-    media_reference,
     parse_episode_blob_ref,
 )
 from visml.storage import dumps
@@ -268,28 +268,10 @@ _CUSTOM_MOVE_HANDLERS: frozenset[str] = frozenset(
 )
 
 
-def _dependencies(value, root, dependencies):
-    if isinstance(value, list):
-        for item in value:
-            _dependencies(item, root, dependencies)
-    elif isinstance(value, dict):
-        paths = []
-        try:
-            media = media_reference(value)
-        except ValueError as exc:
-            raise RunMoveError(str(exc)) from exc
-        if media is not None:
-            paths.append("media/" + media)
-        if value.get("managed_path"):
-            paths.append(value["managed_path"])
-        for name in paths:
-            _relative(name)
-            if not name.startswith(("media/", ".visml-resources/sha256/")):
-                raise RunMoveError("Resource outside managed media/blob storage")
-            path = _regular(root / name)
-            dependencies[name] = fs_ops.hash_file(path)
-        for item in value.values():
-            _dependencies(item, root, dependencies)
+def _dependency(name, root, dependencies):
+    _relative(name)
+    if name not in dependencies:
+        dependencies[name] = fs_ops.hash_file(_regular(root / name))
 
 
 def _transform(source, target, source_project, run_id, target_project, move_id, root):
@@ -378,56 +360,56 @@ def _transform(source, target, source_project, run_id, target_project, move_id, 
             raise RunMoveError(f"Target has orphan run data: {table}")
         for original in rows:
             row = dict(original)
-            for value in row.values():
-                # SQLite accepts SDK JSON bytes as BLOB even in TEXT columns,
-                # and `vis_episode_payloads.payload` stores zlib-compressed JSON
-                # or a `C1:<sha256>:<size>` CAS pointer under `.visml-blobs/sha256/`.
-                # Decode only for scanning; preserve the original stored bytes.
-                if isinstance(value, bytes):
-                    if table == "vis_episode_payloads":
-                        try:
-                            cas_ref = parse_episode_blob_ref(value)
-                        except ValueError as exc:
-                            raise RunMoveError(str(exc)) from exc
-                        if cas_ref is not None:
-                            blob_name = episode_blob_relpath(cas_ref[0])
-                            blob_path = _regular(root / blob_name)
-                            if blob_path.stat().st_size != cas_ref[1]:
-                                raise RunMoveError(
-                                    f"Episode CAS blob size mismatch: {blob_name}"
-                                )
-                            blob_hash = fs_ops.hash_file(blob_path)
-                            if blob_hash != cas_ref[0]:
-                                raise RunMoveError(
-                                    f"Episode CAS blob integrity mismatch: {blob_name}"
-                                )
-                            dependencies[blob_name] = blob_hash
-                        try:
-                            value = decode_episode_blob(value, root=root)
-                        except (
-                            OSError,
-                            ValueError,
-                            UnicodeDecodeError,
-                            zlib.error,
-                        ) as exc:
-                            raise RunMoveError(
-                                f"Corrupt episode payload in {table}: {exc}"
-                            ) from exc
-                    else:
-                        try:
-                            value = value.decode("utf-8")
-                        except UnicodeDecodeError:
-                            continue
-                if isinstance(value, str) and value.lstrip().startswith(("{", "[")):
+            for field in MEDIA_FIELDS.get(table, ()):
+                value = row.get(field)
+                if value is None:
+                    continue
+                if table == "vis_episode_payloads":
                     try:
-                        parsed = json.loads(value)
-                    except ValueError:
-                        continue
-                    _dependencies(parsed, root, dependencies)
+                        cas_ref = parse_episode_blob_ref(value)
+                    except ValueError as exc:
+                        raise RunMoveError(str(exc)) from exc
+                    if cas_ref is not None:
+                        blob_name = episode_blob_relpath(cas_ref[0])
+                        blob_path = _regular(root / blob_name)
+                        if blob_path.stat().st_size != cas_ref[1]:
+                            raise RunMoveError(
+                                f"Episode CAS blob size mismatch: {blob_name}"
+                            )
+                        blob_hash = fs_ops.hash_file(blob_path)
+                        if blob_hash != cas_ref[0]:
+                            raise RunMoveError(
+                                f"Episode CAS blob integrity mismatch: {blob_name}"
+                            )
+                        dependencies[blob_name] = blob_hash
+                    try:
+                        value = decode_episode_blob(value, root=root)
+                    except (
+                        OSError,
+                        ValueError,
+                        UnicodeDecodeError,
+                        zlib.error,
+                    ) as exc:
+                        raise RunMoveError(
+                            f"Corrupt episode payload in {table}: {exc}"
+                        ) from exc
+                try:
+                    for media in media_paths(table, field, value):
+                        _dependency("media/" + media, root, dependencies)
+                except (ValueError, RecursionError) as exc:
+                    raise RunMoveError(
+                        f"Invalid media in {table}.{field}: {exc}"
+                    ) from exc
             if table == "vis_resources":
                 if row["bound_record_id"] is not None:
                     row["bound_record_id"] = record_ids[row["bound_record_id"]]
                 payload = json.loads(row["payload"])
+                if (managed := payload.get("managed_path")) is not None:
+                    if not isinstance(managed, str) or not managed.startswith(
+                        ".visml-resources/sha256/"
+                    ):
+                        raise RunMoveError("Resource outside managed blob storage")
+                    _dependency(managed, root, dependencies)
                 binding = payload.get("binding_result", {})
                 if "record_id" in binding:
                     binding["record_id"] = record_ids[binding["record_id"]]

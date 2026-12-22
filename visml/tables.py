@@ -26,14 +26,13 @@ import orjson
 
 from trackio.utils import canonical_project_name
 from visml import facts, read_guard, rollout_index
+from visml.media_refs import MEDIA_FIELDS, media_paths
 from visml.rollout_media import (
     ALL_MEDIA_MIME,
-    MEDIA_COLUMNS,
     clean_json,
     decode_episode_blob,
     encode_episode_blob,
     is_media_dict,
-    media_paths,
     normalize_media,
 )
 from visml.sidecar import sidecar_dir
@@ -1229,12 +1228,12 @@ def _project_references_borrowed_media(project: str, relative_path: str) -> bool
             cached = _BORROWED_MEDIA_CACHE.get(key)
         root = data_root()
 
-        def matches(table, raw):
+        def matches(table, field, raw):
             read_guard.check_cancelled()
             try:
                 if table == "vis_episode_payloads":
                     raw = decode_episode_blob(raw, root=root)
-                return relative_path in media_paths(raw)
+                return relative_path in media_paths(table, field, raw)
             except (OSError, ValueError, RecursionError, zlib.error):
                 return False
 
@@ -1252,12 +1251,9 @@ def _project_references_borrowed_media(project: str, relative_path: str) -> bool
                 row = conn.execute(
                     f'SELECT "{field}" FROM "{table}" WHERE {pk}=?', (row_id,)
                 ).fetchone()
-                if row is not None and matches(table, row[0]):
+                if row is not None and matches(table, field, row[0]):
                     return True
-            for table, fields in (
-                *MEDIA_COLUMNS,
-                ("vis_episode_payloads", ("payload",)),
-            ):
+            for table, fields in MEDIA_FIELDS.items():
                 if table not in tables:
                     continue
                 cols = {row[1] for row in conn.execute(f'PRAGMA table_info("{table}")')}
@@ -1272,7 +1268,7 @@ def _project_references_borrowed_media(project: str, relative_path: str) -> bool
                         sql += f' WHERE instr(CAST("{field}" AS TEXT), ?) > 0 OR instr(CAST("{field}" AS TEXT), ?) > 0'
                         args = (relative_path, "\\")
                     for row_id, raw in conn.execute(sql, args):
-                        if matches(table, raw):
+                        if matches(table, field, raw):
                             with _BORROWED_MEDIA_LOCK:
                                 if (
                                     len(_BORROWED_MEDIA_CACHE)

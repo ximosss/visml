@@ -725,3 +725,66 @@ def test_scoped_gc_rejects_symlink_ancestors_before_sweep(
     with pytest.raises(backup.BackupError, match="Symlink"):
         gc.collect_garbage("p")
     assert foreign.read_bytes() == b"external"
+
+
+@pytest.mark.parametrize("field", ["config", "metric", "managed_path"])
+def test_user_json_is_not_a_file_dependency(isolated_storage, tmp_path, field):
+    root = Path(isolated_storage)
+    rel = "other/training.png"
+    sample = {"type": "media", "kind": "image", "path": rel}
+    config = {"dataset": sample} if field == "config" else {}
+    if field == "managed_path":
+        config = {"managed_path": "custom/output"}
+    run = trackio.init(
+        project="src", id="a", config=config, auto_log_cpu=False, auto_log_gpu=False
+    )
+    run.log({"data": sample} if field == "metric" else {"loss": 1})
+    run.finish()
+    tracking.create_project("dest")
+    assert not tables._project_references_borrowed_media("src", rel)
+    project_bundle.export_project("src", tmp_path / "src.tar", data_dir=root)
+    run_moves.move_run("src", "a", "dest", offline=True)
+    assert tracking.run_detail("dest", "a")["row_count"] == 1
+
+
+def test_tool_event_media_only_in_content(isolated_storage, tmp_path):
+    root = Path(isolated_storage)
+    run = trackio.init(project="src", id="a", auto_log_cpu=False, auto_log_gpu=False)
+    run.log({"loss": 1})
+    run.finish()
+    rel = "src/plot.png"
+    img = root / "media" / rel
+    img.parent.mkdir(parents=True, exist_ok=True)
+    img.write_bytes(_png_bytes())
+    episodes.record_episode(
+        "src",
+        "a",
+        step=1,
+        sample_id="example",
+        messages=[],
+        tool_events=[
+            {"turn": 0, "type": "tool_call", "call_id": "1", "name": "show"},
+            {
+                "turn": 0,
+                "type": "tool_result",
+                "call_id": "1",
+                "content": [
+                    {
+                        "type": "media",
+                        "kind": "image",
+                        "path": rel,
+                        "meta": {"type": "media", "path": "dataset/test"},
+                    },
+                    {"type": "media", "kind": "image", "resource_id": "ref"},
+                ],
+            },
+        ],
+    )
+    tracking.create_project("dest")
+    run_moves.move_run("src", "a", "dest", offline=True)
+    gc.collect_garbage()
+    assert tables.read_media("dest", rel)[0] == _png_bytes()
+    project_bundle.export_project("dest", tmp_path / "dest.tar", data_dir=root)
+    img.unlink()
+    with pytest.raises(backup.BackupError, match="Missing"):
+        project_bundle.export_project("dest", tmp_path / "missing.tar", data_dir=root)

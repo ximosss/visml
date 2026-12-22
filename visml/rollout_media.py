@@ -3,14 +3,12 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import math
 import os
 import re
 import stat
 import tempfile
 import zlib
-from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -21,49 +19,6 @@ EPISODE_BLOB_DIRNAME = ".visml-blobs"
 _EPISODE_BLOB_COMPRESS_MIN_BYTES = 512
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _CAS_PTR_RE = re.compile(rb"^C1:([0-9a-f]{64}):([1-9][0-9]*)$")
-
-
-# Factual JSON columns containing file references. Episode cold payloads need
-# decode_episode_blob before the same traversal (inline, zlib or CAS).
-MEDIA_COLUMNS = (
-    ("metrics", ("metrics",)),
-    ("system_metrics", ("metrics",)),
-    ("traces", ("messages", "metadata", "spans")),
-    ("vis_episodes", ("metadata", "summary", "media_json", "payload")),
-)
-
-
-def media_reference(item: dict) -> str | None:
-    """Return this object's path relative to media/, ignoring resource-only parts."""
-    tag = item.get("_type")
-    if isinstance(tag, str) and tag.startswith("trackio."):
-        path = item.get("file_path")
-    elif tag == "vis.media" or item.get("type") == "media":
-        path = item.get("path")
-    else:
-        return None
-    if path is not None and not isinstance(path, str):
-        raise ValueError("Invalid native media path")
-    return path
-
-
-def media_paths(raw: bytes | memoryview | str | None) -> Iterator[str]:
-    """Enumerate nested media in one decoded JSON record, including message parts."""
-    if raw is None:
-        return
-    text = raw if isinstance(raw, str) else bytes(raw).decode("utf-8")
-    if "file_path" not in text and "media" not in text and r"\u" not in text:
-        return
-    stack = [json.loads(text)]
-    while stack:
-        node = stack.pop()
-        if isinstance(node, dict):
-            path = media_reference(node)
-            if path is not None:
-                yield path
-            stack.extend(node.values())
-        elif isinstance(node, list):
-            stack.extend(node)
 
 
 def episode_blob_relpath(digest: str) -> str:
