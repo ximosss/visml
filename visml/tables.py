@@ -1207,55 +1207,139 @@ def query_tables(
         return result
 
 
-def _has_redirect_lineage(source_project: str, target_project: str) -> bool:
-    """Return True if a committed `vis_run_redirects` chain links `source_project` -> `target_project`."""
-    from visml.admission import require_regular_file, validate_project_id
+_BORROWED_MEDIA_LOCK = threading.Lock()
+_BORROWED_MEDIA_CACHE: dict[tuple[str, str, int, int, int, str], bool] = {}
+_BORROWED_MEDIA_CACHE_MAX = 512
+
+
+def _json_contains_media_ref(value: Any, target: str, depth: int = 0) -> bool:
+    if depth > 48:
+        return False
+    if isinstance(value, dict):
+        tag = value.get("_type")
+        if isinstance(tag, str) and tag.startswith("trackio."):
+            if value.get("file_path") == target:
+                return True
+        elif tag == "vis.media" or value.get("type") == "media":
+            if value.get("path") == target:
+                return True
+        for child in value.values():
+            if _json_contains_media_ref(child, target, depth + 1):
+                return True
+    elif isinstance(value, list):
+        for child in value:
+            if _json_contains_media_ref(child, target, depth + 1):
+                return True
+    return False
+
+
+def _text_references_media(raw: Any, target: str) -> bool:
+    if isinstance(raw, (bytes, memoryview)):
+        raw_bytes = bytes(raw)
+        if target.encode("utf-8") not in raw_bytes:
+            return False
+        try:
+            text = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError:
+            return False
+    elif isinstance(raw, str):
+        if target not in raw:
+            return False
+        text = raw
+    else:
+        return False
+    try:
+        parsed = json.loads(text)
+    except (ValueError, RecursionError):
+        return False
+    return _json_contains_media_ref(parsed, target)
+
+
+def _project_references_borrowed_media(project: str, relative_path: str) -> bool:
+    """Return True iff `project.db` explicitly references `relative_path`.
+
+    Authorizes borrowed cross-project media (e.g. after `vis move-run` or inside a
+    standalone imported project bundle) without exposing unmoved source runs and
+    without requiring the original source project DB to exist.
+    """
+    from visml.admission import validate_project_id
+    from visml.storage import project_path
 
     try:
-        validate_project_id(source_project)
-        validate_project_id(target_project)
-    except ValueError:
+        validate_project_id(project)
+        db_file = project_path(project)
+        st = os.stat(db_file)
+    except (ValueError, FileNotFoundError, OSError):
         return False
+
+    cache_key = (
+        str(db_file),
+        project,
+        st.st_ino,
+        st.st_mtime_ns,
+        st.st_size,
+        relative_path,
+    )
+    with _BORROWED_MEDIA_LOCK:
+        cached = _BORROWED_MEDIA_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    found = False
     root = data_root()
-    frontier = [source_project]
-    visited = {source_project}
-    for _ in range(16):
-        if not frontier:
-            return False
-        next_frontier: list[str] = []
-        for cur in frontier:
-            db_file = root / f"{cur}.db"
-            if not db_file.exists():
-                continue
-            try:
-                resolved = require_regular_file(db_file)
-                conn = sqlite3.connect(
-                    resolved.as_uri() + "?mode=ro", uri=True, timeout=0.2
+    try:
+        with db(project, readonly=True, streaming_scan=True) as conn:
+            tables = {
+                row[0]
+                for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
                 )
-            except (OSError, ValueError, sqlite3.Error):
-                continue
-            try:
-                conn.execute("PRAGMA query_only=ON")
-                if not conn.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='vis_run_redirects'"
-                ).fetchone():
+            }
+            for table, fields in (
+                ("metrics", ("metrics",)),
+                ("system_metrics", ("metrics",)),
+                ("traces", ("messages", "metadata", "spans")),
+                ("vis_episodes", ("metadata", "summary", "media_json", "payload")),
+            ):
+                if table not in tables:
                     continue
-                for (nxt,) in conn.execute(
-                    "SELECT DISTINCT target_project FROM vis_run_redirects"
-                ):
-                    if not isinstance(nxt, str) or not nxt:
+                cols = {row[1] for row in conn.execute(f'PRAGMA table_info("{table}")')}
+                for field in fields:
+                    if field not in cols:
                         continue
-                    if nxt == target_project:
-                        return True
-                    if nxt not in visited:
-                        visited.add(nxt)
-                        next_frontier.append(nxt)
-            except sqlite3.Error:
-                continue
-            finally:
-                conn.close()
-        frontier = next_frontier
-    return False
+                    for (val,) in conn.execute(
+                        f'SELECT "{field}" FROM "{table}" '
+                        f'WHERE instr(CAST("{field}" AS TEXT), ?) > 0',
+                        (relative_path,),
+                    ):
+                        read_guard.check_cancelled()
+                        if _text_references_media(val, relative_path):
+                            found = True
+                            break
+                    if found:
+                        break
+                if found:
+                    break
+            if not found and "vis_episode_payloads" in tables:
+                for (raw,) in conn.execute("SELECT payload FROM vis_episode_payloads"):
+                    read_guard.check_cancelled()
+                    if raw is None:
+                        continue
+                    try:
+                        decoded = decode_episode_blob(raw, root=root)
+                    except Exception:
+                        continue
+                    if _text_references_media(decoded, relative_path):
+                        found = True
+                        break
+    except (FileNotFoundError, ValueError, sqlite3.Error, OSError):
+        return False
+
+    with _BORROWED_MEDIA_LOCK:
+        if len(_BORROWED_MEDIA_CACHE) >= _BORROWED_MEDIA_CACHE_MAX:
+            _BORROWED_MEDIA_CACHE.clear()
+        _BORROWED_MEDIA_CACHE[cache_key] = found
+    return found
 
 
 def _safe_media_parts(project: str, relative_path: str) -> list[str]:
@@ -1273,7 +1357,9 @@ def _safe_media_parts(project: str, relative_path: str) -> list[str]:
     expected_prefix = canonical_project_name(project)
     if len(parts) < 2:
         raise ValueError("Media path must belong to the requested project")
-    if parts[0] != expected_prefix and not _has_redirect_lineage(parts[0], project):
+    if parts[0] != expected_prefix and not _project_references_borrowed_media(
+        project, relative_path
+    ):
         raise ValueError("Media path must belong to the requested project")
     ext = Path(parts[-1]).suffix.lower()
     if ext not in ALL_MEDIA_MIME:

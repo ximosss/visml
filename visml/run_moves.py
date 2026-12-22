@@ -10,8 +10,7 @@ rolled forward, never discarded. Both projects (conservatively the whole root)
 are unavailable until explicit recover_run_moves finishes. Service startup must
 recover before accepting requests. Completed journals retain pre/post images for
 inspection; no automatic GC. Orphan .stage directories have never published data.
-Frozen source evidence and human note text are never rewritten. Research pages
-remain at source and are closed/reported; target page copying is not implemented.
+Frozen source evidence and human note text are never rewritten.
 Media/blob references retain their original managed paths: resource_paths in the
 report MUST be included by single-project export and protected from source GC.
 External Artifact references are preserved without opening checkpoint files.
@@ -31,6 +30,7 @@ import re
 import shutil
 import sqlite3
 import uuid
+import zlib
 from pathlib import Path
 
 from visml import fs_ops, projections
@@ -390,15 +390,32 @@ def _transform(source, target, source_project, run_id, target_project, move_id, 
                         if cas_ref is not None:
                             blob_name = episode_blob_relpath(cas_ref[0])
                             blob_path = _regular(root / blob_name)
-                            dependencies[blob_name] = fs_ops.hash_file(blob_path)
-                    try:
-                        value = (
-                            decode_episode_blob(value, root=root)
-                            if table == "vis_episode_payloads"
-                            else value.decode("utf-8")
-                        )
-                    except (UnicodeDecodeError, ValueError, Exception):
-                        continue
+                            if blob_path.stat().st_size != cas_ref[1]:
+                                raise RunMoveError(
+                                    f"Episode CAS blob size mismatch: {blob_name}"
+                                )
+                            blob_hash = fs_ops.hash_file(blob_path)
+                            if blob_hash != cas_ref[0]:
+                                raise RunMoveError(
+                                    f"Episode CAS blob integrity mismatch: {blob_name}"
+                                )
+                            dependencies[blob_name] = blob_hash
+                        try:
+                            value = decode_episode_blob(value, root=root)
+                        except (
+                            OSError,
+                            ValueError,
+                            UnicodeDecodeError,
+                            zlib.error,
+                        ) as exc:
+                            raise RunMoveError(
+                                f"Corrupt episode payload in {table}: {exc}"
+                            ) from exc
+                    else:
+                        try:
+                            value = value.decode("utf-8")
+                        except UnicodeDecodeError:
+                            continue
                 if isinstance(value, str) and value.lstrip().startswith(("{", "[")):
                     try:
                         parsed = json.loads(value)

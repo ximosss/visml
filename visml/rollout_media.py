@@ -31,7 +31,7 @@ def episode_blob_relpath(digest: str) -> str:
 def parse_episode_blob_ref(raw: bytes | memoryview | str) -> tuple[str, int] | None:
     """Return `(sha256_hex, size_bytes)` if `raw` is a `C1:<sha256>:<size>` CAS pointer."""
     if isinstance(raw, str):
-        data = raw.encode("ascii", errors="ignore")
+        data = raw.encode("utf-8")
     else:
         data = bytes(raw)
     if not data.startswith(EPISODE_BLOB_CAS_PREFIX):
@@ -42,17 +42,60 @@ def parse_episode_blob_ref(raw: bytes | memoryview | str) -> tuple[str, int] | N
     return match.group(1).decode("ascii"), int(match.group(2))
 
 
+def _fsync_dir(path: Path) -> None:
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    try:
+        dir_fd = os.open(path, dir_flags)
+    except OSError:
+        return
+    try:
+        os.fsync(dir_fd)
+    except OSError:
+        pass
+    finally:
+        os.close(dir_fd)
+
+
+def _ensure_no_symlink_dir(
+    root: Path, parts: tuple[str, ...]
+) -> tuple[Path, list[Path]]:
+    """Create nested directories under `root` without ever traversing symlinks."""
+    current = root.resolve()
+    created: list[Path] = []
+    for part in parts:
+        nxt = current / part
+        try:
+            info = nxt.lstat()
+        except FileNotFoundError:
+            nxt.mkdir(mode=0o755, exist_ok=True)
+            info = nxt.lstat()
+            if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+                raise ValueError(f"Unsafe episode blob directory: {part}")
+            created.append(current)
+            created.append(nxt)
+        else:
+            if stat.S_ISLNK(info.st_mode) or not stat.S_ISDIR(info.st_mode):
+                raise ValueError(f"Unsafe episode blob directory: {part}")
+        current = nxt
+    return current, created
+
+
 def _write_cas_blob(root: Path, digest: str, blob: bytes) -> None:
     rel = episode_blob_relpath(digest)
-    target = root / rel
-    if target.exists():
+    parent_dir, created_dirs = _ensure_no_symlink_dir(
+        root, (EPISODE_BLOB_DIRNAME, "sha256", digest[:2])
+    )
+    target = parent_dir / f"{digest}.epz"
+    try:
         info = target.lstat()
+    except FileNotFoundError:
+        info = None
+    if info is not None:
         if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
             raise ValueError(f"Unsafe episode blob path: {rel}")
         if info.st_size == len(blob):
             return
-    target.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=".epz-", dir=target.parent)
+    fd, tmp_name = tempfile.mkstemp(prefix=".epz-", dir=parent_dir)
     tmp_path = Path(tmp_name)
     try:
         with os.fdopen(fd, "wb") as handle:
@@ -60,6 +103,12 @@ def _write_cas_blob(root: Path, digest: str, blob: bytes) -> None:
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(tmp_path, target)
+        _fsync_dir(parent_dir)
+        seen: set[Path] = {parent_dir}
+        for directory in created_dirs:
+            if directory not in seen:
+                seen.add(directory)
+                _fsync_dir(directory)
     finally:
         if tmp_path.exists():
             tmp_path.unlink(missing_ok=True)

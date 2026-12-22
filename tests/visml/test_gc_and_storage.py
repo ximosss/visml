@@ -346,3 +346,251 @@ def test_offline_gc_sweeps_orphans_protects_borrows_and_reclaims_sqlite(
     # 7. CLI `vis gc --full-vacuum` succeeds and returns valid JSON.
     rc = cli.main(["--data-dir", str(root), "gc", "--full-vacuum"])
     assert rc == 0
+
+
+def test_gc_protects_multimodal_save_console_media_project_and_rejects_inbox(
+    isolated_storage,
+):
+    root = Path(isolated_storage).resolve()
+    # Use project literally named "media" to catch prefix-stripping bugs!
+    run = trackio.init(
+        project="media",
+        id="r-live",
+        name="live-run",
+        auto_log_cpu=False,
+        auto_log_gpu=False,
+    )
+    run.log({"loss": 0.1}, step=0)
+    run.finish()
+
+    # 1. Multimodal episode media (`{"type": "media", "path": ...}`)
+    ep_img_rel = "media/r-live/0/frame.png"
+    ep_img = root / "media" / ep_img_rel
+    ep_img.parent.mkdir(parents=True, exist_ok=True)
+    ep_img.write_bytes(_png_bytes())
+    episodes.record_episode(
+        "media",
+        "r-live",
+        step=0,
+        sample_id="vlm-1",
+        messages=[
+            {
+                "turn": 0,
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "describe"},
+                    {"type": "media", "kind": "image", "path": ep_img_rel},
+                ],
+            }
+        ],
+    )
+
+    # 2. trackio.save() project file under media/media/files/...
+    saved_file = root / "media" / "media" / "files" / "config.yaml"
+    saved_file.parent.mkdir(parents=True, exist_ok=True)
+    saved_file.write_text("lr: 0.001\n", encoding="utf-8")
+
+    # 3. Native Trackio console log for live run vs deleted run
+    live_console = (
+        root / "media" / "media" / "live-run" / "console-20260101-abc-0000.log"
+    )
+    live_console.parent.mkdir(parents=True, exist_ok=True)
+    live_console.write_text("hello live\n", encoding="utf-8")
+    orphan_console = (
+        root / "media" / "media" / "deleted-run" / "console-20260101-def-0000.log"
+    )
+    orphan_console.parent.mkdir(parents=True, exist_ok=True)
+    orphan_console.write_text("hello dead\n", encoding="utf-8")
+
+    # 4. Pending inbox JSONL blocks vis gc
+    inbox_jsonl = root / "inbox" / "worker" / "pending.jsonl"
+    inbox_jsonl.parent.mkdir(parents=True, exist_ok=True)
+    inbox_jsonl.write_text('{"op": "log"}\n', encoding="utf-8")
+    with pytest.raises(backup.BackupError, match="Pending JSONL inbox"):
+        gc.collect_garbage(data_dir=root)
+    inbox_jsonl.unlink()
+
+    # 5. Pending episode spool batch blocks vis gc
+    ep_batch = root / "inbox" / "episodes" / "0001.epbatch"
+    ep_batch.parent.mkdir(parents=True, exist_ok=True)
+    ep_batch.write_text("{}\n", encoding="utf-8")
+    with pytest.raises(backup.BackupError, match="Pending episode spool"):
+        gc.collect_garbage(data_dir=root)
+    ep_batch.unlink()
+
+    # 6. Running GC preserves multimodal episode media, trackio.save(), and live console,
+    #    while reclaiming the deleted run's orphan console log.
+    res = gc.collect_garbage(data_dir=root, dry_run=False)
+    assert res["categories"]["media"]["files"] == 1
+    assert ep_img.is_file()
+    assert saved_file.is_file()
+    assert live_console.is_file()
+    assert not orphan_console.exists()
+
+
+def test_full_vacuum_invalidates_traces_sidecar_after_rowid_renumbering(
+    isolated_storage,
+):
+    root = Path(isolated_storage).resolve()
+    for rid in ("r-first", "r-second"):
+        run = trackio.init(
+            project="vac-proj",
+            id=rid,
+            name=rid,
+            auto_log_cpu=False,
+            auto_log_gpu=False,
+        )
+        run.log({"loss": 1.0}, step=0)
+        run.finish()
+        for idx in range(5):
+            episodes.record_episode(
+                "vac-proj",
+                rid,
+                step=idx,
+                sample_id=f"{rid}-s{idx}",
+                messages=[
+                    {"turn": 0, "role": "user", "content": f"needle-{rid}-{idx}"}
+                ],
+            )
+
+    # Populate traces-v1 sidecar before deletion + VACUUM.
+    before = episodes.list_episodes(
+        "vac-proj", search="needle-r-second-3", search_content=True
+    )
+    assert before["total"] == 1
+
+    # Delete r-first and run full VACUUM, which compacts and renumbers implicit rowids.
+    assert trackio.sqlite_storage.SQLiteStorage.delete_run(
+        "vac-proj", "r-first", run_id="r-first"
+    )
+    gc.collect_garbage("vac-proj", data_dir=root, full_vacuum=True)
+
+    # Surviving episode search must still succeed, and newly appended episodes must NOT be skipped.
+    after_surviving = episodes.list_episodes(
+        "vac-proj", search="needle-r-second-3", search_content=True
+    )
+    assert after_surviving["total"] == 1
+
+    episodes.record_episode(
+        "vac-proj",
+        "r-second",
+        step=99,
+        sample_id="r-second-post-vacuum",
+        messages=[{"turn": 0, "role": "user", "content": "POST_VACUUM_NEEDLE"}],
+    )
+    after_new = episodes.list_episodes(
+        "vac-proj", search="POST_VACUUM_NEEDLE", search_content=True
+    )
+    assert after_new["total"] == 1
+
+
+def test_borrowed_media_isolation_and_imported_bundle_access(
+    isolated_storage, tmp_path, monkeypatch
+):
+    root = Path(isolated_storage).resolve()
+    moved_rel = "b-src/r-moved/moved.png"
+    unmoved_rel = "b-src/r-stay/stay.png"
+    png = _png_bytes()
+    for rel in (moved_rel, unmoved_rel):
+        p = root / "media" / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(png)
+
+    for rid, rel in (("r-moved", moved_rel), ("r-stay", unmoved_rel)):
+        run = trackio.init(
+            project="b-src",
+            id=rid,
+            name=rid,
+            auto_log_cpu=False,
+            auto_log_gpu=False,
+        )
+        run.log({"img": {"_type": "trackio.image", "file_path": rel}}, step=0)
+        run.finish()
+    tracking.create_project("b-dst")
+    run_moves.move_run("b-src", "r-moved", "b-dst", data_dir=root, offline=True)
+
+    # b-dst can read the moved run's borrowed media, NEVER b-src's unmoved run's media.
+    data, mime = tables.read_media("b-dst", moved_rel)
+    assert data == png and mime == "image/png"
+    with pytest.raises(ValueError, match="belong to the requested project"):
+        tables.read_media("b-dst", unmoved_rel)
+
+    # Standalone imported project bundle has no b-src.db, yet b-dst MUST still read its borrowed media.
+    bundle = tmp_path / "b-dst.tar"
+    project_bundle.export_project("b-dst", bundle, data_dir=root)
+    imported = tmp_path / "standalone-root"
+    project_bundle.import_project(bundle, imported)
+    assert not (imported / "b-src.db").exists()
+    monkeypatch.setattr("trackio.utils.TRACKIO_DIR", str(imported))
+    data_imp, mime_imp = tables.read_media("b-dst", moved_rel)
+    assert data_imp == png and mime_imp == "image/png"
+
+
+def test_corrupt_episode_cas_blob_rejected_by_gc_and_move_and_checksum_enforced(
+    isolated_storage,
+):
+    root = Path(isolated_storage).resolve()
+    # Non-ASCII ref must fail closed instead of stripping non-ASCII bytes.
+    fake_sha = "a" * 64
+    with pytest.raises(ValueError, match="Corrupt episode CAS"):
+        rollout_media.parse_episode_blob_ref(f"C1:{fake_sha}:10\u2603")
+
+    # Dangling symlink at CAS target must be rejected by _write_cas_blob.
+    dangling_rel = rollout_media.episode_blob_relpath(fake_sha)
+    dangling_path = root / dangling_rel
+    dangling_path.parent.mkdir(parents=True, exist_ok=True)
+    dangling_path.symlink_to(root / "nonexistent-target")
+    with pytest.raises(ValueError, match="Unsafe episode blob path"):
+        rollout_media._write_cas_blob(root, fake_sha, b"payload")
+    dangling_path.unlink()
+
+    # Corrupt CAS blob causes both `vis gc` and `move_run` to abort (fail-closed).
+    run = trackio.init(
+        project="corrupt-src",
+        id="r-c1",
+        name="r-c1",
+        auto_log_cpu=False,
+        auto_log_gpu=False,
+    )
+    run.log({"loss": 0.5}, step=0)
+    run.finish()
+    tracking.create_project("corrupt-dst")
+    ep = episodes.record_episode(
+        "corrupt-src",
+        "r-c1",
+        step=0,
+        sample_id="big",
+        messages=[
+            {
+                "turn": 0,
+                "role": "user",
+                "content": base64.b64encode(os.urandom(75_000)).decode("ascii"),
+            }
+        ],
+    )
+    with storage.db("corrupt-src", readonly=True) as conn:
+        raw_ref = conn.execute(
+            "SELECT payload FROM vis_episode_payloads WHERE episode_id=?",
+            (ep["id"],),
+        ).fetchone()[0]
+    ep_sha, _ = rollout_media.parse_episode_blob_ref(raw_ref)
+    blob_file = root / rollout_media.episode_blob_relpath(ep_sha)
+    blob_file.write_bytes(b"Z1" + b"\xff" * (blob_file.stat().st_size - 2))
+
+    with pytest.raises(backup.BackupError, match="Corrupt or unreadable episode blob"):
+        gc.collect_garbage(data_dir=root)
+    with pytest.raises(run_moves.RunMoveError, match="integrity mismatch"):
+        run_moves.move_run(
+            "corrupt-src", "r-c1", "corrupt-dst", data_dir=root, offline=True
+        )
+
+    # Tampered vis_migrations v1 checksum must be rejected by storage.db().
+    db_path = storage.project_path("corrupt-dst")
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("UPDATE vis_migrations SET checksum='tampered' WHERE version=1")
+        conn.commit()
+    with storage._MIGRATED_LOCK:
+        storage._MIGRATED_DBS.clear()
+    with pytest.raises(RuntimeError, match="migration checksum mismatch"):
+        with storage.db("corrupt-dst", readonly=True):
+            pass

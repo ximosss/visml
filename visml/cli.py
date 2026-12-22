@@ -5,7 +5,9 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sqlite3
 import sys
+import zlib
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.parse import quote, urlencode
@@ -385,6 +387,8 @@ def main(argv=None):
         ConnectionError,
         OSError,
         NotImplementedError,
+        sqlite3.Error,
+        zlib.error,
     ) as exc:
         print(
             json.dumps(

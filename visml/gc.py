@@ -27,9 +27,11 @@ import re
 import shutil
 import sqlite3
 import stat
+import zlib
 from pathlib import Path
 from typing import Any
 
+from trackio.console import CONSOLE_FILE_PREFIX, CONSOLE_FILE_SUFFIX
 from trackio.utils import canonical_project_name
 from visml import fs_ops
 from visml.admission import (
@@ -49,7 +51,7 @@ from visml.rollout_media import (
     parse_episode_blob_ref,
 )
 from visml.sidecar import CACHE_DIRNAME
-from visml.storage import data_root, digest
+from visml.storage import data_root, digest, rotate_db_instance
 
 __all__ = ["collect_garbage"]
 
@@ -65,7 +67,9 @@ def _normalize_media_rel(raw_path: str) -> str | None:
     cleaned = raw_path.replace("\\", "/").lstrip("/")
     if not cleaned:
         return None
-    rel = cleaned if cleaned.startswith("media/") else f"media/{cleaned}"
+    # Trackio `file_path` and Vis-ML `media.path` are always relative to `<root>/media/`.
+    # Never strip a leading `media/` segment because `"media"` itself is a valid project ID.
+    rel = f"media/{cleaned}"
     parts = rel.split("/")
     if any(part in {"", ".", ".."} for part in parts):
         return None
@@ -89,6 +93,12 @@ def _walk_media_refs(value: Any, live_media: set[str], depth: int = 0) -> None:
                 rel = _normalize_media_rel(mp)
                 if rel is not None:
                     live_media.add(rel)
+        elif value.get("type") == "media":
+            mp = value.get("path")
+            if isinstance(mp, str):
+                rel = _normalize_media_rel(mp)
+                if rel is not None:
+                    live_media.add(rel)
         for child in value.values():
             _walk_media_refs(child, live_media, depth + 1)
     elif isinstance(value, list):
@@ -99,7 +109,7 @@ def _walk_media_refs(value: Any, live_media: set[str], depth: int = 0) -> None:
 def _scan_json_text_for_media(text: Any, live_media: set[str]) -> None:
     if isinstance(text, (bytes, memoryview)):
         raw = bytes(text)
-        if b"file_path" not in raw and b"vis.media" not in raw:
+        if b"file_path" not in raw and b"media" not in raw:
             return
         try:
             text = raw.decode("utf-8")
@@ -107,7 +117,7 @@ def _scan_json_text_for_media(text: Any, live_media: set[str]) -> None:
             return
     if not isinstance(text, str):
         return
-    if "file_path" not in text and "vis.media" not in text:
+    if "file_path" not in text and "media" not in text:
         return
     try:
         parsed = json.loads(text)
@@ -124,10 +134,28 @@ def _scan_db_references(
     live_episode_blobs: set[str],
     live_resources: set[str],
     live_artifacts_by_project: dict[str, set[str]],
+    live_run_dirs_by_project: dict[str, set[str]],
 ) -> None:
     tables = sqlite_tables(conn)
+    canonical_proj = canonical_project_name(proj_id)
+    run_dirs = live_run_dirs_by_project.setdefault(canonical_proj, set())
 
-    # 1. Trackio native media in metrics / system_metrics / traces
+    # 0. Track live run names / IDs for native Trackio console logs under media/<proj>/<run>/
+    if "configs" in tables:
+        cfg_cols = {row[1] for row in conn.execute('PRAGMA table_info("configs")')}
+        select_cols = [c for c in ("run_name", "run_id") if c in cfg_cols]
+        if select_cols:
+            sql_cols = ", ".join(f'"{c}"' for c in select_cols)
+            for row in conn.execute(f"SELECT {sql_cols} FROM configs"):
+                for val in row:
+                    if isinstance(val, str) and val:
+                        run_dirs.add(val)
+    if "vis_run_state" in tables:
+        for (rid,) in conn.execute("SELECT run_id FROM vis_run_state"):
+            if isinstance(rid, str) and rid:
+                run_dirs.add(rid)
+
+    # 1. Trackio native media in metrics / system_metrics / traces / pending_uploads
     for table, fields in (
         ("metrics", ("metrics",)),
         ("system_metrics", ("metrics",)),
@@ -141,6 +169,17 @@ def _scan_db_references(
                 continue
             for (val,) in conn.execute(f'SELECT "{field}" FROM "{table}"'):
                 _scan_json_text_for_media(val, live_media)
+
+    if "pending_uploads" in tables:
+        pu_cols = {
+            row[1] for row in conn.execute('PRAGMA table_info("pending_uploads")')
+        }
+        if "file_path" in pu_cols:
+            for (fp,) in conn.execute('SELECT "file_path" FROM pending_uploads'):
+                if isinstance(fp, str):
+                    rel = _normalize_media_rel(fp)
+                    if rel is not None:
+                        live_media.add(rel)
 
     # 2. Vis-ML episodes metadata & cold payloads (inline or C1 CAS pointers)
     if "vis_episodes" in tables:
@@ -157,14 +196,18 @@ def _scan_db_references(
                 continue
             try:
                 ref = parse_episode_blob_ref(raw)
-            except ValueError:
-                ref = None
+            except ValueError as exc:
+                raise BackupError(
+                    f"Corrupt episode blob reference in {proj_id}: {exc}"
+                ) from exc
             if ref is not None:
                 live_episode_blobs.add(episode_blob_relpath(ref[0]))
             try:
                 decoded = decode_episode_blob(raw, root=root)
-            except (ValueError, OSError):
-                continue
+            except (ValueError, OSError, zlib.error) as exc:
+                raise BackupError(
+                    f"Corrupt or unreadable episode blob in {proj_id}: {exc}"
+                ) from exc
             _scan_json_text_for_media(decoded, live_media)
 
     # 3. Managed CAS resources (.visml-resources/sha256/...)
@@ -302,6 +345,68 @@ def _is_live_sidecar(
     return True
 
 
+def _has_pending_inbox_files(root: Path) -> str | None:
+    """Return a reason if unreplayed inbox JSONL fragments or episode spools exist."""
+    inbox = root / "inbox"
+    if not inbox.exists() or inbox.is_symlink() or not inbox.is_dir():
+        return None
+    for path in _iter_regular_files_no_symlink(inbox):
+        if path.name.endswith(".jsonl") and not path.name.startswith("."):
+            return "Pending JSONL inbox fragments exist; recover/replay before running vis gc"
+    ep_spool = inbox / "episodes"
+    if ep_spool.is_dir() and not ep_spool.is_symlink():
+        for path in _iter_regular_files_no_symlink(ep_spool):
+            if path.name.endswith(".epbatch") and not path.name.startswith("."):
+                return (
+                    "Pending episode spool batches exist; replay before running vis gc"
+                )
+    return None
+
+
+def _is_preserved_native_media(
+    rel: str,
+    live_canonical_projects: set[str],
+    live_run_dirs_by_project: dict[str, set[str]],
+) -> bool:
+    """Protect `trackio.save()` project files and native console logs for live runs."""
+    parts = rel.split("/")
+    # Expected layout: media/<canonical_project>/...
+    if len(parts) < 3 or parts[0] != "media":
+        return False
+    cproj = parts[1]
+    if cproj not in live_canonical_projects:
+        return False
+    # `trackio.save()` stores project-level uploaded files under `media/<proj>/files/**`
+    if parts[2] == "files":
+        return True
+    # Native Trackio console logs live at `media/<proj>/<run>/console-*.log`
+    if (
+        len(parts) == 4
+        and parts[2] in live_run_dirs_by_project.get(cproj, ())
+        and parts[3].startswith(CONSOLE_FILE_PREFIX)
+        and parts[3].endswith(CONSOLE_FILE_SUFFIX)
+    ):
+        return True
+    return False
+
+
+def _remove_project_rollout_sidecars(root: Path, proj_id: str) -> None:
+    """Remove disposable rollout sidecars for `proj_id` after full VACUUM renumbers rowids."""
+    cache_dir = root / CACHE_DIRNAME
+    if not cache_dir.is_dir() or cache_dir.is_symlink():
+        return
+    dig = digest(proj_id)
+    for kind, ver in (("traces", "1"), ("samples", "2")):
+        for suffix in ("", "-wal", "-shm"):
+            p = cache_dir / f"{kind}-v{ver}-{dig}.sqlite{suffix}"
+            try:
+                info = p.lstat()
+                if stat.S_ISREG(info.st_mode):
+                    p.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
 def collect_garbage(
     project: str | None = None,
     *,
@@ -338,6 +443,10 @@ def collect_garbage(
                     "Service is active; stop it before running vis gc"
                 ) from exc
 
+            pending_inbox = _has_pending_inbox_files(root)
+            if pending_inbox is not None:
+                raise BackupError(pending_inbox)
+
             # Open and exclusively guard ALL top-level project DBs.
             project_dbs: list[tuple[str, Path, sqlite3.Connection]] = []
             for entry in sorted(root.iterdir()):
@@ -346,9 +455,9 @@ def collect_garbage(
                 ):
                     continue
                 require_regular_file(entry)
-                conn = fs_ops.open_sqlite(entry, "rw")
-                stack.callback(conn.close)
                 try:
+                    conn = fs_ops.open_sqlite(entry, "rw")
+                    stack.callback(conn.close)
                     conn.execute("BEGIN IMMEDIATE")
                 except sqlite3.Error as exc:
                     raise BackupError(
@@ -361,10 +470,13 @@ def collect_garbage(
             live_episode_blobs: set[str] = set()
             live_resources: set[str] = set()
             live_artifacts_by_project: dict[str, set[str]] = {}
+            live_run_dirs_by_project: dict[str, set[str]] = {}
+            live_canonical_projects: set[str] = set()
             live_rollout_digests: set[str] = set()
             live_query_hashes: set[str] = set()
 
             for proj_id, _db_path, conn in project_dbs:
+                live_canonical_projects.add(canonical_project_name(proj_id))
                 live_rollout_digests.add(digest(proj_id))
                 live_query_hashes.add(
                     hashlib.sha256(proj_id.encode("utf-8")).hexdigest()[:16]
@@ -377,6 +489,7 @@ def collect_garbage(
                     live_episode_blobs,
                     live_resources,
                     live_artifacts_by_project,
+                    live_run_dirs_by_project,
                 )
 
             orphans: dict[str, list[tuple[Path, int]]] = {
@@ -395,7 +508,9 @@ def collect_garbage(
             )
             for path in _iter_regular_files_no_symlink(media_base):
                 rel = path.relative_to(root).as_posix()
-                if rel not in live_media:
+                if rel not in live_media and not _is_preserved_native_media(
+                    rel, live_canonical_projects, live_run_dirs_by_project
+                ):
                     orphans["media"].append((path, path.lstat().st_size))
 
             # 2. Episode CAS blobs sweep (global CAS store)
@@ -475,29 +590,55 @@ def collect_garbage(
             for pid, db_path, conn in target_dbs:
                 page_size = int(conn.execute("PRAGMA page_size").fetchone()[0])
                 fl_before = int(conn.execute("PRAGMA freelist_count").fetchone()[0])
+                auto_vacuum_mode = int(conn.execute("PRAGMA auto_vacuum").fetchone()[0])
                 freelist_before_total += fl_before
                 if dry_run:
-                    sqlite_bytes_reclaimed += fl_before * page_size
+                    can_reclaim = full_vacuum or auto_vacuum_mode != 0
+                    if can_reclaim:
+                        sqlite_bytes_reclaimed += fl_before * page_size
                     freelist_after_total += fl_before
                     vacuumed_projects.append(pid)
                     continue
 
                 before_bytes = _db_disk_bytes(db_path)
                 conn.rollback()
-                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+                ckpt = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+                if ckpt and ckpt[0]:
+                    raise BackupError(
+                        f"SQLite reader/writer prevents WAL checkpoint on {pid}"
+                    )
                 if full_vacuum:
                     db_size = db_path.stat().st_size
                     free_bytes = shutil.disk_usage(root).free
-                    if free_bytes < int(max(db_size, 1) * 1.2):
+                    if free_bytes < int(max(db_size, 1) * 2.2):
                         raise BackupError(
                             f"Insufficient free disk space for --full-vacuum on {pid}"
                         )
                     conn.execute("PRAGMA auto_vacuum = INCREMENTAL")
                     conn.execute("VACUUM")
-                    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+                    # Full VACUUM can renumber implicit rowids on vis_episodes/traces.
+                    # Rotate vis_db_instance and drop disposable rollout sidecars so
+                    # incremental rowid checkpoints rebuild cleanly on next read.
+                    conn.execute("BEGIN IMMEDIATE")
+                    rotate_db_instance(conn)
+                    conn.commit()
+                    ckpt_after = conn.execute(
+                        "PRAGMA wal_checkpoint(TRUNCATE)"
+                    ).fetchone()
+                    if ckpt_after and ckpt_after[0]:
+                        raise BackupError(
+                            f"SQLite reader/writer prevents post-VACUUM checkpoint on {pid}"
+                        )
+                    _remove_project_rollout_sidecars(root, pid)
                 else:
                     conn.execute("PRAGMA incremental_vacuum").fetchall()
-                    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+                    ckpt_after = conn.execute(
+                        "PRAGMA wal_checkpoint(TRUNCATE)"
+                    ).fetchone()
+                    if ckpt_after and ckpt_after[0]:
+                        raise BackupError(
+                            f"SQLite reader/writer prevents WAL checkpoint on {pid}"
+                        )
                 conn.execute("PRAGMA optimize")
                 fl_after = int(conn.execute("PRAGMA freelist_count").fetchone()[0])
                 freelist_after_total += fl_after
