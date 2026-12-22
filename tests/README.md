@@ -9,7 +9,7 @@ Run tests from the repository root via `Makefile` (install first with `make inst
 
 ### Suite Layout
 
-- `tests/visml/`: SDK & local multiprocess `shared` recording, SQLite storage/migrations/sidecar caches, `read_guard` cancellation, `/api/vis/v1` HTTP/WS, `vis` CLI, tables & multimodal rollouts, Git-backed Markdown notes/ideas, W&B imports, backup/bundle/run-move lifecycle, and DAG decoupling guards.
+- `tests/visml/`: SDK & local multiprocess `shared` recording, clean v1 SQLite storage/checksum/network-FS guard/sidecar caches, `read_guard` cancellation, `/api/vis/v1` HTTP/WS & built-in SPA serving, `vis` CLI, tables & multimodal rollouts (including >64 KiB episode CAS spill & borrowed media), Git-backed Markdown notes/ideas (racy-clean stat cache & combined CAS edits), W&B imports, backup/bundle/run-move/`vis gc` lifecycle, and DAG decoupling guards.
 - `tests/infra/`: disposable Git/worktree lifecycle, hook & secret gates, version/lock checks, repository layout & Skill parity, documentation link checker, and CI workflow invariants.
 - `tests/unit/`: retained upstream Trackio core regressions (SDK, SQLite, Trace, Artifact, Registry, Console, auth, media confinement, recovery fragments).
 

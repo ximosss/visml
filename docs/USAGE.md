@@ -14,8 +14,9 @@ make dev        # backend
 make dev-web    # Notebook UI (separate terminal, proxies /api/vis/v1)
 ```
 
-- `vis serve` runs a single-worker Starlette ASGI server (`service.lock`), serves the built Notebook SPA directly at `http://127.0.0.1:7861/` (from packaged `visml/_web_dist` or repo `web/dist`; `make dev-web` is only needed for Vite HMR), accepts only loopback `Host`/`Origin` requests (no local token), and exposes `/api/vis/v1/health`, `/api/vis/v1/schema`, and `/api/vis/v1/diagnostics`.
-- On HPC/cluster setups, place `TRACKIO_DIR` on local NVMe rather than NFS/Lustre/GPFS; when a network filesystem is detected, Vis-ML automatically sets `PRAGMA mmap_size=0` and reports a warning in `vis doctor`.
+- `vis serve` runs a single-worker Starlette ASGI server (`service.lock`), serves the built Notebook SPA directly at `http://127.0.0.1:7861/` (resolved from `VISML_WEB_DIST` when set, repo `web/dist` in source checkouts, or packaged `visml/_web_dist` in wheel installs; `make dev-web` is only needed for Vite HMR), accepts only loopback `Host`/`Origin` requests (no local token), and exposes `/api/vis/v1/health`, `/api/vis/v1/schema`, and `/api/vis/v1/diagnostics`.
+- **Clean v1 Schema Baseline**: This release initializes new project databases (and onboards raw upstream Trackio databases) using the clean `v1` Vis-ML schema baseline with strict migration checksum verification. **Pre-release development databases (old v1–v7 migration schemas) are not supported** and will be rejected with a migration checksum mismatch—use a fresh `TRACKIO_DIR` for new experiments.
+- On HPC/cluster setups, place `TRACKIO_DIR` on local NVMe rather than NFS/Lustre/GPFS/FUSE; when a network filesystem is detected, Vis-ML automatically sets `PRAGMA mmap_size=0` and reports a warning in `vis doctor` (you can also set `TRACKIO_SQLITE_MMAP_SIZE=0` explicitly). Note that SQLite WAL `-shm` files still use shared memory mapping, so local NVMe remains strongly recommended for multi-process or cluster workloads.
 - For remote viewing on a training server, forward the loopback port over SSH (`ssh -L 7861:127.0.0.1:7861 ...`) or put an authenticated reverse proxy in front of `/api/vis/v1` (including WebSockets). Do not expose `vis serve` directly to untrusted networks.
 
 ---
@@ -123,8 +124,8 @@ vis overview llm-rl-math
 vis search llm-rl-math "loss" --kind metric --kind table --kind note
 vis runs llm-rl-math --sort-by summary.loss --limit 20
 vis metrics llm-rl-math --runs exp-001 --keys loss --axis defined --max-points 200
-vis compare llm-rl-math exp-001 exp-002 --keys loss,eval/acc --axis defined --include-code
-vis aggregate llm-rl-math GROUP_ID --keys eval/acc --axis defined
+vis compare llm-rl-math exp-001 exp-002 --keys loss,eval/acc --axis defined --range 100 500 --include-code
+vis aggregate llm-rl-math GROUP_ID --keys eval/acc --axis defined --range 100 500
 vis show 'vis://llm-rl-math/run/exp-001/metric/loss@100..200' --offline
 
 # Tables, rollouts & artifacts
@@ -150,10 +151,11 @@ External coding agents (Codex, Claude Code, Antigravity, etc.) use [`.agents/ski
 
 - **FrontPage & Overview**: Switch recent projects, edit project brief/repo/primary metric/target/baseline run, and jump straight into Run Groups.
 - **Ideas & Notes (`#/p/{p}/idea`)**: Multi-board Thought Blocks (**Board / List / Lineage**) persisted in `projects/{p}/.visml-boards.md`, paired with a global/project Markdown tree, split reader, and live editor.
+  - **Human-in-the-loop review**: Idea cards surface structured **Hypothesis** & **Conclusion** fields with clickable `vis://` evidence pills, enter **Needs review** once linked runs complete, and support one-click **Accept & conclude** / **Drop** decisions with serialized CAS saves (combined frontmatter + Markdown body commit without losing edits typed while a save is in flight).
 - **Workspace (`#/p/{p}/workspace/{metrics|rollouts|artifacts}`)**:
   - **Shared 4-layer Run Explorer**: Group/Working Set scope → multi-rule filter/group/sort → hover Eye visibility & Solo Focus → Checkbox batch actions.
-  - **Metrics**: Auto-sectioned charts with SwanLab 16-color matte palette, drag-and-drop panel/section ordering, live-preview Panel Editor, inline summary tables, and click-step jump to Rollouts.
-  - **Rollouts**: Unified `Traces` (raw verbatim collapsible Trace Viewer + token heatmaps) and `Samples` (lazy-loaded collapsible multimodal tables) with row-centric side-by-side comparison and live snapshot paging.
+  - **Metrics**: Auto-sectioned charts with SwanLab 16-color matte palette, drag-and-drop panel/section ordering, live-preview Panel Editor, inline summary tables, Seed Aggregate bands (preserving dispersion peaks and `peak_std` across range zooms), cross-project `vis://` range/single-step jumps, and click-step jump to Rollouts.
+  - **Rollouts**: Unified `Traces` (raw verbatim collapsible Trace Viewer + token heatmaps) and `Samples` (lazy-loaded collapsible multimodal tables backed by hot/cold split `samples-v2` sidecars) with row-centric side-by-side comparison and live snapshot paging.
   - **Artifacts**: Local model/dataset versions, aliases, sizes, and run input/output lineage.
 - **Open in Tab**: Panels, tables, runs, traces, samples, and side-by-side comparisons open as self-contained URL tabs (`#/p/{p}/run/{r}`, `#/p/{p}/view/{kind}?...`) that survive browser refreshes.
 
@@ -200,7 +202,7 @@ vis doctor --check-storage
 ```
 
 - Backups exclude `.visml-cache/` (rebuilt automatically on demand).
-- `vis gc` scans every project database in the data root before sweeping orphaned `media/`, `.visml-blobs/sha256/`, `.visml-resources/sha256/`, `artifacts/<project>/blobs/sha256/` (including `.partial.` uploads), and stale `.visml-cache/` sidecars so cross-project borrowed media from `move-run` is never deleted, then runs `PRAGMA incremental_vacuum` (or full `VACUUM` with `--full-vacuum`).
+- `vis gc` requires an idle data root (no active `vis serve`, no active SQLite writers, no pending run moves, and no unreplayed `inbox/` JSONL or episode spool batches). It scans **every** top-level project database before sweeping orphaned `media/`, `.visml-blobs/sha256/`, `.visml-resources/sha256/`, `artifacts/<project>/blobs/sha256/` (including `.partial.` uploads), and stale `.visml-cache/` sidecars—protecting Trackio native media, `vis.media`, multimodal episode media (`{"type": "media", "path": ...}`), `pending_uploads`, and cross-project borrowed media from `move-run`—then reclaims SQLite freelist pages via `PRAGMA incremental_vacuum` (or full `VACUUM` with `--full-vacuum`, which also rotates `vis_db_instance` and clears rollout sidecars so renumbered `rowid`s rebuild cleanly).
 - GC keeps files written by `trackio.save(project=...)` even before a project database exists. Native console logs remain under the source project while a move redirect identifies the run.
-- Standalone bundles include media referenced by moved episodes, including compressed and externalized payloads. Keep the source media directory available until export completes.
+- Standalone project bundles include media referenced by moved episodes (inline, zlib-compressed, and CAS-externalized payloads); imported bundles validate borrowed media directly against the imported database without requiring the original source database. Keep the source media directory available until export completes.
 - Run moves leave multi-hop `vis://` redirects and reserve deleted destination IDs to prevent silent reuse.

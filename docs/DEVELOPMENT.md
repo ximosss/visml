@@ -60,7 +60,15 @@ Before removing a completed worktree, run `make clean` inside the worktree, then
 
 ---
 
-## 4. Versioning & Packaging
+## 4. Schema Baseline, Versioning & Packaging
+
+### Schema Baseline Policy
+
+The first stable release defines a single clean `v1` baseline in `visml/storage.py::SCHEMA` validated by SHA-256 checksum in `vis_migrations`. Pre-release development databases (old v1–v7 schemas) are intentionally not migrated or supported—tests and users start from clean `v1` (or onboard raw upstream Trackio DBs). From this baseline forward:
+- Never edit the applied `v1` baseline DDL; append new migration versions (`v2`, `v3`, ...) for future schema changes.
+- Register every table with a `run_id` column in `visml/projections.py::RUN_TABLE_SPECS`.
+
+### Versioning & Packaging
 
 The single version source is `trackio/package.json` (`UPSTREAM+visml.MAJOR.MINOR.PATCH`). Hatch, SDK metadata, and `uv.lock` are validated together by `make check-backend`.
 
@@ -71,9 +79,13 @@ make install-backend                # refresh local editable metadata
 make ci
 ```
 
-To build a local backend wheel without rebuilding the legacy Trackio dashboard:
+Packaging behavior (`hatch_build.py`):
+- Editable installs (`make install`) do **not** copy a static `visml/_web_dist` snapshot into `.venv`; `vis serve` serves `web/dist` live from the checkout.
+- Standard wheels and sdists bundle built `web/dist` into `visml/_web_dist` (installing frontend dev dependencies via `npm ci --include=dev` even under `NODE_ENV=production`). Building a wheel from an sdist that already contains `visml/_web_dist` works offline without Node/npm.
+- To build a local wheel reusing an existing `web/dist` without running npm:
 
 ```sh
+make build-web
 SKIP_FRONTEND_BUILD=1 uv build --wheel
 ```
 

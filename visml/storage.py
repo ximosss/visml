@@ -331,7 +331,7 @@ class StaleWrite(ValueError):
 
 
 def bind_writer(conn: sqlite3.Connection, run_id: str) -> str:
-    """Capture identity in the registration transaction, including pre-instance v7 DBs."""
+    """Capture `(db_instance:generation)` identity inside the registration transaction."""
     conn.execute(
         "CREATE TABLE IF NOT EXISTS vis_run_instances("
         "run_id TEXT PRIMARY KEY, generation INTEGER NOT NULL DEFAULT 0)"

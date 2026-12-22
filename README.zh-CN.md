@@ -61,25 +61,26 @@ make dev         # 后端服务，绑定 127.0.0.1
 make dev-web     # Notebook UI，代理 /api/vis/v1
 ```
 
-如需查看 `~/.vis-ml/` 中的真实实验数据（可通过 `TRACKIO_DIR` 或 `--data-dir` 覆盖）：
+如需查看 `~/.vis-ml/` 中的真实实验数据（可通过 `TRACKIO_DIR` 或 `--data-dir` 覆盖），构建一次前端后直接启动 `vis serve` 即可（单进程内置托管 UI，访问 `http://127.0.0.1:7861`）：
 
 ```bash
+make build-web
 .venv/bin/vis doctor
 .venv/bin/vis serve     # http://127.0.0.1:7861
 ```
 
-> 若在远程训练机上运行，请通过 SSH 转发回环端口（`ssh -L 7861:127.0.0.1:7861 ...`）。详见 [SECURITY.md](SECURITY.md)。
+> **Schema 基线说明**：本版本采用干净的 **v1** SQLite Schema 基线并执行严格校验和检查（新建项目库与原生上游 Trackio 库开箱即用；不兼容历史预发布开发版 v1–v7 数据库）。若在远程训练机上运行，请通过 SSH 转发回环端口（`ssh -L 7861:127.0.0.1:7861 ...`）。详见 [SECURITY.md](SECURITY.md)。
 
 ## 核心功能
 
 | 模块 | 核心特性 | 底层实现 |
 |---|---|---|
 | **Overview（总览）** | 项目简介、核心指标与目标值、基线 Run，以及 Run Group 快捷入口 | `<project>.db`（`vis_project_info`、`vis_groups`） |
-| **Metrics（指标）** | 自动分区的 ECharts 曲线、16 色哑光调色板、4 层 Run Explorer、自定义 Panel Editor、精确对齐 x 轴差值与多随机种子聚合 | 写入时列式分块 + 可随时重建的 `.visml-cache/` 侧车缓存 |
-| **Rollouts（轨迹与样本）** | 统一的 `Traces`（原文消息/工具调用检视器 + token 流热力图）与 `Samples`（可索引多模态表格、逐行并排对比） | `vis_episodes`、`vis_table_rows`、FTS5 全文检索与 Range 流式媒体 |
+| **Metrics（指标）** | 自动分区的 ECharts 曲线、16 色哑光调色板、4 层 Run Explorer、自定义 Panel Editor、精确对齐 x 轴差值、支持范围缩放与 `peak_std` 峰值的多种子聚合，以及跨项目 `vis://` 跳转 | 写入时列式分块 + 可随时重建的 `.visml-cache/` 侧车缓存 |
+| **Rollouts（轨迹与样本）** | 统一的 `Traces`（原文消息/工具调用检视器 + token 流热力图）与 `Samples`（可索引多模态表格、逐行并排对比） | `vis_episodes` + >64 KiB CAS `.visml-blobs/`、冷热拆分 `samples-v2`、FTS5 全文检索与 Range 流式媒体 |
 | **Artifacts（产物）** | 本地模型/数据集版本、别名、体积与 Run 输入/输出血缘追踪 | Trackio registry + `vis_resources` |
-| **Ideas & Notes（想法与笔记）** | 多看板 Idea 卡片（`Board` / `List` / `Lineage`），通过 `vis://` URI 关联实验，搭配分屏 Markdown 阅读与实时编辑器 | `<data_dir>/notes/` 下的纯 Markdown 文件，自动 Git 提交 |
-| **CLI & Ops（命令行与运维）** | `vis` CLI（HTTP + `--offline`）、只读 W&B 导出/导入、离线备份、可迁移项目打包，以及可崩溃恢复的 Run 移动 | `visml/cli.py`、`visml/imports.py`、`visml/backup.py`、`visml/run_moves.py` |
+| **Ideas & Notes（想法与笔记）** | 多看板 Idea 卡片（`Board` / `List` / `Lineage`），具备 **Needs review** 人工复核闭环、可点击 `vis://` 证据胶囊与分屏 Markdown 阅读/编辑器 | `<data_dir>/notes/` 下的纯 Markdown 文件，带 stat 缓存、CAS 串行保存与自动 Git 提交 |
+| **CLI & Ops（命令行与运维）** | `vis` CLI（HTTP + `--offline`）、内置 SPA 托管、只读 W&B 导出/导入、离线备份、可迁移项目打包、`vis gc` 垃圾回收、网络盘守卫，以及可崩溃恢复的 Run 移动 | `visml/cli.py`、`visml/imports.py`、`visml/backup.py`、`visml/gc.py`、`visml/run_moves.py` |
 
 ## Python SDK
 
@@ -150,9 +151,9 @@ docs/           ARCHITECTURE.md · USAGE.md · DEVELOPMENT.md
 
 ## 相关文档
 
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — 代码地图、前后端严格分层边界、存储不变量与扩展指南
-- [docs/USAGE.md](docs/USAGE.md) — SDK 记录、`shared` 模式、多模态 Rollout、`vis` CLI、W&B 导入、备份与离线 Run 移动
-- [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) — `Makefile` 固定入口、隔离 worktree 工作流、CI 门禁、版本管理与基准测试
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — 代码地图、前后端严格分层边界、干净 v1 存储不变量与扩展指南
+- [docs/USAGE.md](docs/USAGE.md) — SDK 记录、`shared` 模式、多模态 Rollout、`vis` CLI、W&B 导入、备份、`vis gc` 与离线 Run 移动
+- [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) — `Makefile` 固定入口、隔离 worktree 工作流、CI 门禁、打包与基准测试
 - [`.agents/skills/visml/SKILL.md`](.agents/skills/visml/SKILL.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [AGENTS.md](AGENTS.md) · [SECURITY.md](SECURITY.md)
 
 ## 许可证与致谢

@@ -61,25 +61,26 @@ make dev         # backend on 127.0.0.1
 make dev-web     # Notebook UI proxying /api/vis/v1
 ```
 
-To serve real experiments from `~/.vis-ml/` (override via `TRACKIO_DIR` or `--data-dir`):
+To serve real experiments from `~/.vis-ml/` (override via `TRACKIO_DIR` or `--data-dir`), build the SPA once and run `vis serve` directly (single process, built-in UI at `http://127.0.0.1:7861`):
 
 ```bash
+make build-web
 .venv/bin/vis doctor
 .venv/bin/vis serve     # http://127.0.0.1:7861
 ```
 
-> For remote training machines, forward the loopback port over SSH (`ssh -L 7861:127.0.0.1:7861 ...`). See [SECURITY.md](SECURITY.md).
+> **Schema baseline**: This release uses a clean **v1** SQLite schema baseline with strict checksum verification (new projects and raw upstream Trackio DBs work out of the box; pre-release development v1–v7 DBs are not supported). For remote training machines, forward the loopback port over SSH (`ssh -L 7861:127.0.0.1:7861 ...`). See [SECURITY.md](SECURITY.md).
 
 ## What it includes
 
 | Area | Highlights | Backing layer |
 |---|---|---|
 | **Overview** | Project brief, primary metric & target, baseline run, and Run Group entrypoints | `<project>.db` (`vis_project_info`, `vis_groups`) |
-| **Metrics** | Auto-sectioned ECharts curves, 16-color matte palette, 4-layer Run Explorer, custom Panel Editor, exact-x diff & replicate aggregation | Write-time columnar chunks + disposable `.visml-cache/` sidecars |
-| **Rollouts** | Unified `Traces` (verbatim message/tool viewer + token stream heatmaps) and `Samples` (indexed multimodal tables, side-by-side row compare) | `vis_episodes`, `vis_table_rows`, FTS5 & range-streamed media |
+| **Metrics** | Auto-sectioned ECharts curves, 16-color matte palette, 4-layer Run Explorer, custom Panel Editor, exact-x diff, range-aligned seed aggregation (`peak_std`), and cross-project `vis://` jumps | Write-time columnar chunks + disposable `.visml-cache/` sidecars |
+| **Rollouts** | Unified `Traces` (verbatim message/tool viewer + token stream heatmaps) and `Samples` (indexed multimodal tables, side-by-side row compare) | `vis_episodes` + >64 KiB CAS `.visml-blobs/`, hot/cold `samples-v2`, FTS5 & range-streamed media |
 | **Artifacts** | Local model/dataset versions, aliases, sizes, and run input/output lineage | Trackio registry + `vis_resources` |
-| **Ideas & Notes** | Multi-board Idea cards (`Board` / `List` / `Lineage`) linked via `vis://` URIs, paired with a split Markdown reader & live editor | Plain Markdown files under `<data_dir>/notes/` with auto-Git commits |
-| **CLI & Ops** | `vis` CLI (HTTP + `--offline`), read-only W&B export/import, offline backups, portable project bundles, and crash-recoverable run moves | `visml/cli.py`, `visml/imports.py`, `visml/backup.py`, `visml/run_moves.py` |
+| **Ideas & Notes** | Multi-board Idea cards (`Board` / `List` / `Lineage`) with **Needs review** human decision loop, `vis://` evidence pills, and split Markdown reader/editor | Plain Markdown files under `<data_dir>/notes/` with stat cache, CAS saves & auto-Git commits |
+| **CLI & Ops** | `vis` CLI (HTTP + `--offline`), built-in SPA hosting, read-only W&B export/import, offline backups, portable project bundles, `vis gc`, network-FS guard, and crash-recoverable run moves | `visml/cli.py`, `visml/imports.py`, `visml/backup.py`, `visml/gc.py`, `visml/run_moves.py` |
 
 ## Log from Python
 
@@ -150,9 +151,9 @@ docs/           ARCHITECTURE.md · USAGE.md · DEVELOPMENT.md
 
 ## Documentation
 
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Code map, strict backend/frontend layer boundaries, storage invariants, and extension recipes
-- [docs/USAGE.md](docs/USAGE.md) — SDK recording, `shared` mode, multimodal rollouts, `vis` CLI, W&B import, backups, and offline run moves
-- [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) — `Makefile` entrypoints, isolated worktree workflow, CI gates, versioning, and benchmarks
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Code map, strict backend/frontend layer boundaries, clean v1 storage invariants, and extension recipes
+- [docs/USAGE.md](docs/USAGE.md) — SDK recording, `shared` mode, multimodal rollouts, `vis` CLI, W&B import, backups, `vis gc`, and offline run moves
+- [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) — `Makefile` entrypoints, isolated worktree workflow, CI gates, packaging, and benchmarks
 - [`.agents/skills/visml/SKILL.md`](.agents/skills/visml/SKILL.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [AGENTS.md](AGENTS.md) · [SECURITY.md](SECURITY.md)
 
 ## License & Acknowledgments
