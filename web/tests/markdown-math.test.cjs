@@ -52,6 +52,8 @@ test('preserves code spans, fenced code blocks, and currency dollar signs untouc
     '```',
     '',
     'Pricing: $100 and $200, range $5-$10, and escaped \\$50 for $x^2$.',
+    '',
+    'Pricing + inline code: $100 and $200, code `$Z^J$`, and LaTeX \\(E = mc^2\\).',
   ].join('\n');
 
   const html = renderMarkdownToHtml(md);
@@ -59,6 +61,7 @@ test('preserves code spans, fenced code blocks, and currency dollar signs untouc
   assert.match(html, /<code>\$\$a\+b\$\$<\/code>/);
   assert.match(html, /<code class="language-latex">\$\$E = mc\^2\$\$\n<\/code>/);
   assert.match(html, /Pricing: \$100 and \$200, range \$5-\$10, and escaped \$50 for <span class="katex">/);
+  assert.match(html, /Pricing \+ inline code: \$100 and \$200, code <code>\$Z\^J\$<\/code>, and LaTeX <span class="katex">/);
 });
 
 test('heading IDs match extractMarkdownHeadings even with math in headings and scripts are stripped', () => {

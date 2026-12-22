@@ -98,8 +98,8 @@ const mathInlineExtension: TokenizerAndRendererExtension = {
         text: parenMatch[1].trim(),
       };
     }
-    // Currency-safe inline $...$: disallow leading/trailing space and trailing digit (e.g. $5-$10).
-    const dollarMatch = /^\$(?!\$)(?!\s)((?:\\.|[^$\\\n]|\n(?!\s*\n))+?)\$(?![0-9$])/.exec(src);
+    // Currency-safe inline $...$: disallow leading/trailing space, backticks (code spans), and trailing digit (e.g. $5-$10).
+    const dollarMatch = /^\$(?!\$)(?!\s)((?:\\.|[^$`\\\n]|\n(?!\s*\n))+?)\$(?![0-9$])/.exec(src);
     if (dollarMatch) {
       const expr = dollarMatch[1];
       if (/\s$/.test(expr) && !/\\\s$/.test(expr)) {
