@@ -346,3 +346,20 @@ def test_long_run_downsampling_preserves_late_collapse_and_supports_x_range():
     assert m_agg["final_common"]["mean"] == pytest.approx(0.45)
     assert min(pt["mean"] for pt in m_agg["points"]) == pytest.approx(0.45)
     assert m_agg["mean_summary"]["min"] == pytest.approx(0.45)
+
+
+def test_flat_mean_preserves_seed_spread_and_exact_peak_under_tiny_budget():
+    for seed, rid in enumerate(("left", "right")):
+        make_run(rid, seed, [(i, seed if i == 62 else 0.5) for i in range(100)])
+    gid = group("left", "right")
+    for budget in [1, 3, 20]:
+        metric = comparison.aggregate_group(
+            PROJECT, gid, metric_keys=["loss"], x_axis="defined", max_points=budget
+        )["metrics"][0]
+        points = metric["points"]
+        assert len(points) <= budget
+        assert metric["peak_std"]["x"] == 62
+        assert metric["peak_std"]["std"] == pytest.approx(0.5**0.5)
+        if budget >= 3:
+            assert metric["peak_std"] in points
+            assert (points[0]["x"], points[-1]["x"]) == (0, 99)

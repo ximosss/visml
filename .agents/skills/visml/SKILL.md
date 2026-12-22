@@ -45,7 +45,7 @@ vis group delete PROJECT --id GROUP_ID
 **Important metric semantics:**
 - `--axis defined` uses the metric's declared `step_metric` (e.g. `global_step` or `prime_step`), not necessarily `_step`.
 - Metric queries return exact raw statistics (`statistics: {count, min, max, mean}`) alongside plotted points (`downsampled: true/false`). Never estimate exact statistics from downsampled points.
-- `vis compare` and `vis aggregate` compute exact common-`x` statistics (`delta_summary` / `mean_summary`, `final_common`, sample std `ddof=1`) across the full range before endpoint+extrema downsampling; inspect `common_x_count`, `x_bounds`, and `downsampled`, and pass `--range START END` to zoom into a regime at full resolution.
+- `vis compare` and `vis aggregate` compute exact common-`x` statistics (`delta_summary` / `mean_summary`, `final_common`, sample std `ddof=1`) across the full range before endpoint+extrema downsampling; for seed bands check `peak_std` (exact point with the largest sample standard deviation, null for fewer than two seeds or no overlap). Inspect `common_x_count`, `x_bounds`, and `downsampled`, and pass `--range START END` to zoom into a regime at full resolution.
 - Shared producers (`mode="shared"`) are components of **one run**, not independent seeds or replicates.
 - `vis://` addresses percent-encode `@` in metric names (`avg%401`), while `/` remains a path separator. Selectors (`@100..200`, `@final`, `@min`, `@max`) refer to the stored logging step (`_step`). Prefer deterministic step ranges (`@1150..1250`) and concrete episode URIs (`vis://PROJECT/run/RUN_ID/episode/EPISODE_ID`) over floating `@final` when citing evidence.
 

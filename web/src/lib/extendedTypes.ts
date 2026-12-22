@@ -148,6 +148,7 @@ export interface GroupAggregateResult {
     truncated: boolean;
     mean_summary?: RunCompareMetricStats;
     final_common?: GroupAggregatePoint | null;
+    peak_std?: GroupAggregatePoint | null;
     points: GroupAggregatePoint[];
     stored_summary: {
       n: number;

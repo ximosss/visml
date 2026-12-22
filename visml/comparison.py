@@ -415,6 +415,38 @@ def _sample_minmax_dicts(items: list[dict], budget: int, y_key: str) -> list[dic
     return result
 
 
+def _sample_seed_band(points: list[dict], budget: int) -> list[dict]:
+    """Keep endpoints, mean extrema, peak spread and both visible band edges.
+
+    With too few slots for all five extrema, prefer a varying spread over a
+    redundant mean point. The exact peak is also returned outside the chart.
+    """
+    if len(points) <= budget:
+        return points
+    if budget <= 2:
+        return [points[0]] if budget == 1 else [points[0], points[-1]]
+    if points[0]["std"] is None:
+        return _sample_minmax_dicts(points, budget, "mean")
+    buckets = max(1, (budget - 2) // 5)
+    chosen = {0, len(points) - 1}
+    for i in range(buckets):
+        start = 1 + i * (len(points) - 2) // buckets
+        end = 1 + (i + 1) * (len(points) - 2) // buckets
+        indices = range(start, end)
+        peak = max(indices, key=lambda j: points[j]["std"])
+        if points[peak]["std"] > min(points[j]["std"] for j in indices):
+            chosen.add(peak)
+        for idx in (
+            min(indices, key=lambda j: points[j]["mean"]),
+            max(indices, key=lambda j: points[j]["mean"]),
+            min(indices, key=lambda j: points[j]["mean"] - points[j]["std"]),
+            max(indices, key=lambda j: points[j]["mean"] + points[j]["std"]),
+        ):
+            if len(chosen) < budget:
+                chosen.add(idx)
+    return [points[j] for j in sorted(chosen)]
+
+
 def _git(repo, args, limit):
     # No shell, external diff, textconv, global config or inherited GIT_* overrides.
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
@@ -725,7 +757,7 @@ def aggregate_group(
                 else common_all
             )
             full_points = [{"x": x, **_stats([m[x] for m in maps])} for x in common]
-            sampled_points = _sample_minmax_dicts(full_points, max_points, "mean")
+            sampled_points = _sample_seed_band(full_points, max_points)
             is_downsampled = len(full_points) > max_points
             summaries = [r["summary"].get(key) for r in runs]
             metrics.append(
@@ -741,6 +773,11 @@ def aggregate_group(
                         [pt["mean"] for pt in full_points if pt["mean"] is not None]
                     ),
                     "final_common": full_points[-1] if full_points else None,
+                    "peak_std": max(
+                        (pt for pt in full_points if pt["std"] is not None),
+                        key=lambda pt: pt["std"],
+                        default=None,
+                    ),
                     "points": sampled_points,
                     "coverage": [
                         {**c, "excluded_noncommon_x": len(m) - len(common_all)}
