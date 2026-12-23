@@ -1,7 +1,7 @@
 import { useMemo, type MutableRefObject } from 'react';
 import { ArrowUpRight, EyeOff, X } from 'lucide-react';
 import type { Run, XAxis } from '../../lib/api';
-import type { TooltipMode } from '../../lib/extendedTypes';
+import type { TooltipMode } from '../../lib/types';
 import type { HoverSyncBus } from '../../lib/chartSync';
 import { formatCompactNumber } from '../../lib/colors';
 import { useI18n } from '../../lib/i18n';

@@ -1,5 +1,5 @@
 import { cardKey } from './boards';
-import type { IdeaCard } from './ideaTypes';
+import type { IdeaCard } from './types';
 
 /**
  * Thought Block workflow stages.

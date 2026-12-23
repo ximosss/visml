@@ -2,7 +2,7 @@ import { isQueryableField as isQueryableTableColumn, serializeFilterRules } from
 import type {
   MediaRef, StructuredFilterOp, StructuredFilterRule, TableCatalogEntry, TableCellValue,
   TableFieldScope, TableFilterRulePayload, TableRowRecord,
-} from './extendedTypes';
+} from './types';
 
 export { isQueryableTableColumn, serializeFilterRules };
 export { MAX_QUERY_FIELD_LENGTH as MAX_TABLE_FIELD_LENGTH } from './rolloutFields';

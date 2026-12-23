@@ -33,7 +33,7 @@ const {
   serializeProjectLayoutWrite,
 } = require('../.test-build/lib/notebookLayout.js');
 
-test('SwanLab light and dark palettes have 16 distinct matte swatches and 10 Tier-1 hues', () => {
+test('light and dark palettes have 16 distinct matte swatches and 10 Tier-1 hues', () => {
   assert.equal(PRIMARY_PALETTE_COUNT, 10);
   assert.equal(SERIES_PALETTE_LIGHT.length, 16);
   assert.equal(SERIES_PALETTE_DARK.length, 16);
@@ -87,7 +87,7 @@ test('visible-set priority prevents collisions on large 68-run projects', () => 
     assert.ok(tier1.has(hex), `expected Tier-1 color, got ${hex}`);
   }
 
-  // Up to 16 simultaneously visible runs must all get 16 unique SwanLab colors
+  // Up to 16 simultaneously visible runs must all get 16 unique palette colors
   const visible16 = runs.slice(30, 46).map(r => r.id);
   const darkMap = buildRunColorMap(runs, { [visible16[0]]: '#abcdef' }, { theme: 'dark', priorityRunIds: visible16 });
   assert.equal(darkMap.get(visible16[0]), '#abcdef');

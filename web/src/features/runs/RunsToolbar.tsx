@@ -10,7 +10,7 @@ import {
   X,
 } from 'lucide-react';
 import type { RunGroup, XAxis } from '../../lib/api';
-import type { SmoothMethod, TooltipMode } from '../../lib/extendedTypes';
+import type { SmoothMethod, TooltipMode } from '../../lib/types';
 import { cn } from '../../lib/cn';
 import { useI18n } from '../../lib/i18n';
 import { Button } from '../../components/ui/button';

@@ -11,10 +11,9 @@
   "include": [
     "src/lib/api.ts",
     "src/lib/chartSync.ts",
-    "src/lib/ideaTypes.ts",
+    "src/lib/types/*.ts",
     "src/lib/ideaDraft.ts",
     "src/lib/draftDisk.ts",
-    "src/lib/extendedTypes.ts",
     "src/lib/thoughtBlocks.ts",
     "src/lib/liveRoute.ts",
     "src/lib/panelBank.ts",

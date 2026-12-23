@@ -1,5 +1,5 @@
-"""Tests for Milestone 4 storage hygiene: clean v1 schema, episode CAS spill,
-sample sidecar split & borrowed move-run media, and offline `vis gc`.
+"""Tests for storage hygiene: schema baseline, episode CAS spill,
+sample sidecar split, borrowed move-run media, and offline `vis gc`.
 """
 
 from __future__ import annotations

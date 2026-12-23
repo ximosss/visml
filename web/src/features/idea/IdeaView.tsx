@@ -107,7 +107,7 @@ export function IdeaView({
   const [newRunAddress, setNewRunAddress] = useState('');
   const [createError, setCreateError] = useState<string | null>(null);
 
-  // Notes sidebar, global navigation, VS Code preview/split/source reader & copy-to-project state
+  // Notes sidebar, global navigation, preview/split reader & copy-to-project state
   const DEFAULT_NOTES_SIDEBAR_WIDTH = 288;
   const MIN_NOTES_SIDEBAR_WIDTH = 180;
   const MAX_NOTES_SIDEBAR_WIDTH = 520;

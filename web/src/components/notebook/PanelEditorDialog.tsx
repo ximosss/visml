@@ -15,7 +15,7 @@ import type {
   PanelGroupAggMode,
   PointAggregationMethod,
   SmoothMethod,
-} from '../../lib/extendedTypes';
+} from '../../lib/types';
 import { cn } from '../../lib/cn';
 import { getSeriesPalette, runColor, type XAxisFormatMode } from '../../lib/colors';
 import { metricScopeKey, type MetricScope } from '../../lib/metricScheduler';

@@ -1,4 +1,4 @@
-import type { StructuredFilterOp, StructuredFilterRule } from './extendedTypes';
+import type { StructuredFilterOp, StructuredFilterRule } from './types';
 
 // Both query APIs count Unicode code points. Samples send the raw column,
 // while episodes send the full path including the score/component prefix.

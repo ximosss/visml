@@ -16,7 +16,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import type { Api, IndexingProgress, LayoutPanel, Metric, Run, TableCatalogEntry, TableRowRecord, XAxis } from '../../lib/api';
-import type { TooltipMode } from '../../lib/extendedTypes';
+import type { TooltipMode } from '../../lib/types';
 import type { CrosshairSyncBus, HoverSyncBus } from '../../lib/chartSync';
 import { prettyMetricTitle } from '../../lib/lineChart';
 import type { CustomVizPanel } from '../../lib/panelBank';

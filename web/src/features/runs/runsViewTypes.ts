@@ -1,5 +1,5 @@
 import type { LayoutPanel } from '../../lib/api';
-import type { ChartStyle, LegendPosition } from '../../lib/extendedTypes';
+import type { ChartStyle, LegendPosition } from '../../lib/types';
 import type { NotebookBandSeries, NotebookSeries } from '../../lib/lineChart';
 import type { XAxisFormatMode } from '../../lib/colors';
 import type { ScalarBarItem } from '../../components/notebook/PanelCharts';

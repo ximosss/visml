@@ -1,4 +1,4 @@
-"""Regression tests for Phase 2 rollout, RL trace, comparison, and import data plane."""
+"""Regression tests for rollout traces, comparison, and import data plane."""
 
 from __future__ import annotations
 

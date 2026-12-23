@@ -2,21 +2,21 @@
 
 ## 1. Starting the Server & Notebook UI
 
-Default real data lives in `~/.vis-ml/` (override with `TRACKIO_DIR` or `vis --data-dir PATH` **before** importing the SDK).
+Experiment data is stored in `~/.vis-ml/` by default. Override it via `TRACKIO_DIR` or `vis --data-dir PATH` **before** importing the Python SDK.
 
 ```sh
-# Backend service (default: ~/.vis-ml, bound to 127.0.0.1:7861)
+# Check local environment and start the single-process server (127.0.0.1:7861)
 .venv/bin/vis doctor
 .venv/bin/vis serve
 
-# Development mode (isolated to current worktree's .local/data)
+# Hot-reload development mode (isolated to .local/data)
 make dev        # backend
-make dev-web    # Notebook UI (separate terminal, proxies /api/vis/v1)
+make dev-web    # Notebook UI in a separate terminal
 ```
 
-- `vis serve` runs a single-worker Starlette ASGI server (`service.lock`), serves the built Notebook SPA directly at `http://127.0.0.1:7861/` (resolved from `VISML_WEB_DIST` when set, repo `web/dist` in source checkouts, or packaged `visml/_web_dist` in wheel installs; `make dev-web` is only needed for Vite HMR), accepts only loopback `Host`/`Origin` requests (no local token), and exposes `/api/vis/v1/health`, `/api/vis/v1/schema`, and `/api/vis/v1/diagnostics`.
-- On HPC/cluster setups, place `TRACKIO_DIR` on local NVMe rather than NFS/Lustre/GPFS/FUSE; when a network filesystem is detected, Vis-ML automatically sets `PRAGMA mmap_size=0` and reports a warning in `vis doctor` (you can also set `TRACKIO_SQLITE_MMAP_SIZE=0` explicitly). Note that SQLite WAL `-shm` files still use shared memory mapping, so local NVMe remains strongly recommended for multi-process or cluster workloads.
-- For remote viewing on a training server, forward the loopback port over SSH (`ssh -L 7861:127.0.0.1:7861 ...`) or put an authenticated reverse proxy in front of `/api/vis/v1` (including WebSockets). Do not expose `vis serve` directly to untrusted networks.
+- `vis serve` runs a single-worker Starlette ASGI server (`service.lock`), hosts the built Notebook UI directly at `http://127.0.0.1:7861/` (resolved from `VISML_WEB_DIST`, source `web/dist`, or packaged `visml/_web_dist`), and exposes `/api/vis/v1/health`, `/api/vis/v1/schema`, and `/api/vis/v1/diagnostics`.
+- **Storage placement**: Place `TRACKIO_DIR` on local SSD/NVMe rather than NFS/Lustre/GPFS/FUSE. When a network filesystem is detected, Vis-ML automatically disables SQLite mmap (`PRAGMA mmap_size=0`, also configurable via `TRACKIO_SQLITE_MMAP_SIZE=0`) and warns in `vis doctor`, though SQLite WAL shared memory (`-shm`) still works best on local disks.
+- **Remote access**: `vis serve` enforces loopback `Host`/`Origin` checks with no local token. Forward the port over SSH (`ssh -L 7861:127.0.0.1:7861 ...`) or place an authenticated reverse proxy (with WebSocket support) in front of `/api/vis/v1`.
 
 ---
 
@@ -44,9 +44,9 @@ with wandb.init(
     run.summary["checked"] = True
 ```
 
-- Supports stable IDs, `resume="allow"|"must"|"never"`, config updates, summary reducers (`min`/`max`/`mean`/`last`/`none`), `commit=False` accumulation, `finish(exit_code=...)`, `disabled` mode, `trackio.Table`, `Image`/`Audio`/`Video`, and `Trace`.
-- Automatic provenance captures command, Git commit, dirty flag, and bounded diff (`Settings(disable_git=True)` disables it). Do not log secrets in configs, commands, or diffs.
-- `run.flush()` waits for the background writer; inspect `run.write_failures` / `run.last_persisted_step`. Failed SQLite writes fall back to the local JSONL recovery inbox and are replayed by `vis serve`.
+- Supports stable run IDs, `resume="allow"|"must"|"never"`, config updates, summary reducers (`min`/`max`/`mean`/`last`/`none`), `commit=False` accumulation, `finish(exit_code=...)`, `disabled` mode, `trackio.Table`, `Image`/`Audio`/`Video`, and `Trace`.
+- Provenance automatically records command, Git commit, dirty status, and a bounded diff (`Settings(disable_git=True)` disables it). Avoid logging secrets in configs, commands, or diffs.
+- Call `run.flush()` to wait for the background writer; inspect `run.write_failures` or `run.last_persisted_step`. Transient SQLite write failures fall back to `<data_dir>/inbox/` JSONL fragments and are replayed automatically by `vis serve`.
 
 ### Process Console Capture
 
@@ -57,7 +57,7 @@ with wandb.init(
 
 ### Local Multiprocess Recording (`shared` Mode)
 
-Multiple local POSIX processes can log into the same run ID without a running server:
+Multiple local POSIX processes can record into the same run ID without a running server:
 
 ```python
 run = wandb.init(
@@ -73,8 +73,8 @@ run = wandb.init(
 )
 ```
 
-- Secondary processes pass the same `project`/`id` with distinct `x_label` and `x_primary=False`; designate one finisher with `x_update_finish_state=True`.
-- `x_primary` owns canonical config/name; global terminal status settles only after all registered producers exit. Explicit `log(step=...)` and cross-machine SQLite WAL are not supported.
+- Secondary processes pass the same `project` and `id` with distinct `x_label` and `x_primary=False`; designate one finisher with `x_update_finish_state=True`.
+- `x_primary` owns canonical config and run name; terminal status settles only once all registered producers exit. Explicit `log(step=...)` and cross-machine SQLite WAL sharing are not supported.
 
 ### Multimodal Rollout Episodes
 
@@ -105,16 +105,15 @@ with EpisodeWriter(run=run, max_pending=4) as writer:
     writer.flush()
 ```
 
-- Each item in `messages` must have exact keys `{"turn", "role", "content"}` ordered by non-decreasing nonnegative integer `turn`, with `role` in `{"system", "user", "assistant", "tool"}` and `content` as either a string or a list of `{"type": "text", "text": ...}` / `{"type": "media", "kind": ..., "path"|"resource_id": ...}` parts.
-- Batches are validated on the calling thread, spooled atomically under `<data_root>/inbox/episodes/` (`durable=True` by default), and replayed idempotently on restart (`visml.replay_episode_spool()`).
-- Limits per batch: 256 episodes / 64 MiB encoded; per episode: 16 MB / 131,072 tokens / 64 numeric streams (streams ≥ 256 tokens are transparently compressed).
-- Existing `trackio.Trace` records appear automatically alongside episodes in Rollouts → `Traces`; `trackio.Table` and standalone media appear in Rollouts → `Samples` (compact summary tables also render inline in `Metrics`).
+- **Message schema**: Each entry in `messages` has exact keys `{"turn", "role", "content"}` ordered by non-decreasing nonnegative integer `turn`, with `role` in `{"system", "user", "assistant", "tool"}` and `content` as either a string or a list of `{"type": "text", "text": ...}` / `{"type": "media", "kind": ..., "path"|"resource_id": ...}` parts.
+- **Durability & limits**: Batches are validated on the calling thread, spooled atomically to `<data_dir>/inbox/episodes/` (`durable=True` by default), and replayed idempotently on restart (`visml.replay_episode_spool()`). Limits: 256 episodes / 64 MiB per batch; 16 MB / 131,072 tokens / 64 numeric streams per episode.
+- **Unified Rollouts view**: Native `trackio.Trace` records appear alongside episodes under Rollouts → `Traces`; `trackio.Table` and media logs appear under Rollouts → `Samples` (compact summary tables also render inline in `Metrics`).
 
 ---
 
-## 3. CLI & External Coding Agent Integration
+## 3. CLI & Coding Agent Integration
 
-`vis` talks to `VISML_URL` (default `http://127.0.0.1:7861`), and core read/write commands accept `--offline` (with optional `--data-dir`) when no server is running.
+`vis` connects to `VISML_URL` (default `http://127.0.0.1:7861`), and core commands support `--offline` (with optional `--data-dir`) when no server is running.
 
 ```sh
 # Discovery & queries
@@ -133,7 +132,7 @@ vis table query llm-rl-math --key eval/samples --sort-by step --descending --lim
 vis episode list llm-rl-math --include-native --search-content --search timeout --live
 vis artifact list llm-rl-math
 
-# Direct Markdown Notes & Ideas (auto-committed to local Git)
+# Markdown Notes & Ideas (auto-committed to local Git)
 vis note list --project llm-rl-math
 vis note write --path projects/llm-rl-math/notes/findings.md --file findings.md
 vis idea list llm-rl-math
@@ -142,26 +141,27 @@ vis idea create llm-rl-math --file idea.json
 vis idea update llm-rl-math --file update.json
 ```
 
-External coding agents (Codex, Claude Code, Antigravity, etc.) use [`.agents/skills/visml/SKILL.md`](../.agents/skills/visml/SKILL.md) (also packaged at `visml/skill/SKILL.md`) to discover these commands and write conclusions directly back into `<data_dir>/notes/`.
+Coding agents use [`.agents/skills/visml/SKILL.md`](../.agents/skills/visml/SKILL.md) (also bundled at `visml/skill/SKILL.md`) to discover these commands and write findings directly into `<data_dir>/notes/`.
 
 ---
 
-## 4. Notebook UI Overview
+## 4. Notebook UI Guide
 
-- **FrontPage & Overview**: Switch recent projects, edit project name/brief/repo path, manage Run Groups, and jump straight into Workspace comparisons.
-- **Ideas & Notes (`#/p/{p}/idea`)**: Multi-board Thought Blocks (**Board / List / Lineage**) persisted in `projects/{p}/.visml-boards.md`, paired with a global/project Markdown tree, split reader, and live editor.
-  - **Draft recovery**: Closing a card flushes edits without discarding the session. Unacknowledged content is stored in IndexedDB for same-tab reload recovery, scoped by data root, project and card. Reopen the card after a reload. Conflicting edits remain available for review. Disjoint field or line changes merge automatically, but stale accept/drop decisions require a fresh review. If browser storage is disabled, keep the tab open until saved.
-  - **Human-in-the-loop review**: Idea cards surface structured **Hypothesis** & **Conclusion** fields with clickable `vis://` evidence pills, enter **Needs review** once linked runs complete, and support one-click **Accept & conclude** / **Drop** decisions with serialized CAS saves (combined frontmatter + Markdown body commit without losing edits typed while a save is in flight).
+- **FrontPage & Overview**: Switch recent projects, edit project metadata (name, brief, repo path, primary metric, target, baseline), manage Run Groups, and jump straight into Workspace views.
+- **Ideas & Notes (`#/p/{p}/idea`)**:
+  - Multi-board Idea cards (**Board / List / Lineage**) paired with a global/project Markdown tree, image asset browser, split reader, and live KaTeX-enabled editor.
+  - **Review workflow**: Cards track structured **Hypothesis** and **Conclusion** fields with clickable `vis://` evidence pills. When linked runs complete, cards enter **Needs review** so you can verify evidence and **Accept & conclude** or **Drop** in one click.
+  - **Safe draft recovery**: Unsaved card edits flush automatically on close and persist in browser IndexedDB for same-tab reload recovery (scoped per data root, project, and card). Concurrent edits to disjoint fields merge automatically; conflicting changes or stale review decisions are surfaced for manual resolution rather than silently overwritten.
 - **Workspace (`#/p/{p}/workspace/{metrics|rollouts|artifacts}`)**:
-  - **Shared 4-layer Run Explorer**: Group/Working Set scope → multi-rule filter/group/sort → hover Eye visibility & Solo Focus → Checkbox batch actions.
-  - **Metrics**: Auto-sectioned charts with SwanLab 16-color matte palette, drag-and-drop panel/section ordering, live-preview Panel Editor, inline summary tables, Seed Aggregate bands (adaptive display sampling with exact `peak_std` computed across all common observations in the selected range), cross-project `vis://` range/single-step jumps (selectors address logged internal `step` indices), and click-step jump to Rollouts.
-  - **Rollouts**: Unified `Traces` (raw verbatim collapsible Trace Viewer + token heatmaps) and `Samples` (lazy-loaded collapsible multimodal tables backed by hot/cold split `samples-v2` sidecars) with row-centric side-by-side comparison and live snapshot paging.
-  - **Artifacts**: Local model/dataset versions, aliases, sizes, and run input/output lineage.
-- **Open in Tab**: Panels, tables, runs, traces, samples, and side-by-side comparisons open as self-contained URL tabs (`#/p/{p}/run/{r}`, `#/p/{p}/view/{kind}?...`) that survive browser refreshes.
+  - **Run Explorer**: Filter, group, sort, toggle hover visibility / solo focus, and run batch actions across runs and groups.
+  - **Metrics**: Auto-sectioned curves with a 16-color matte palette, drag-and-drop layout ordering, live-preview panel editor, inline summary tables, range-aligned seed aggregation bands (exact statistics computed across all common observations in range before display downsampling), `vis://` metric evidence jumps, and click-step jumps to Rollouts.
+  - **Rollouts**: Unified `Traces` (verbatim collapsible message/tool viewer + token heatmaps) and `Samples` (indexed multimodal tables) with side-by-side row comparison and append-stable live paging.
+  - **Artifacts**: Local model and dataset versions, aliases, sizes, and run input/output lineage.
+- **Open in Tab**: Panels, tables, runs, traces, samples, and comparisons can be opened in self-contained URL tabs (`#/p/{p}/run/{r}`, `#/p/{p}/view/{kind}?...`) that survive browser refreshes.
 
 ---
 
-## 5. Import, Backup, Bundles & Offline Run Moves
+## 5. Import, Backup, Bundles, GC & Run Moves
 
 ### Read-Only W&B Export & Import (requires `--extra vis-import`)
 
@@ -177,20 +177,20 @@ vis import-job create llm-rl-math --file /private/run.jsonl
 vis import-job run llm-rl-math --id IMPORT_ID --batch-size 1000
 ```
 
-### Offline Backup, Project Bundles, Garbage Collection & Cross-Project Moves
+### Offline Storage Operations
 
-Stop `vis serve` and all training writers before running offline storage operations:
+Stop `vis serve` and all training writers before running offline maintenance commands:
 
 ```sh
 # Full data-root backup & atomic restore to a new directory
 vis --data-dir ~/.vis-ml backup --output /private/visml-backup.tar
 vis restore --file /private/visml-backup.tar --destination /private/restored-data
 
-# Single-project portable bundle
+# Portable single-project bundle
 vis --data-dir ~/.vis-ml export-project llm-rl-math --output /private/project.tar
 vis import-project --file /private/project.tar --destination /private/new-root
 
-# Offline garbage collection & SQLite freelist reclamation
+# Offline garbage collection & SQLite page reclamation
 vis --data-dir ~/.vis-ml gc --dry-run
 vis --data-dir ~/.vis-ml gc llm-rl-math
 vis --data-dir ~/.vis-ml gc --full-vacuum
@@ -201,9 +201,12 @@ vis --data-dir ~/.vis-ml recover-moves
 vis doctor --check-storage
 ```
 
-- Backups exclude `.visml-cache/` (rebuilt automatically on demand).
-- `vis gc` requires an idle data root (no active `vis serve`, no active SQLite writers, no pending run moves, and no unreplayed `inbox/` JSONL or episode spool batches). It scans **every** top-level project database before sweeping orphaned `media/`, `.visml-blobs/sha256/`, `.visml-resources/sha256/`, `artifacts/<project>/blobs/sha256/` (including `.partial.` uploads), and stale `.visml-cache/` sidecars—protecting Trackio native media, `vis.media`, multimodal episode media (`{"type": "media", "path": ...}`), `pending_uploads`, and cross-project borrowed media from `move-run`—then reclaims SQLite freelist pages via `PRAGMA incremental_vacuum` (or full `VACUUM` with `--full-vacuum`, which also rotates `vis_db_instance` and clears rollout sidecars so renumbered `rowid`s rebuild cleanly).
-- Preview and execution return the same per-file `plan` format with paths, categories, sizes, decisions and reasons. Only `orphan` entries are deleted. GC checks physical identities as well as logical paths and run IDs. Network and unidentified filesystems support preview only. Keep the root idle throughout, including external file writers. Changes detected at preflight abort deletion. Deletion is irreversible.
-- GC keeps files written by `trackio.save(project=...)` even before a project database exists. Native console logs remain under the source project while a move redirect identifies the run.
-- Standalone project bundles include media referenced by moved episodes (inline, zlib-compressed, and CAS-externalized payloads); imported bundles validate borrowed media directly against the imported database without requiring the original source database. Keep the source media directory available until export completes.
-- Run moves leave multi-hop `vis://` redirects and reserve deleted destination IDs to prevent silent reuse.
+**Operational guarantees & caveats:**
+
+- **Backups & project bundles**: Whole-root backups exclude disposable `.visml-cache/` sidecars (rebuilt on demand). Project bundles package all project media—including media referenced by moved runs and episodes—so imported projects are self-contained without requiring the original source database. Keep source media intact until export completes.
+- **Offline garbage collection (`vis gc`)**:
+  - Requires an idle data root (no active `vis serve`, writers, pending run moves, or unreplayed `inbox/` items) and scans every project database before removing unreferenced media, episode blobs, resources, artifact blobs, or stale caches.
+  - Protects `trackio.save()` files (even before a project DB exists), pending uploads, console logs for moved runs, and cross-project borrowed media.
+  - `--dry-run` and execution return the same per-file `plan` (`keep` vs `orphan`); only `orphan` entries are deleted, and preflight change detection aborts deletion if external modifications occur. Network or unidentified filesystems support `--dry-run` preview only. Deletion is irreversible.
+  - Reclaims SQLite freelist pages via incremental vacuum by default, or full `VACUUM` with `--full-vacuum` (which also invalidates rollout sidecars so they rebuild cleanly).
+- **Cross-project run moves**: Leave `vis://` redirects (including multi-hop chains) and reserve moved destination IDs to prevent accidental reuse.

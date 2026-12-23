@@ -8,7 +8,7 @@
   <h1>Vis-ML</h1>
 
   <p><strong>人类理解并决策，Agent 执行。Vis-ML 提供你理解实验所需的一切。</strong></p>
-  <p>本地优先的实验追踪、Rollout 轨迹检视与 Markdown 研究笔记——基于 Trackio 构建，面向个人机器学习研究者。</p>
+  <p>面向个人机器学习研究者的本地优先实验追踪、Rollout 轨迹检视与 Git 托管 Markdown 研究笔记工作区。</p>
 
   <p>
     <a href="https://github.com/ximosss/visml/actions/workflows/visml-ci.yml"><img src="https://github.com/ximosss/visml/actions/workflows/visml-ci.yml/badge.svg" alt="VisML CI" /></a>
@@ -40,12 +40,12 @@
   <sub>Overview 总览 &rarr; Metrics（分组 Run 与交互悬停）&rarr; Rollouts（轨迹检视器与 token 热力图）&rarr; Ideas 看板与 Git 托管的 Markdown 研究笔记。</sub>
 </p>
 
-Vis-ML 是一款轻量、自包含的云端实验追踪平台替代方案，专为个人科研工作流设计：
+Vis-ML 是一款自包含、本地优先的云端实验追踪替代方案：
 
-- **本地优先的 SQLite 存储。** 训练脚本直接将标量指标、配置、摘要、表格、媒体文件与 Rollout Episode 写入 `~/.vis-ml/`——无需云端账号，训练期间也不必启动服务。
-- **熟悉的 Python 记录方式。** 基于 [Trackio](https://github.com/gradio-app/trackio)（`trackio@0.45.1`）分支构建，保留 `import trackio as wandb` 基础用法，并支持本地多进程 `shared` 模式与防崩溃落盘缓冲的 `EpisodeWriter`。
-- **为深度检视而生，而非堆砌仪表盘。** 暖纸/静墨（Warm-paper / quiet-ink）笔记风界面，提供分组曲线、交互式 Run 对比、支持 token 级数值热力图的可折叠 RL/LLM Rollout 轨迹，以及多模态样本表格。
-- **原生面向 Coding Agent。** Coding Agent（Codex、Claude Code、Antigravity 等）可通过 [`.agents/skills/visml/SKILL.md`](.agents/skills/visml/SKILL.md) 调用 `vis` CLI（实时 HTTP 或 `--offline` 离线模式）查询指标、轨迹与差异，并将结论直接写入 Git 托管的 Markdown 笔记与 Idea 卡片。
+- **零基础设施的本地存储。** 训练脚本直接将标量、配置、摘要、表格、媒体与 Rollout Episode 写入 `~/.vis-ml/` 下的本地 SQLite——无需云端账号，训练期间也不必启动服务。
+- **熟悉的 Python 记录体验。** 基于 [Trackio](https://github.com/gradio-app/trackio)（`trackio@0.45.1`）分支构建，保留 `import trackio as wandb` 核心用法，并扩展本地多进程 `shared` 模式与防崩溃落盘的 `EpisodeWriter`。
+- **为深度检视而生。** 笔记风 Web 界面，支持分组曲线、精确 Run 对比、多种子聚合置信带、支持 token 级数值热力图的可折叠 RL/LLM Rollout 轨迹，以及多模态样本表格。
+- **原生面向 Coding Agent。** Coding Agent 通过 [`.agents/skills/visml/SKILL.md`](.agents/skills/visml/SKILL.md) 调用 `vis` CLI（实时 HTTP 或 `--offline` 离线模式）检索指标、差异与轨迹，并将结论直接写入本地 Git 管理的纯 Markdown 笔记与 Idea 卡片。
 
 ## 快速开始
 
@@ -56,31 +56,26 @@ Vis-ML 是一款轻量、自包含的云端实验追踪平台替代方案，专�
 git clone https://github.com/ximosss/visml.git && cd visml
 make install
 
-# 2. 以隔离开发模式启动（两个终端；数据保存在 .local/data）
-make dev         # 后端服务，绑定 127.0.0.1
-make dev-web     # Notebook UI，代理 /api/vis/v1
-```
-
-如需查看 `~/.vis-ml/` 中的真实实验数据（可通过 `TRACKIO_DIR` 或 `--data-dir` 覆盖），构建一次前端后直接启动 `vis serve` 即可（单进程内置托管 UI，访问 `http://127.0.0.1:7861`）：
-
-```bash
+# 2. 构建一次 Web UI 并启动本地服务（默认读取 ~/.vis-ml/）
 make build-web
 .venv/bin/vis doctor
 .venv/bin/vis serve     # http://127.0.0.1:7861
 ```
 
+如需热重载开发模式（数据隔离在 `.local/data`），在两个终端分别运行 `make dev` 与 `make dev-web`。
+
 > 若在远程训练机上运行，请通过 SSH 转发回环端口（`ssh -L 7861:127.0.0.1:7861 ...`）。详见 [SECURITY.md](SECURITY.md)。
 
 ## 核心功能
 
-| 模块 | 核心特性 | 底层实现 |
-|---|---|---|
-| **Overview（总览）** | 项目简介、核心指标与目标值、基线 Run，以及 Run Group 快捷入口 | `<project>.db`（`vis_project_info`、`vis_groups`） |
-| **Metrics（指标）** | 自动分区的 ECharts 曲线、16 色哑光调色板、4 层 Run Explorer、自定义 Panel Editor、精确对齐 x 轴差值、支持范围缩放与 `peak_std` 峰值的多种子聚合，以及跨项目 `vis://` 跳转 | 写入时列式分块 + 可随时重建的 `.visml-cache/` 侧车缓存 |
-| **Rollouts（轨迹与样本）** | 统一的 `Traces`（原文消息/工具调用检视器 + token 流热力图）与 `Samples`（可索引多模态表格、逐行并排对比） | `vis_episodes` + >64 KiB CAS `.visml-blobs/`、冷热拆分 `samples-v2`、FTS5 全文检索与 Range 流式媒体 |
-| **Artifacts（产物）** | 本地模型/数据集版本、别名、体积与 Run 输入/输出血缘追踪 | Trackio registry + `vis_resources` |
-| **Ideas & Notes（想法与笔记）** | 多看板 Idea 卡片（`Board` / `List` / `Lineage`），具备 **Needs review** 人工复核闭环、可点击 `vis://` 证据胶囊与分屏 Markdown 阅读/编辑器 | `<data_dir>/notes/` 下的纯 Markdown 文件，带 stat 缓存、CAS 串行保存与自动 Git 提交 |
-| **CLI & Ops（命令行与运维）** | `vis` CLI（HTTP + `--offline`）、内置 SPA 托管、只读 W&B 导出/导入、离线备份、可迁移项目打包、`vis gc` 垃圾回收、网络盘守卫，以及可崩溃恢复的 Run 移动 | `visml/cli.py`、`visml/imports.py`、`visml/backup.py`、`visml/gc.py`、`visml/run_moves.py` |
+| 模块 | 核心能力 |
+|---|---|
+| **Overview（总览）** | 项目简介、主指标与目标值、基线 Run 以及 Run Group 快捷入口 |
+| **Metrics（指标）** | 自动分区交互曲线、4 层 Run Explorer、自定义面板编辑器、精确 x 轴 Run 对比、范围对齐的多种子聚合带，以及跨项目 `vis://` 跳转 |
+| **Rollouts（轨迹与样本）** | 统一的 `Traces`（原文消息/工具调用检视器 + token 热力图）与 `Samples`（可索引多模态表格、逐行并排对比与流式媒体） |
+| **Artifacts（产物）** | 本地模型与数据集版本、别名、体积以及 Run 输入/输出血缘 |
+| **Ideas & Notes（想法与笔记）** | 多看板 Idea 卡片（`Board` / `List` / `Lineage`），具备 **Needs review** 人工复核闭环、可点击 `vis://` 证据胶囊，以及支持本地图片资源的分屏 Markdown 阅读/编辑器 |
+| **CLI & Ops（命令行与运维）** | `vis` CLI（HTTP + `--offline`）、只读 W&B 导入、全量离线备份/恢复、单项目可迁移打包、离线垃圾回收（`vis gc`）与可崩溃恢复的跨项目 Run 移动 |
 
 ## Python SDK
 
@@ -130,7 +125,7 @@ vis runs grpo-math-7b --sort-by summary.eval/math500 --limit 10
 vis compare grpo-math-7b sft-baseline grpo-kl001-s1 --keys eval/math500,train/loss --include-code
 vis episode list grpo-math-7b --search-content --search "roots-of-unity"
 
-# 撰写研究笔记并更新 Idea 卡片（自动提交至本地 Git）
+# 撰写研究笔记并管理 Idea 卡片（自动提交至本地 Git）
 vis note write --path projects/grpo-math-7b/notes/kl-findings.md --file findings.md
 vis idea list grpo-math-7b
 ```
@@ -138,22 +133,22 @@ vis idea list grpo-math-7b
 ## 目录结构
 
 ```text
-visml/          领域服务、/api/vis/v1 HTTP/WS、vis CLI、侧车缓存与内置 Skill 副本
-trackio/        运行时 Trackio 分支（SDK、SQLite 事实表、ASGI、薄 _spi.py 钩子）
+visml/          领域服务、HTTP/WS 服务、vis CLI、侧车缓存与内置 Skill
+trackio/        Trackio 分支（Python SDK、SQLite 事实表、ASGI 基座、薄 _spi.py 钩子）
 web/            Notebook 工作区单页应用（Vite + React + TypeScript + Tailwind v4 + ECharts）
-.agents/        Vis-ML Agent Skill（.agents/skills/visml/SKILL.md）
-assets/         README 展示素材（演示 GIF 与深浅色自适应 SVG Logo）
-scripts/        Makefile 开发、worktree、Git hook、版本与文档链接检查脚本
+.agents/        Agent Skill 定义（.agents/skills/visml/SKILL.md）
+assets/         README 演示 GIF 与深浅色自适应 SVG Logo
+scripts/        开发、worktree、Git hook、版本与文档链接检查脚本
 tests/          全量离线回归测试套件（visml/、infra/、unit/）
-benchmarks/     可选的 k6 并发压测套件与 4 类工作负载性能分析器
+benchmarks/     可选的延迟、内存与 k6 并发基准测试
 docs/           ARCHITECTURE.md · USAGE.md · DEVELOPMENT.md
 ```
 
 ## 相关文档
 
-- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — 代码地图、前后端严格分层边界、干净 v1 存储不变量与扩展指南
-- [docs/USAGE.md](docs/USAGE.md) — SDK 记录、`shared` 模式、多模态 Rollout、`vis` CLI、W&B 导入、备份、`vis gc` 与离线 Run 移动
-- [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) — `Makefile` 固定入口、隔离 worktree 工作流、CI 门禁、打包与基准测试
+- [docs/USAGE.md](docs/USAGE.md) — 服务启动、Python SDK、Rollout Episode、`vis` CLI、Notebook UI、W&B 导入、备份、GC 与 Run 移动
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — 系统架构、端到端数据流、代码地图、核心不变量与扩展指南
+- [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) — `Makefile` 入口、worktree 工作流、CI 门禁、打包与基准测试
 - [`.agents/skills/visml/SKILL.md`](.agents/skills/visml/SKILL.md) · [CONTRIBUTING.md](CONTRIBUTING.md) · [AGENTS.md](AGENTS.md) · [SECURITY.md](SECURITY.md)
 
 ## 许可证与致谢

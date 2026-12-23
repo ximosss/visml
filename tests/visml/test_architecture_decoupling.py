@@ -1,14 +1,15 @@
-"""Axiomatic Design decoupling & contract-boundary regression suite.
+"""Module dependency DAG and cross-domain isolation regression suite.
 
-Guards the structural DAG invariant (zero multi-node SCCs in `visml/`) and every
-isolated cross-functional boundary:
-- F05/F06: Metric snapshot truth vs CAS-guarded cache publication (2x2 matrix)
-- F07/F11: Guarded independences (comparison != chart cache; notes != runs)
-- F08: Table versioning decoupled from scalar-only appends & tracking internals
-- F13: Layout commit receipt decoupled from post-commit catalog failures
-- F15: Composite version vectors & zero unrelated Idea recomputation on layout R/W
-- F16: WebSocket metric notifications isolated from workspace/Idea failures
-- F17: Overview summary decoupled from online table_catalog full scan & ideas.snapshot
+Guards the structural acyclic dependency invariant (zero multi-node SCCs in
+`visml/` and zero static `trackio -> visml` imports) alongside domain isolation
+boundaries:
+- Metric snapshot truth vs CAS-guarded cache publication
+- Independent comparison and plain Markdown notes paths
+- Table versioning decoupled from scalar-only appends
+- Layout commit receipt decoupled from post-commit catalog failures
+- Composite subscription version vectors and layout/idea isolation
+- WebSocket metric notifications isolated from workspace/idea failures
+- Overview summary decoupled from online table_catalog full scan & ideas.snapshot
 """
 
 from __future__ import annotations
@@ -86,7 +87,7 @@ def test_visml_module_import_graph_is_strict_dag():
     assert _multi_node_sccs(top_edges) == []
     assert _multi_node_sccs(all_edges) == []
 
-    # Key architectural boundaries from target design matrix:
+    # Key architectural layer boundaries:
     assert all_edges["storage"].issubset({"admission", "projections", "read_guard"})
     assert all_edges["projections"] == set()
     assert all_edges["sidecar"] == set()
@@ -482,12 +483,12 @@ def test_guarded_independences_comparison_and_plain_notes(experiment):
 
 
 # ---------------------------------------------------------------------------
-# A0–A5 Complete Decoupling Acceptance Gates (G01–G13)
+# Cross-Package & Storage Isolation Invariants
 # ---------------------------------------------------------------------------
 
 
 def test_cross_package_trackio_visml_has_zero_sccs():
-    """A5: No cross-package dependency cycles between `trackio` and `visml`."""
+    """No cross-package dependency cycles between `trackio` and `visml`."""
     root = Path(__file__).resolve().parents[2]
     src: dict[str, ast.AST] = {}
     for pkg in ("visml", "trackio"):
@@ -541,10 +542,10 @@ def test_trackio_package_has_zero_static_visml_imports():
     assert offenders == [], f"Found static trackio->visml imports: {offenders}"
 
 
-def test_a0_commit_boundary_failed_write_replay_idempotency_and_idle_skip(
+def test_commit_boundary_failed_write_replay_idempotency_and_idle_skip(
     isolated_storage,
 ):
-    """G01 / A0: Uncommitted values stay in training-side summary only; replay is idempotent; idle ticks skip DB writes."""
+    """Uncommitted values stay in training-side summary only; replay is idempotent; idle ticks skip DB writes."""
     import trackio
     from trackio import fragments
     from trackio.sqlite_storage import SQLiteStorage
@@ -620,8 +621,8 @@ def test_a0_commit_boundary_failed_write_replay_idempotency_and_idle_skip(
     run.finish()
 
 
-def test_a1_legacy_poisoned_v1_series_cache_is_never_trusted(isolated_storage):
-    """G05 / A1: Legacy poisoned vis_series_cache* rows are ignored; v3 rebuilds exact stats."""
+def test_untrusted_in_db_series_cache_rows_are_ignored(isolated_storage):
+    """Stale or poisoned in-DB vis_series_cache* rows are ignored; sidecar rebuilds exact stats."""
     import zlib
 
     import orjson
@@ -701,8 +702,8 @@ def test_a1_legacy_poisoned_v1_series_cache_is_never_trusted(isolated_storage):
     assert b_after["statistics"]["mean"] == pytest.approx(5.0)
 
 
-def test_a2_chunked_delta_above_2000_and_shared_lock_budget(isolated_storage):
-    """G06 / A2: Appending >2000 rows uses chunked delta (0 full rescans); held write lock has bounded total wait."""
+def test_chunked_delta_above_2000_and_shared_lock_budget(isolated_storage):
+    """Appending >2000 rows uses chunked delta (0 full rescans); held write lock has bounded total wait."""
     import time
 
     from visml import series_cache
@@ -769,10 +770,10 @@ def test_a2_chunked_delta_above_2000_and_shared_lock_budget(isolated_storage):
     assert elapsed < 1.0
 
 
-def test_a3_readonly_table_summary_and_cross_project_idea_double_check(
+def test_readonly_table_summary_and_cross_project_idea_double_check(
     isolated_storage,
 ):
-    """G07 & G09 / A3: Cold read_table_summary never fakes 0 or scans; cross-project interleaving converges."""
+    """Cold read_table_summary never fakes 0 or scans; cross-project interleaving converges."""
     from visml.storage import project_path
 
     for proj in ("outer", "inner"):
@@ -837,8 +838,8 @@ def test_a3_readonly_table_summary_and_cross_project_idea_double_check(
     assert observed_after == [actual] * 5
 
 
-def test_a4_lightweight_layout_commit_and_read_independent_of_catalog(experiment):
-    """G10 / A4: include_catalog=false commits & reads saved layout even when catalog is unavailable."""
+def test_lightweight_layout_commit_and_read_independent_of_catalog(experiment):
+    """include_catalog=false commits & reads saved layout even when catalog is unavailable."""
     p = "test-project"
     client = TestClient(create_app(lock=False), base_url="http://localhost")
     body = {
@@ -865,8 +866,8 @@ def test_a4_lightweight_layout_commit_and_read_independent_of_catalog(experiment
     client.close()
 
 
-def test_a5_cold_delete_and_restore_instance_rotation(isolated_storage, tmp_path):
-    """G12 / A5: Unified manifest cleans all derived projections; delete+recreate & backup restore rotate identity."""
+def test_cold_delete_and_restore_instance_rotation(isolated_storage, tmp_path):
+    """Unified manifest cleans all derived projections; delete+recreate & backup restore rotate identity."""
     from trackio.sqlite_storage import SQLiteStorage
     from visml import backup
     from visml.projections import DERIVED_PROJECTIONS
@@ -1549,18 +1550,18 @@ def test_contracts_limits_and_workspace_sections_match_frontend(experiment):
     assert _ts_int("maxPoints") == contracts.MAX_METRIC_QUERY_POINTS
     assert _ts_int("maxBudget") == contracts.MAX_METRIC_QUERY_BUDGET
 
-    # Subscriptions section keys must match contracts.WORKSPACE_SECTION_KEYS and coreTypes.ts
+    # Subscriptions section keys must match contracts.WORKSPACE_SECTION_KEYS and types/common.ts
     state_sections = set(subscriptions.state("test-project")["sections"].keys())
     assert state_sections == set(contracts.WORKSPACE_SECTION_KEYS)
 
-    core_types_src = (root / "web" / "src" / "lib" / "coreTypes.ts").read_text(
+    common_types_src = (root / "web" / "src" / "lib" / "types" / "common.ts").read_text(
         encoding="utf-8"
     )
     sec_match = re.search(
         r"export const WORKSPACE_SECTION_KEYS\s*=\s*\[(?P<body>[^\]]+)\]",
-        core_types_src,
+        common_types_src,
     )
-    assert sec_match is not None, "WORKSPACE_SECTION_KEYS missing in coreTypes.ts"
+    assert sec_match is not None, "WORKSPACE_SECTION_KEYS missing in types/common.ts"
     ts_sections = re.findall(r"['\"]([a-z_]+)['\"]", sec_match.group("body"))
     assert tuple(ts_sections) == contracts.WORKSPACE_SECTION_KEYS
 

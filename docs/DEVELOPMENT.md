@@ -1,10 +1,10 @@
 # Vis-ML Development Guide
 
-Authoritative workflow rules live in [AGENTS.md](../AGENTS.md). Use the root `Makefile` for every install, dev, check, test, and build action—do not maintain parallel scripts.
+Hard repository rules live in [AGENTS.md](../AGENTS.md). Use the root `Makefile` for every install, dev, check, test, and build action—do not maintain parallel scripts.
 
 ## 1. Prerequisites & Setup
 
-- **Python**: `>=3.11` supported; development & CI pin `.python-version` (`3.13`).
+- **Python**: `>=3.11` supported; development and CI pin `.python-version` (`3.13`).
 - **uv**: installed on `PATH` (or `~/.local/bin/uv`).
 - **Node.js**: `.node-version` (`22.23.5` in CI; supports Node `>=22.13 <23` or `24.x`) and `npm`.
 - **Git** and **GNU make**.
@@ -19,7 +19,7 @@ make worktree-check
 
 Each worktree owns its own `.venv` and `web/node_modules` (symlinked or cross-checkout editable installs are rejected).
 
-- Adding Python dependencies: `uv add <pkg> --exclude-newer=<YYYY-MM-DD at least 7 days ago>` (default sync is always `--frozen`, skipping upstream `trackio/frontend` npm build via `SKIP_FRONTEND_BUILD=1`).
+- Adding Python dependencies: `uv add <pkg> --exclude-newer=<YYYY-MM-DD at least 7 days ago>` (default sync is always `--frozen` with `SKIP_FRONTEND_BUILD=1`).
 - Adding frontend dependencies: `cd web && npm add --before=<YYYY-MM-DD at least 7 days ago> <pkg>` (CI installs via `npm ci`).
 
 ---
@@ -65,7 +65,7 @@ Before removing a completed worktree, run `make clean` inside the worktree, then
 
 ### Schema Policy
 
-Project databases initialize from the `v1` baseline in `visml/storage.py::SCHEMA`, validated by SHA-256 checksum in `vis_migrations`:
+Project databases initialize from `SCHEMA` (version 1) in `visml/storage.py`, verified by SHA-256 checksum in `vis_migrations`:
 - Never edit applied migration DDL; append new migration versions (`v2`, `v3`, ...) for future schema changes.
 - Register every table with a `run_id` column in `visml/projections.py::RUN_TABLE_SPECS`.
 
@@ -81,8 +81,9 @@ make ci
 ```
 
 Packaging behavior (`hatch_build.py`):
-- Editable installs (`make install`) do **not** copy a static `visml/_web_dist` snapshot into `.venv`; `vis serve` serves `web/dist` live from the checkout.
-- Standard wheels and sdists bundle built `web/dist` into `visml/_web_dist` (installing frontend dev dependencies via `npm ci --include=dev` even under `NODE_ENV=production`). Building a wheel from an sdist that already contains `visml/_web_dist` works offline without Node/npm.
+- Editable installs (`make install`) do not copy a static `visml/_web_dist` snapshot into `.venv`; `vis serve` serves `web/dist` live from the checkout.
+- Standard wheels and sdists build `web/` and bundle `web/dist` into `visml/_web_dist`. Building a wheel from an sdist that already contains `visml/_web_dist` works offline without Node/npm.
+- The upstream Trackio Svelte frontend (`trackio/frontend/`) is skipped by default during builds; pass `BUILD_TRACKIO_FRONTEND=1` only if you explicitly need to build it.
 - To build a local wheel reusing an existing `web/dist` without running npm:
 
 ```sh

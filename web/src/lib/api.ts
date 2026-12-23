@@ -1,26 +1,17 @@
 import type {
-  ConnectionStatus, Metric, MetricQuery, MetricQueryResult,
-  Project, ProjectEvent, Run, RunDetail, RunQueryResult,
-} from './coreTypes';
-import type {
-  IdeaCard, IdeaCreateRequest, IdeaLineage,
-  IdeaSnapshot, IdeaStatus, IdeaUpdateRequest,
+  ArtifactCatalogEntry, ConnectionStatus, ContextSearchRequest, ContextSearchResult,
+  DiagnosticsReport, EpisodeDetail, EpisodeQueryRequest, EpisodeQueryResult, EpisodeWriteRequest,
+  ExplorerPrefsRecord, ExplorerPrefsSaveRequest, GroupAggregateRequest, GroupAggregateResult,
+  IdeaCard, IdeaCreateRequest, IdeaLineage, IdeaSnapshot, IdeaStatus, IdeaUpdateRequest,
+  ImportJobRecord, LayoutRecord, LayoutSaveRequest, Metric, MetricQuery, MetricQueryResult,
   NoteAssetDeleteResult, NoteAssetItem, NoteAssetRenameResult, NoteAssetUpload,
   NoteDeleteResult, NoteFile, NoteListItem, NoteSearchHit, NoteTreeEntry,
-  ProjectPatchRequest, RunGroup, RunGroupSaveRequest,
-} from './ideaTypes';
-import type {
-  ArtifactCatalogEntry, ContextSearchRequest, ContextSearchResult, DiagnosticsReport,
-  EpisodeDetail, EpisodeQueryRequest, EpisodeQueryResult, EpisodeWriteRequest,
-  ExplorerPrefsRecord, ExplorerPrefsSaveRequest,
-  GroupAggregateRequest, GroupAggregateResult, ImportJobRecord, LayoutRecord, LayoutSaveRequest,
-  ProjectOverviewRecord, ProjectStateResult, ResolveRequest, ResolveResult,
-  RunArtifactsResult, RunCompareRequest, RunCompareResult, RunConsoleResult, RunQueryRequest,
+  Project, ProjectEvent, ProjectOverviewRecord, ProjectPatchRequest, ProjectStateResult,
+  ResolveRequest, ResolveResult, Run, RunArtifactsResult, RunCompareRequest, RunCompareResult,
+  RunConsoleResult, RunDetail, RunGroup, RunGroupSaveRequest, RunQueryRequest, RunQueryResult,
   RunResourceRecord, RunSystemLogsResult, TableCatalogEntry, TableQueryRequest, TableQueryResult,
-} from './extendedTypes';
-export type * from './coreTypes';
-export type * from './ideaTypes';
-export type * from './extendedTypes';
+} from './types';
+export type * from './types';
 
 interface RunPageQuery {
   offset: number;

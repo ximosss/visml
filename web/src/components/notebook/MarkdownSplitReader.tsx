@@ -29,7 +29,7 @@ function tickWidthClass(level: number, active: boolean): string {
 }
 
 /**
- * VS Code-inspired Markdown Reader & Split Editor with Codex-style floating left outline:
+ * Markdown Reader & Split Editor with a hover-expanding left outline rail:
  * - Preview: clean editorial reading view with subtle floating left tick-bar TOC on hover
  * - Split: resizable side-by-side Markdown Source (left) + Live Preview (right) with sync scroll
  */
@@ -272,7 +272,7 @@ export function MarkdownSplitReader({
 
   const previewSurface = (
     <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden bg-[var(--bg-surface)]">
-      {/* Codex-style left-edge floating tick-bar outline (expands on hover) */}
+      {/* Left-edge floating tick-bar outline (expands on hover) */}
       {headings.length > 1 && (
         <div
           className="absolute left-2.5 top-1/2 z-20 -translate-y-1/2"

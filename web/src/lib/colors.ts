@@ -1,10 +1,9 @@
 /**
- * Official SwanLab MLOps 16-color matte categorical palette (SwanHubX/SwanLab-Dashboard
- * `swanboard/utils/font.py`), reordered so the first 10 slots alternate maximally distinct
- * warm/cool hues while keeping SwanLab's calm, low-glare editorial aesthetic.
+ * 16-color matte categorical palette ordered so the first 10 slots alternate
+ * maximally distinct warm and cool hues with low-glare editorial contrast.
  */
 export const SERIES_PALETTE_LIGHT = [
-  // Tier 1: 10 maximally separated SwanLab hues (ideal for 2..10 simultaneous runs)
+  // Tier 1: 10 maximally separated hues (ideal for 2..10 simultaneous runs)
   '#587ad2', // Cornflower Blue
   '#d0703c', // Terracotta Orange
   '#528d59', // Forest Green
@@ -15,7 +14,7 @@ export const SERIES_PALETTE_LIGHT = [
   '#d47694', // Dusty Rose
   '#6ebad3', // Sky Blue
   '#905f4a', // Cocoa Brown
-  // Tier 2: remaining 6 official SwanLab hues
+  // Tier 2: remaining 6 palette hues
   '#9cbe5d', // Soft Olive
   '#b15fbb', // Orchid
   '#8cc5b7', // Mint Teal
@@ -25,7 +24,7 @@ export const SERIES_PALETTE_LIGHT = [
 ] as const;
 
 export const SERIES_PALETTE_DARK = [
-  // Dark-surface companion: exact SwanLab hues gently lifted for #1a1b1e readability
+  // Dark-surface companion: matching hues gently lifted for #1a1b1e readability
   '#7596e6', // Cornflower Blue
   '#e38b59', // Terracotta Orange
   '#6fb077', // Forest Green

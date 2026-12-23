@@ -1,4 +1,4 @@
-import type { Project } from './coreTypes';
+import type { Project } from './types';
 
 export const FRONT_PAGE_MAX_PROJECTS = 5;
 

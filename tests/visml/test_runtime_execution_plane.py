@@ -1,4 +1,4 @@
-"""Regression tests for Phase 1 runtime execution plane & cold-start hardening."""
+"""Regression tests for the runtime execution plane and cold-start hardening."""
 
 from __future__ import annotations
 

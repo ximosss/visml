@@ -1,4 +1,4 @@
-"""Phase 3 regression tests: hot/cold episodes split, background columnar materializer, and indexing UX."""
+"""Regression tests for hot/cold episodes split, background columnar materializer, and indexing UX."""
 
 from __future__ import annotations
 

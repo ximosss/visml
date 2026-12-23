@@ -6,7 +6,7 @@ import type {
   Api, GroupAggregateResult, IndexingProgress, LayoutPanel, LayoutRecord, Metric, MetricJumpIntent,
   Run, RunGroup, TableCatalogEntry, TableRowRecord, XAxis,
 } from '../../lib/api';
-import type { PanelGroupAggMode } from '../../lib/extendedTypes';
+import type { PanelGroupAggMode } from '../../lib/types';
 import { groupExplorerRuns } from '../../lib/runExplorer';
 import {
   buildGroupColorMap, buildRunColorMap,

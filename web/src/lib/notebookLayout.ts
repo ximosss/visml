@@ -122,7 +122,7 @@ export function serializeProjectLayoutWrite<T>(
 }
 
 /**
- * Three-way layout conflict check (F13 <- D14):
+ * Three-way layout conflict check:
  * - If normalized `local` already equals `remote`, confirms an idempotent prior commit.
  * - If `base` is known and local vs remote edited disjoint top-level fields, merges safely.
  * - If both edited the same field differently (or base is unknown), reports conflict so

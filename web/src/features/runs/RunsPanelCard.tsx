@@ -1,6 +1,6 @@
 import { AlertTriangle, Download, GripVertical, Maximize2, Settings2, Trash2 } from 'lucide-react';
 import type { LayoutPanel, Run, XAxis } from '../../lib/api';
-import type { TooltipMode } from '../../lib/extendedTypes';
+import type { TooltipMode } from '../../lib/types';
 import type { CrosshairSyncBus, HoverSyncBus } from '../../lib/chartSync';
 import { seriesToCsv, vizPanelToCsv, type CustomVizPanel } from '../../lib/panelBank';
 import type { DragItem, planDrop } from '../../lib/sectionPages';

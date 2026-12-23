@@ -6,7 +6,7 @@ import type {
   PointAggregationMethod,
   SmoothMethod,
   TooltipMode,
-} from '../../lib/extendedTypes';
+} from '../../lib/types';
 import {
   hasExplicitPanelEdits,
   notebookMetricSearch,

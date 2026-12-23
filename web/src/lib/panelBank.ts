@@ -1,5 +1,5 @@
 import type { JsonObject, MetricPoint, Run } from './api';
-import type { GroupAggMode, GroupShadingMode, PointAggregationMethod, SmoothMethod } from './extendedTypes';
+import type { GroupAggMode, GroupShadingMode, PointAggregationMethod, SmoothMethod } from './types';
 
 export const METRIC_QUERY_LIMITS = {
   maxRuns: 200,

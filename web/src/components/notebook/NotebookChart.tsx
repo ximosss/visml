@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useId, useMemo, useRef, useState } from 'react';
 import * as echarts from 'echarts';
 import { RotateCcw } from 'lucide-react';
-import type { ChartFontSize, ChartStyle, LegendPosition, TooltipMode } from '../../lib/extendedTypes';
+import type { ChartFontSize, ChartStyle, LegendPosition, TooltipMode } from '../../lib/types';
 import type { CrosshairSyncBus, HoverSyncBus } from '../../lib/chartSync';
 import { cn } from '../../lib/cn';
 import { formatAxisValue, formatCompactNumber, type XAxisFormatMode } from '../../lib/colors';

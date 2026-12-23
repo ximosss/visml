@@ -483,7 +483,7 @@ def uid(prefix: str) -> str:
 
 
 def migrate(conn: sqlite3.Connection):
-    """Install the clean v1 Vis-ML schema baseline without altering Trackio user_version."""
+    """Install the v1 Vis-ML schema baseline without altering Trackio user_version."""
     checksum = hashlib.sha256(SCHEMA.encode()).hexdigest()
     has_migrations = conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type='table' AND name='vis_migrations'"

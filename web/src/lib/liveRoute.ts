@@ -1,6 +1,4 @@
-import type { MetricQueryResult } from './coreTypes';
-import type { MetricJumpIntent, ResolveResult } from './extendedTypes';
-import type { IdeaCard } from './ideaTypes';
+import type { IdeaCard, MetricJumpIntent, MetricQueryResult, ResolveResult } from './types';
 
 const CANONICAL_PROJECT_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 

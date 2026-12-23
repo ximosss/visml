@@ -1,5 +1,5 @@
 import type { LayoutPanel, MetricPoint, MetricQueryResult, Run } from './api';
-import type { GroupShadingMode, PointAggregationMethod, SmoothMethod } from './extendedTypes';
+import type { GroupShadingMode, PointAggregationMethod, SmoothMethod } from './types';
 import { getSeriesPalette, runColor, type SeriesTheme } from './colors';
 import { groupExplorerRuns } from './runExplorer';
 import {

@@ -1,29 +1,9 @@
-import type { JsonObject, Run } from './coreTypes';
+/** Idea cards, lineage graphs, Markdown notes, and note image assets. */
+
+import type { JsonObject } from './common';
+import type { Run } from './tracking';
 
 export type IdeaStatus = 'idea' | 'doing' | 'done' | 'dropped';
-
-export interface RunGroup {
-  id: string;
-  name: string;
-  kind?: string | null;
-  source?: 'recorded' | 'manual';
-  objective_metric?: string | null;
-  goal?: 'min' | 'max' | null;
-  objective_goal?: 'min' | 'max' | null;
-  replicate_key?: string | null;
-  runs: string[];
-  meta?: JsonObject;
-  created_at?: number;
-}
-
-export interface RunGroupSaveRequest {
-  name: string;
-  id?: string | null;
-  objective_metric?: string | null;
-  goal?: 'min' | 'max' | null;
-  replicate_key?: string | null;
-  meta?: JsonObject;
-}
 
 export interface IdeaProgress {
   run_count: number;
@@ -201,13 +181,4 @@ export interface IdeaUpdateRequest {
   path: string;
   expected_hash: string;
   patch: Partial<Pick<IdeaFrontmatter, 'title' | 'hypothesis' | 'status' | 'conclusion' | 'groups' | 'runs' | 'related_cards' | 'related_notes' | 'parent' | 'target_steps'>>;
-}
-
-export interface ProjectPatchRequest {
-  name?: string | null;
-  brief?: string | null;
-  repo?: string | null;
-  primary_metric?: string | null;
-  target?: number | null;
-  baseline_run?: string | null;
 }
