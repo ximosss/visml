@@ -47,12 +47,17 @@ class CustomBuildHook(BuildHookInterface):
 
     def initialize(self, version: str, build_data: dict) -> None:
         root = Path(self.root)
-        self._build_frontend_dir(
-            root / "trackio" / "frontend",
-            force_env="TRACKIO_FRONTEND_FORCE_REBUILD",
-            label="Trackio dashboard",
-            build_hint="cd trackio/frontend && npm ci && npm run build",
-        )
+        # Skip the upstream Trackio Svelte frontend by default; Vis-ML serves `web/`.
+        if (
+            os.environ.get("BUILD_TRACKIO_FRONTEND") == "1"
+            or os.environ.get("TRACKIO_FRONTEND_FORCE_REBUILD") == "1"
+        ):
+            self._build_frontend_dir(
+                root / "trackio" / "frontend",
+                force_env="TRACKIO_FRONTEND_FORCE_REBUILD",
+                label="Trackio dashboard",
+                build_hint="cd trackio/frontend && npm ci && npm run build",
+            )
         packaged_web = root / "visml" / "_web_dist"
         web_dist = self._build_frontend_dir(
             root / "web",

@@ -583,10 +583,17 @@ def db(
     project: str,
     *,
     readonly: bool = False,
+    onboard: bool = True,
     section: str | None = None,
     busy_timeout_ms: int = 15000,
     streaming_scan: bool = False,
 ):
+    """Open a project SQLite connection with Vis-ML pragmas and schema checks.
+
+    When ``readonly=True``, opens with ``?mode=ro`` and ``PRAGMA query_only=ON``.
+    Passing ``onboard=False`` guarantees zero write connections even if the
+    database has not yet been initialized with ``vis_migrations``.
+    """
     from visml import read_guard
 
     with admission(data_dir=data_root()):
@@ -671,33 +678,36 @@ def db(
                         )
                 else:
                     if readonly:
-                        # One-time onboarding for an unmigrated raw Trackio DB when writable;
-                        # never mutates an already-initialized DB on read paths.
-                        try:
-                            wconn = sqlite3.connect(path, timeout=timeout_s)
-                        except sqlite3.OperationalError as exc:
-                            if (
-                                "readonly" in str(exc).lower()
-                                or "unable to open" in str(exc).lower()
-                            ):
-                                migrated_ok = False
-                            else:
-                                raise
+                        if not onboard:
+                            migrated_ok = False
                         else:
+                            # One-time onboarding for an unmigrated raw Trackio DB when writable;
+                            # never mutates an already-initialized DB on read paths.
                             try:
-                                wconn.execute(
-                                    f"PRAGMA busy_timeout={int(busy_timeout_ms)}"
-                                )
-                                wconn.execute("BEGIN IMMEDIATE")
-                                migrate(wconn)
-                                wconn.commit()
+                                wconn = sqlite3.connect(path, timeout=timeout_s)
                             except sqlite3.OperationalError as exc:
-                                if "readonly" in str(exc).lower():
+                                if (
+                                    "readonly" in str(exc).lower()
+                                    or "unable to open" in str(exc).lower()
+                                ):
                                     migrated_ok = False
                                 else:
                                     raise
-                            finally:
-                                wconn.close()
+                            else:
+                                try:
+                                    wconn.execute(
+                                        f"PRAGMA busy_timeout={int(busy_timeout_ms)}"
+                                    )
+                                    wconn.execute("BEGIN IMMEDIATE")
+                                    migrate(wconn)
+                                    wconn.commit()
+                                except sqlite3.OperationalError as exc:
+                                    if "readonly" in str(exc).lower():
+                                        migrated_ok = False
+                                    else:
+                                        raise
+                                finally:
+                                    wconn.close()
                     else:
                         conn.execute("BEGIN IMMEDIATE")
                         migrate(conn)

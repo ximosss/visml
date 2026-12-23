@@ -257,3 +257,109 @@ def test_hatch_build_hook_skips_editable_and_reuses_sdist_prebuilt_dist(
     sdist_wheel_data: dict = {}
     hook.initialize("standard", sdist_wheel_data)
     assert "force_include" not in sdist_wheel_data
+
+    # Upstream trackio/frontend is skipped by default and built only with BUILD_TRACKIO_FRONTEND=1.
+    (tmp_path / "trackio" / "frontend").mkdir(parents=True)
+    (tmp_path / "trackio" / "frontend" / "package.json").write_text(
+        '{"name":"trackio-frontend"}', encoding="utf-8"
+    )
+    built_dirs: list[str] = []
+    monkeypatch.setattr(
+        hook,
+        "_build_frontend_dir",
+        lambda frontend, **kw: (built_dirs.append(frontend.name), None)[1],
+    )
+    monkeypatch.delenv("BUILD_TRACKIO_FRONTEND", raising=False)
+    monkeypatch.delenv("TRACKIO_FRONTEND_FORCE_REBUILD", raising=False)
+    hook.initialize("standard", {})
+    assert built_dirs == ["web"]
+
+    built_dirs.clear()
+    monkeypatch.setenv("BUILD_TRACKIO_FRONTEND", "1")
+    hook.initialize("standard", {})
+    assert built_dirs == ["frontend", "web"]
+
+
+def test_health_version_and_internal_error_mapping(isolated_storage, monkeypatch):
+    import json
+    from pathlib import Path
+
+    from starlette.testclient import TestClient
+
+    from visml import tracking
+    from visml.app import API, create_app
+
+    pkg_version = json.loads(
+        (Path(__file__).resolve().parents[2] / "trackio" / "package.json").read_text(
+            encoding="utf-8"
+        )
+    )["version"]
+    with TestClient(create_app(lock=False), base_url="http://localhost") as client:
+        health = client.get(f"{API}/health")
+        assert health.status_code == 200
+        body = health.json()
+        assert body["version"] == pkg_version
+        assert body["backend"] == f"trackio-{pkg_version.split('+', 1)[0]}"
+
+        # Unexpected internal KeyError / TypeError must return 500, never 400.
+        for exc in (KeyError("bug"), TypeError("bad internal type")):
+            monkeypatch.setattr(
+                tracking, "projects", lambda _e=exc: (_ for _ in ()).throw(_e)
+            )
+            resp = client.get(f"{API}/projects")
+            assert resp.status_code == 500
+            err = resp.json()["error"]
+            assert err["code"] == "internal_error"
+            assert err["request_id"]
+
+
+def test_readonly_db_onboard_false_never_writes(isolated_storage):
+    import sqlite3
+
+    from visml import storage, tracking
+
+    tracking.create_project("strict-ro")
+    with storage.db("strict-ro") as conn:
+        conn.execute("DROP TABLE vis_migrations")
+    with storage._MIGRATED_LOCK:
+        storage._MIGRATED_DBS.clear()
+
+    with storage.db("strict-ro", readonly=True, onboard=False) as conn:
+        assert conn.execute("PRAGMA query_only").fetchone()[0] == 1
+        assert (
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='vis_migrations'"
+            ).fetchone()
+            is None
+        )
+        with pytest.raises(sqlite3.OperationalError):
+            conn.execute("CREATE TABLE nope(x INT)")
+
+
+def test_ws_metrics_producer_recovers_from_transient_sqlite_lock(
+    isolated_storage, monkeypatch
+):
+    import sqlite3
+
+    from starlette.testclient import TestClient
+
+    from visml import subscriptions, tracking
+    from visml.app import API, create_app
+
+    tracking.create_project("ws-transient")
+    orig_poll = subscriptions.MetricWatch.poll
+    calls = {"n": 0}
+
+    def flaky_poll(self):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise sqlite3.OperationalError("database is locked")
+        return orig_poll(self)
+
+    monkeypatch.setattr(subscriptions.MetricWatch, "poll", flaky_poll)
+    with TestClient(create_app(lock=False), base_url="http://localhost") as client:
+        with client.websocket_connect(f"ws://localhost{API}/events") as ws:
+            ws.send_json({"project": "ws-transient"})
+            msg = ws.receive_json()
+            assert msg["type"] in ("metrics.changed", "workspace.changed")
+            assert calls["n"] >= 2

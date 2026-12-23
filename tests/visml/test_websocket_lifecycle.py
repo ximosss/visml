@@ -307,7 +307,6 @@ def test_producer_error_evicts_channel_so_new_subscriber_recovers(
 ):
     """When _metrics_producer fails, the dying channel is evicted immediately so
     a new subscriber never binds to a zombie channel and keeps receiving live updates."""
-    import sqlite3
 
     import trackio
 
@@ -326,7 +325,7 @@ def test_producer_error_evicts_channel_so_new_subscriber_recovers(
             poll_calls += 1
             if poll_calls == 2:
                 fail_triggered.set()
-                raise sqlite3.OperationalError("simulated transient lock")
+                raise RuntimeError("simulated producer crash")
             return orig_poll(self)
 
         monkeypatch.setattr(subscriptions.MetricWatch, "poll", flaky_poll)
@@ -376,7 +375,7 @@ def test_producer_error_evicts_channel_so_new_subscriber_recovers(
             # Client 2 connects while Client 1 is still stuck; it must get a fresh channel.
             t2 = asyncio.create_task(endpoint(ws2))
             release_c1.set()
-            with pytest.raises(sqlite3.OperationalError, match="transient lock"):
+            with pytest.raises(RuntimeError, match="simulated producer crash"):
                 await asyncio.wait_for(t1, 3)
 
             # Write a new run; Client 2's fresh channel must deliver metrics.changed.

@@ -117,6 +117,8 @@ def test_clean_preserves_local_data_and_other_worktrees(tmp_path):
         ".local/data/precious.db",
         ".worktrees/task/__pycache__/other.pyc",
         ".venv/lib/__pycache__/cache.pyc",
+        ".hypothesis/examples/sample",
+        "web/.test-build/lib/api.js",
         "visml/__pycache__/cache.pyc",
     ]:
         p = tmp_path / relative
@@ -126,6 +128,8 @@ def test_clean_preserves_local_data_and_other_worktrees(tmp_path):
     assert (tmp_path / ".local/data/precious.db").exists()
     assert (tmp_path / ".worktrees/task/__pycache__/other.pyc").exists()
     assert not (tmp_path / ".venv").exists()
+    assert not (tmp_path / ".hypothesis").exists()
+    assert not (tmp_path / "web/.test-build").exists()
     assert not (tmp_path / "visml/__pycache__").exists()
 
 

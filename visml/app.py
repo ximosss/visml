@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import fcntl
 import gzip
+import importlib.metadata
 import json
 import mimetypes
 import os
@@ -51,6 +52,21 @@ from visml.capture import captured_logs
 from visml.storage import data_root, db, project_path, uid
 
 API = "/api/vis/v1"
+
+
+def _runtime_version() -> tuple[str, str]:
+    """Return ``(package_version, upstream_backend_label)`` from package metadata."""
+    version = ""
+    try:
+        version = importlib.metadata.version("trackio")
+    except importlib.metadata.PackageNotFoundError:
+        pkg_json = Path(__file__).resolve().parents[1] / "trackio" / "package.json"
+        try:
+            version = str(json.loads(pkg_json.read_text(encoding="utf-8"))["version"])
+        except (OSError, KeyError, ValueError):
+            version = "0.0.0"
+    upstream = version.split("+", 1)[0] or version
+    return version, f"trackio-{upstream}"
 
 
 class Security:
@@ -326,7 +342,7 @@ def create_app(
             status, code, message, details = 501, "not_implemented", str(exc), None
         except run_moves.PendingRunMove as exc:
             status, code, message, details = 503, "run_move_pending", str(exc), None
-        except (ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
+        except (ValueError, json.JSONDecodeError) as exc:
             status, code, message, details = 400, "invalid_request", str(exc), None
         except sqlite3.IntegrityError as exc:
             status, code, message, details = 409, "conflict", str(exc), None
@@ -393,13 +409,14 @@ def create_app(
         route_obj._visml_fast_meta = bool(fast_meta)  # type: ignore[attr-defined]
         routes.append(route_obj)
 
+    pkg_version, backend_label = _runtime_version()
     route(
         "/health",
         "GET",
         lambda req: {
             "status": "ok",
-            "version": "0.1.0",
-            "backend": "trackio-0.45.1",
+            "version": pkg_version,
+            "backend": backend_label,
         },
         fast_meta=True,
     )
@@ -1049,11 +1066,26 @@ def create_app(
                 await asyncio.gather(*tasks, return_exceptions=True)
 
         async def _metrics_producer(self) -> None:
-            """Independent metric revision producer."""
+            """Independent metric revision producer with bounded transient-lock retry."""
             watch = subscriptions.MetricWatch(self.project)
+            lock_retries = 0
+            backoff = 0.25
             try:
                 while True:
-                    current = await asyncio.to_thread(watch.poll)
+                    try:
+                        current = await asyncio.to_thread(watch.poll)
+                    except sqlite3.OperationalError as exc:
+                        msg_lower = str(exc).lower()
+                        if (
+                            "locked" in msg_lower or "busy" in msg_lower
+                        ) and lock_retries < 5:
+                            lock_retries += 1
+                            await asyncio.sleep(backoff)
+                            backoff = min(backoff * 2.0, 4.0)
+                            continue
+                        raise
+                    lock_retries = 0
+                    backoff = 0.25
                     if current is not None:
                         msg: dict[str, object] = {
                             "type": "metrics.changed",
