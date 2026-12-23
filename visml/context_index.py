@@ -74,14 +74,16 @@ def search(project, query="", kinds=None, limit=50):
     if chosen - KINDS or not chosen:
         raise ValueError("Unsupported context kind")
     info = tracking.project_info(project)
-    results = []
+    ranked: list[tuple[int, dict]] = []
     needle = query.casefold()
 
-    def add(kind, title, address, **meta):
+    def add(kind, title, address, *, _rank: int = 0, _matched: bool = False, **meta):
         if kind in chosen and (
-            not needle or needle in (title + " " + address).casefold()
+            _matched or not needle or needle in (title + " " + address).casefold()
         ):
-            results.append({"kind": kind, "title": title, "address": address, **meta})
+            ranked.append(
+                (_rank, {"kind": kind, "title": title, "address": address, **meta})
+            )
 
     if chosen & {"run", "config"}:
         for run in tracking.runs(project):
@@ -124,14 +126,35 @@ def search(project, query="", kinds=None, limit=50):
                 and fm.get("status") in ("idea", "doing", "done", "dropped")
                 else "note"
             )
-            add(
-                kind,
-                str(fm.get("title") or note["path"]),
-                f"vis://{project}/{kind}/{quote(note['path'], safe='/')}",
-                path=note["path"],
-                hash=note["hash"],
-                source_project=fm.get("project"),
-            )
+            if kind not in chosen:
+                continue
+            title = str(fm.get("title") or note["path"])
+            addr = f"vis://{project}/{kind}/{quote(note['path'], safe='/')}"
+            meta = {
+                "path": note["path"],
+                "hash": note["hash"],
+                "source_project": notes.note_project(note["path"], fm),
+            }
+            if not needle or needle in (title + " " + addr).casefold():
+                add(kind, title, addr, _rank=0, _matched=True, **meta)
+                continue
+            fm_parts: list[str] = []
+            for field in ("hypothesis", "conclusion"):
+                val = fm.get(field)
+                if isinstance(val, str) and val:
+                    fm_parts.append(val)
+            tags = fm.get("tags")
+            if isinstance(tags, list):
+                fm_parts.extend(str(t) for t in tags)
+            if fm_parts and needle in " ".join(fm_parts).casefold():
+                add(kind, title, addr, _rank=1, _matched=True, **meta)
+                continue
+            try:
+                full_note = notes.read_note(note["path"])
+            except (FileNotFoundError, ValueError):
+                continue
+            if needle in (full_note.get("body") or "").casefold():
+                add(kind, title, addr, _rank=2, _matched=True, **meta)
     truncated = False
     if "episode" in chosen:
         with db(project) as conn:
@@ -166,9 +189,15 @@ def search(project, query="", kinds=None, limit=50):
                     )
         except (OSError, subprocess.SubprocessError):
             pass
-    results.sort(
-        key=lambda item: (item["kind"], item["title"].casefold(), item["address"])
+    ranked.sort(
+        key=lambda pair: (
+            pair[0],
+            pair[1]["kind"],
+            pair[1]["title"].casefold(),
+            pair[1]["address"],
+        )
     )
+    results = [item for _, item in ranked]
     return {
         "items": results[:limit],
         "total": len(results),

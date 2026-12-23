@@ -497,6 +497,12 @@ def _build_api_routes(
     )
     route(
         "/projects/{p}/groups/{g}",
+        "PATCH",
+        lambda req, p, g, **kw: tracking.update_group(p, g, **kw),
+        c.GroupPatch,
+    )
+    route(
+        "/projects/{p}/groups/{g}",
         "DELETE",
         lambda req, p, g: tracking.delete_group(p, g),
     )

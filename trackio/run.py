@@ -45,6 +45,43 @@ BUCKET_FLUSH_INTERVAL = 30
 ARTIFACT_LOG_RETRY_BACKOFFS = (0.5, 1.0, 2.0)
 
 
+def _flatten_metric_dicts(
+    metrics: dict, *, sep: str = ".", max_depth: int = 16, max_keys: int = 10000
+) -> dict:
+    """Flatten nested plain dicts (W&B-style) while preserving rich ``_type`` objects."""
+    if not any(isinstance(v, dict) and v and "_type" not in v for v in metrics.values()):
+        return metrics
+    flat: dict = {}
+    explicit_keys = set(metrics.keys())
+
+    def _walk(prefix: str, obj: dict, depth: int) -> None:
+        if len(flat) >= max_keys:
+            return
+        if depth >= max_depth:
+            if not (depth > 0 and prefix in explicit_keys):
+                flat[prefix] = obj
+            return
+        for k, v in obj.items():
+            if len(flat) >= max_keys:
+                return
+            full_key = f"{prefix}{sep}{k}" if prefix else str(k)
+            if isinstance(v, dict) and v and "_type" not in v and depth + 1 < max_depth:
+                _walk(full_key, v, depth + 1)
+            else:
+                if prefix and full_key in explicit_keys:
+                    continue
+                flat[full_key] = v
+
+    for k, v in metrics.items():
+        if not (isinstance(v, dict) and v and "_type" not in v):
+            if len(flat) < max_keys:
+                flat[k] = v
+    for k, v in metrics.items():
+        if isinstance(v, dict) and v and "_type" not in v:
+            _walk(str(k), v, 0)
+    return flat
+
+
 class Run:
     def __init__(
         self,
@@ -494,12 +531,14 @@ class Run:
                     logs_by_run[key] = {
                         "metrics": [],
                         "steps": [],
+                        "timestamps": [],
                         "log_ids": [],
                         "producer_ids": [],
                         "config": None,
                     }
                 logs_by_run[key]["metrics"].append(entry["metrics"])
                 logs_by_run[key]["steps"].append(entry.get("step"))
+                logs_by_run[key]["timestamps"].append(entry.get("timestamp"))
                 logs_by_run[key]["log_ids"].append(entry.get("log_id"))
                 logs_by_run[key]['producer_ids'].append(entry.get('vis_producer_id'))
                 if entry.get("config") and logs_by_run[key]["config"] is None:
@@ -507,6 +546,7 @@ class Run:
 
             for (project, run, run_id), data in logs_by_run.items():
                 has_log_ids = any(lid is not None for lid in data["log_ids"])
+                has_timestamps = all(ts is not None for ts in data["timestamps"])
                 receipt = SQLiteStorage.bulk_log(
                     project=project,
                     run=run,
@@ -514,6 +554,7 @@ class Run:
                     **({"writer_token": self._vis_writer_token} if getattr(self, "_vis_writer_token", None) else {}),
                     metrics_list=data["metrics"],
                     steps=data["steps"],
+                    timestamps=data["timestamps"] if has_timestamps else None,
                     config=data["config"],
                     log_ids=data["log_ids"] if has_log_ids else None,
                     **({'producer_ids': data['producer_ids']} if self._vis_shared else {}),
@@ -702,22 +743,26 @@ class Run:
                     logs_by_run[key] = {
                         "metrics": [],
                         "steps": [],
+                        "timestamps": [],
                         "log_ids": [],
                         "config": None,
                     }
                 logs_by_run[key]["metrics"].append(entry["metrics"])
                 logs_by_run[key]["steps"].append(entry.get("step"))
+                logs_by_run[key]["timestamps"].append(entry.get("timestamp"))
                 logs_by_run[key]["log_ids"].append(entry.get("log_id"))
                 if entry.get("config") and logs_by_run[key]["config"] is None:
                     logs_by_run[key]["config"] = entry["config"]
 
             for (project, run, run_id), data in logs_by_run.items():
+                has_timestamps = all(ts is not None for ts in data["timestamps"])
                 SQLiteStorage.bulk_log(
                     project=project,
                     run=run,
                     run_id=run_id,
                     metrics_list=data["metrics"],
                     steps=data["steps"],
+                    timestamps=data["timestamps"] if has_timestamps else None,
                     log_ids=data["log_ids"],
                     config=data["config"],
                     space_id=self._remote_storage_key,
@@ -1343,7 +1388,6 @@ class Run:
                 spi.safe(spi.refresh_metric_definitions, self)
             payload = self._vis_pending
             self._vis_pending = {}
-            spi.safe(spi.record_origins, self, payload)
             self._log_impl(payload, step)
 
     def _log_impl(self, metrics: dict, step: int | None = None):
@@ -1422,8 +1466,9 @@ class Run:
                         _emit_nonfatal_warning(
                             f"trackio.log() skipped metric {key!r}: {e}"
                         )
-            metrics = serialized
+            metrics = _flatten_metric_dicts(serialized)
             spi = _get_spi()
+            spi.safe(spi.record_origins, self, metrics)
             defined_axis = spi.defined_axis
             summary_metrics = metrics
             if self._vis_shared:
@@ -1470,6 +1515,7 @@ class Run:
                 "run_id": self.id,
                 "metrics": metrics,
                 "step": step,
+                "timestamp": datetime.now(timezone.utc).isoformat(),
                 "config": config_to_log,
                 "log_id": uuid.uuid4().hex,
                 **({"vis_writer_token": self._vis_writer_token} if getattr(self, "_vis_writer_token", None) else {}),

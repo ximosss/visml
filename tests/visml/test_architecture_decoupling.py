@@ -1404,7 +1404,7 @@ def test_projection_fact_parity_duplicates_replace_legacy_and_partial_sidecar(
     import trackio
     from visml import projections, run_moves, sidecar
 
-    assert projections.SERIES_PROJECTION_GENERATION == 4
+    assert projections.SERIES_PROJECTION_GENERATION == 5
     p_move_src, p_move_dst = "parity-idem-src", "parity-idem-dst"
     t.create_project(p_move_dst)
     run = trackio.init(

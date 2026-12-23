@@ -10,6 +10,7 @@ from __future__ import annotations
 import copy
 import json
 import os
+import socket
 import time
 
 from visml.admission import (
@@ -21,7 +22,15 @@ from visml.admission import process_identity as identity
 from visml.committed_summary import filter_summary_values as summary_values
 from visml.committed_summary import resume_summary, sync_committed_summary
 from visml.definitions import persist_config
-from visml.storage import bind_writer, db, digest, dumps, uid, validate_writer
+from visml.storage import (
+    bind_writer,
+    db,
+    digest,
+    dumps,
+    sanitize_json_value,
+    uid,
+    validate_writer,
+)
 
 
 class RunNotReadyError(RuntimeError):
@@ -130,7 +139,7 @@ def register(run):
     with db(run.project) as conn:
         conn.execute("BEGIN IMMEDIATE")
         check_run_not_redirected(conn, run.id)
-        run._vis_writer_token = bind_writer(conn, run.id)
+        writer_token = bind_writer(conn, run.id)
         check_reserved_identity(conn, run.id)
         _reap(conn, run.id)
         previous = conn.execute(
@@ -215,8 +224,8 @@ def register(run):
                 int(options["finisher"]),
                 now,
                 now,
-                dumps(dict(run.config)),
-                dumps(source),
+                dumps(sanitize_json_value(dict(run.config))),
+                dumps(sanitize_json_value(source)),
             ),
         )
         conn.execute(
@@ -244,6 +253,7 @@ def register(run):
         else:
             sync_committed_summary(conn, run.id, metric_defs={}, is_shared=True)
         run._vis_metric_defs = json.loads(previous["metric_defs"]) if previous else {}
+    run._vis_writer_token = writer_token
     run._vis_shared_summary_baseline = {}
     run._vis_shared_stats_baseline = {}
     run._vis_shared_versions_baseline = {}
@@ -294,12 +304,12 @@ def persist(run, exit_code=None):
 
 
 def _persist(run, exit_code=None):
-    from trackio.utils import serialize_values
-
     with run._vis_log_lock:
-        summary = summary_values(serialize_values(copy.deepcopy(dict(run.summary))))
+        summary = summary_values(sanitize_json_value(copy.deepcopy(dict(run.summary))))
         manual_summary = (
-            summary_values(serialize_values(copy.deepcopy(run.summary.manual_items())))
+            summary_values(
+                sanitize_json_value(copy.deepcopy(run.summary.manual_items()))
+            )
             if hasattr(run.summary, "manual_items")
             else {}
         )
@@ -343,7 +353,12 @@ def _persist(run, exit_code=None):
         tags = sorted(set(json.loads(state["tags"])) | set(run.tags))
         conn.execute(
             "UPDATE vis_run_state SET summary=?,reducer_state=?,tags=? WHERE run_id=?",
-            (dumps(global_summary), dumps(global_stats), dumps(tags), run.id),
+            (
+                dumps(sanitize_json_value(global_summary)),
+                dumps(sanitize_json_value(global_stats)),
+                dumps(sanitize_json_value(tags)),
+                run.id,
+            ),
         )
         if run._vis_shared["primary"]:
             persist_config(conn, run)
@@ -352,7 +367,12 @@ def _persist(run, exit_code=None):
             )
         conn.execute(
             "UPDATE vis_run_producers SET last_seen=?,config=?,write_failures=? WHERE id=?",
-            (time.time(), dumps(config), run.write_failures, run._vis_producer_id),
+            (
+                time.time(),
+                dumps(sanitize_json_value(config)),
+                run.write_failures,
+                run._vis_producer_id,
+            ),
         )
         conn.executemany(
             "INSERT OR IGNORE INTO vis_metric_origins VALUES(?,?,?,?)",
@@ -380,7 +400,67 @@ def _persist(run, exit_code=None):
     run._vis_shared_versions_baseline = versions
 
 
+def _local_run_alive(provenance_raw: str) -> bool:
+    """Return True if a local single-process run appears alive or cannot be checked locally."""
+    if os.name != "posix":
+        return True
+    try:
+        prov = json.loads(provenance_raw)
+    except (TypeError, ValueError):
+        return True
+    if not isinstance(prov, dict):
+        return True
+    host = prov.get("host")
+    pid = prov.get("pid")
+    if (
+        not isinstance(host, str)
+        or host != socket.gethostname()
+        or type(pid) is not int
+        or pid <= 0
+    ):
+        return True
+    proc_id = prov.get("process_identity")
+    if isinstance(proc_id, str) and proc_id:
+        return alive({"pid": pid, "identity": proc_id})
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def reconcile_local_runs(project: str) -> int:
+    """Transition same-host single-process runs whose owning PID has exited to ``crashed``."""
+    with db(project, readonly=True) as conn:
+        candidates = conn.execute(
+            "SELECT run_id, provenance FROM vis_run_state "
+            "WHERE status='running' AND source='sdk'"
+        ).fetchall()
+    dead_runs = [
+        (row["run_id"], row["provenance"])
+        for row in candidates
+        if not _local_run_alive(row["provenance"])
+    ]
+    if not dead_runs:
+        return 0
+    now = time.time()
+    updated = 0
+    with db(project) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        for rid, expected_provenance in dead_runs:
+            cur = conn.execute(
+                "UPDATE vis_run_state SET status='crashed', finished_at=? "
+                "WHERE run_id=? AND status='running' AND source='sdk' AND provenance=?",
+                (now, rid, expected_provenance),
+            )
+            updated += cur.rowcount
+    return updated
+
+
 def reconcile(project):
+    reconcile_local_runs(project)
     with db(project) as conn:
         ids = [
             r[0]

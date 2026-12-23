@@ -17,7 +17,7 @@ from collections import OrderedDict
 from datetime import date, datetime
 from pathlib import Path, PurePosixPath
 from typing import Any
-from urllib.parse import unquote
+from urllib.parse import quote, unquote
 
 import yaml
 
@@ -166,12 +166,49 @@ def normalize_frontmatter(value, *, depth=0, budget=None, active=None):
     )
 
 
+def path_project(name: str) -> str | None:
+    """Derive owning project from canonical ``projects/<project>/...`` note paths."""
+    parts = name.split("/") if isinstance(name, str) else []
+    if len(parts) >= 3 and parts[0] == "projects" and parts[1]:
+        return parts[1]
+    return None
+
+
+def note_project(name: str, fm: dict[str, Any] | None = None) -> str | None:
+    """Return owning project from frontmatter ``project`` or ``projects/<project>/...`` path."""
+    if isinstance(fm, dict):
+        proj = fm.get("project")
+        if isinstance(proj, str) and proj:
+            return proj
+        if proj is not None:
+            return None
+    return path_project(name)
+
+
+def note_owner_key(
+    name: str, fm: dict[str, Any] | None = None
+) -> tuple[bool, str | None]:
+    """Return ``(is_valid_owner, owner_project_or_None)``.
+
+    Non-string YAML scalars (e.g. ``project: 2026``) return ``(False, None)`` so
+    they are never bucketed as global shared notes.
+    """
+    if isinstance(fm, dict) and "project" in fm and fm["project"] is not None:
+        proj = fm["project"]
+        if isinstance(proj, str) and proj:
+            return (True, proj)
+        return (False, None)
+    return (True, path_project(name))
+
+
 def parse(text):
     match = re.match(r"^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)", text)
     try:
         fm = yaml.safe_load(match[1]) if match else {}
     except RecursionError:
         raise ValueError("Frontmatter exceeds YAML nesting limit") from None
+    except yaml.YAMLError as exc:
+        raise ValueError(f"Invalid YAML frontmatter: {exc}") from None
     if fm is None:
         fm = {}
     if not isinstance(fm, dict):
@@ -222,7 +259,7 @@ def read_note(name):
             _NOTE_CACHE.move_to_end(cache_key)
     if hit is not None and hit[0] == sig:
         return _clone_note(hit[1])
-    text = path.read_text()
+    text = path.read_text(encoding="utf-8", newline="")
     try:
         fm, body = parse(text)
         error = None
@@ -270,9 +307,10 @@ def list_notes(project=None):
             groups = [groups]
         elif not isinstance(groups, list):
             groups = []
+        valid_owner, owner = note_owner_key(rel, fm)
         if (
             project
-            and fm.get("project") not in (None, project)
+            and (not valid_owner or owner not in (None, project))
             and not any(f"vis://{project}/group/" in str(g) for g in groups)
         ):
             continue
@@ -312,6 +350,20 @@ def search_notes(query, project=None, limit=100):
         if len(result) == limit:
             break
     return result
+
+
+@contextlib.contextmanager
+def graph_lock():
+    """Serialize cross-file graph validation/rewrites with note CAS writes.
+
+    Always acquire ``graph_lock`` before ``write_lock`` to prevent deadlocks.
+    """
+    with (root() / ".vis-ideas.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
 
 
 @contextlib.contextmanager
@@ -377,7 +429,7 @@ def write_note(name, text, expected_hash=None, *, force=False):
         path = safe_path(name)
         fd, tmp = tempfile.mkstemp(prefix=".vis-", dir=path.parent)
         try:
-            with os.fdopen(fd, "w") as handle:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
                 handle.write(text)
                 handle.flush()
                 os.fsync(handle.fileno())
@@ -450,13 +502,98 @@ def delete_note(name):
     return {"path": name, "deleted": True}
 
 
-def rename_note(old_name, new_name):
+def _rewrite_frontmatter_note_ref(
+    value: Any, old_rel: str, new_rel: str, *, kind: str
+) -> Any:
+    if not isinstance(value, str):
+        return value
+    if value == old_rel:
+        return new_rel
+    prefix = "vis://"
+    marker = f"/{kind}/"
+    if value.startswith(prefix) and marker in value:
+        rest = value[len(prefix) :]
+        proj, _, encoded = rest.partition(marker)
+        if proj and encoded and "@" not in encoded:
+            decoded = unquote(encoded)
+            if decoded == old_rel:
+                new_proj = path_project(new_rel) or proj
+                return f"vis://{new_proj}/{kind}/{quote(new_rel, safe='/')}"
+    return value
+
+
+def _rewrite_card_links_on_rename(old_rel: str, new_rel: str) -> list[str]:
+    """Update frontmatter ``related_notes``/``related_cards`` pointing to ``old_rel``."""
+    base_str, entries = tree_signature()
+    if not entries:
+        return []
+    base = Path(base_str)
+    updated: list[str] = []
+    for rel, dev, ino, mtime_ns, ctime_ns, size in entries:
+        if rel == new_rel:
+            continue
+        try:
+            note = _read_note_cached(
+                rel,
+                notes_root=base,
+                known_stat=(dev, ino, mtime_ns, ctime_ns, size),
+            )
+        except (ValueError, FileNotFoundError):
+            continue
+        if note["parse_error"]:
+            continue
+        fm = note["frontmatter"]
+        if not isinstance(fm, dict):
+            continue
+        changed = False
+        for field, kind in (("related_notes", "note"), ("related_cards", "idea")):
+            raw_list = fm.get(field)
+            if not isinstance(raw_list, list):
+                continue
+            rewritten = [
+                _rewrite_frontmatter_note_ref(item, old_rel, new_rel, kind=kind)
+                for item in raw_list
+            ]
+            if rewritten != raw_list:
+                fm[field] = rewritten
+                changed = True
+        if not changed:
+            continue
+        eol = "\r\n" if "\r\n" in note["text"] else "\n"
+        dumped = yaml.safe_dump(fm, allow_unicode=True, sort_keys=False)
+        if eol == "\r\n":
+            dumped = dumped.replace("\n", "\r\n")
+        new_text = f"---{eol}{dumped}---{eol}{note['body']}"
+        note_file = safe_path(rel)
+        _no_symlinks(rel)
+        tmp_fd, tmp = tempfile.mkstemp(prefix=".vis-", dir=note_file.parent)
+        try:
+            with os.fdopen(tmp_fd, "w", encoding="utf-8", newline="") as handle:
+                handle.write(new_text)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp, note_file)
+            dirfd = os.open(note_file.parent, os.O_DIRECTORY)
+            try:
+                os.fsync(dirfd)
+            finally:
+                os.close(dirfd)
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        _evict_note_cache(root(), rel, note_file.relative_to(root()).as_posix())
+        updated.append(rel)
+    return updated
+
+
+def rename_note(old_name, new_name, *, update_references: bool = True):
     """Atomically rename/move a note inside the notes repository with git commit."""
     old_path = safe_path(old_name)
     new_path = safe_path(new_name)
     if old_path == new_path:
         return read_note(old_name)
-    with write_lock():
+    updated_cards: list[str] = []
+    with graph_lock(), write_lock():
         _no_symlinks(old_name)
         _no_symlinks(new_name)
         if not old_path.is_file():
@@ -469,6 +606,9 @@ def rename_note(old_name, new_name):
         new_rel = new_path.relative_to(root()).as_posix()
         os.replace(old_path, new_path)
         _evict_note_cache(root(), old_name, new_name, old_rel, new_rel)
+        if update_references:
+            updated_cards = _rewrite_card_links_on_rename(old_rel, new_rel)
+        commit_paths = [old_rel, new_rel, *updated_cards]
         commit_info: dict[str, object] = {}
         try:
             if not (root() / ".git").exists():
@@ -480,7 +620,7 @@ def rename_note(old_name, new_name):
                     check=True,
                 )
             subprocess.run(
-                ["git", "-C", str(root()), "add", "-A", "--", old_rel, new_rel],
+                ["git", "-C", str(root()), "add", "-A", "--", *commit_paths],
                 capture_output=True,
                 text=True,
                 timeout=10,
@@ -500,8 +640,7 @@ def rename_note(old_name, new_name):
                     "-m",
                     f"Rename {old_rel} to {new_rel}",
                     "--",
-                    old_rel,
-                    new_rel,
+                    *commit_paths,
                 ],
                 capture_output=True,
                 text=True,
@@ -521,7 +660,7 @@ def rename_note(old_name, new_name):
                 "commit": None,
                 "git_warning": "File renamed; git commit failed",
             }
-    return {**read_note(new_name), **commit_info}
+    return {**read_note(new_name), **commit_info, "updated_cards": updated_cards}
 
 
 def _no_symlinks(name):
@@ -949,7 +1088,7 @@ def rename_note_asset(
                 _no_symlinks(note_rel)
                 tmp_fd, tmp = tempfile.mkstemp(prefix=".vis-", dir=note_file.parent)
                 try:
-                    with os.fdopen(tmp_fd, "w", encoding="utf-8") as handle:
+                    with os.fdopen(tmp_fd, "w", encoding="utf-8", newline="") as handle:
                         handle.write(new_text)
                         handle.flush()
                         os.fsync(handle.fileno())

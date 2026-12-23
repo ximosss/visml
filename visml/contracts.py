@@ -85,6 +85,14 @@ class GroupSave(RequestModel):
     meta: dict = Field(default_factory=dict)
 
 
+class GroupPatch(RequestModel):
+    name: str | None = Field(default=None, min_length=1, max_length=200)
+    objective_metric: str | None = None
+    goal: Literal["min", "max"] | None = None
+    replicate_key: str | None = None
+    meta: dict | None = None
+
+
 class GroupRunsUpdate(RequestModel):
     add: list[str] = Field(default_factory=list, max_length=500)
     remove: list[str] = Field(default_factory=list, max_length=500)
@@ -161,6 +169,7 @@ class GroupAggregate(RequestModel):
     max_points: int = Field(default=1000, ge=1, le=10000)
     x_range: tuple[float, float] | None = None
     partial_metrics: bool = False
+    replicate_key: str | None = None
 
 
 class EpisodeWrite(RequestModel):

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  ArrowLeft, Copy, Download, Eye, GitBranch,
+  AlertTriangle, ArrowLeft, Copy, Download, Eye, GitBranch,
   RefreshCw, Search, Terminal,
 } from 'lucide-react';
 import type {
@@ -8,7 +8,7 @@ import type {
   RunResourceRecord, RunSystemLogsResult, XAxis,
 } from '../../lib/api';
 import { formatCompactNumber } from '../../lib/colors';
-import { formatBytes, planMetricBatches } from '../../lib/panelBank';
+import { formatBytes, hasNonFinitePoints, planMetricBatches } from '../../lib/panelBank';
 import { isMediaRef, isMediaRefList } from '../../lib/tables';
 import { useI18n } from '../../lib/i18n';
 import { Badge } from '../../components/ui/badge';
@@ -517,11 +517,21 @@ function RunDetailBody({
               <div className={fullPage ? 'grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3' : 'grid grid-cols-1 gap-4 sm:grid-cols-2'}>
                 {shownMetrics.map(m => {
                   const s = seriesByMetric[m.key];
+                  const hasNaN = s ? hasNonFinitePoints([s.points]) : false;
                   return (
                     <div key={m.key} className="group relative rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5">
                       <div className="mb-1 flex items-center justify-between gap-2">
                         <span className="truncate font-mono-num text-xs font-medium" title={m.key}>{m.key}</span>
                         <div className="flex items-center gap-1.5">
+                          {hasNaN && (
+                            <span
+                              className="inline-flex items-center gap-0.5 rounded px-1 py-0.5 text-[10px] font-semibold"
+                              style={{ background: 'var(--status-err-soft)', color: 'var(--status-err)' }}
+                              title={zh ? '存在 NaN 或 Inf 数值' : 'Contains NaN or Inf values'}
+                            >
+                              <AlertTriangle className="h-3 w-3" />NaN
+                            </span>
+                          )}
                           <span className="font-mono-num text-[11px] text-[var(--ink-muted)]">
                             {s ? (zh ? `${s.original_count} 点` : `${s.original_count} pts`) : chartsLoading ? '…' : '0'}
                           </span>
@@ -560,7 +570,11 @@ function RunDetailBody({
             placeholder={zh ? '搜索摘要键名…' : 'Search summary keys…'}
             className="h-7 max-w-xs text-xs"
           />
-          <KeyValueGrid data={detail.summary} filter={kvSearch} emptyText={zh ? '暂无记录的摘要字段' : 'No summary fields recorded'} />
+          <KeyValueGrid
+            data={detail.summary}
+            filter={kvSearch}
+            emptyText={zh ? '暂无记录的摘要字段' : 'No summary fields recorded'}
+          />
         </TabsContent>
 
         {/* TAB: CONFIG */}
@@ -571,7 +585,11 @@ function RunDetailBody({
             placeholder={zh ? '搜索配置键名…' : 'Search config keys…'}
             className="h-7 max-w-xs text-xs"
           />
-          <KeyValueGrid data={detail.config} filter={kvSearch} emptyText={zh ? '暂无配置项' : 'No config entries'} />
+          <KeyValueGrid
+            data={detail.config}
+            filter={kvSearch}
+            emptyText={zh ? '暂无配置项' : 'No config entries'}
+          />
         </TabsContent>
 
         {/* TAB: SYSTEM METRICS CHARTS */}

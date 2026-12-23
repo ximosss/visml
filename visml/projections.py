@@ -299,7 +299,7 @@ DERIVED_PROJECTIONS: tuple[ProjectionSpec, ...] = tuple(
 PROJECT_CACHE_TABLES: tuple[str, ...] = ()
 
 # Current algorithm/format generation for series projections.
-SERIES_PROJECTION_GENERATION = 4
+SERIES_PROJECTION_GENERATION = 5
 
 
 def declared_run_tables() -> tuple[str, ...]:

@@ -4,14 +4,19 @@ from __future__ import annotations
 
 import fnmatch
 
-from visml.storage import dumps
+from visml.storage import dumps, sanitize_json_value
 
 
 def persist_config(conn, run) -> None:
     conn.execute(
         "INSERT INTO configs(run_id,run_name,config,created_at) VALUES(?,?,?,?) "
         "ON CONFLICT(run_id) DO UPDATE SET config=excluded.config,run_name=excluded.run_name",
-        (run.id, run.name, dumps(dict(run.config)), run.config["_Created"]),
+        (
+            run.id,
+            run.name,
+            dumps(sanitize_json_value(dict(run.config))),
+            run.config["_Created"],
+        ),
     )
 
 

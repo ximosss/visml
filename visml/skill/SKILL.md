@@ -98,7 +98,7 @@ Notes and Ideas are plain Markdown files with YAML frontmatter under `<data_dir>
 vis note list --project PROJECT
 vis note search --query "reward collapse" --project PROJECT
 vis note show --path projects/PROJECT/notes/findings.md
-vis note write --path projects/PROJECT/notes/findings.md --text "# Quick Note\n..."
+vis note write --path projects/PROJECT/notes/findings.md --text "# Quick Note"  # literal single-line text (use --file - for multi-line/LaTeX)
 vis note write --path projects/PROJECT/notes/findings.md --file findings.md
 cat <<'EOF' | vis note write --path projects/PROJECT/notes/findings.md --file -
 ---

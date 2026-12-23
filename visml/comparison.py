@@ -734,6 +734,27 @@ def _config_value(config, key):
     return True, value
 
 
+def _suggest_replicate_keys(runs: list[dict]) -> list[str]:
+    if len(runs) < 2:
+        return []
+    common_keys = set(runs[0]["config"].keys())
+    for run in runs[1:]:
+        common_keys &= set(run["config"].keys())
+    candidates: list[str] = []
+    for key in sorted(common_keys):
+        if key.startswith("_"):
+            continue
+        vals = [run["config"].get(key) for run in runs]
+        if all(
+            isinstance(v, (str, int, float))
+            and not isinstance(v, bool)
+            and (not isinstance(v, (int, float)) or _number(v))
+            for v in vals
+        ) and len(set(vals)) == len(runs):
+            candidates.append(key)
+    return candidates[:5]
+
+
 def aggregate_group(
     project: str,
     group_id: str,
@@ -743,6 +764,7 @@ def aggregate_group(
     max_points: int = 1000,
     x_range: tuple[float, float] | list[float] | None = None,
     partial_metrics: bool = False,
+    replicate_key: str | None = None,
 ) -> dict:
     """Aggregate one run per distinct config[replicate_key]; never producers as seeds.
 
@@ -757,9 +779,6 @@ def aggregate_group(
         ).fetchone()
         if group is None:
             raise FileNotFoundError(f"Group not found: {group_id}")
-        replicate_key = group["replicate_key"]
-        if not replicate_key:
-            raise ValueError("Group requires an explicit replicate_key")
         ids = [
             r[0]
             for r in conn.execute(
@@ -770,6 +789,19 @@ def aggregate_group(
         if not 1 <= len(ids) <= 200:
             raise ValueError("Group must contain 1..200 runs")
         runs = [_run(conn, rid) for rid in ids]
+        effective_key = replicate_key or group["replicate_key"]
+        if not effective_key:
+            suggestions = _suggest_replicate_keys(runs)
+            hint = (
+                f" Candidate config keys with distinct values: {', '.join(suggestions)}."
+                if suggestions
+                else ""
+            )
+            raise ValueError(
+                f"Group '{group['name']}' requires an explicit replicate_key. "
+                f"Pass --replicate-key <key> or run `vis group update {project} --id {group_id} --replicate-key <key>`.{hint}"
+            )
+        replicate_key = effective_key
         seeds, configs = {}, []
         for run in runs:
             present, seed = _config_value(run["config"], replicate_key)

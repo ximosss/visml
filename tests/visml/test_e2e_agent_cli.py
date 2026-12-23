@@ -296,16 +296,15 @@ def test_http_and_offline_agree(stack, argv):
 
 
 def test_vis_show_metric_slice_matches_metrics_query(stack):
-    shown = json.dumps(
-        stack.vis_ok("show", f"vis://{P}/run/base/metric/train/loss@2..5")
-    )
+    shown = stack.vis_ok("show", f"vis://{P}/run/base/metric/train/loss@2..5")
+    shown_points = {
+        p["step"]: p["y"] for s in shown["data"]["series"] for p in s["points"]
+    }
     series = stack.vis_ok(
         "metrics", P, "--runs", "base", "--keys", "train/loss", "--raw"
     )["series"][0]
-    for p in series["points"]:
-        if 2 <= p["step"] <= 5:
-            assert str(p["y"]) in shown
-    assert str(round(2.0 - 0.1 * 9, 4)) not in shown
+    expected = {p["step"]: p["y"] for p in series["points"] if 2 <= p["step"] <= 5}
+    assert shown_points == expected and sorted(expected) == [2, 3, 4, 5]
 
 
 def test_compare_reports_exact_delta(stack):
@@ -355,7 +354,7 @@ def test_two_agents_and_a_human_edit_one_note_without_lost_updates(stack):
         stdin=body + "B\n",
     )
     assert stale.returncode == 1 and "Traceback" not in stale.stderr
-    assert "conflict" in stale.error["message"].lower()
+    assert stale.error["code"] == "conflict"
 
     human = stack.request(
         "PUT",
@@ -400,7 +399,7 @@ def test_idea_handoff_workflow_from_skill(stack):
     assert updated["body"].startswith("## Evidence")
 
     stale = stack.vis("idea", "update", P, "--file", "-", stdin=json.dumps(update))
-    assert stale.returncode == 1 and "conflict" in stale.error["message"].lower()
+    assert stale.returncode == 1 and stale.error["code"] == "conflict"
 
     off = {
         "path": card["path"],
@@ -415,21 +414,76 @@ def test_idea_handoff_workflow_from_skill(stack):
     assert card["path"] in json.dumps(hits)
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason='BUG/DOC: SKILL.md shows `vis note write --text "# Quick Note\\n..."` but the CLI writes a literal '
-    "backslash-n, so agents following the Skill produce single-line broken Markdown",
-)
-def test_note_write_text_from_skill_example_produces_newlines(stack):
+def test_note_write_text_preserves_literal_latex_and_skill_avoids_escaped_newlines(
+    stack,
+):
+    # SKILL.md must not instruct agents to pass literal `\n` inside `--text "..."`.
+    assert r'--text "# Quick Note\n' not in SKILL.read_text(encoding="utf-8")
+    # `--text` remains literal so LaTeX commands like `\nabla` are never corrupted.
+    latex_note = r"# Gradient: $\nabla L(\theta) \neq 0$"
     out = stack.vis_ok(
         "note",
         "write",
         "--path",
         f"projects/{P}/notes/quick.md",
         "--text",
-        r"# Quick Note\n...",
+        latex_note,
     )
-    assert out["text"] == "# Quick Note\n..."
+    assert out["text"] == latex_note
+    # Multi-line Markdown with LaTeX roundtrips verbatim via stdin (`--file -`).
+    multiline = "# Quick Note\n\n$$\\nabla L$$\n"
+    out_multi = stack.vis_ok(
+        "note",
+        "write",
+        "--path",
+        f"projects/{P}/notes/quick-multi.md",
+        "--file",
+        "-",
+        stdin=multiline,
+    )
+    assert out_multi["text"] == multiline
+
+
+def test_auto_created_group_supports_aggregate_override_and_group_update(stack):
+    groups = stack.vis_ok("group", "list", P)
+    seeds_group = next(g for g in groups if g["name"] == "seeds")
+    assert seeds_group["replicate_key"] is None
+
+    # Without replicate_key, aggregate returns an actionable hint with candidate keys.
+    missing = stack.vis("aggregate", P, seeds_group["id"], "--keys", "train/loss")
+    assert missing.returncode == 1
+    assert missing.error.get("code") == "invalid_request"
+    assert "--replicate-key" in missing.error["message"]
+
+    # Explicit `--replicate-key` override works immediately on an auto-created group.
+    agg = stack.vis_ok(
+        "aggregate",
+        P,
+        seeds_group["id"],
+        "--keys",
+        "train/loss",
+        "--axis",
+        "defined",
+        "--replicate-key",
+        "seed",
+    )
+    assert agg["replicate_key"] == "seed"
+
+    # `vis group update` persists replicate_key without wiping other fields.
+    updated = stack.vis_ok(
+        "group",
+        "update",
+        P,
+        "--id",
+        seeds_group["id"],
+        "--replicate-key",
+        "seed",
+    )
+    assert updated["replicate_key"] == "seed" and updated["name"] == "seeds"
+    agg2 = stack.vis_ok(
+        "aggregate", P, seeds_group["id"], "--keys", "train/loss", "--axis", "defined"
+    )
+    assert agg2["replicate_key"] == "seed"
 
 
 def test_offline_writes_are_visible_to_running_server(stack):
@@ -619,14 +673,11 @@ def test_bad_requests_exit_1_with_json_error(stack, argv, mode):
     assert res.error["message"]
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="UX: HTTP-mode CLI errors embed the server's JSON envelope as a *string* in error.message "
-    "(double-encoded), so agents cannot read error.code (conflict/not_found) without a second parse",
-)
 def test_http_cli_error_exposes_machine_readable_code(stack):
     res = stack.vis("run-info", P, "no-such-run")
     assert res.error.get("code") == "not_found"
+    off = stack.vis("run-info", P, "no-such-run", offline=True)
+    assert off.error.get("code") == "not_found"
 
 
 def test_long_running_agent_poll_sees_new_runs(stack):

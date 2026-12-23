@@ -325,11 +325,6 @@ def test_search_finds_cards_and_notes_including_cjk(stack):
     assert [i["kind"] for i in ctx["items"]] == ["idea"]
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="GAP: `vis search` / contexts/search only matches titles and addresses; card hypothesis/"
-    "conclusion/body and note bodies are not searched although SKILL.md presents it as the entry point",
-)
 def test_workspace_search_matches_card_and_note_content(stack):
     create(stack, title="entropy card", hypothesis="unique-hypothesis-token")
     put_note(
@@ -344,12 +339,6 @@ def test_workspace_search_matches_card_and_note_content(stack):
         assert ctx["total"] >= 1, token
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="BUG: a note under projects/<A>/ without a `project:` frontmatter key is returned by "
-    "GET /notes?project=B (`vis note list`) and counted in every project's overview; the UI notes "
-    "tree is scoped correctly",
-)
 def test_note_without_frontmatter_stays_in_its_project(stack):
     path = f"projects/{P}/notes/no-frontmatter.md"
     assert put_note(stack, path, "# plain agent note\n").status == 200
@@ -362,11 +351,6 @@ def test_note_without_frontmatter_stays_in_its_project(stack):
 # ---------------------------------------------------------------------------------
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="BUG: POST /notes/rename rewrites image links but not Idea `related_notes`; "
-    "every card linking the note now shows 'Missing related note'",
-)
 def test_note_rename_updates_card_related_notes(stack):
     assert put_note(stack, f"projects/{P}/notes/old-name.md", "# Old\n").status == 200
     card = create(
@@ -410,11 +394,6 @@ def _dangle_parent(stack: LiveStack) -> dict:
     return card
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="BUG: update_card re-validates every existing link, so once a linked note/group/parent "
-    "disappears the card rejects ALL patches (even status-only) — users cannot conclude it",
-)
 @pytest.mark.parametrize(
     "dangle",
     [_dangle_note, _dangle_group, _dangle_parent],
@@ -443,14 +422,7 @@ def test_status_only_update_succeeds_despite_dangling_link(stack, dangle):
     [
         "# Plain\n",
         "---\ntitle: 中文 🙂\ntags: [a, b]\n---\n\n正文 with trailing spaces   \n\n$$\\alpha$$\n",
-        pytest.param(
-            "line1\r\nline2\r\n",
-            marks=pytest.mark.xfail(
-                strict=True,
-                reason="BUG (minor): CRLF is kept on disk but GET /notes returns LF text, so the next "
-                "UI/agent save silently rewrites the file's line endings",
-            ),
-        ),
+        "line1\r\nline2\r\n",
         "no trailing newline",
         "\n\n\t indented code\n",
     ],
@@ -535,11 +507,6 @@ def test_note_size_limit(stack):
     assert not (notes_root(stack) / f"projects/{P}/notes/big.md").exists()
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="BUG (minor): yaml.YAMLError from invalid frontmatter is not mapped to a client error; "
-    "PUT /notes returns 500 internal_error, so agents get no actionable message",
-)
 def test_invalid_frontmatter_is_a_client_error(stack):
     broken = put_note(
         stack, f"projects/{P}/notes/broken.md", "---\ntitle: [unclosed\n---\nbody\n"

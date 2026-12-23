@@ -32,20 +32,42 @@ def minmax_sample_tuples(points, budget):
     if len(points) <= budget:
         return points
     if budget < 4:
+        if budget == 3:
+            for pt in points[1:-1]:
+                if len(pt) > 5 and pt[5] is not None:
+                    return [points[0], pt, points[-1]]
         return [points[0], points[-1]]
+
     buckets = (budget - 2) // 2
-    result = [points[0]]
     interior = points[1:-1]
     n_int = len(interior)
+
+    g_lo_idx = -1
+    g_hi_idx = -1
+    g_lo_val = 0.0
+    g_hi_val = 0.0
+    bucket_picks: list[list[tuple[int, bool]]] = []
+
     for i in range(buckets):
-        chunk = interior[i * n_int // buckets : (i + 1) * n_int // buckets]
+        start = i * n_int // buckets
+        end = (i + 1) * n_int // buckets
+        if start >= end:
+            continue
         lo_idx = -1
         hi_idx = -1
         lo_val = 0.0
         hi_val = 0.0
-        for j, pt in enumerate(chunk):
+        nf_idx = -1
+        for j in range(start, end):
+            pt = interior[j]
+            if nf_idx < 0 and len(pt) > 5 and pt[5] is not None:
+                nf_idx = j
             y = pt[1]
-            if isinstance(y, (int, float)) and math.isfinite(y):
+            if (
+                isinstance(y, (int, float))
+                and not isinstance(y, bool)
+                and math.isfinite(y)
+            ):
                 if lo_idx < 0:
                     lo_idx = hi_idx = j
                     lo_val = hi_val = y
@@ -56,16 +78,55 @@ def minmax_sample_tuples(points, budget):
                     if y > hi_val:
                         hi_val = y
                         hi_idx = j
-        if lo_idx < 0:
-            result.append(chunk[0])
-        elif lo_idx == hi_idx:
-            result.append(chunk[lo_idx])
-        elif lo_idx < hi_idx:
-            result.append(chunk[lo_idx])
-            result.append(chunk[hi_idx])
-        else:
-            result.append(chunk[hi_idx])
-            result.append(chunk[lo_idx])
+        if lo_idx >= 0:
+            if g_lo_idx < 0 or lo_val < g_lo_val:
+                g_lo_val = lo_val
+                g_lo_idx = lo_idx
+            if g_hi_idx < 0 or hi_val > g_hi_val:
+                g_hi_val = hi_val
+                g_hi_idx = hi_idx
+        picked: dict[int, bool] = {}
+        if lo_idx >= 0:
+            picked[lo_idx] = False
+            picked[hi_idx] = False
+        if nf_idx >= 0:
+            picked[nf_idx] = True
+        if not picked:
+            picked[start] = False
+        bucket_picks.append(sorted(picked.items()))
+
+    max_interior = budget - 2
+    total_picked = sum(len(b) for b in bucket_picks)
+    if total_picked > max_interior:
+        excess = total_picked - max_interior
+        protected = {g_lo_idx, g_hi_idx}
+        for b in bucket_picks:
+            if excess <= 0:
+                break
+            if len(b) > 2:
+                for k in range(len(b) - 1, -1, -1):
+                    idx, is_nf = b[k]
+                    if not is_nf and idx not in protected:
+                        del b[k]
+                        excess -= 1
+                        break
+        if excess > 0:
+            for b in bucket_picks:
+                if excess <= 0:
+                    break
+                if len(b) > 1:
+                    for k in range(len(b) - 1, -1, -1):
+                        idx, is_nf = b[k]
+                        if not is_nf and idx not in protected:
+                            del b[k]
+                            excess -= 1
+                            if excess <= 0 or len(b) <= 1:
+                                break
+
+    result = [points[0]]
+    for b in bucket_picks:
+        for idx, _ in b:
+            result.append(interior[idx])
     result.append(points[-1])
     return result
 
@@ -114,6 +175,7 @@ class StreamingSeriesAccumulator:
         "c_last",
         "c_min_pt",
         "c_max_pt",
+        "c_nonfinite_pt",
         "c_min_y",
         "c_max_y",
     )
@@ -132,6 +194,7 @@ class StreamingSeriesAccumulator:
         self.c_last: tuple[Any, ...] | None = None
         self.c_min_pt: tuple[Any, ...] | None = None
         self.c_max_pt: tuple[Any, ...] | None = None
+        self.c_nonfinite_pt: tuple[Any, ...] | None = None
         self.c_min_y = 0.0
         self.c_max_y = 0.0
 
@@ -139,7 +202,13 @@ class StreamingSeriesAccumulator:
         if self.chunk_len == 0:
             return
         candidates: list[tuple[Any, ...]] = []
-        for pt in (self.c_first, self.c_min_pt, self.c_max_pt, self.c_last):
+        for pt in (
+            self.c_first,
+            self.c_min_pt,
+            self.c_max_pt,
+            self.c_nonfinite_pt,
+            self.c_last,
+        ):
             if pt is not None:
                 candidates.append(pt)
         by_id: dict[int, tuple[Any, ...]] = {}
@@ -155,11 +224,14 @@ class StreamingSeriesAccumulator:
         self.c_last = None
         self.c_min_pt = None
         self.c_max_pt = None
+        self.c_nonfinite_pt = None
 
     def _push_chunk_point(self, pt: tuple[Any, ...]) -> None:
         if self.chunk_len == 0:
             self.c_first = pt
         self.c_last = pt
+        if self.c_nonfinite_pt is None and len(pt) > 5 and pt[5] is not None:
+            self.c_nonfinite_pt = pt
         y = pt[1]
         if isinstance(y, (int, float)) and math.isfinite(y):
             if self.c_min_pt is None:
@@ -179,7 +251,7 @@ class StreamingSeriesAccumulator:
     def add(self, pt: tuple[Any, ...], rows_seen: int, est_total_rows: int) -> None:
         self.original_count += 1
         y = pt[1]
-        if isinstance(y, (int, float)) and math.isfinite(y):
+        if isinstance(y, (int, float)) and not isinstance(y, bool) and math.isfinite(y):
             self.stat_count += 1
             self.stat_sum += y
             if self.stat_min is None or y < self.stat_min:

@@ -90,7 +90,7 @@ def test_init_resume_modes(temp_dir):
     assert run.name == "new-run"
 
     run.log({"x": 1})
-    SQLiteStorage.bulk_log("test-project", "new-run", [{"x": 1}])
+    SQLiteStorage.bulk_log("test-project", "new-run", [{"x": 1}], run_id=run.id)
     run.finish()
     first_run_id = run.id
 
@@ -358,3 +358,75 @@ def test_invalid_metric_preserves_other_metrics(temp_dir, invalid):
     ]
     assert rows[1]["accuracy"] == 0.8
     assert all("bad" not in row for row in rows)
+
+
+def test_flatten_metric_dicts_enforces_max_keys_and_preserves_explicit():
+    from trackio.run import _flatten_metric_dicts
+
+    nested = {"big": {f"k{i}": i for i in range(20)}, "explicit": 42}
+    flat = _flatten_metric_dicts(nested, max_keys=5)
+    assert len(flat) == 5
+    assert flat["explicit"] == 42
+
+    deep = {"a": {"b": {"c": 1}}, "a.b": 99}
+    flat_deep = _flatten_metric_dicts(deep, max_depth=1)
+    assert flat_deep["a.b"] == 99
+
+
+def test_nested_metric_records_flattened_origin(temp_dir):
+    from visml import tracking
+
+    run = trackio.init(
+        project="nested-origins",
+        id="origin-run",
+        name="origin-run",
+        auto_log_cpu=False,
+        auto_log_gpu=False,
+    )
+    run.log({"opt": {"lr": 1e-3}})
+    run.finish()
+
+    detail = tracking.run_detail("nested-origins", "origin-run")
+    origin_keys = {entry["metric_key"] for entry in detail["origins"]}
+    assert "opt.lr" in origin_keys
+    assert "opt" not in origin_keys
+
+
+def test_persist_logs_locally_forwards_timestamps(temp_dir, monkeypatch):
+    run = Run(url=None, project="proj", client=None, name="buf-run", space_id=None)
+    run._remote_storage_key = "space/test"
+    run._storage_mode = "sqlite"
+
+    captured: list[dict] = []
+
+    def fake_bulk_log(**kwargs):
+        captured.append(kwargs)
+
+    monkeypatch.setattr(SQLiteStorage, "bulk_log", fake_bulk_log)
+    run._persist_logs_locally(
+        [
+            {
+                "project": "proj",
+                "run": "buf-run",
+                "run_id": run.id,
+                "metrics": {"loss": 1.0},
+                "step": 0,
+                "timestamp": "2026-12-23T00:00:01+00:00",
+                "log_id": "lid-1",
+            },
+            {
+                "project": "proj",
+                "run": "buf-run",
+                "run_id": run.id,
+                "metrics": {"loss": 0.5},
+                "step": 1,
+                "timestamp": "2026-12-23T00:00:02+00:00",
+                "log_id": "lid-2",
+            },
+        ]
+    )
+    assert len(captured) == 1
+    assert captured[0]["timestamps"] == [
+        "2026-12-23T00:00:01+00:00",
+        "2026-12-23T00:00:02+00:00",
+    ]

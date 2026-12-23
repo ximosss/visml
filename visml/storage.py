@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import math
 import os
 import sqlite3
 import subprocess
@@ -43,6 +44,7 @@ __all__ = [
     "ensure_db_instance",
     "migrate",
     "project_path",
+    "sanitize_json_value",
     "read_db_instance",
     "read_run_instance_generations",
     "register_commit_hook",
@@ -473,6 +475,50 @@ def _configured_cache_size_kb() -> int:
         return max(2000, int(raw.strip()))
     except ValueError:
         return 32000
+
+
+def sanitize_json_value(value: Any) -> Any:
+    """Convert arbitrary SDK values into strict RFC-8259 JSON-compatible structures.
+
+    Non-finite floats become ``"NaN"``/``"Infinity"``/``"-Infinity"`` (matching
+    Trackio's metric wire convention), numpy scalars unwrap via ``.item()``,
+    dict keys coerce to ``str``, and unknown objects fall back to ``str(value)``.
+    """
+    t = type(value)
+    if value is None or t is str or t is bool or t is int:
+        return value
+    if t is float:
+        if math.isfinite(value):
+            return value
+        if math.isnan(value):
+            return "NaN"
+        return "Infinity" if value > 0 else "-Infinity"
+    if t is dict:
+        return {str(k): sanitize_json_value(v) for k, v in value.items()}
+    if t is list or t is tuple or t is set:
+        return [sanitize_json_value(v) for v in value]
+    item_fn = getattr(value, "item", None)
+    if (
+        callable(item_fn)
+        and type(value).__module__.startswith("numpy")
+        and getattr(value, "ndim", None) == 0
+    ):
+        return sanitize_json_value(item_fn())
+    if isinstance(value, bool):
+        return bool(value)
+    if isinstance(value, int):
+        return int(value)
+    if isinstance(value, float):
+        if math.isfinite(value):
+            return float(value)
+        if math.isnan(value):
+            return "NaN"
+        return "Infinity" if value > 0 else "-Infinity"
+    if isinstance(value, dict):
+        return {str(k): sanitize_json_value(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple, set)):
+        return [sanitize_json_value(v) for v in value]
+    return str(value)
 
 
 def dumps(value) -> str:

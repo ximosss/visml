@@ -35,6 +35,7 @@ from visml.groups import (
     project_info,
     projects,
     save_group,
+    update_group,
     update_group_runs,
     update_project,
 )
@@ -86,6 +87,7 @@ __all__ = [
     "run_detail",
     "runs",
     "save_group",
+    "update_group",
     "update_group_runs",
     "update_project",
 ]
@@ -1425,7 +1427,9 @@ def _finalize_series_tuples(
         stat_sum = 0.0
     for x, y, step, rec_id, ts, nonfinite, prod in source:
         in_range = range_lo is None or range_hi is None or (range_lo <= x <= range_hi)
-        y_is_finite = isinstance(y, (int, float)) and math.isfinite(y)
+        y_is_finite = (
+            isinstance(y, (int, float)) and not isinstance(y, bool) and math.isfinite(y)
+        )
         if y_is_finite and in_range:
             stat_count += 1
             stat_sum += y

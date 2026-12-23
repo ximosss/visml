@@ -14,6 +14,8 @@ import os
 import re
 import sqlite3
 import stat
+import subprocess
+import sys
 from pathlib import Path
 from urllib.parse import quote
 
@@ -71,7 +73,8 @@ def safe_path(value) -> Path:
     return path
 
 
-def process_identity(pid: int) -> str:
+def _probe_process_identity(pid: int) -> str | None:
+    """Return process identity, ``"exited"`` if absent/zombie, or ``None`` on transient probe failure."""
     try:
         # Linux start time prevents accepting a recycled PID as the original producer.
         stat_fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
@@ -81,19 +84,52 @@ def process_identity(pid: int) -> str:
             else "linux:" + _BOOT_ID + ":" + stat_fields[19]
         )
     except (OSError, IndexError):
-        return "pid:" + str(pid)
+        pass
+    if sys.platform == "darwin":
+        try:
+            proc = subprocess.run(
+                ["ps", "-o", "state=,lstart=", "-p", str(pid)],
+                capture_output=True,
+                text=True,
+                timeout=2,
+                check=False,
+                env={**os.environ, "TZ": "UTC", "LC_ALL": "C"},
+            )
+            parts = proc.stdout.split()
+            if proc.returncode == 0 and len(parts) >= 2:
+                if parts[0].startswith("Z"):
+                    return "exited"
+                return "darwin:" + " ".join(parts[1:])
+            return "exited"
+        except (OSError, subprocess.SubprocessError):
+            return None
+    return "pid:" + str(pid)
+
+
+def process_identity(pid: int) -> str:
+    probed = _probe_process_identity(pid)
+    return "pid:" + str(pid) if probed is None else probed
 
 
 def alive(row) -> bool:
     if os.name != "posix":
         return False
+    pid = row["pid"]
     try:
-        os.kill(row["pid"], 0)
+        os.kill(pid, 0)
     except ProcessLookupError:
         return False
     except PermissionError:
         return True
-    return process_identity(row["pid"]) == row["identity"]
+    current = _probe_process_identity(pid)
+    if current is None:
+        return True
+    if current == "exited":
+        return False
+    recorded = row["identity"]
+    if recorded == f"pid:{pid}":
+        return True
+    return current == recorded
 
 
 def resolve_root(data_dir=None) -> Path:

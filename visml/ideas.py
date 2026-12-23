@@ -9,9 +9,7 @@ and run state.
 
 from __future__ import annotations
 
-import contextlib
 import copy
-import fcntl
 import math
 import re
 import threading
@@ -182,14 +180,10 @@ def _inventory_snapshot() -> _InventorySnapshot:
     foreign_refs: list[dict[str, Any]] = []
     for note in all_notes:
         fm = note["frontmatter"]
-        owner = fm.get("project")
-        # Preserve `owner in (None, project)` semantics: non-string YAML scalars
-        # (e.g. `project: 2026` parsed as int) must NOT be bucketed under `None`.
-        if owner is None:
-            by_owner_mut.setdefault(None, []).append(note)
-        elif isinstance(owner, str):
+        valid_owner, owner = notes.note_owner_key(note["path"], fm)
+        if valid_owner:
             by_owner_mut.setdefault(owner, []).append(note)
-            if fm.get("groups") or fm.get("runs"):
+            if owner is not None and (fm.get("groups") or fm.get("runs")):
                 foreign_refs.append(note)
 
     snap = _InventorySnapshot(
@@ -217,13 +211,7 @@ def _is_card(note):
 
 
 def _note_project(path, fm):
-    proj = fm.get("project") if isinstance(fm, dict) else None
-    if isinstance(proj, str) and proj:
-        return proj
-    parts = path.split("/") if isinstance(path, str) else []
-    if len(parts) >= 3 and parts[0] == "projects":
-        return parts[1]
-    return None
+    return notes.note_project(path, fm)
 
 
 def _note_title(note):
@@ -355,7 +343,7 @@ def _resolve_note_ref(value, own_project, inventory_by_path):
     }
 
 
-def _validate(fm, *, references=True, inventory=None):
+def _validate(fm, *, references=True, inventory=None, prev_fm=None):
     _project(fm.get("project"))
     _identity(fm.get("id"))
     if not isinstance(fm.get("title"), str) or not fm["title"].strip():
@@ -370,13 +358,23 @@ def _validate(fm, *, references=True, inventory=None):
     target = fm.get("target_steps")
     if target is not None and (type(target) is not int or target <= 0):
         raise ValueError("target_steps must be a positive integer or null")
+
+    def _existing_set(field: str) -> set[str]:
+        if prev_fm is None:
+            return set()
+        raw = prev_fm.get(field)
+        if not isinstance(raw, list):
+            return set()
+        return {v for v in raw if isinstance(v, str)}
+
     for field, kind in (("groups", "group"), ("runs", "run")):
         values = fm.get(field, [])
         if not isinstance(values, list) or len(values) > 1000:
             raise ValueError(f"{field} must be an address list (at most 1000)")
+        prior = _existing_set(field)
         for value in values:
             _reference(value, kind)
-            if references:
+            if references and (prev_fm is None or value not in prior):
                 ref = resolve_reference(value, kind)
                 if ref["status"] != "resolved":
                     raise FileNotFoundError(ref["error"])
@@ -386,6 +384,8 @@ def _validate(fm, *, references=True, inventory=None):
     related_notes = fm.get("related_notes", [])
     if not isinstance(related_notes, list) or len(related_notes) > 200:
         raise ValueError("related_notes must be a reference list (at most 200)")
+    prior_cards = _existing_set("related_cards")
+    prior_notes = _existing_set("related_notes")
     inv = None
     inv_by_path = None
     if references and (related_cards or related_notes):
@@ -395,19 +395,25 @@ def _validate(fm, *, references=True, inventory=None):
         _parse_card_ref(value)
         if references and inv is not None:
             resolved = _resolve_card_ref(value, fm["project"], inv)
-            if resolved["status"] != "resolved":
-                raise FileNotFoundError(resolved["error"])
             if resolved["id"] == fm["id"] and resolved["project"] == fm["project"]:
                 raise ValueError("Card cannot link to itself")
+            if resolved["status"] != "resolved" and (
+                prev_fm is None or value not in prior_cards
+            ):
+                raise FileNotFoundError(resolved["error"])
     for value in related_notes:
         _parse_note_ref(value)
-        if references and inv_by_path is not None:
+        if (
+            references
+            and inv_by_path is not None
+            and (prev_fm is None or value not in prior_notes)
+        ):
             resolved = _resolve_note_ref(value, fm["project"], inv_by_path)
             if resolved["status"] != "resolved":
                 raise FileNotFoundError(resolved["error"])
 
 
-def _parent_check(fm, inventory):
+def _parent_check(fm, inventory, *, allow_missing_parent=False):
     owned = {}
     for note in inventory:
         other = note["frontmatter"]
@@ -426,21 +432,14 @@ def _parent_check(fm, inventory):
         if parent in seen:
             raise ValueError("Idea parent cycle")
         if parent not in owned:
+            if allow_missing_parent:
+                break
             raise ValueError("Parent must be an existing card in the same project")
         seen.add(parent)
         parent = owned[parent].get("parent")
 
 
-@contextlib.contextmanager
-def _graph_lock():
-    # Separate from notes.write_lock: serialize graph validation + note CAS writes.
-    # External editors cannot participate; reads surface their invalid relationships.
-    with (notes.root() / ".vis-ideas.lock").open("a") as handle:
-        fcntl.flock(handle, fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(handle, fcntl.LOCK_UN)
+_graph_lock = notes.graph_lock
 
 
 def _render(fm, body):
@@ -505,10 +504,16 @@ def update_card(name, patch, expected_hash=None, *, force=False, body=None):
             raise notes.Conflict("Card changed; reload and merge")
         if note["parse_error"] or not _is_card(note):
             raise ValueError("Not a valid card")
-        fm = {**note["frontmatter"], **patch}
+        prev_fm = note["frontmatter"]
+        fm = {**prev_fm, **patch}
         inventory = _inventory()
-        _validate(fm, inventory=inventory)
-        _parent_check(fm, inventory)
+        _validate(fm, inventory=inventory, prev_fm=prev_fm)
+        parent_changed = "parent" in patch and patch["parent"] != prev_fm.get("parent")
+        _parent_check(
+            fm,
+            inventory,
+            allow_missing_parent=not parent_changed,
+        )
         return notes.write_note(
             name,
             _render(fm, note["body"] if body is None else body),

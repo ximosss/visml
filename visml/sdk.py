@@ -15,6 +15,7 @@ from visml.admission import (
     RunMoveError,
     check_reserved_identity,
     check_run_not_redirected,
+    process_identity,
 )
 from visml.committed_summary import resume_summary, sync_committed_summary
 from visml.definitions import (
@@ -30,6 +31,7 @@ from visml.storage import (
     digest,
     dumps,
     project_path,
+    sanitize_json_value,
     validate_writer,
 )
 
@@ -242,6 +244,7 @@ def provenance(capture_git=True):
         "command": shlex.join(sys.argv),
         "host": socket.gethostname(),
         "pid": os.getpid(),
+        "process_identity": process_identity(os.getpid()),
         "captured_at": time.time(),
         "capture_status": "unknown",
         "sdk_version": getattr(sys.modules.get("trackio"), "__version__", None),
@@ -317,7 +320,7 @@ def register_run(run):
 
         conn.execute("BEGIN IMMEDIATE")
         check_nonshared_run(conn, run.id)
-        run._vis_writer_token = bind_writer(conn, run.id)
+        writer_token = bind_writer(conn, run.id)
         info_row = conn.execute(
             "SELECT payload FROM vis_project_info WHERE id=1"
         ).fetchone()
@@ -396,39 +399,38 @@ def register_run(run):
             conn.execute(
                 "INSERT OR IGNORE INTO vis_group_runs VALUES(?,?)", (gid, run.id)
             )
+    run._vis_writer_token = writer_token
     run._vis_registered = True
     run._vis_last_persisted_fingerprint = _state_fingerprint(run)
 
 
 def _extract_manual_summary(run) -> tuple[dict, set[str]]:
-    from trackio.utils import serialize_values
-
     if hasattr(run.summary, "manual_items"):
-        manual = serialize_values(run.summary.manual_items())
+        manual = sanitize_json_value(run.summary.manual_items())
         deleted = run.summary.deleted_keys()
         return manual, deleted
-    return serialize_values(dict(run.summary)), set()
+    return sanitize_json_value(dict(run.summary)), set()
 
 
 def _state_fingerprint(run) -> str:
-    from trackio.utils import serialize_values
-
     manual_summary, deleted_keys = _extract_manual_summary(run)
     return digest(
-        {
-            "manual_summary": manual_summary,
-            "deleted_keys": sorted(deleted_keys),
-            "metric_defs": run._vis_metric_defs,
-            "tags": list(run.tags),
-            "notes": run.notes,
-            "config": serialize_values(dict(run.config)),
-            "origins": sorted(
-                (k, list(v)) for k, v in getattr(run, "_vis_origins", {}).items()
-            ),
-            "write_failures": run.write_failures,
-            "last_persisted_step": run.last_persisted_step,
-            "committed_rows": getattr(run, "_vis_committed_rows", 0),
-        }
+        sanitize_json_value(
+            {
+                "manual_summary": manual_summary,
+                "deleted_keys": sorted(deleted_keys),
+                "metric_defs": run._vis_metric_defs,
+                "tags": list(run.tags),
+                "notes": run.notes,
+                "config": dict(run.config),
+                "origins": sorted(
+                    (k, list(v)) for k, v in getattr(run, "_vis_origins", {}).items()
+                ),
+                "write_failures": run.write_failures,
+                "last_persisted_step": run.last_persisted_step,
+                "committed_rows": getattr(run, "_vis_committed_rows", 0),
+            }
+        )
     )
 
 
@@ -482,11 +484,11 @@ def persist_state(run, exit_code=None):
         conn.execute(
             "UPDATE vis_run_state SET summary=?,metric_defs=?,tags=?,notes=?,reducer_state=? WHERE run_id=?",
             (
-                dumps(merged_summary),
-                dumps(run._vis_metric_defs),
-                dumps(run.tags),
+                dumps(sanitize_json_value(merged_summary)),
+                dumps(sanitize_json_value(run._vis_metric_defs)),
+                dumps(sanitize_json_value(run.tags)),
                 run.notes,
-                dumps(projected_stats),
+                dumps(sanitize_json_value(projected_stats)),
                 run.id,
             ),
         )

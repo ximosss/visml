@@ -323,11 +323,6 @@ def test_downsampling_keeps_spikes_endpoints_and_exact_stats(long_run, budget):
     assert s["statistics"]["min"] == -40.0 and s["statistics"]["max"] == 55.0
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="BUG: minmax display downsampling drops NaN/Inf markers (only finite y is ranked), "
-    "so a divergence in a run longer than the UI point budget (250-1000) is invisible in charts",
-)
 def test_downsampled_series_keeps_nonfinite_markers(long_run):
     s = long_run.metric_series(PROJECT, "long", ["val"], raw=False, max_points=512)[
         "val"
@@ -584,38 +579,24 @@ def test_killed_process_keeps_flushed_points(stack, mode):
     assert [p["y"] for p in pts] == [0.0, 1.0, 2.0, 3.0, 4.0]
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="BUG: no liveness/crash detection; a SIGKILL/SIGTERM'd (OOM, preempted) run reports "
-    "status='running' forever, so linked Idea cards never reach 'Needs review'",
-)
 @pytest.mark.parametrize("mode", ["sigkill", "sigterm"])
 def test_killed_process_is_not_reported_running_forever(stack, mode):
     stack.python(LIFECYCLE, mode, check=False)
-    time.sleep(3)
-    assert stack.run_detail(PROJECT, mode)["status"] != "running"
+    wait_until(
+        lambda: stack.run_detail(PROJECT, mode)["status"] == "crashed",
+        timeout=15,
+        message=f"killed process ({mode}) never transitioned to crashed",
+    )
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="BUG: a NaN/Inf value in wandb.init(config=...) makes run registration fail "
-    "(storage.dumps allow_nan=False); every metric flush is then rejected and quarantined, "
-    "the script exits 0 and the run never appears",
-)
 @pytest.mark.parametrize("mode", ["config_nan", "config_inf"])
 def test_nonfinite_config_value_does_not_lose_the_run(stack, mode):
     stack.python(LIFECYCLE, mode)
-    time.sleep(2)
     res = stack.request("GET", f"/projects/{PROJECT}/runs/{mode}")
     assert res.status == 200, res.raw[:300]
     assert res.body["row_count"] == 5
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="BUG: metric timestamps are stamped at background flush time (0.5 s batches), "
-    "not at wandb.log() time, so wall-clock/relative-time axes collapse logs into steps",
-)
 def test_each_log_call_gets_its_own_timestamp(stack):
     stack.python(LIFECYCLE, "timestamps")
     pts = stack.metric_series(PROJECT, "timestamps", ["t"])["t"]["points"]
@@ -623,11 +604,6 @@ def test_each_log_call_gets_its_own_timestamp(stack):
     assert len(set(stamps)) == 4, stamps
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="GAP: nested dict metrics (W&B flattens {'opt': {'lr': ..}} to 'opt.lr') are stored "
-    "as one non-numeric key and can never be charted or queried",
-)
 def test_nested_dict_metrics_are_plottable(stack):
     stack.python(LIFECYCLE, "nested")
     keys = {c["key"] for c in stack.ok("GET", f"/projects/{PROJECT}/metrics/catalog")}
@@ -667,17 +643,31 @@ def test_table_rows_roundtrip_exactly(stack):
     assert "eval/samples" in catalog
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="BUG: records rejected during replay are moved to <data_dir>/quarantine/ but neither "
-    "/diagnostics (`vis doctor`) nor the UI reports them; silent loss stays invisible",
-)
 def test_quarantined_records_are_reported_by_diagnostics(stack):
-    stack.python(LIFECYCLE, "config_nan")
+    # Drop a stale-writer-token fragment into inbox so replay quarantines it.
+    stale_dir = stack.data_dir / "inbox" / "stale-writer-test"
+    stale_dir.mkdir(parents=True, exist_ok=True)
+    record = {
+        "v": 1,
+        "kind": "metric",
+        "project": PROJECT,
+        "run": "golden-run",
+        "run_id": "golden",
+        "vis_writer_token": "stale-db-instance:999",
+        "metrics": {"stale/x": 1.0},
+        "step": 0,
+        "timestamp": "2026-12-23T00:00:00+00:00",
+        "log_id": "stale-quarantine-test-id",
+    }
+    (stale_dir / "00000000.jsonl").write_text(
+        json.dumps(record) + "\n", encoding="utf-8"
+    )
     wait_until(
         lambda: any((stack.data_dir / "quarantine").glob("*/*.jsonl")),
         timeout=30,
-        message="precondition: replay should quarantine the rejected batch",
+        message="precondition: replay should quarantine the stale batch",
     )
     diag = stack.ok("GET", "/diagnostics")
-    assert diag["healthy"] is False or "quarantin" in json.dumps(diag).lower()
+    assert diag["healthy"] is False
+    assert diag["quarantine"]["files"] >= 1
+    assert any("quarantin" in w.lower() for w in diag["warnings"])

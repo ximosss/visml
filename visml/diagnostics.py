@@ -104,6 +104,49 @@ def report(*, check_storage=False, max_databases=500, max_inbox_files=10000):
         }
 
 
+def _scan_spool_dir(
+    target: Path,
+    max_files: int,
+    *,
+    suffixes: tuple[str, ...] = (".jsonl",),
+    skip_dirs: frozenset[str] = frozenset(),
+) -> dict[str, Any]:
+    stats: dict[str, Any] = {
+        "files": 0,
+        "bytes": 0,
+        "truncated": False,
+        "symlinks_skipped": 0,
+    }
+    if not target.is_dir() or target.is_symlink():
+        return stats
+    for parent, dirs, files in os.walk(target, followlinks=False):
+        dirs[:] = [
+            name
+            for name in dirs
+            if name not in skip_dirs and not (Path(parent) / name).is_symlink()
+        ]
+        for name in files:
+            path = Path(parent) / name
+            if not name.endswith(suffixes):
+                continue
+            if path.is_symlink():
+                stats["symlinks_skipped"] += 1
+                continue
+            if stats["files"] >= max_files:
+                stats["truncated"] = True
+                break
+            try:
+                info = path.stat(follow_symlinks=False)
+                if stat.S_ISREG(info.st_mode):
+                    stats["files"] += 1
+                    stats["bytes"] += info.st_size
+            except FileNotFoundError:
+                continue
+        if stats["truncated"]:
+            break
+    return stats
+
+
 def _report_admitted(*, check_storage=False, max_databases=500, max_inbox_files=10000):
     """Inspect existing data only. Integrity checks are opt-in and may be slow.
 
@@ -126,30 +169,31 @@ def _report_admitted(*, check_storage=False, max_databases=500, max_inbox_files=
     usage = shutil.disk_usage(disk_root)
     databases = sorted(root.glob("*.db")) if root.is_dir() else []
     projects = [_database(path, check_storage) for path in databases[:max_databases]]
-    inbox = {"files": 0, "bytes": 0, "truncated": False, "symlinks_skipped": 0}
-    inbox_path = root / "inbox"
-    if inbox_path.is_dir() and not inbox_path.is_symlink():
-        for parent, dirs, files in os.walk(inbox_path, followlinks=False):
-            dirs[:] = [name for name in dirs if not (Path(parent) / name).is_symlink()]
-            for name in files:
-                path = Path(parent) / name
-                if not name.endswith(".jsonl"):
-                    continue
-                if path.is_symlink():
-                    inbox["symlinks_skipped"] += 1
-                    continue
-                if inbox["files"] >= max_inbox_files:
-                    inbox["truncated"] = True
-                    break
-                try:
-                    info = path.stat(follow_symlinks=False)
-                    if stat.S_ISREG(info.st_mode):
-                        inbox["files"] += 1
-                        inbox["bytes"] += info.st_size
-                except FileNotFoundError:
-                    continue
-            if inbox["truncated"]:
-                break
+    inbox = _scan_spool_dir(
+        root / "inbox",
+        max_inbox_files,
+        suffixes=(".jsonl",),
+        skip_dirs=frozenset(("quarantine",)),
+    )
+    frag_quarantine = _scan_spool_dir(
+        root / "quarantine",
+        max_inbox_files,
+        suffixes=(".jsonl",),
+    )
+    ep_quarantine = _scan_spool_dir(
+        root / "inbox" / "episodes" / "quarantine",
+        max_inbox_files,
+        suffixes=(".epbatch",),
+    )
+    quarantine = {
+        "files": frag_quarantine["files"] + ep_quarantine["files"],
+        "bytes": frag_quarantine["bytes"] + ep_quarantine["bytes"],
+        "truncated": frag_quarantine["truncated"] or ep_quarantine["truncated"],
+        "symlinks_skipped": frag_quarantine["symlinks_skipped"]
+        + ep_quarantine["symlinks_skipped"],
+        "fragments": frag_quarantine["files"],
+        "episodes": ep_quarantine["files"],
+    }
     service = "not_running"
     service_owner: str | None = None
     lock = root / "service.lock"
@@ -180,6 +224,18 @@ def _report_admitted(*, check_storage=False, max_databases=500, max_inbox_files=
             "SQLite mmap is disabled (mmap_size=0), though SQLite WAL -shm still uses "
             "shared memory mapping. Move TRACKIO_DIR to local disk/NVMe for cluster training."
         )
+    if quarantine["files"] > 0:
+        warnings_list.append(
+            f"Found {quarantine['files']} quarantined record file(s) ({quarantine['bytes']} bytes) "
+            f"under {root / 'quarantine'} or episode spool quarantine; inspect rejected writes."
+        )
+    total_producer_failures = sum(
+        int(project.get("producer_write_failures") or 0) for project in projects
+    )
+    if total_producer_failures > 0:
+        warnings_list.append(
+            f"Detected {total_producer_failures} shared producer write failure(s) across project databases."
+        )
     return {
         "data_dir": str(root),
         "exists": root.is_dir(),
@@ -192,7 +248,9 @@ def _report_admitted(*, check_storage=False, max_databases=500, max_inbox_files=
         "databases": projects,
         "databases_truncated": len(databases) > max_databases,
         "inbox": inbox,
+        "quarantine": quarantine,
         "healthy": all(project["status"] == "ok" for project in projects)
-        and service != "unsafe_lock",
+        and service != "unsafe_lock"
+        and quarantine["files"] == 0,
         "limitations": "Read-only observations, not a transactionally consistent snapshot; quick_check is not a backup or repair",
     }

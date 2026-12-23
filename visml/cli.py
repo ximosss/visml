@@ -19,6 +19,50 @@ def _seg(value: str) -> str:
     return quote(value, safe="")
 
 
+class CliHttpError(Exception):
+    """Structured HTTP API error preserving the server's machine-readable envelope."""
+
+    def __init__(
+        self,
+        status: int,
+        code: str,
+        message: str,
+        *,
+        details: Any = None,
+        request_id: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.status = status
+        self.code = code
+        self.message = message
+        self.details = details
+        self.request_id = request_id
+
+
+def _raise_http_error(exc: HTTPError) -> None:
+    raw = exc.read().decode("utf-8", errors="replace")
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        parsed = None
+    if isinstance(parsed, dict) and isinstance(parsed.get("error"), dict):
+        err = parsed["error"]
+        raise CliHttpError(
+            status=int(exc.code),
+            code=str(err.get("code") or "http_error"),
+            message=str(err.get("message") or raw or exc.reason),
+            details=err.get("details"),
+            request_id=(
+                str(err["request_id"]) if err.get("request_id") is not None else None
+            ),
+        ) from None
+    raise CliHttpError(
+        status=int(exc.code),
+        code="http_error",
+        message=raw.strip() or str(exc.reason),
+    ) from None
+
+
 def request(method, path, payload=None):
     base = os.environ.get("VISML_URL", "http://127.0.0.1:7861").rstrip("/")
     headers = {"Content-Type": "application/json"}
@@ -30,7 +74,7 @@ def request(method, path, payload=None):
         with urlopen(req, timeout=60) as response:
             return json.load(response)
     except HTTPError as exc:
-        raise ValueError(exc.read().decode()) from None
+        _raise_http_error(exc)
 
 
 def request_bytes(method, path, data: bytes, content_type="application/octet-stream"):
@@ -45,7 +89,7 @@ def request_bytes(method, path, data: bytes, content_type="application/octet-str
         with urlopen(req, timeout=60) as response:
             return json.load(response)
     except HTTPError as exc:
-        raise ValueError(exc.read().decode()) from None
+        _raise_http_error(exc)
 
 
 def _read_text_input(file_path: Path | None, text: str | None) -> str:
@@ -173,6 +217,10 @@ def parser():
     s.add_argument("--max-points", type=int, default=1000)
     s.add_argument("--range", type=float, nargs=2, metavar=("START", "END"))
     s.add_argument(
+        "--replicate-key",
+        help="Override the group's replicate_key for this aggregation",
+    )
+    s.add_argument(
         "--partial-metrics",
         action="store_true",
         help="Skip ineligible metrics instead of failing the whole aggregation",
@@ -180,7 +228,9 @@ def parser():
     s.add_argument("--offline", action="store_true")
 
     s = sub.add_parser("group", help="List or manage run groups")
-    s.add_argument("action", choices=["list", "create", "delete", "add", "remove"])
+    s.add_argument(
+        "action", choices=["list", "create", "update", "delete", "add", "remove"]
+    )
     s.add_argument("project")
     s.add_argument("--name")
     s.add_argument("--id")
@@ -414,6 +464,19 @@ def main(argv=None):
         ):
             return 1
         return 0
+    except CliHttpError as exc:
+        err_body: dict[str, object] = {
+            "code": exc.code,
+            "type": "HTTPError",
+            "status": exc.status,
+            "message": exc.message,
+        }
+        if exc.details is not None:
+            err_body["details"] = exc.details
+        if exc.request_id is not None:
+            err_body["request_id"] = exc.request_id
+        print(json.dumps({"error": err_body}, ensure_ascii=False), file=sys.stderr)
+        return 1
     except (
         ValueError,
         FileNotFoundError,
@@ -424,7 +487,24 @@ def main(argv=None):
         sqlite3.Error,
         zlib.error,
     ) as exc:
-        err_body: dict[str, object] = {
+        from visml.admission import Conflict, PendingRunMove
+
+        if isinstance(exc, Conflict) or isinstance(exc, sqlite3.IntegrityError):
+            code = "conflict"
+        elif isinstance(exc, FileNotFoundError):
+            code = "not_found"
+        elif isinstance(exc, NotImplementedError):
+            code = "not_implemented"
+        elif isinstance(exc, PendingRunMove):
+            code = "run_move_pending"
+        elif isinstance(exc, sqlite3.OperationalError):
+            code = "storage_busy"
+        elif isinstance(exc, (ConnectionError, OSError)):
+            code = "connection_error"
+        else:
+            code = "invalid_request"
+        err_body = {
+            "code": code,
             "type": type(exc).__name__,
             "message": str(exc),
         }
@@ -528,6 +608,25 @@ def _cmd_group(a):
         )
     if not a.id:
         raise ValueError("--id is required")
+    if a.action == "update":
+        patch: dict[str, object] = {}
+        if a.name is not None:
+            patch["name"] = a.name
+        if a.objective is not None:
+            patch["objective_metric"] = a.objective
+        if a.goal is not None:
+            patch["goal"] = a.goal
+        if a.replicate_key is not None:
+            patch["replicate_key"] = a.replicate_key
+        if not patch:
+            raise ValueError(
+                "Specify at least one field to update (--name, --objective, --goal, --replicate-key)"
+            )
+        return (
+            tracking.update_group(a.project, a.id, **patch)
+            if a.offline
+            else request("PATCH", f"{prefix}/{_seg(a.id)}", patch)
+        )
     if a.action == "delete":
         return (
             tracking.delete_group(a.project, a.id)
@@ -678,9 +777,12 @@ def _cmd_compare_or_aggregate(a):
             max_points=a.max_points,
             x_range=a.range,
             partial_metrics=a.partial_metrics,
+            replicate_key=a.replicate_key,
         )
     if a.partial_metrics:
         cmp_payload["partial_metrics"] = True
+    if a.replicate_key is not None:
+        cmp_payload["replicate_key"] = a.replicate_key
     return request(
         "POST",
         f"/projects/{_seg(a.project)}/groups/{_seg(a.group)}/aggregate",

@@ -278,12 +278,12 @@ def poll_inbox_once(
         active = True
         shared.reconcile(pid)
         with db(pid, readonly=True) as conn:
-            has_active_shared = bool(
+            has_active_runs = bool(
                 conn.execute(
-                    "SELECT 1 FROM vis_run_state WHERE source='sdk-shared' AND status='running' LIMIT 1"
+                    "SELECT 1 FROM vis_run_state WHERE status='running' AND source IN ('sdk', 'sdk-shared') LIMIT 1"
                 ).fetchone()
             )
-        if has_active_shared:
+        if has_active_runs:
             idle_reconcile_sigs.pop(pid, None)
         else:
             idle_reconcile_sigs[pid] = (

@@ -192,6 +192,46 @@ def save_group(
     return next(g for g in groups(project) if g["id"] == gid)
 
 
+_UNSET = object()
+
+
+def update_group(
+    project,
+    gid: str,
+    *,
+    name: Any = _UNSET,
+    objective_metric: Any = _UNSET,
+    goal: Any = _UNSET,
+    replicate_key: Any = _UNSET,
+    meta: Any = _UNSET,
+):
+    """Partially update an existing group's metadata without clobbering omitted fields."""
+    with db(project) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT * FROM vis_groups WHERE id=?", (gid,)).fetchone()
+        if row is None:
+            raise FileNotFoundError(f"Group not found: {gid}")
+        next_name = row["name"] if name is _UNSET else name
+        next_obj = (
+            row["objective_metric"] if objective_metric is _UNSET else objective_metric
+        )
+        next_goal = row["goal"] if goal is _UNSET else goal
+        next_rep = row["replicate_key"] if replicate_key is _UNSET else replicate_key
+        if next_goal not in (None, "min", "max") or not next_name:
+            raise ValueError("Group needs a name and goal min/max/null")
+        prev_meta = json.loads(row["meta"])
+        next_meta = prev_meta if meta is _UNSET else {**prev_meta, **dict(meta or {})}
+        if "source" not in next_meta:
+            next_meta["source"] = facts.group_source(
+                {"id": gid, "name": row["name"], "meta": prev_meta}
+            )
+        conn.execute(
+            "UPDATE vis_groups SET name=?,objective_metric=?,goal=?,replicate_key=?,meta=? WHERE id=?",
+            (next_name, next_obj, next_goal, next_rep, dumps(next_meta), gid),
+        )
+    return next(g for g in groups(project) if g["id"] == gid)
+
+
 def delete_group(project, gid):
     with db(project) as conn:
         cur = conn.execute("DELETE FROM vis_groups WHERE id=?", (gid,))
