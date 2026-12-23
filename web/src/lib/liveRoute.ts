@@ -1,27 +1,10 @@
 import type { IdeaCard, MetricJumpIntent, MetricQueryResult, ResolveResult } from './types';
 
-const CANONICAL_PROJECT_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
-
 export interface IdeaCardJumpIntent {
   seq: number;
   projectId: string;
   cardId?: string | null;
   cardPath?: string | null;
-  sessionKey?: string | null;
-}
-
-export interface DraftRecoveryResolution {
-  projectId: string | null;
-  cardId: string | null;
-  cardPath: string | null;
-  reason?: 'projects_loading' | 'project_not_found';
-}
-
-function validProjectString(value: unknown): string | null {
-  if (typeof value !== 'string') return null;
-  const trimmed = value.trim();
-  if (!trimmed || trimmed !== value || !CANONICAL_PROJECT_RE.test(trimmed)) return null;
-  return trimmed;
 }
 
 export function matchIdeaCard<T extends Pick<IdeaCard, 'id' | 'path'>>(
@@ -39,44 +22,6 @@ export function matchIdeaCard<T extends Pick<IdeaCard, 'id' | 'path'>>(
     return matches.length === 1 ? matches[0] : null;
   }
   return null;
-}
-
-export function resolveDraftRecoveryTarget(opts: {
-  frontmatterProject: unknown;
-  ownerProject: string | null;
-  openedProject: string | null;
-  currentProjectId: string;
-  currentProjectCards?: readonly Pick<IdeaCard, 'id' | 'path'>[] | null;
-  knownProjectIds: ReadonlySet<string> | null;
-  cardId: unknown;
-  cardPath: string | null;
-}): DraftRecoveryResolution {
-  const cardId = typeof opts.cardId === 'string' && opts.cardId.trim() ? opts.cardId : null;
-  const cardPath = typeof opts.cardPath === 'string' && opts.cardPath.trim() ? opts.cardPath : null;
-
-  // 1. Prefer the current project if it already visibly contains this exact card.
-  const currentValid = validProjectString(opts.currentProjectId);
-  if (currentValid && opts.currentProjectCards && matchIdeaCard(opts.currentProjectCards, { cardId, cardPath })) {
-    return { projectId: currentValid, cardId, cardPath };
-  }
-
-  // Wait if the project directory has not finished loading yet.
-  if (opts.knownProjectIds === null) {
-    return { projectId: null, cardId, cardPath, reason: 'projects_loading' };
-  }
-
-  // 2. Otherwise prefer a valid existing owner project, then the project where the user opened it.
-  const candidates = [
-    validProjectString(opts.frontmatterProject),
-    validProjectString(opts.ownerProject),
-    validProjectString(opts.openedProject),
-  ];
-  for (const cand of candidates) {
-    if (cand && opts.knownProjectIds.has(cand)) {
-      return { projectId: cand, cardId, cardPath };
-    }
-  }
-  return { projectId: null, cardId, cardPath, reason: 'project_not_found' };
 }
 
 export function metricJumpSelection({ range, step, runId }: MetricJumpIntent) {

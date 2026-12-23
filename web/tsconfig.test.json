@@ -13,7 +13,6 @@
     "src/lib/chartSync.ts",
     "src/lib/types/*.ts",
     "src/lib/ideaDraft.ts",
-    "src/lib/draftDisk.ts",
     "src/lib/thoughtBlocks.ts",
     "src/lib/liveRoute.ts",
     "src/lib/panelBank.ts",

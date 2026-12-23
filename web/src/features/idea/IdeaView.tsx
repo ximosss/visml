@@ -45,7 +45,6 @@ interface IdeaViewProps {
   onConsumedInitialNote?: () => void;
   initialCardIntent?: IdeaCardJumpIntent | null;
   onConsumedInitialCard?: (seq: number) => void;
-  onMissingInitialCard?: (intent: IdeaCardJumpIntent) => void;
   snapshot: IdeaSnapshot | null;
   groups: RunGroup[];
   runColorMap?: Map<string, string>;
@@ -72,7 +71,6 @@ export function IdeaView({
   onConsumedInitialNote,
   initialCardIntent,
   onConsumedInitialCard,
-  onMissingInitialCard,
   snapshot,
   groups,
   runColorMap,
@@ -406,11 +404,9 @@ export function IdeaView({
     if (matched) {
       setSection('blocks');
       setSelectedCardKey(cardKey(matched));
-      onConsumedInitialCard?.(initialCardIntent.seq);
-    } else {
-      onMissingInitialCard?.(initialCardIntent);
     }
-  }, [initialCardIntent, projectId, snapshot, onConsumedInitialCard, onMissingInitialCard]);
+    onConsumedInitialCard?.(initialCardIntent.seq);
+  }, [initialCardIntent, projectId, snapshot, onConsumedInitialCard]);
 
   // Auto-select first note in current project when opening Notes tab
   useEffect(() => {
@@ -1991,7 +1987,6 @@ export function IdeaView({
       <ThoughtBlockPeek
         key={activeBlock?.key}
         api={api}
-        projectId={projectId}
         block={activeBlock}
         allBlocks={blocks}
         groups={groups}

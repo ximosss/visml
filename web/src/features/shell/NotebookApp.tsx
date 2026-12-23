@@ -1,13 +1,11 @@
-import { draftStore } from '../../lib/draftDisk';
-import type { DraftSession } from '../../lib/ideaDraft';
-import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   Api, type ConnectionStatus, type ExplorerPrefsRecord,
   type IndexingProgress, type LayoutRecord, type Metric, type MetricJumpIntent,
   type Project, type ProjectEvent, type ProjectPatchRequest, type Run, type RunGroup,
 } from '../../lib/api';
 import {
-  isWorkspaceFocusView, metricEvidence, liveHref, parseLiveRoute, resolveDraftRecoveryTarget,
+  isWorkspaceFocusView, metricEvidence, liveHref, parseLiveRoute,
   resolveWorkspaceTab, viewHref, viewTabKey,
   type ArtifactSubTab, type IdeaCardJumpIntent, type LiveHrefOptions, type LiveRoute,
   type LiveSection, type WorkspaceTab,
@@ -97,19 +95,6 @@ function NotebookAppShell({ api }: { api: Api }) {
     [locale],
   );
 
-  const drafts = draftStore(api);
-  const alerts = useSyncExternalStore(drafts.subscribe, drafts.getAlerts);
-  const hasPendingDraftWork = useSyncExternalStore(drafts.subscribe, drafts.hasPendingWork);
-  useEffect(() => {
-    void drafts.hydrateTabDrafts();
-  }, [drafts]);
-  useEffect(() => {
-    if (!hasPendingDraftWork && !alerts.some(item => item.hasUnpersistedEdits || item.get().diskState === 'read_failed')) return;
-    const warn = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = true; };
-    window.addEventListener('beforeunload', warn);
-    return () => window.removeEventListener('beforeunload', warn);
-  }, [alerts, hasPendingDraftWork]);
-
   // Global dialogs
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTabId>('general');
@@ -137,9 +122,6 @@ function NotebookAppShell({ api }: { api: Api }) {
   const [pendingIdeaNotePath, setPendingIdeaNotePath] = useState<string | null>(null);
   const [pendingIdeaCard, setPendingIdeaCard] = useState<IdeaCardJumpIntent | null>(null);
   const ideaCardSeqRef = useRef(0);
-  const [queuedRecoverySession, setQueuedRecoverySession] = useState<DraftSession | null>(null);
-  const [recoveryModalSession, setRecoveryModalSession] = useState<DraftSession | null>(null);
-  const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [metricJump, setMetricJump] = useState<MetricJumpIntent | null>(null);
   const metricJumpSeqRef = useRef(0);
   const [episodeFilter, setEpisodeFilter] = useState<{ runId?: string | null; step?: number | null; episodeId?: string | null; rolloutTab?: 'traces' | 'samples' | null }>({});
@@ -321,7 +303,6 @@ function NotebookAppShell({ api }: { api: Api }) {
     setActiveGroupId(null);
     setPendingIdeaNotePath(null);
     setPendingIdeaCard(null);
-    setQueuedRecoverySession(null);
     ++metricJumpSeqRef.current;
     setMetricJump(null);
     // Navigate immediately so project switching never waits on a SQLite write lock.
@@ -607,113 +588,9 @@ function NotebookAppShell({ api }: { api: Api }) {
     },
     [activeProjectId, resourceStore],
   );
-  const knownProjectIds = useMemo(
-    () => (projectsLoading && projects.length === 0 ? null : new Set(projects.map(p => p.id))),
-    [projects, projectsLoading],
-  );
-
-  const handleRecoverDraft = useCallback((session: DraftSession) => {
-    const { file } = session.get();
-    if (!file) {
-      setRecoveryModalSession(session);
-      return;
-    }
-    const resolution = resolveDraftRecoveryTarget({
-      frontmatterProject: file.frontmatter.project,
-      ownerProject: session.ownerProject,
-      openedProject: session.openedProject,
-      currentProjectId: projectId,
-      currentProjectCards: ideaSnapshot?.project === projectId ? ideaSnapshot.cards : null,
-      knownProjectIds,
-      cardId: session.cardId ?? file.frontmatter.id,
-      cardPath: session.cardPath ?? file.path,
-    });
-    if (resolution.reason === 'projects_loading') {
-      setQueuedRecoverySession(session);
-      return;
-    }
-    setQueuedRecoverySession(null);
-    if (!resolution.projectId) {
-      setRecoveryModalSession(session);
-      return;
-    }
-    setPendingIdeaCard({
-      seq: ++ideaCardSeqRef.current,
-      projectId: resolution.projectId,
-      cardId: resolution.cardId,
-      cardPath: resolution.cardPath,
-      sessionKey: session.key,
-    });
-    navigateHash(resolution.projectId, 'idea');
-  }, [projectId, ideaSnapshot, knownProjectIds, navigateHash]);
-
-  useEffect(() => {
-    if (!queuedRecoverySession || knownProjectIds === null) return;
-    handleRecoverDraft(queuedRecoverySession);
-  }, [queuedRecoverySession, knownProjectIds, handleRecoverDraft]);
-
-  const formatRecoveryJson = useCallback((session: DraftSession) => {
-    const { draft, recoveredDrafts } = session.get();
-    return recoveredDrafts.length > 0
-      ? JSON.stringify({ draft, recoveredDrafts }, null, 2)
-      : JSON.stringify(draft, null, 2);
-  }, []);
-
-  const handleCopyDraft = useCallback(async (session: DraftSession) => {
-    const text = formatRecoveryJson(session);
-    try {
-      if (!navigator.clipboard?.writeText) throw new Error('Clipboard unavailable');
-      await navigator.clipboard.writeText(text);
-      setCopiedKey(session.key);
-      window.setTimeout(() => {
-        setCopiedKey(prev => (prev === session.key ? null : prev));
-      }, 2000);
-    } catch {
-      setRecoveryModalSession(session);
-    }
-  }, [formatRecoveryJson]);
-
-  const handleDownloadDraft = useCallback((session: DraftSession) => {
-    const { file, draft, recoveredDrafts } = session.get();
-    const formatSections = (d: typeof draft) => [
-      d.hypothesis ? `## Hypothesis\n\n${d.hypothesis}\n` : '',
-      d.conclusion ? `## Conclusion\n\n${d.conclusion}\n` : '',
-      d.body ? `## Notes\n\n${d.body}\n` : '',
-    ].filter(Boolean);
-    const lines = [
-      `# ${draft.title || 'Untitled draft'}`,
-      '',
-      ...formatSections(draft),
-      ...recoveredDrafts.flatMap((rec, idx) => [
-        `---`,
-        `# Recovered Draft ${idx + 1}: ${rec.title || 'Untitled draft'}`,
-        '',
-        ...formatSections(rec),
-      ]),
-    ].filter(Boolean).join('\n');
-    const blob = new Blob([lines], { type: 'text/markdown;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const baseName = (file?.path.split('/').pop() || 'idea-draft.md').replace(/[^A-Za-z0-9._-]/g, '_');
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = baseName.endsWith('.md') ? baseName : `${baseName}.md`;
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    URL.revokeObjectURL(url);
-  }, []);
-
   const handleConsumedIdeaCard = useCallback((seq: number) => {
     setPendingIdeaCard(prev => (prev && prev.seq === seq ? null : prev));
   }, []);
-
-  const handleMissingIdeaCard = useCallback((intent: IdeaCardJumpIntent) => {
-    setPendingIdeaCard(prev => (prev && prev.seq === intent.seq ? null : prev));
-    if (intent.sessionKey) {
-      const found = alerts.find(item => item.key === intent.sessionKey) ?? null;
-      if (found) setRecoveryModalSession(found);
-    }
-  }, [alerts]);
 
   const handleWorkspaceVisLink = useCallback((href: string) => {
     void handleVisLinkRef.current(href);
@@ -752,25 +629,6 @@ function NotebookAppShell({ api }: { api: Api }) {
             }}
           />
 
-          {alerts.map(session => {
-            const { file, draft, conflict, error, diskState } = session.get();
-            if (!file) return null;
-            return (
-              <div key={session.key} role="alert" className="flex flex-wrap items-center gap-3 border-b px-4 py-2 text-xs">
-                <span className="truncate">
-                  {draft.title || file.path} · {conflict ? t('block.conflict') : diskState === 'read_failed' ? t('block.diskReadFailed') : error || t('block.diskError')}
-                </span>
-                {diskState === 'read_failed' && (
-                  <button className="underline" onClick={() => void session.retryStorage()}>{t('block.retryStorage')}</button>
-                )}
-                <button className="underline" onClick={() => handleRecoverDraft(session)}>{t('block.recover')}</button>
-                <button className="underline" onClick={() => void handleCopyDraft(session)}>
-                  {copiedKey === session.key ? t('block.copied') : t('block.copyDraft')}
-                </button>
-                <button className="underline" onClick={() => handleDownloadDraft(session)}>{t('block.downloadDraft')}</button>
-              </div>
-            );
-          })}
           <Suspense fallback={<div className="p-5 text-xs text-[var(--ink-muted)]" role="status">{t('common.loading')}</div>}>
             <main className="flex min-h-0 flex-1 overflow-hidden">
               <NotebookErrorBoundary key={projectId || 'home'}>
@@ -910,7 +768,6 @@ function NotebookAppShell({ api }: { api: Api }) {
                             onConsumedInitialNote={() => setPendingIdeaNotePath(null)}
                             initialCardIntent={pendingIdeaCard}
                             onConsumedInitialCard={handleConsumedIdeaCard}
-                            onMissingInitialCard={handleMissingIdeaCard}
                             snapshot={ideaSnapshot}
                             groups={groups}
                             runColorMap={runColorMap}
@@ -976,45 +833,6 @@ function NotebookAppShell({ api }: { api: Api }) {
                   <Button variant="ghost" size="sm" onClick={() => setAboutOpen(false)}>{t('common.close')}</Button>
                 </div>
               </div>
-            </DialogContent>
-          </Dialog>
-
-          {/* Standalone Draft Recovery Dialog when card/project cannot be navigated to directly */}
-          <Dialog open={recoveryModalSession !== null} onOpenChange={open => { if (!open) setRecoveryModalSession(null); }}>
-            <DialogContent className="max-w-2xl">
-              <DialogHeader>
-                <DialogTitle className="truncate text-sm">
-                  {t('block.draftRecoveryTitle')}: {recoveryModalSession?.get().draft.title || recoveryModalSession?.cardPath || ''}
-                </DialogTitle>
-                <DialogDescription>{t('block.draftRecoveryMissing')}</DialogDescription>
-              </DialogHeader>
-              {recoveryModalSession && (
-                <div className="space-y-3 p-6">
-                  {recoveryModalSession.cardPath && (
-                    <div className="truncate font-mono-num text-xs text-[var(--ink-muted)]">
-                      {recoveryModalSession.cardPath}
-                    </div>
-                  )}
-                  <textarea
-                    readOnly
-                    rows={12}
-                    value={formatRecoveryJson(recoveryModalSession)}
-                    onFocus={e => e.currentTarget.select()}
-                    className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--code-bg)] p-3 font-mono-num text-xs leading-relaxed text-[var(--ink-primary)] focus:outline-none"
-                  />
-                  <div className="flex flex-wrap justify-end gap-2">
-                    <Button size="sm" variant="outline" onClick={() => void handleCopyDraft(recoveryModalSession)}>
-                      {copiedKey === recoveryModalSession.key ? t('block.copied') : t('block.copyDraft')}
-                    </Button>
-                    <Button size="sm" variant="outline" onClick={() => handleDownloadDraft(recoveryModalSession)}>
-                      {t('block.downloadDraft')}
-                    </Button>
-                    <Button size="sm" variant="ghost" onClick={() => setRecoveryModalSession(null)}>
-                      {t('common.close')}
-                    </Button>
-                  </div>
-                </div>
-              )}
             </DialogContent>
           </Dialog>
 

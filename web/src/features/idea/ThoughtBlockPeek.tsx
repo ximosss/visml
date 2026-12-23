@@ -1,11 +1,10 @@
-import { useEffect, useMemo, useSyncExternalStore } from 'react';
+import { useEffect, useMemo, useRef, useSyncExternalStore } from 'react';
 import {
   CheckCircle2, FileText, Layers, Link2, RotateCcw, Save, XCircle,
 } from 'lucide-react';
 import type { Api, IdeaStatus, RunGroup } from '../../lib/api';
 import type { ThoughtBlock } from '../../lib/thoughtBlocks';
-import { readDraft, type IdeaDraft } from '../../lib/ideaDraft';
-import { draftStore } from '../../lib/draftDisk';
+import { DraftSession, readDraft, type IdeaDraft } from '../../lib/ideaDraft';
 import { runColor, shortRunLabel } from '../../lib/colors';
 import { useI18n } from '../../lib/i18n';
 import { Badge } from '../../components/ui/badge';
@@ -32,7 +31,6 @@ function asText(value: unknown): string {
 
 interface ThoughtBlockPeekProps {
   api: Api;
-  projectId?: string;
   block: ThoughtBlock | null;
   allBlocks: ThoughtBlock[];
   groups: RunGroup[];
@@ -68,7 +66,6 @@ export function ThoughtBlockPeek(props: ThoughtBlockPeekProps) {
 
 function CardEditor({
   api,
-  projectId,
   block,
   allBlocks,
   groups,
@@ -82,18 +79,22 @@ function CardEditor({
 }: ThoughtBlockPeekProps & { block: ThoughtBlock }) {
   const { t } = useI18n();
   const { card } = block;
-  const session = draftStore(api).session(card, projectId);
+  const session = useMemo(() => new DraftSession(api), [api, card.path]);
   const {
-    file: note, draft, saving: busy, error, conflict, conflicts,
-    recoveredDrafts, decisionInFlight, storageError, diskState,
+    file: note, draft, saving: busy, error, conflict, decisionInFlight,
   } = useSyncExternalStore(session.subscribe, session.get);
-  const readBlocked = diskState === 'read_failed';
   const { title: titleDraft, hypothesis: hypothesisDraft, conclusion: conclusionDraft, body: bodyDraft } = draft;
   const edit = (key: keyof IdeaDraft, value: string) => session.edit(key, value);
+  const onChangedRef = useRef(onChanged);
+  onChangedRef.current = onChanged;
 
   useEffect(() => { void session.open(card.path); }, [session, card.path, card.hash]);
   useEffect(() => () => {
-    if (session.dirty) void session.flush();
+    if (session.dirty && !session.get().conflict) {
+      void session.flush().then(ok => { if (ok) onChangedRef.current(); });
+    } else {
+      session.dispose();
+    }
   }, [session]);
 
   const groupNameMap = useMemo(() => {
@@ -184,6 +185,13 @@ function CardEditor({
   const frontmatterDirty = titleDirty || hypothesisDirty || conclusionDirty;
   const isDirty = bodyDirty || frontmatterDirty;
 
+  useEffect(() => {
+    if (!isDirty && !busy && !conflict) return;
+    const warn = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = true; };
+    window.addEventListener('beforeunload', warn);
+    return () => window.removeEventListener('beforeunload', warn);
+  }, [isDirty, busy, conflict]);
+
 
   const hypothesisLinks = extractVisLinks(hypothesisDraft);
   const conclusionLinks = extractVisLinks(conclusionDraft);
@@ -197,8 +205,8 @@ function CardEditor({
     || relatedNotes.length > 0;
 
   async function handleSaveDocument(statusOverride?: IdeaStatus) {
-    await session.flush(statusOverride);
-    if (!session.get().error && !session.get().conflict) onChanged();
+    const ok = await session.flush(statusOverride);
+    if (ok) onChanged();
   }
 
   return (
@@ -221,7 +229,7 @@ function CardEditor({
               <Button
                 size="sm"
                 variant="ghost"
-                disabled={busy || !note || !!conflict || readBlocked}
+                disabled={busy || !note || !!conflict}
                 onMouseDown={e => e.preventDefault()}
                 onClick={() => void handleSaveDocument('doing')}
                 className="h-7 px-2 text-xs"
@@ -234,7 +242,7 @@ function CardEditor({
               <Button
                 size="icon-sm"
                 variant="default"
-                disabled={busy || !note || !!conflict || readBlocked}
+                disabled={busy || !note || !!conflict}
                 onMouseDown={e => e.preventDefault()}
                 onClick={() => void handleSaveDocument()}
                 title={busy ? t('common.saving') : t('common.save')}
@@ -249,14 +257,6 @@ function CardEditor({
         {/* Clean Single-Column Live Markdown Document Canvas */}
         <div className="flex-1 overflow-y-auto px-8 py-7 sm:px-12">
           <div className="mx-auto max-w-[65ch] space-y-5">
-            {(storageError || readBlocked) && (
-              <div role="alert" className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border-subtle)] px-3 py-2 text-xs">
-                <span>{readBlocked ? t('block.diskReadFailed') : t('block.diskError')}</span>
-                <Button size="sm" variant="outline" className="h-7 px-2 text-xs" onClick={() => void session.retryStorage()}>
-                  {t('block.retryStorage')}
-                </Button>
-              </div>
-            )}
             {conflict && (
               <section role="alert" className="space-y-2 rounded-lg border p-3 text-xs">
                 <strong>{t('block.conflict')}</strong>
@@ -264,16 +264,9 @@ function CardEditor({
                 <pre className="max-h-44 overflow-auto whitespace-pre-wrap">{JSON.stringify({
                   ...readDraft(conflict), status: conflict.frontmatter.status,
                 }, null, 2)}</pre>
-                {recoveredDrafts.map((recoveredDraft, index) => (
-                  <div key={index} className="space-y-1">
-                    <strong>{t('block.recoveredLocalDraft')}</strong>
-                    <pre className="max-h-44 overflow-auto whitespace-pre-wrap">{JSON.stringify(recoveredDraft, null, 2)}</pre>
-                  </div>
-                ))}
-                {conflicts.length > 0 && <p>{conflicts.join(', ')}</p>}
                 <div className="flex gap-2">
-                  <Button size="sm" disabled={busy || readBlocked} onClick={() => void session.resolve('local').then(() => { if (!session.get().error && !session.get().conflict) onChanged(); })}>{t('block.keepDraft')}</Button>
-                  <Button size="sm" disabled={busy || readBlocked} variant="outline" onClick={() => void session.resolve('remote').then(() => { if (!session.get().error && !session.get().conflict) onChanged(); })}>{t('block.useRemote')}</Button>
+                  <Button size="sm" disabled={busy} onClick={() => void session.resolve('local').then(ok => { if (ok) onChanged(); })}>{t('block.keepDraft')}</Button>
+                  <Button size="sm" disabled={busy} variant="outline" onClick={() => void session.resolve('remote').then(ok => { if (ok) onChanged(); })}>{t('block.useRemote')}</Button>
                 </div>
               </section>
             )}
@@ -293,7 +286,7 @@ function CardEditor({
                   <Button
                     size="sm"
                     variant="default"
-                    disabled={busy || !note || !!conflict || readBlocked}
+                    disabled={busy || !note || !!conflict}
                     onMouseDown={e => e.preventDefault()}
                     onClick={() => void handleSaveDocument('done')}
                     className="h-7 px-2.5 text-xs"
@@ -304,7 +297,7 @@ function CardEditor({
                   <Button
                     size="sm"
                     variant="outline"
-                    disabled={busy || !note || !!conflict || readBlocked}
+                    disabled={busy || !note || !!conflict}
                     onMouseDown={e => e.preventDefault()}
                     onClick={() => void handleSaveDocument('dropped')}
                     className="h-7 px-2.5 text-xs"

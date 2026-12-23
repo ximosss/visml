@@ -129,85 +129,15 @@ test('range is part of each panel query identity, including explicit unbounded q
   assert.equal(new Set(tasks.map(t=>t.taskKey)).size,3);
 });
 
-test('draft recovery rejects numeric/blank/missing projects and matches cards strictly by path and id', () => {
-  const { resolveDraftRecoveryTarget, matchIdeaCard } = require('../.test-build/lib/liveRoute.js');
-  const { cardStorageKeys } = require('../.test-build/lib/draftDisk.js');
-  const known = new Set(['linked', 'owner', '2026']);
-
-  // Numeric YAML frontmatter (2026) must never be coerced to string "2026".
-  const numRes = resolveDraftRecoveryTarget({
-    frontmatterProject: 2026,
-    ownerProject: null,
-    openedProject: 'linked',
-    currentProjectId: 'linked',
-    knownProjectIds: known,
-    cardId: 'c-num',
-    cardPath: 'projects/owner/cards/c-num.md',
-  });
-  assert.equal(numRes.projectId, 'linked');
-
-  // Valid string numeric project "2026" IS accepted when it exists in knownProjectIds.
-  const strNumRes = resolveDraftRecoveryTarget({
-    frontmatterProject: '2026',
-    ownerProject: '2026',
-    openedProject: 'linked',
-    currentProjectId: 'linked',
-    knownProjectIds: known,
-    cardId: 'c-str',
-    cardPath: 'projects/2026/cards/c-str.md',
-  });
-  assert.equal(strNumRes.projectId, '2026');
-
-  // Blank / whitespace / nonexistent projects fall back safely or return project_not_found.
-  assert.equal(
-    resolveDraftRecoveryTarget({
-      frontmatterProject: '   ',
-      ownerProject: null,
-      openedProject: 'deleted-proj',
-      currentProjectId: 'linked',
-      knownProjectIds: known,
-      cardId: 'c-x',
-      cardPath: 'notes/c-x.md',
-    }).reason,
-    'project_not_found',
-  );
-
-  // While project directory is still loading, report projects_loading instead of 404 navigation.
-  assert.equal(
-    resolveDraftRecoveryTarget({
-      frontmatterProject: 'owner',
-      ownerProject: 'owner',
-      openedProject: 'linked',
-      currentProjectId: 'linked',
-      knownProjectIds: null,
-      cardId: 'c-load',
-      cardPath: 'projects/owner/cards/c-load.md',
-    }).reason,
-    'projects_loading',
-  );
-
-  // Current project wins if it already visibly holds the exact card.
-  const inPlace = resolveDraftRecoveryTarget({
-    frontmatterProject: 'owner',
-    ownerProject: 'owner',
-    openedProject: 'linked',
-    currentProjectId: 'linked',
-    currentProjectCards: [{ id: 'c-shared', path: 'projects/owner/cards/c-shared.md' }],
-    knownProjectIds: known,
-    cardId: 'c-shared',
-    cardPath: 'projects/owner/cards/c-shared.md',
-  });
-  assert.equal(inPlace.projectId, 'linked');
-
-  // matchIdeaCard never confuses same-ID cards at different paths.
+test('matchIdeaCard matches cards strictly by path and id without confusing duplicates', () => {
+  const { matchIdeaCard } = require('../.test-build/lib/liveRoute.js');
   const cards = [
     { id: 'dup', path: 'projects/a/cards/dup.md' },
     { id: 'dup', path: 'projects/b/cards/dup.md' },
+    { id: 'unique', path: 'projects/a/cards/unique.md' },
   ];
   assert.equal(matchIdeaCard(cards, { cardId: 'dup', cardPath: 'projects/b/cards/dup.md' }).path, 'projects/b/cards/dup.md');
   assert.equal(matchIdeaCard(cards, { cardId: 'wrong-id', cardPath: 'projects/b/cards/dup.md' }), null);
-
-  // Invalid owner isolates storage key strictly by path.
-  const k = cardStorageKeys({ draft_scope: 's', source_project: 2026, id: 'c1', path: 'notes/x.md' });
-  assert.equal(k.primary, JSON.stringify(['s', 'path', 'notes/x.md']));
+  assert.equal(matchIdeaCard(cards, { cardId: 'dup' }), null);
+  assert.equal(matchIdeaCard(cards, { cardId: 'unique' }).path, 'projects/a/cards/unique.md');
 });

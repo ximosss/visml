@@ -151,7 +151,7 @@ Coding agents use [`.agents/skills/visml/SKILL.md`](../.agents/skills/visml/SKIL
 - **Ideas & Notes (`#/p/{p}/idea`)**:
   - Multi-board Idea cards (**Board / List / Lineage**) paired with a global/project Markdown tree, image asset browser, split reader, and live KaTeX-enabled editor.
   - **Review workflow**: Cards track structured **Hypothesis** and **Conclusion** fields with clickable `vis://` evidence pills. When linked runs complete, cards enter **Needs review** so you can verify evidence and **Accept & conclude** or **Drop** in one click.
-  - **Safe draft recovery**: Unsaved card edits flush automatically on close and persist in browser IndexedDB for same-tab reload recovery (scoped per data root, project, and card). Concurrent edits to disjoint fields merge automatically; conflicting changes or stale review decisions are surfaced for manual resolution rather than silently overwritten.
+  - **Safe draft saving**: Card properties and Markdown commit atomically with CAS revision checks, serialize in-flight typing without dropping keystrokes, flush automatically on close, and surface external conflicts or stale review decisions for explicit reload or overwrite rather than silently overwriting.
 - **Workspace (`#/p/{p}/workspace/{metrics|rollouts|artifacts}`)**:
   - **Run Explorer**: Filter, group, sort, toggle hover visibility / solo focus, and run batch actions across runs and groups.
   - **Metrics**: Auto-sectioned curves with a 16-color matte palette, drag-and-drop layout ordering, live-preview panel editor, inline summary tables, range-aligned seed aggregation bands (exact statistics computed across all common observations in range before display downsampling), `vis://` metric evidence jumps, and click-step jumps to Rollouts.
