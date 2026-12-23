@@ -4,7 +4,7 @@
   "scripts": {
     "dev": "vite",
     "lint": "eslint . --max-warnings=0",
-    "typecheck": "node node_modules/typescript-compiler/bin/tsc --noEmit && node node_modules/typescript-compiler/bin/tsc --noEmit -p tsconfig.node.json",
+    "typecheck": "node node_modules/typescript-compiler/bin/tsc --noEmit && node node_modules/typescript-compiler/bin/tsc --noEmit -p tsconfig.node.json && node node_modules/typescript-compiler/bin/tsc --noEmit -p tsconfig.tests.json",
     "test:unit": "node tests/run.mjs",
     "test:components": "vitest run --config vitest.config.ts",
     "test:e2e": "playwright test --config playwright.config.ts",

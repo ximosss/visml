@@ -2,8 +2,9 @@ import { expect, test } from '@playwright/test';
 import { trackRuntimeErrors } from './helpers';
 
 test.describe('Shell, Projects, Theme & Localization', () => {
-  test('renders front page, opens all projects, creates a project, and toggles theme/locale/settings', async ({ page }) => {
+  test('renders front page, opens all projects, creates a project, and toggles theme/locale/settings', async ({ page }, testInfo) => {
     const errors = trackRuntimeErrors(page);
+    const projectId = `e2e-smoke-proj${testInfo.retry ? `-r${testInfo.retry}` : ''}`;
 
     await page.goto('/');
     // Seeded projects appear on front page
@@ -26,11 +27,11 @@ test.describe('Shell, Projects, Theme & Localization', () => {
     await page.getByRole('button', { name: 'New project' }).click();
     const dialog = page.getByRole('dialog');
     await expect(dialog).toBeVisible();
-    await dialog.getByPlaceholder('e.g. llm-rl-math').fill('e2e-smoke-proj');
+    await dialog.getByPlaceholder('e.g. llm-rl-math').fill(projectId);
     await dialog.getByPlaceholder(/Task, model/i).fill('Created from Playwright E2E');
     await dialog.getByRole('button', { name: 'Create' }).click();
     await expect(dialog).toBeHidden();
-    await expect(page).toHaveURL(/#\/p\/e2e-smoke-proj\//);
+    await expect(page).toHaveURL(new RegExp(`#/p/${projectId}/`));
     await expect(page.getByText('Created from Playwright E2E')).toBeVisible();
 
     // Open Settings via More actions dropdown -> toggle Dark theme, switch to zh-CN, run storage quick check

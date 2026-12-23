@@ -97,7 +97,14 @@ def main() -> int:
                 p.startswith(
                     ("visml/", "trackio/", "tests/", "scripts/", ".github/workflows/")
                 )
-                or p in ("pyproject.toml", "uv.lock", "Makefile", ".python-version")
+                or p
+                in (
+                    "pyproject.toml",
+                    "uv.lock",
+                    "Makefile",
+                    ".python-version",
+                    "web/e2e/server.py",
+                )
                 for p in files
             )
             frontend = any(p.startswith("web/") or p == ".node-version" for p in files)

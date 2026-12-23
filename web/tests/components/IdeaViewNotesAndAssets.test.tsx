@@ -136,11 +136,14 @@ function makeMockApi() {
   return { api, writeNote, renameNoteAsset, deleteNoteAsset };
 }
 
+const EMPTY_LINEAGE = { nodes: [], edges: [], orphan_runs: [] };
+
 const EMPTY_SNAPSHOT: IdeaSnapshot = {
   project: 'p1',
-  revision: 1,
+  revision: '1',
   cards: [],
-  orphan_runs: [],
+  lineage: EMPTY_LINEAGE,
+  files: [],
 };
 
 describe('IdeaView Notes & Image Asset Manager regressions', () => {
@@ -153,8 +156,8 @@ describe('IdeaView Notes & Image Asset Manager regressions', () => {
           api={api}
           projectId="p1"
           projects={[
-            { id: 'p1', name: 'Project 1' },
-            { id: 'p2', name: 'Project 2' },
+            { id: 'p1', name: 'Project 1', last_opened_at: null },
+            { id: 'p2', name: 'Project 2', last_opened_at: null },
           ]}
           initialNotePath="projects/p1/notes/report.md"
           snapshot={EMPTY_SNAPSHOT}
@@ -209,10 +212,10 @@ describe('IdeaView Notes & Image Asset Manager regressions', () => {
           api={api}
           projectId="p2"
           projects={[
-            { id: 'p1', name: 'Project 1' },
-            { id: 'p2', name: 'Project 2' },
+            { id: 'p1', name: 'Project 1', last_opened_at: null },
+            { id: 'p2', name: 'Project 2', last_opened_at: null },
           ]}
-          snapshot={{ project: 'p2', revision: 1, cards: [], orphan_runs: [] }}
+          snapshot={{ project: 'p2', revision: '1', cards: [], lineage: EMPTY_LINEAGE, files: [] }}
           groups={[]}
           onRefresh={() => {}}
           onOpenGroupInRuns={() => {}}
@@ -232,8 +235,8 @@ describe('IdeaView Notes & Image Asset Manager regressions', () => {
           api={api}
           projectId="p1"
           projects={[
-            { id: 'p1', name: 'Project 1' },
-            { id: 'p2', name: 'Project 2' },
+            { id: 'p1', name: 'Project 1', last_opened_at: null },
+            { id: 'p2', name: 'Project 2', last_opened_at: null },
           ]}
           snapshot={EMPTY_SNAPSHOT}
           groups={[]}
@@ -265,7 +268,7 @@ describe('IdeaView Notes & Image Asset Manager regressions', () => {
         <IdeaView
           api={api}
           projectId="p1"
-          projects={[{ id: 'p1', name: 'Project 1' }]}
+          projects={[{ id: 'p1', name: 'Project 1', last_opened_at: null }]}
           initialNotePath="projects/p1/notes/report.md"
           snapshot={EMPTY_SNAPSHOT}
           groups={[]}

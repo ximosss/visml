@@ -12,6 +12,7 @@ import shutil
 import signal
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 from PIL import Image
@@ -25,13 +26,29 @@ def _make_png(width: int, height: int, rgb: tuple[int, int, int]) -> bytes:
 
 def seed_e2e_workspace(data_dir: Path) -> None:
     """Populate an isolated Vis-ML data dir covering every core feature and recent change."""
+    for key in (
+        "TRACKIO_MODE",
+        "WANDB_MODE",
+        "TRACKIO_SERVER_URL",
+        "TRACKIO_SPACE_ID",
+    ):
+        os.environ.pop(key, None)
     os.environ["TRACKIO_DIR"] = str(data_dir)
     os.environ["TRACKIO_STORAGE_MODE"] = "sqlite"
     os.environ["HF_HUB_OFFLINE"] = "1"
 
     import trackio
     from trackio.sqlite_storage import SQLiteStorage
-    from visml import episodes, ideas, notes, resources, series_cache, tables, tracking
+    from visml import (
+        episodes,
+        ideas,
+        notes,
+        resources,
+        series_cache,
+        storage,
+        tables,
+        tracking,
+    )
 
     # --- Project 1: demo-rl ---
     project = "demo-rl"
@@ -54,6 +71,7 @@ def seed_e2e_workspace(data_dir: Path) -> None:
     for rid, seed, lr, method, bonus in run_specs:
         rows = [
             {
+                "_step": s,
                 "train/loss": round(max(0.05, 2.2 - 0.065 * s - bonus), 4),
                 "eval/reward": round(min(0.98, 0.25 + 0.024 * s + bonus), 4),
                 "eval/accuracy": round(min(0.99, 0.30 + 0.022 * s + bonus), 4),
@@ -75,6 +93,28 @@ def seed_e2e_workspace(data_dir: Path) -> None:
             },
             run_id=rid,
         )
+
+    # Declare explicit metric definitions on seeded runs so replicate seed aggregation
+    # computes real mean/std bands instead of skipping metrics as undefined.
+    seeded_metric_defs = json.dumps(
+        {
+            "*": {"step_metric": "_step", "summary": "last"},
+            "eval/reward": {"step_metric": "_step", "summary": "max"},
+            "eval/accuracy": {"step_metric": "_step", "summary": "max"},
+            "train/loss": {"step_metric": "_step", "summary": "min"},
+            "system/gpu_util": {"step_metric": "_step", "summary": "mean"},
+        },
+        sort_keys=True,
+    )
+    now = time.time()
+    with storage.db(project) as conn:
+        for rid, *_ in run_specs:
+            conn.execute(
+                "INSERT INTO vis_run_state(run_id, status, metric_defs, started_at, finished_at) "
+                "VALUES(?, 'finished', ?, ?, ?) "
+                "ON CONFLICT(run_id) DO UPDATE SET metric_defs=excluded.metric_defs",
+                (rid, seeded_metric_defs, now - 60.0, now),
+            )
 
     tracking.update_project(project, {"baseline_run": "baseline-s1"})
 
@@ -438,6 +478,11 @@ def main() -> int:
         default=None,
         help="Optional persistent data dir (if omitted, uses a temp dir removed on exit)",
     )
+    parser.add_argument(
+        "--reseed",
+        action="store_true",
+        help="Wipe and re-seed an existing persistent --data-dir",
+    )
     args = parser.parse_args()
 
     cleanup_dir: Path | None = None
@@ -451,8 +496,12 @@ def main() -> int:
     else:
         data_dir = args.data_dir.expanduser().resolve()
         default_real = (Path.home() / ".vis-ml").resolve()
-        if data_dir == default_real:
-            raise ValueError("Refusing to seed ~/.vis-ml for E2E tests")
+        if data_dir == default_real or default_real in data_dir.parents:
+            raise ValueError(
+                "Refusing to seed ~/.vis-ml (or a subdirectory inside it) for E2E tests"
+            )
+        if args.reseed and data_dir.exists():
+            shutil.rmtree(data_dir)
         data_dir.mkdir(parents=True, exist_ok=True)
 
     def _cleanup() -> None:
@@ -463,13 +512,21 @@ def main() -> int:
     signal.signal(signal.SIGTERM, lambda *_a: sys.exit(0))
     signal.signal(signal.SIGINT, lambda *_a: sys.exit(0))
 
-    seed_e2e_workspace(data_dir)
+    sentinel = data_dir / ".visml-e2e-seeded"
+    if not sentinel.is_file():
+        seed_e2e_workspace(data_dir)
+        sentinel.write_text("v1\n", encoding="utf-8")
+    else:
+        os.environ["TRACKIO_DIR"] = str(data_dir)
+        os.environ["TRACKIO_STORAGE_MODE"] = "sqlite"
+        os.environ["HF_HUB_OFFLINE"] = "1"
 
     import uvicorn
 
     from visml.app import create_app
 
-    app = create_app(lock=False, allowed_hosts=["127.0.0.1", "localhost"])
+    allowed_hosts = list(dict.fromkeys(["127.0.0.1", "localhost", "::1", args.host]))
+    app = create_app(lock=False, allowed_hosts=allowed_hosts)
     uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
     return 0
 

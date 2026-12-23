@@ -24,15 +24,22 @@ def test_node_types_are_an_explicit_frozen_development_dependency():
 def test_browser_and_vite_node_type_checks_are_both_required():
     browser = read_json("tsconfig.json")
     node = read_json("tsconfig.node.json")
+    tests_cfg = read_json("tsconfig.tests.json")
     assert browser["include"] == ["src"]
     assert browser["compilerOptions"]["types"] == ["vite/client"]
     assert node["extends"] == "./tsconfig.json"
-    assert node["include"] == ["vite.config.ts"]
+    assert node["include"] == [
+        "vite.config.ts",
+        "vitest.config.ts",
+        "playwright.config.ts",
+    ]
     assert node["compilerOptions"]["types"] == ["node"]
     # Even if an enclosing checkout has @types/node, it cannot hide a missing local one.
     assert node["compilerOptions"]["typeRoots"] == ["./node_modules/@types"]
+    assert tests_cfg["extends"] == "./tsconfig.json"
+    assert tests_cfg["compilerOptions"]["typeRoots"] == ["./node_modules/@types"]
     compiler = "node node_modules/typescript-compiler/bin/tsc --noEmit"
     assert read_json("package.json")["scripts"]["typecheck"] == (
-        f"{compiler} && {compiler} -p tsconfig.node.json"
+        f"{compiler} && {compiler} -p tsconfig.node.json && {compiler} -p tsconfig.tests.json"
     )
     assert read_json("tsconfig.test.json")["compilerOptions"]["types"] == []

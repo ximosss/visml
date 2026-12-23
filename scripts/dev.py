@@ -174,6 +174,55 @@ def test_environment(directory: str) -> dict[str, str]:
     return env
 
 
+def e2e_environment() -> dict[str, str]:
+    """Sanitized environment for Playwright E2E runs with worktree-isolated default port."""
+    import hashlib
+
+    blocked_prefixes = ("TRACKIO_", "WANDB_", "GIT_")
+    blocked = {
+        "SPACE_ID",
+        "SPACE_HOST",
+        "SYSTEM",
+        "HF_TOKEN",
+        "HF_TOKEN_PATH",
+        "HF_ENDPOINT",
+        "HUGGING_FACE_HUB_TOKEN",
+        "HUGGINGFACE_HUB_TOKEN",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+    }
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith(blocked_prefixes)
+        and not (key.startswith("VISML_") and not key.startswith("VISML_E2E_"))
+        and key not in blocked
+    }
+    env.update(
+        HF_HUB_OFFLINE="1",
+        NO_PROXY="*",
+        no_proxy="*",
+    )
+    if os.name != "nt":
+        env["TMPDIR"] = str(Path(tempfile.gettempdir()).resolve())
+    if not env.get("VISML_E2E_PORT"):
+        branch = subprocess.check_output(
+            ["git", "branch", "--show-current"], cwd=ROOT, text=True
+        ).strip()
+        default_port = (
+            17869
+            if branch == "main"
+            else 28000
+            + int(hashlib.sha256(str(ROOT).encode()).hexdigest()[:8], 16) % 10000
+        )
+        env["VISML_E2E_PORT"] = str(default_port)
+    return env
+
+
 def tests(paths: list[str]) -> None:
     with tempfile.TemporaryDirectory(
         prefix="visml-test-", dir=str(Path(tempfile.gettempdir()).resolve())
@@ -377,7 +426,8 @@ def main() -> int:
         elif args.command == "test-e2e":
             python()
             web("build")
-            web("test:e2e")
+            node_check()
+            run(["npm", "run", "test:e2e"], cwd=ROOT / "web", env=e2e_environment())
         elif args.command == "build-web":
             web("build")
         elif args.command == "format":
