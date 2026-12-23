@@ -683,7 +683,6 @@ def test_lru_caches_evict_oldest_without_stampede_clear(isolated_storage, monkey
     tracking.create_project("ideas-lru-3")
     monkeypatch.setattr(subscriptions, "_STATE_CACHE_MAX", 2)
     subscriptions.invalidate_cache()
-    monkeypatch.setattr(subscriptions, "_notes_sig_is_racy", lambda *_a, **_kw: False)
 
     subscriptions.state("ideas-lru-1")
     subscriptions.state("ideas-lru-2")

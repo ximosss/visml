@@ -14,9 +14,7 @@ import copy
 import fcntl
 import math
 import re
-import sys
 import threading
-import time
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
@@ -137,7 +135,6 @@ def resolve_reference(value, kind=None):
 @dataclass(frozen=True)
 class _InventorySnapshot:
     sig: tuple[str, tuple[tuple[str, int, int, int, int, int], ...]]
-    cached_at_ns: int
     notes: tuple[dict[str, Any], ...]
     by_path: dict[str, dict[str, Any]]
     by_sig: dict[str, tuple[tuple[int, int, int, int, int], dict[str, Any]]]
@@ -148,18 +145,6 @@ class _InventorySnapshot:
 
 _INV_LOCK = threading.Lock()
 _INV_CACHE: _InventorySnapshot | None = None
-_INV_RACY_NS = 0 if sys.platform == "darwin" else 20_000_000
-
-
-def _effective_inv_racy_ns(base_str: str) -> int:
-    return max(_INV_RACY_NS, notes.racy_stat_window_ns(Path(base_str)))
-
-
-def _inventory_is_racy(snap: _InventorySnapshot) -> bool:
-    window_ns = _effective_inv_racy_ns(snap.sig[0])
-    if window_ns <= 0:
-        return False
-    return any((snap.cached_at_ns - entry[3]) < window_ns for entry in snap.sig[1])
 
 
 def _inventory_snapshot() -> _InventorySnapshot:
@@ -168,17 +153,12 @@ def _inventory_snapshot() -> _InventorySnapshot:
     sig = notes.tree_signature()
     with _INV_LOCK:
         cached = _INV_CACHE
-    if cached is not None and cached.sig == sig and not _inventory_is_racy(cached):
+    if cached is not None and cached.sig == sig:
         return cached
 
-    # Sample timestamp BEFORE reading any file content so racy-clean checks prove
-    # reads started strictly after coarse kernel mtime ticks finished.
-    read_started_ns = time.time_ns()
-    window_ns = _effective_inv_racy_ns(sig[0])
     prev_by_sig = (
         cached.by_sig if (cached is not None and cached.sig[0] == sig[0]) else {}
     )
-    prev_cached_at = cached.cached_at_ns if cached is not None else 0
 
     all_notes: list[dict[str, Any]] = []
     by_path: dict[str, dict[str, Any]] = {}
@@ -186,11 +166,7 @@ def _inventory_snapshot() -> _InventorySnapshot:
     for rel, dev, ino, mtime_ns, ctime_ns, size in sig[1]:
         fsig = (dev, ino, mtime_ns, ctime_ns, size)
         reused = prev_by_sig.get(rel)
-        if (
-            reused is not None
-            and reused[0] == fsig
-            and (window_ns <= 0 or (prev_cached_at - mtime_ns) >= window_ns)
-        ):
+        if reused is not None and reused[0] == fsig:
             note = reused[1]
         else:
             try:
@@ -218,7 +194,6 @@ def _inventory_snapshot() -> _InventorySnapshot:
 
     snap = _InventorySnapshot(
         sig=sig,
-        cached_at_ns=read_started_ns,
         notes=tuple(all_notes),
         by_path=by_path,
         by_sig=by_sig,
@@ -228,8 +203,7 @@ def _inventory_snapshot() -> _InventorySnapshot:
     )
     if notes.tree_signature() == sig:
         with _INV_LOCK:
-            if _INV_CACHE is None or _INV_CACHE.cached_at_ns <= read_started_ns:
-                _INV_CACHE = snap
+            _INV_CACHE = snap
     return snap
 
 

@@ -1876,12 +1876,9 @@ def test_note_cache_avoids_rereads_on_scalar_ticks_and_external_unreferenced_run
         assert read_spy.call_count == 1
 
 
-def test_racy_stat_cache_invalidation_non_string_project_and_multihop_deps(
-    isolated_storage, monkeypatch
-):
-    """Verify racy-stat protection across notes/ideas/subscriptions, non-string YAML
-    `project:` isolation, and multi-hop redirect dependency tracking."""
-    from visml import ideas, notes, run_moves, subscriptions
+def test_non_string_project_isolation_and_multihop_redirect_deps(isolated_storage):
+    """Verify non-string YAML `project:` isolation and multi-hop redirect dependency tracking."""
+    from visml import ideas, notes, run_moves
     from visml import tracking as t
 
     for proj in ("obs-proj", "hop-a", "hop-b", "hop-c"):
@@ -1894,7 +1891,7 @@ def test_racy_stat_cache_invalidation_non_string_project_and_multihop_deps(
     assert all(f["path"] != "weird-int-proj.md" for f in snap["files"])
     assert all(n["path"] != "weird-int-proj.md" for n in notes.list_notes("obs-proj"))
 
-    # 2. Multi-hop redirect hop-a -> hop-b -> hop-c must track intermediate hop-b!
+    # 2. Multi-hop redirect hop-a -> hop-b -> hop-c must track intermediate hop-b.
     import trackio
 
     root_dir = Path(isolated_storage).resolve()
@@ -1912,30 +1909,3 @@ def test_racy_stat_cache_invalidation_non_string_project_and_multihop_deps(
     ideas.create_card("obs-proj", "Multi hop", runs=["vis://hop-a/run/r-hop"])
     deps = ideas.external_dependencies("obs-proj")
     assert {"hop-a", "hop-b", "hop-c"} <= set(deps.keys())
-
-    # 3. Simulate Linux racy-stat window: same-size, same-mtime in-place overwrite must NOT
-    #    be served stale by notes.read_note or subscriptions.state().
-    monkeypatch.setattr(notes, "_RACY_STAT_NS", 5_000_000_000)
-    monkeypatch.setattr(ideas, "_INV_RACY_NS", 5_000_000_000)
-    racy_file = notes.root() / "projects" / "obs-proj" / "racy.md"
-    racy_file.parent.mkdir(parents=True, exist_ok=True)
-    racy_file.write_text("---\nproject: obs-proj\ntitle: AAAA\n---\nBody\n")
-    st0 = racy_file.stat()
-
-    first_state = subscriptions.state("obs-proj")["sections"]
-    assert (
-        notes.read_note("projects/obs-proj/racy.md")["frontmatter"]["title"] == "AAAA"
-    )
-
-    # Overwrite in-place with identical byte length AND identical mtime (coarse kernel tick).
-    with open(racy_file, "r+", encoding="utf-8") as fh:
-        fh.seek(0)
-        fh.write("---\nproject: obs-proj\ntitle: BBBB\n---\nBody\n")
-    os.utime(racy_file, ns=(st0.st_atime_ns, st0.st_mtime_ns))
-
-    assert (
-        notes.read_note("projects/obs-proj/racy.md")["frontmatter"]["title"] == "BBBB"
-    )
-    second_state = subscriptions.state("obs-proj")["sections"]
-    assert second_state["notes"] != first_state["notes"]
-    assert second_state["ideas"] != first_state["ideas"]

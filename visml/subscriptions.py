@@ -18,7 +18,7 @@ import json
 import threading
 from collections import OrderedDict
 from pathlib import Path
-from time import monotonic, time_ns
+from time import monotonic
 from typing import Any
 
 from visml import facts, ideas, notes
@@ -35,7 +35,7 @@ _STATE_CACHE_MAX = 64
 _DB_STATE_CACHE: OrderedDict[str, tuple[tuple[Any, ...], dict[str, str]]] = (
     OrderedDict()
 )
-_NOTES_ONLY_CACHE: OrderedDict[str, tuple[tuple[Any, ...], str, int]] = OrderedDict()
+_NOTES_ONLY_CACHE: OrderedDict[str, tuple[tuple[Any, ...], str]] = OrderedDict()
 _IDEAS_STATE_CACHE: OrderedDict[
     str,
     tuple[
@@ -44,7 +44,6 @@ _IDEAS_STATE_CACHE: OrderedDict[
         dict[str, tuple[tuple[str, ...], tuple[str, ...]]],
         tuple[tuple[str, str] | None, ...],
         str,
-        int,
     ],
 ] = OrderedDict()
 
@@ -352,25 +351,16 @@ def _compute_db_sections(project: str, db_sig: tuple[Any, ...]) -> dict[str, str
     return db_sections
 
 
-def _notes_sig_is_racy(notes_sig: tuple[Any, ...], observed_at_ns: int) -> bool:
-    return notes.tree_signature_is_racy((notes_sig[0], notes_sig[2]), observed_at_ns)
-
-
 def _compute_notes_digest(project: str, notes_sig: tuple[Any, ...]) -> str:
     with _STATE_LOCK:
         cached = _NOTES_ONLY_CACHE.get(project)
-        if (
-            cached is not None
-            and cached[0] == notes_sig
-            and not _notes_sig_is_racy(notes_sig, cached[2])
-        ):
+        if cached is not None and cached[0] == notes_sig:
             _NOTES_ONLY_CACHE.move_to_end(project)
             return cached[1]
-    observed_at_ns = time_ns()
     val = digest(notes.list_notes(project))
     if _notes_dir_sig(project) == notes_sig:
         with _STATE_LOCK:
-            _NOTES_ONLY_CACHE[project] = (notes_sig, val, observed_at_ns)
+            _NOTES_ONLY_CACHE[project] = (notes_sig, val)
             _NOTES_ONLY_CACHE.move_to_end(project)
             while len(_NOTES_ONLY_CACHE) > _STATE_CACHE_MAX:
                 _NOTES_ONLY_CACHE.popitem(last=False)
@@ -588,12 +578,10 @@ def _compute_ideas_digest(
             cached_ext_deps,
             cached_ext_facts,
             cached_rev,
-            cached_observed_ns,
         ) = cached
-        notes_racy = _notes_sig_is_racy(notes_sig, cached_observed_ns)
         ext_sigs = tuple(_optional_db_file_sig(p) for p in ext_projects)
         cur_key = (notes_sig, db_sections["runs"], db_sections["groups"], ext_sigs)
-        if not notes_racy and cur_key == cached_key:
+        if cur_key == cached_key:
             with _STATE_LOCK:
                 if _IDEAS_STATE_CACHE.get(project) is cached:
                     _IDEAS_STATE_CACHE.move_to_end(project)
@@ -601,7 +589,7 @@ def _compute_ideas_digest(
         # Secondary factual check: if only external DB file signatures changed
         # (e.g. an unrelated layout save or unreferenced run append in a referenced
         # project), verify only the referenced runs/groups before recomputing.
-        if not notes_racy and cur_key[:3] == cached_key[:3]:
+        if cur_key[:3] == cached_key[:3]:
             cached_sigs = cached_key[3]
             facts_unchanged = True
             for ext_p, old_sig, new_sig, old_fact in zip(
@@ -626,7 +614,6 @@ def _compute_ideas_digest(
                             cached_ext_deps,
                             cached_ext_facts,
                             cached_rev,
-                            cached_observed_ns,
                         )
                         _IDEAS_STATE_CACHE.move_to_end(project)
                 return cached_rev
@@ -634,7 +621,6 @@ def _compute_ideas_digest(
     # Double-check local & cross-project factual inputs BEFORE and AFTER computing
     # `ideas.snapshot(project)`: if any external DB or Markdown file changed
     # factually mid-flight, return uncached so the very next stable poll catches up.
-    observed_at_ns = time_ns()
     before_deps = ideas.external_dependencies(project)
     before_ext = tuple(before_deps.keys())
     before_ext_sigs = tuple(_optional_db_file_sig(p) for p in before_ext)
@@ -685,7 +671,6 @@ def _compute_ideas_digest(
                 after_deps,
                 stable_ext_facts,
                 val,
-                observed_at_ns,
             )
             _IDEAS_STATE_CACHE.move_to_end(project)
             while len(_IDEAS_STATE_CACHE) > _STATE_CACHE_MAX:
