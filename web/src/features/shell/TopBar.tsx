@@ -1,5 +1,5 @@
 import {
-  Activity, Check, Columns2, FolderKanban, GitCompare, Home, Info, LineChart, ListTree,
+  Activity, Check, Columns2, FileText, FolderKanban, GitCompare, Home, Info, LineChart, ListTree,
   MoreHorizontal, Radio, RefreshCw, Rows3, Settings2, Table2, X, type LucideIcon,
 } from 'lucide-react';
 import type {
@@ -35,6 +35,7 @@ const TAB_KIND_META: Record<TabTarget['kind'], { icon: LucideIcon; fallbackKey: 
   table: { icon: Table2, fallbackKey: 'tab.table' },
   trace: { icon: ListTree, fallbackKey: 'tab.trace' },
   sample: { icon: Rows3, fallbackKey: 'tab.sample' },
+  note: { icon: FileText, fallbackKey: 'tab.note' },
   'compare-runs': { icon: GitCompare, fallbackKey: 'tab.compareRuns' },
   'compare-samples': { icon: Columns2, fallbackKey: 'tab.compareSamples' },
   'compare-traces': { icon: Columns2, fallbackKey: 'tab.compareTraces' },

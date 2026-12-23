@@ -3,6 +3,7 @@ import { runColor } from '../../lib/colors';
 import { useI18n } from '../../lib/i18n';
 import type { ThoughtBlock } from '../../lib/thoughtBlocks';
 import { Badge } from '../../components/ui/badge';
+import { OpenInTabButton } from '../../components/notebook/OpenInTabButton';
 
 /** Minimalist board card displaying title, hypothesis/conclusion summary, and linked badges. */
 export function ThoughtCard({
@@ -29,15 +30,34 @@ export function ThoughtCard({
   const hasFooter = hasStageBadge || card.runs.length > 0 || relCardsCount > 0 || relNotesCount > 0 || card.cross_project;
 
   return (
-    <button
-      type="button"
+    <div
+      role="button"
+      tabIndex={0}
       draggable
       onDragStart={onDragStart}
       onClick={onClick}
-      className="group flex w-full flex-col gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-3 text-left transition-all hover:border-[var(--border-default)] cursor-pointer"
+      onKeyDown={e => {
+        if (e.target !== e.currentTarget) return;
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          onClick();
+        }
+      }}
+      className="group relative flex w-full flex-col gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-3 text-left transition-all hover:border-[var(--border-default)] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
       style={{ boxShadow: 'var(--shadow-card)' }}
     >
-      <div className="text-sm font-medium leading-snug text-[var(--ink-primary)]">{fm.title}</div>
+      <div
+        onClick={e => e.stopPropagation()}
+        className="absolute right-2 top-2 z-10 opacity-0 transition-opacity group-hover:opacity-100 group-has-[:focus-visible]:opacity-100"
+      >
+        <OpenInTabButton
+          variant="icon"
+          target={{ kind: 'note', path: card.path }}
+          title={fm.title || card.path.split('/').pop() || card.id}
+          className="h-6 w-6 bg-[var(--bg-surface)]/90 shadow-xs"
+        />
+      </div>
+      <div className="pr-6 text-sm font-medium leading-snug text-[var(--ink-primary)]">{fm.title}</div>
       {summaryText && (
         <p className="line-clamp-2 text-xs leading-relaxed text-[var(--ink-secondary)]">
           {summaryText}
@@ -75,6 +95,6 @@ export function ThoughtCard({
           )}
         </div>
       )}
-    </button>
+    </div>
   );
 }

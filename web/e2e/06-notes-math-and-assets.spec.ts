@@ -102,12 +102,13 @@ test.describe('Notes KaTeX Math, Sidebar Resize & Image Asset Manager', () => {
     const savedWidth = await page.evaluate(() => Number(window.localStorage.getItem('visml:notes-sidebar-width')));
     expect(savedWidth).toBeGreaterThan(initialBox!.width + 40);
 
-    // 4. Open dedicated work note, switch to Split mode, upload a PNG at cursor 0 -> must insert BELOW YAML frontmatter
+    // 4. Open dedicated work note, switch to Split mode, verify frontmatter is hidden in editor, upload PNG & auto-save preserves frontmatter
     await page.getByRole('button', { name: workNoteName }).click();
     await expect(page.getByRole('heading', { name: 'Asset Lab Note' })).toBeVisible();
     await page.getByRole('button', { name: 'Split' }).click();
     const editor = page.locator('textarea').first();
     await expect(editor).toBeVisible();
+    expect(await editor.inputValue()).not.toContain('project: demo-rl');
     await editor.evaluate((el: HTMLTextAreaElement) => {
       el.focus();
       el.setSelectionRange(0, 0);
@@ -119,13 +120,13 @@ test.describe('Notes KaTeX Math, Sidebar Resize & Image Asset Manager', () => {
       buffer: PNG_1X1_BUFFER,
     });
     await expect.poll(async () => editor.inputValue()).toContain('![e2e-upload](assets/');
-    const afterUpload = await editor.inputValue();
-    expect(afterUpload.startsWith('---\nproject: demo-rl\n')).toBe(true);
-    const saveBtn = page.getByRole('button', { name: 'Save changes' });
-    if (await saveBtn.isVisible().catch(() => false)) {
-      await saveBtn.click();
-    }
-    await expect(saveBtn).toBeHidden();
+    // Clicking Done flushes edits silently without any Save button, preserving YAML frontmatter on disk
+    await page.getByRole('button', { name: 'Done' }).click();
+    await expect.poll(async () => {
+      const res = await request.get(`/api/vis/v1/notes/${workNotePath}`);
+      const data = await res.json() as { text: string };
+      return data.text;
+    }).toMatch(/^---\nproject: demo-rl\n---[\s\S]*!\[e2e-upload\]\(assets\//);
 
     // 5. Inspect seeded loss-plot.png in NoteAssetViewer (dimensions + backlink, read-only)
     await page.getByRole('button', { name: 'loss-plot.png', exact: true }).click();
@@ -136,11 +137,13 @@ test.describe('Notes KaTeX Math, Sidebar Resize & Image Asset Manager', () => {
     await expect(page.getByText('1 refs')).toBeVisible();
     await expect(page.getByRole('button', { name: 'projects/demo-rl/notes/analysis.md' })).toBeVisible();
 
-    // 6. Rename dedicated ref asset -> spaces + parens and verify backlink auto-rewrite without corrupting alt parens
+    // 6. Rename dedicated ref asset from sidebar -> spaces + parens and verify backlink auto-rewrite without corrupting alt parens
+    const refAssetRow = page.locator('aside div.group').filter({ hasText: refAssetName }).first();
     await page.getByRole('button', { name: refAssetName, exact: true }).click();
     await expect(page.getByAltText(refAssetName)).toBeVisible();
     await expect(page.getByRole('button', { name: workNotePath })).toBeVisible();
-    await page.getByRole('button', { name: 'Rename image' }).last().click();
+    await refAssetRow.hover();
+    await refAssetRow.getByRole('button', { name: 'Rename image' }).click();
     const renameInput = page.getByPlaceholder('New filename…');
     await renameInput.fill(renamedStem);
     await renameInput.press('Enter');
@@ -149,18 +152,21 @@ test.describe('Notes KaTeX Math, Sidebar Resize & Image Asset Manager', () => {
 
     // Click backlink to jump back to workNotePath and verify Markdown link preserved alt parens + still renders image
     await page.getByRole('button', { name: workNotePath }).click();
+    const refreshedImgs = page.locator('.prose-notebook img');
+    await expect.poll(async () => refreshedImgs.first().evaluate(el => (el as HTMLImageElement).naturalWidth)).toBeGreaterThan(0);
+    await page.getByRole('button', { name: 'Split' }).click();
     const updatedSource = await page.locator('textarea').first().inputValue();
     expect(updatedSource).toContain(`![Loss curve (seed 42)](<assets/${renamedAssetName}> "PPO loss")`);
     expect(updatedSource).toContain(`<img src="assets/${renamedAssetName}" width="120" alt="HTML Loss Preview" />`);
-    const refreshedImgs = page.locator('.prose-notebook img');
-    await expect.poll(async () => refreshedImgs.first().evaluate(el => (el as HTMLImageElement).naturalWidth)).toBeGreaterThan(0);
 
-    // 7. Delete dedicated unused asset via asset viewer confirmation banner
+    // 7. Delete dedicated unused asset from sidebar -> confirm via asset viewer confirmation banner
+    const unusedAssetRow = page.locator('aside div.group').filter({ hasText: unusedAssetName }).first();
     await page.getByRole('button', { name: unusedAssetName }).click();
     await expect(page.getByText('Unused').first()).toBeVisible();
-    await page.getByRole('button', { name: 'Delete image' }).last().click();
+    await unusedAssetRow.hover();
+    await unusedAssetRow.getByRole('button', { name: 'Delete image' }).click();
     // Click Confirm Delete inside the confirmation banner
-    await page.getByRole('button', { name: 'Delete image' }).last().click();
+    await page.locator('section').getByRole('button', { name: 'Delete image' }).click();
     await expect(page.getByRole('button', { name: unusedAssetName })).toBeHidden();
 
     // 8. Creating a new note while viewing an asset exits asset viewer cleanly
@@ -174,7 +180,20 @@ test.describe('Notes KaTeX Math, Sidebar Resize & Image Asset Manager', () => {
     await expect(page.getByAltText(renamedAssetName)).toBeHidden();
     await expect(page.locator('textarea').first()).toContainText(`# e2e-fresh${suffix}`);
 
-    // 9. Global notes scope -> copy vit-notes.md from vision-ssl into demo-rl
+    // 9. Open a note in a standalone TopBar tab from the sidebar and verify it renders and enters Edit mode cleanly
+    const analysisRow = page.locator('aside div.group').filter({ hasText: 'analysis.md' }).first();
+    await analysisRow.hover();
+    await analysisRow.getByRole('link', { name: 'Open in tab' }).click();
+    await expect(page).toHaveURL(/#\/p\/demo-rl\/view\/note\?/);
+    await expect(page.getByRole('heading', { name: 'Reward Collapse Analysis' })).toBeVisible();
+    await page.getByRole('button', { name: 'Edit' }).click();
+    await expect(page.locator('textarea').first()).toContainText('# Reward Collapse Analysis');
+    await page.getByRole('button', { name: 'Done' }).click();
+    // Return to Ideas -> Notes for remaining checks
+    await page.getByRole('button', { name: 'Ideas' }).click();
+    await page.getByRole('tab', { name: /^Notes/ }).click();
+
+    // 10. Global notes scope -> copy vit-notes.md from vision-ssl into demo-rl
     await page.getByRole('button', { name: /All projects|Global/i }).first().click();
     await expect(page.getByText('vit-notes.md')).toBeVisible();
     await page.getByText('vit-notes.md').click();

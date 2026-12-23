@@ -122,6 +122,7 @@ function NotebookAppShell({ api }: { api: Api }) {
   const [pendingIdeaNotePath, setPendingIdeaNotePath] = useState<string | null>(null);
   const [pendingIdeaCard, setPendingIdeaCard] = useState<IdeaCardJumpIntent | null>(null);
   const ideaCardSeqRef = useRef(0);
+  const [noteRefreshRev, setNoteRefreshRev] = useState(0);
   const [metricJump, setMetricJump] = useState<MetricJumpIntent | null>(null);
   const metricJumpSeqRef = useRef(0);
   const [episodeFilter, setEpisodeFilter] = useState<{ runId?: string | null; step?: number | null; episodeId?: string | null; rolloutTab?: 'traces' | 'samples' | null }>({});
@@ -136,7 +137,11 @@ function NotebookAppShell({ api }: { api: Api }) {
   const runsLayoutRes = useProjectResource(projectId, 'runsLayout');
   const explorerPrefsRes = useProjectResource(projectId, 'explorerPrefs');
   const ideasRes = useProjectResource(projectId, 'ideas', {
-    enabled: Boolean(projectId) && (route.page === 'overview' || route.page === 'idea'),
+    enabled: Boolean(projectId) && (
+      route.page === 'overview'
+      || route.page === 'idea'
+      || (route.page === 'view' && route.view?.kind === 'note')
+    ),
   });
   const syncState = useProjectSyncState(projectId);
 
@@ -355,9 +360,14 @@ function NotebookAppShell({ api }: { api: Api }) {
   }
 
   function handleCloseTab(key: string) {
+    const closing = openTabs.find(tab => tab.key === key);
     setOpenTabs(prev => prev.filter(tab => tab.key !== key));
     if (projectId && key === currentTabKey) {
-      navigateHash(projectId, 'workspace', { workspaceTab: lastWorkspaceTab });
+      if (closing?.target.kind === 'note') {
+        navigateHash(projectId, 'idea');
+      } else {
+        navigateHash(projectId, 'workspace', { workspaceTab: lastWorkspaceTab });
+      }
     }
   }
 
@@ -423,6 +433,7 @@ function NotebookAppShell({ api }: { api: Api }) {
           const cardPath = 'path' in resolved.data && typeof resolved.data.path === 'string'
             ? resolved.data.path
             : null;
+          resourceStore.invalidate(targetProj, 'ideas');
           setPendingIdeaCard({
             seq: ++ideaCardSeqRef.current,
             projectId: targetProj,
@@ -623,6 +634,7 @@ function NotebookAppShell({ api }: { api: Api }) {
             }}
             onRefresh={() => {
               void loadProjects();
+              setNoteRefreshRev(v => v + 1);
               if (projectId) {
                 resourceStore.refreshProject(projectId);
               }
@@ -742,6 +754,21 @@ function NotebookAppShell({ api }: { api: Api }) {
                             runColorMap={runColorMap}
                             theme={theme}
                             onInspectRun={rid => setInspectRunId(rid)}
+                            noteRefreshKey={`${ideaSnapshot?.revision ?? ''}:${noteRefreshRev}`}
+                            onVisLink={href => void handleVisLink(href)}
+                            onNoteSaved={() => resourceStore.invalidate(activeProject.id, 'ideas')}
+                            onNoteRenamed={(oldPath, nextPath) => {
+                              const oldKey = tabKeyOf(activeProject.id, { kind: 'note', path: oldPath });
+                              const nextTarget: TabTarget = { kind: 'note', path: nextPath };
+                              const nextTitle = nextPath.split('/').pop() ?? nextPath;
+                              const nextKey = tabKeyOf(activeProject.id, nextTarget);
+                              setOpenTabs(prev =>
+                                prev.map(tab => (
+                                  tab.key === oldKey ? { key: nextKey, target: nextTarget, title: nextTitle } : tab
+                                )),
+                              );
+                              window.location.hash = tabHrefOf(activeProject.id, nextTarget, nextTitle);
+                            }}
                           />
                         ) : route.page === 'run' && route.runId ? (
                           <RunWorkspacePage
@@ -769,6 +796,7 @@ function NotebookAppShell({ api }: { api: Api }) {
                             initialCardIntent={pendingIdeaCard}
                             onConsumedInitialCard={handleConsumedIdeaCard}
                             snapshot={ideaSnapshot}
+                            snapshotLoading={ideasRes.status === 'loading' || ideasRes.stale}
                             groups={groups}
                             runColorMap={runColorMap}
                             onRefresh={() => resourceStore.invalidate(activeProject.id, 'ideas')}

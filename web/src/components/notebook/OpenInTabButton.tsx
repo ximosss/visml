@@ -11,6 +11,8 @@ interface OpenInTabButtonProps {
   title: string;
   /** `labeled` for dialog headers; `icon` for compact hover toolbars. */
   variant?: 'labeled' | 'icon';
+  /** Optional async guard (e.g. flush pending draft) before opening the tab; returning false aborts navigation. */
+  onBeforeOpen?: () => Promise<boolean> | boolean;
   onOpened?: () => void;
   /** Draw a divider before the button; use when it trails other header controls. */
   separated?: boolean;
@@ -18,7 +20,7 @@ interface OpenInTabButtonProps {
 }
 
 /** Opens content as an in-app tab; it is a real link, so Cmd/Ctrl/middle-click still opens a browser tab. */
-export function OpenInTabButton({ target, title, variant = 'labeled', onOpened, separated = false, className }: OpenInTabButtonProps) {
+export function OpenInTabButton({ target, title, variant = 'labeled', onBeforeOpen, onOpened, separated = false, className }: OpenInTabButtonProps) {
   const tabs = useOpenTab();
   const { t } = useI18n();
   if (!tabs || tabs.isCurrent(target)) return null;
@@ -26,6 +28,19 @@ export function OpenInTabButton({ target, title, variant = 'labeled', onOpened, 
   const handleClick = (event: MouseEvent<HTMLAnchorElement>) => {
     if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.button !== 0) return;
     event.preventDefault();
+    if (onBeforeOpen) {
+      const result = onBeforeOpen();
+      if (typeof result === 'boolean') {
+        if (!result) return;
+      } else {
+        void result.then(proceed => {
+          if (!proceed) return;
+          tabs.open(target, title);
+          onOpened?.();
+        });
+        return;
+      }
+    }
     tabs.open(target, title);
     onOpened?.();
   };

@@ -3,6 +3,7 @@ import type { GlobalNoteProjectGroup, NoteTreeNode } from '../../lib/boards';
 import { cn } from '../../lib/cn';
 import { useI18n } from '../../lib/i18n';
 import { Badge } from '../../components/ui/badge';
+import { OpenInTabButton } from '../../components/notebook/OpenInTabButton';
 
 export function ProjectNotesGroupSection({
   group,
@@ -23,6 +24,7 @@ export function ProjectNotesGroupSection({
   onSelectAsset,
   onRequestDeleteAsset,
   onCopyToCurrent,
+  onBeforeOpenInTab,
 }: {
   group: GlobalNoteProjectGroup;
   collapsed: boolean;
@@ -42,6 +44,7 @@ export function ProjectNotesGroupSection({
   onSelectAsset?: (path: string) => void;
   onRequestDeleteAsset?: (path: string) => void;
   onCopyToCurrent?: (path: string) => void;
+  onBeforeOpenInTab?: (path: string) => Promise<boolean> | boolean;
 }) {
   const { t } = useI18n();
   return (
@@ -88,6 +91,7 @@ export function ProjectNotesGroupSection({
               onSelectAsset={onSelectAsset}
               onRequestDeleteAsset={onRequestDeleteAsset}
               onCopyToCurrent={onCopyToCurrent}
+              onBeforeOpenInTab={onBeforeOpenInTab}
             />
           ))}
         </div>
@@ -116,6 +120,7 @@ export function NoteTreeBranch({
   onSelectAsset,
   onRequestDeleteAsset,
   onCopyToCurrent,
+  onBeforeOpenInTab,
 }: {
   node: NoteTreeNode;
   depth: number;
@@ -136,6 +141,7 @@ export function NoteTreeBranch({
   onSelectAsset?: (path: string) => void;
   onRequestDeleteAsset?: (path: string) => void;
   onCopyToCurrent?: (path: string) => void;
+  onBeforeOpenInTab?: (path: string) => Promise<boolean> | boolean;
 }) {
   const { t } = useI18n();
   if (node.kind === 'directory') {
@@ -176,6 +182,7 @@ export function NoteTreeBranch({
             onSelectAsset={onSelectAsset}
             onRequestDeleteAsset={onRequestDeleteAsset}
             onCopyToCurrent={onCopyToCurrent}
+            onBeforeOpenInTab={onBeforeOpenInTab}
           />
         ))}
       </div>
@@ -251,6 +258,15 @@ export function NoteTreeBranch({
           />
         )}
       </button>
+      {!isAsset && (
+        <OpenInTabButton
+          variant="icon"
+          target={{ kind: 'note', path: node.path }}
+          title={node.name}
+          onBeforeOpen={onBeforeOpenInTab ? () => onBeforeOpenInTab(node.path) : undefined}
+          className="h-6 w-6 opacity-0 transition-opacity group-hover:opacity-100"
+        />
+      )}
       {allowRename && !isAsset && onStartRename && (
         <button
           type="button"

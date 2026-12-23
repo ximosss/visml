@@ -24,6 +24,7 @@ test('view tabs round-trip every target kind with its title', () => {
     { kind: 'trace', episodeId: 'ep/1?x' },
     { kind: 'sample', row: { runId: 'run a', key: 'samples', step: 40, rowIndex: 0 } },
     { kind: 'sample', row: { runId: 'run a', key: 'samples', step: 7, rowIndex: 0, rowId: 'run a:12:samples:0', recordId: 12 } },
+    { kind: 'note', path: 'projects/bird/notes/report.md' },
     { kind: 'compare-runs', left: 'run/1', right: 'run#2' },
     { kind: 'compare-samples', rows: [{ runId: 'r1', key: 'k', step: 1, rowIndex: 2 }, { runId: 'r2', key: 'k', step: 1, rowIndex: 3 }] },
     {
@@ -69,6 +70,8 @@ test('malformed view tabs fall back to overview', () => {
     '#/p/p/view/compare-samples?rows=%5B%5D',
     '#/p/p/view/compare-traces?eps=%5B1%5D',
     '#/p/p/view/trace',
+    '#/p/p/view/note',
+    '#/p/p/view/note?path=projects/p/notes/not-markdown.txt',
   ]) {
     assert.deepEqual(parseLiveRoute(hash), { project: '', page: 'overview' });
   }

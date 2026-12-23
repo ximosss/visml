@@ -89,8 +89,12 @@ export class DraftSession {
   private timer?: ReturnType<typeof setTimeout>;
   private openGen = 0;
   private inFlight?: Promise<boolean>;
+  private resolvingRemote = false;
 
-  constructor(private api: Client) {}
+  constructor(
+    private api: Client,
+    private opts: { onSaved?: (file: NoteFile) => void } = {},
+  ) {}
 
   get = () => this.state;
 
@@ -132,7 +136,7 @@ export class DraftSession {
   }
 
   edit(key: DraftField, value: string): boolean {
-    if (this.state.decisionInFlight) return false;
+    if (this.state.decisionInFlight || this.resolvingRemote) return false;
     this.update({ draft: { ...this.state.draft, [key]: value }, error: null });
     clearTimeout(this.timer);
     if (!this.state.conflict && !this.inFlight) {
@@ -161,6 +165,7 @@ export class DraftSession {
           () => reviewed,
           (file, draft) => {
             this.update({ file, draft: this.state.draft === reviewed ? draft : this.state.draft });
+            this.opts.onSaved?.(file);
           },
           status,
         );
@@ -182,7 +187,10 @@ export class DraftSession {
           this.api,
           this.state.file!,
           () => this.state.draft,
-          (file, draft) => this.update({ file, draft }),
+          (file, draft) => {
+            this.update({ file, draft });
+            this.opts.onSaved?.(file);
+          },
         );
         return true;
       } catch (err) {
@@ -202,14 +210,22 @@ export class DraftSession {
     const { conflict } = this.state;
     if (!conflict || this.state.saving || this.state.decisionInFlight) return false;
     if (choice === 'remote') {
-      let latest = conflict;
+      this.resolvingRemote = true;
+      this.update({ saving: true, error: null });
       try {
-        latest = await this.api.readNote(conflict.path);
-      } catch {
-        // Fall back to the conflict snapshot if the server is temporarily unreachable.
+        let latest = conflict;
+        try {
+          latest = await this.api.readNote(conflict.path);
+        } catch {
+          // Fall back to the conflict snapshot if the server is temporarily unreachable.
+        }
+        if (this.state.conflict !== conflict) return false;
+        this.update({ file: latest, draft: readDraft(latest), conflict: null, error: null });
+        return true;
+      } finally {
+        this.resolvingRemote = false;
+        this.update({ saving: false });
       }
-      this.update({ file: latest, draft: readDraft(latest), conflict: null, error: null });
-      return true;
     }
     this.update({ file: conflict, conflict: null, error: null });
     return this.flush();

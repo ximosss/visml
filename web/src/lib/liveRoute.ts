@@ -91,6 +91,7 @@ export type ViewTarget =
   | { kind: 'table'; key: string }
   | { kind: 'trace'; episodeId: string }
   | { kind: 'sample'; row: SampleRowRef }
+  | { kind: 'note'; path: string }
   | { kind: 'compare-runs'; left: string; right: string }
   | { kind: 'compare-samples'; rows: SampleRowRef[] }
   | { kind: 'compare-traces'; episodeIds: string[] };
@@ -267,6 +268,10 @@ function parseViewTarget(kind: string, params: URLSearchParams): ViewTarget | nu
       }
       return isSampleRowRef(ref) ? { kind, row: parseSampleRowTuple(ref) } : null;
     }
+    case 'note': {
+      const path = req('path');
+      return path && path.endsWith('.md') ? { kind, path } : null;
+    }
     case 'compare-runs': {
       const left = req('a');
       const right = req('b');
@@ -310,6 +315,8 @@ function viewTargetParams(target: ViewTarget): Record<string, string> {
       }
       return out;
     }
+    case 'note':
+      return { path: target.path };
     case 'compare-runs':
       return { a: target.left, b: target.right };
     case 'compare-samples':

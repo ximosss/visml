@@ -120,7 +120,7 @@ When editing an existing note, read its `hash` via `vis note show` first and pas
 
 For **images in Markdown notes**, attach raster images (`png`, `jpg`, `webp`, `gif`, up to 10 MB) with `vis note asset --file IMAGE --path NOTE_PATH` (or save image files directly beside the note under `<data_dir>/notes/projects/PROJECT/notes/assets/`) and embed them using standard portable relative links like `![Loss curve](assets/<hash>.png)` so exported note folders remain self-contained in any Markdown viewer. Images are content-addressed on disk and excluded from automatic Git commits.
 
-### Ideas (Hypotheses, Lineage & Conclusions)
+### Ideas (Research Cards & Lineage)
 
 ```sh
 vis idea list PROJECT
@@ -131,9 +131,10 @@ vis idea create PROJECT --file idea.json
 vis idea update PROJECT --file update.json
 ```
 
-- `create` JSON: `{"title": "...", "hypothesis": "...", "parent": "IDEA_ID", "runs": ["vis://PROJECT/run/RUN_ID"], "groups": ["vis://PROJECT/group/GROUP_ID"], "related_cards": ["IDEA_ID"], "related_notes": ["projects/PROJECT/notes/findings.md"], "target_steps": 1000}` (`title` is required; all other fields are optional).
-- `update` JSON: `{"path": "projects/PROJECT/cards/IDEA_ID.md", "expected_hash": "NOTE_SHA256", "patch": {"status": "doing", "conclusion": "...", "runs": [...], "groups": [...], "related_cards": ["OTHER_IDEA_ID"], "related_notes": ["projects/PROJECT/notes/findings.md"]}, "body": "..."}` (`body` is optional and commits frontmatter + Markdown body in a single CAS write).
-  - **Human-review handoff**: Record verified findings and uncertainties in `conclusion` (plus detailed Markdown body / linked notes with deterministic `vis://` step ranges and episode URIs), while keeping `"status": "doing"`. Once linked runs finish, the card automatically enters the UI's **Needs review** stage so the human researcher can verify and mark it `"done"` or `"dropped"`. Only set `"done"` / `"dropped"` directly when explicitly instructed by the user.
+- `create` JSON: `{"title": "...", "parent": "IDEA_ID", "runs": ["vis://PROJECT/run/RUN_ID"], "groups": ["vis://PROJECT/group/GROUP_ID"], "related_cards": ["IDEA_ID"], "related_notes": ["projects/PROJECT/notes/findings.md"], "target_steps": 1000}` (`title` is required; all other fields are optional).
+- `update` JSON: `{"path": "projects/PROJECT/cards/IDEA_ID.md", "expected_hash": "NOTE_SHA256", "patch": {"status": "doing", "runs": [...], "groups": [...], "related_cards": ["OTHER_IDEA_ID"], "related_notes": ["projects/PROJECT/notes/findings.md"]}, "body": "..."}` (`body` is optional and commits frontmatter + Markdown body in a single CAS write).
+  - **Freeform Markdown body**: Write research context, findings, tables, math, and deterministic `vis://` step ranges or episode URIs directly in the card's Markdown `body` (or linked notes) in whatever structure best fits the task—no fixed hypothesis/conclusion template is required. Use frontmatter primarily for `title`, `status`, `parent`, `runs`, `groups`, `related_cards`, and `related_notes`.
+  - **Human-review handoff**: Keep `"status": "doing"` while recording verified findings and uncertainties in the card body / linked notes. Once linked runs finish, the card automatically enters the UI's **Needs review** stage so the human researcher can verify and mark it `"done"` or `"dropped"`. Only set `"done"` / `"dropped"` directly when explicitly instructed by the user.
   - Pass `"expected_hash"` from `vis idea list` / `vis note show` when updating an existing card so concurrent edits are detected; pass `"force": true` only for intentional unconditional overwrites.
   - Allowed statuses: `idea | doing | done | dropped`.
 

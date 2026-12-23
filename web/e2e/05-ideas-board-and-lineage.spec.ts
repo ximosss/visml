@@ -31,12 +31,19 @@ test.describe('Ideas Board, List, Lineage & Persistence', () => {
     await createDialog.getByRole('button', { name: 'Create' }).click();
     await expect(page.getByRole('heading', { name: 'New Card' })).toBeHidden();
 
-    // Creating a card opens ThoughtBlockPeek modal; verify title and close it
+    // Creating a card opens ThoughtBlockPeek modal; verify title, hidden filepath, freeform body (no Hypothesis/Conclusion boxes), and Open in tab
     const peekDialog = page.getByRole('dialog');
     await expect(peekDialog).toBeVisible();
     await expect(peekDialog.locator('input[type="text"], input:not([type])').first()).toHaveValue(cardTitle);
-    await page.keyboard.press('Escape');
+    await expect(peekDialog).not.toContainText('projects/demo-rl/cards/');
+    await expect(peekDialog.getByText(/Hypothesis & Conclusion/)).toHaveCount(0);
+    await expect(peekDialog.getByPlaceholder('What hypothesis is this experiment testing?')).toHaveCount(0);
+
+    // Open card in standalone tab (identical to Notes sidebar card new-tab)
+    await peekDialog.getByRole('link', { name: 'Open in tab' }).click();
+    await expect(page).toHaveURL(/#\/p\/demo-rl\/view\/note\?/);
     await expect(peekDialog).toBeHidden();
+    await page.getByRole('button', { name: 'Ideas' }).click();
 
     // Add a custom column and verify it persists after reload
     await page.getByRole('button', { name: 'Add column' }).click();

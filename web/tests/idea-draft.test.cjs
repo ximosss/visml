@@ -208,3 +208,52 @@ test('DraftSession preserves dirty draft across background open refreshes and ne
   assert.equal(session.get().file.hash, 'b');
   session.dispose();
 });
+
+test('DraftSession notifies onSaved and guards resolve(remote) against concurrent edits/resolves', async () => {
+  let remote = initial;
+  let releaseRemoteRead;
+  let readCount = 0;
+  const savedHashes = [];
+  const api = {
+    readNote: async () => {
+      readCount += 1;
+      if (readCount === 3) {
+        await new Promise(resolve => { releaseRemoteRead = resolve; });
+      }
+      return remote;
+    },
+    updateIdea: async req => {
+      if (req.expected_hash !== remote.hash) {
+        throw Object.assign(new Error('changed'), { status: 409 });
+      }
+      remote = { ...remote, hash: 'saved-1', frontmatter: { ...remote.frontmatter, ...req.patch } };
+      return remote;
+    },
+  };
+
+  const session = new DraftSession(api, { onSaved: file => savedHashes.push(file.hash) });
+  await session.open(initial.path);
+  session.edit('hypothesis', 'v1');
+  assert.equal(await session.flush(), true);
+  assert.deepEqual(savedHashes, ['saved-1']);
+
+  // Trigger 409 conflict
+  session.edit('hypothesis', 'local-v2');
+  remote = { ...remote, hash: 'remote-v2', frontmatter: { ...remote.frontmatter, hypothesis: 'server-v2' } };
+  assert.equal(await session.flush(), false);
+  assert.equal(session.get().conflict.hash, 'remote-v2');
+
+  // While resolve('remote') is fetching latest remote, saving=true blocks concurrent edit and resolve('local')
+  remote = { ...remote, hash: 'remote-v3', frontmatter: { ...remote.frontmatter, hypothesis: 'server-v3' } };
+  const resolving = session.resolve('remote');
+  assert.equal(session.get().saving, true);
+  assert.equal(session.edit('hypothesis', 'race-edit'), false);
+  assert.equal(await session.resolve('local'), false);
+
+  releaseRemoteRead();
+  assert.equal(await resolving, true);
+  assert.equal(session.get().saving, false);
+  assert.equal(session.get().conflict, null);
+  assert.equal(session.get().draft.hypothesis, 'server-v3');
+  session.dispose();
+});

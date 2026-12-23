@@ -22,7 +22,6 @@ function renderViewer(overrides: Partial<Parameters<typeof NoteAssetViewer>[0]> 
     deleting: false,
     onCancelDelete: vi.fn(),
     onConfirmDelete: vi.fn(),
-    onRequestDelete: vi.fn(),
     onOpenNote: vi.fn(),
     ...overrides,
   };
@@ -35,12 +34,12 @@ function renderViewer(overrides: Partial<Parameters<typeof NoteAssetViewer>[0]> 
 }
 
 describe('NoteAssetViewer component', () => {
-  it('displays metadata, natural image dimensions on load, and clickable backlinks', () => {
+  it('displays concise metadata, natural image dimensions on load, and clickable backlinks without duplicate header chrome', () => {
     const { props } = renderViewer();
 
-    expect(screen.getByText('loss-curve.png')).toBeTruthy();
+    expect(screen.queryByText('loss-curve.png')).toBeNull();
+    expect(screen.queryByText('image/png')).toBeNull();
     expect(screen.getByText('2.0 KB')).toBeTruthy();
-    expect(screen.getByText('image/png')).toBeTruthy();
     expect(screen.getByText('2 refs')).toBeTruthy();
 
     const img = screen.getByAltText('loss-curve.png') as HTMLImageElement;
@@ -53,13 +52,13 @@ describe('NoteAssetViewer component', () => {
     expect(props.onOpenNote).toHaveBeenCalledWith('projects/demo/notes/report.md');
   });
 
-  it('shows unused state and delete trigger when referenced_by is empty', () => {
+  it('shows concise unused status without duplicate delete button or empty backlinks box', () => {
     const unusedAsset: NoteAssetItem = { ...BASE_ASSET, referenced_by: [] };
-    const { props } = renderViewer({ asset: unusedAsset });
+    renderViewer({ asset: unusedAsset });
 
     expect(screen.getByText('Unused')).toBeTruthy();
-    fireEvent.click(screen.getByRole('button', { name: /delete image/i }));
-    expect(props.onRequestDelete).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole('button', { name: /delete image/i })).toBeNull();
+    expect(screen.queryByText(/referenced by/i)).toBeNull();
   });
 
   it('shows referenced delete confirmation banner and invokes confirm/cancel handlers', () => {

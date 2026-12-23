@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { I18nProvider } from '../../src/lib/i18n';
 import { MarkdownSplitReader } from '../../src/components/notebook/MarkdownSplitReader';
+import { NoteMetaChips } from '../../src/components/notebook/NoteDocumentPane';
 
 function wrap(ui: React.ReactElement) {
   return (
@@ -12,9 +13,9 @@ function wrap(ui: React.ReactElement) {
 }
 
 describe('MarkdownSplitReader component', () => {
-  it('renders KaTeX math, safe relative & HTML images, frontmatter pills, and intercepts vis:// links', () => {
+  it('renders KaTeX math, safe relative & HTML images, clean preview without bloated frontmatter box, and intercepts vis:// links', () => {
     const onVisLink = vi.fn();
-    const md = [
+    const raw = [
       '---',
       'project: demo',
       'status: doing',
@@ -41,20 +42,25 @@ describe('MarkdownSplitReader component', () => {
 
     const { container } = render(
       wrap(
-        <MarkdownSplitReader
-          value={md}
-          notePath="projects/demo/notes/report.md"
-          mode="preview"
-          onChange={() => {}}
-          onVisLink={onVisLink}
-        />,
+        <>
+          <NoteMetaChips rawText={raw} />
+          <MarkdownSplitReader
+            value={raw}
+            rawText={raw}
+            notePath="projects/demo/notes/report.md"
+            mode="preview"
+            onChange={() => {}}
+            onVisLink={onVisLink}
+          />
+        </>,
       ),
     );
 
-    // Frontmatter badges (project is omitted intentionally; status & tags shown)
-    expect(screen.getByText('status:')).toBeTruthy();
+    // Compact metadata chips render in header strip (status dot+value, tags)
     expect(screen.getByText('doing')).toBeTruthy();
     expect(screen.getByText('tags:')).toBeTruthy();
+    // No bloated "status:" label inside preview body
+    expect(screen.queryByText('status:')).toBeNull();
 
     // KaTeX rendered inline & display
     expect(container.querySelectorAll('.katex').length).toBeGreaterThanOrEqual(2);
@@ -78,8 +84,8 @@ describe('MarkdownSplitReader component', () => {
     expect(onVisLink).toHaveBeenCalledWith('vis://demo/run/r1');
   });
 
-  it('renders body-less card frontmatter summary cleanly', () => {
-    const md = [
+  it('renders body-less card frontmatter summary cleanly via rawText', () => {
+    const raw = [
       '---',
       'title: Reward shaping hypothesis',
       'hypothesis: KL penalty stabilizes PPO',
@@ -91,7 +97,8 @@ describe('MarkdownSplitReader component', () => {
     render(
       wrap(
         <MarkdownSplitReader
-          value={md}
+          value=""
+          rawText={raw}
           notePath="projects/demo/cards/idea-1.md"
           mode="preview"
           onChange={() => {}}
@@ -104,19 +111,78 @@ describe('MarkdownSplitReader component', () => {
     expect(screen.getByText('+12% eval accuracy')).toBeTruthy();
   });
 
-  it('inserts uploaded image Markdown below YAML frontmatter in split mode and supports Cmd+S', async () => {
+  it('keeps Idea card title visible in preview even after body text is added without duplicating an existing H1', () => {
+    const raw = [
+      '---',
+      'id: idea-1',
+      'project: demo',
+      'title: Reward shaping hypothesis',
+      '---',
+      '',
+      'First note paragraph.',
+    ].join('\n');
+
+    const { rerender } = render(
+      wrap(
+        <MarkdownSplitReader
+          value="First note paragraph."
+          rawText={raw}
+          notePath="projects/demo/cards/idea-1.md"
+          mode="preview"
+          onChange={() => {}}
+        />,
+      ),
+    );
+
+    expect(screen.getByRole('heading', { level: 1, name: 'Reward shaping hypothesis' })).toBeTruthy();
+    expect(screen.getByText('First note paragraph.')).toBeTruthy();
+
+    rerender(
+      wrap(
+        <MarkdownSplitReader
+          value={'# Custom Body Heading\n\nBody text.'}
+          rawText={raw}
+          notePath="projects/demo/cards/idea-1.md"
+          mode="preview"
+          onChange={() => {}}
+        />,
+      ),
+    );
+    expect(screen.queryByRole('heading', { level: 1, name: 'Reward shaping hypothesis' })).toBeNull();
+    expect(screen.getByRole('heading', { level: 1, name: 'Custom Body Heading' })).toBeTruthy();
+  });
+
+  it('renders single-pane edit and split mode without redundant sub-header chrome and supports Cmd+S + image upload', async () => {
     const onChange = vi.fn();
     const onSave = vi.fn();
     const onUploadImage = vi.fn(async () => ({
       path: 'projects/demo/notes/assets/abc123.png',
       relative_path: 'assets/abc123.png',
     }));
-    const initial = '---\nproject: demo\n---\n# Title\nBody';
+    const body = '# Title\nBody';
 
-    const { container } = render(
+    const { container, rerender } = render(
       wrap(
         <MarkdownSplitReader
-          value={initial}
+          value={body}
+          notePath="projects/demo/notes/report.md"
+          mode="edit"
+          onChange={onChange}
+          onSave={onSave}
+          onUploadImage={onUploadImage}
+        />,
+      ),
+    );
+
+    expect(screen.queryByText('Markdown')).toBeNull();
+    expect(screen.queryByText('Preview')).toBeNull();
+    expect(screen.queryByText('Sync')).toBeNull();
+    expect(screen.queryByText(/lines/)).toBeNull();
+
+    rerender(
+      wrap(
+        <MarkdownSplitReader
+          value={body}
           notePath="projects/demo/notes/report.md"
           mode="split"
           onChange={onChange}
@@ -126,8 +192,12 @@ describe('MarkdownSplitReader component', () => {
       ),
     );
 
+    expect(screen.queryByText('Markdown')).toBeNull();
+    expect(screen.queryByText('Preview')).toBeNull();
+    expect(screen.queryByText('Sync')).toBeNull();
+    expect(screen.queryByText(/lines/)).toBeNull();
+
     const textarea = container.querySelector('textarea') as HTMLTextAreaElement;
-    // Cursor at 0 (above frontmatter) must NOT insert before ---
     textarea.selectionStart = 0;
     textarea.selectionEnd = 0;
 
@@ -140,7 +210,6 @@ describe('MarkdownSplitReader component', () => {
 
     await waitFor(() => expect(onChange).toHaveBeenCalledTimes(1));
     const updated = onChange.mock.calls[0][0] as string;
-    expect(updated.startsWith('---\nproject: demo\n---\n')).toBe(true);
     expect(updated).toContain('![loss curve](assets/abc123.png)');
   });
 
@@ -169,7 +238,6 @@ describe('MarkdownSplitReader component', () => {
     const file = new File([new Uint8Array([1, 2, 3])], 'a.png', { type: 'image/png' });
     fireEvent.change(fileInput, { target: { files: [file] } });
 
-    // User switches to Note B before Note A's upload resolves
     rerender(
       wrap(
         <MarkdownSplitReader
@@ -184,7 +252,6 @@ describe('MarkdownSplitReader component', () => {
 
     resolveUpload({ path: 'projects/demo/notes/assets/a.png', relative_path: 'assets/a.png' });
     await waitFor(() => expect(onUploadImage).toHaveBeenCalledTimes(1));
-    // Give microtasks a tick and assert Note B was NEVER mutated
     await new Promise(r => setTimeout(r, 20));
     expect(onChange).not.toHaveBeenCalled();
   });

@@ -6,6 +6,7 @@ import { useI18n } from '../../lib/i18n';
 import { PageSurface } from '../../components/ui/dialog';
 import { TraceInspector } from '../../components/notebook/TraceViewer';
 import { SampleRowDetail } from '../../components/notebook/DataTablePanel';
+import { StandaloneNoteTab } from '../../components/notebook/NoteDocumentPane';
 import { SampleRowsCompareDialog, TraceRowsCompareDialog } from '../../components/notebook/RowCompareDialog';
 import { RunCompareDialog } from '../runs/RunCompareDialog';
 
@@ -19,6 +20,10 @@ interface ViewTabPageProps {
   runColorMap: Map<string, string>;
   theme: 'light' | 'dark';
   onInspectRun: (runId: string) => void;
+  noteRefreshKey?: string | number;
+  onVisLink?: (href: string) => void;
+  onNoteRenamed?: (oldPath: string, nextPath: string) => void;
+  onNoteSaved?: () => void;
 }
 
 type Loaded<T> = { status: 'loading' } | { status: 'error'; reason?: 'ambiguous' } | { status: 'ready'; value: T };
@@ -100,7 +105,21 @@ async function fetchCompareSampleRows(
   return Promise.all(refs.map(ref => fetchSampleRow(api, projectId, ref, signal)));
 }
 
-export function ViewTabPage({ api, projectId, target, title, runs, catalog, runColorMap, theme, onInspectRun }: ViewTabPageProps) {
+export function ViewTabPage({
+  api,
+  projectId,
+  target,
+  title,
+  runs,
+  catalog,
+  runColorMap,
+  theme,
+  onInspectRun,
+  noteRefreshKey,
+  onVisLink,
+  onNoteRenamed,
+  onNoteSaved,
+}: ViewTabPageProps) {
   const { locale, t } = useI18n();
   const zh = locale === 'zh-CN';
   const runMetaMap = useMemo(() => {
@@ -128,6 +147,18 @@ export function ViewTabPage({ api, projectId, target, title, runs, catalog, runC
       return <TraceTab api={api} projectId={projectId} episodeId={target.episodeId} runMetaMap={runMetaMap} onInspectRun={onInspectRun} placeholder={placeholder} />;
     case 'sample':
       return <SampleTab api={api} projectId={projectId} rowRef={target.row} runMetaMap={runMetaMap} placeholder={placeholder} />;
+    case 'note':
+      return (
+        <StandaloneNoteTab
+          api={api}
+          projectId={projectId}
+          notePath={target.path}
+          refreshKey={noteRefreshKey}
+          onVisLink={onVisLink}
+          onRenamed={onNoteRenamed}
+          onSaved={onNoteSaved}
+        />
+      );
     case 'compare-runs':
       return (
         <RunCompareDialog
