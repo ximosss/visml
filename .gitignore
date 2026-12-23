@@ -30,3 +30,5 @@ build/
 .local/
 .hypothesis/
 .benchmarks/
+web/test-results/
+web/playwright-report/

@@ -62,8 +62,41 @@ jobs:
         run: make install-web
       - name: Check web
         run: make check-web
-      # Node's test runner executes compiled TypeScript pure-function regressions.
+      # Node's test runner + Vitest execute TypeScript unit & React component regressions.
       - name: Test web
         run: make test-web
       - name: Build web
         run: make build-web
+
+  e2e:
+    name: Web E2E (Playwright Chromium)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      SKIP_FRONTEND_BUILD: "1"
+      UV_PYTHON: "3.13"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - name: Install uv
+        uses: astral-sh/setup-uv@v10.4.2
+        with:
+          version: "0.13.9"
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .node-version
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Install backend
+        run: make install-backend
+      - name: Install web
+        run: make install-web
+      - name: Install Playwright Chromium
+        working-directory: web
+        run: npx playwright install --with-deps chromium
+      - name: Run Playwright E2E suite
+        run: make test-e2e

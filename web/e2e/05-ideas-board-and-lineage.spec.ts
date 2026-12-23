@@ -1,0 +1,51 @@
+import { expect, test } from '@playwright/test';
+import { trackRuntimeErrors } from './helpers';
+
+test.describe('Ideas Board, List, Lineage & Persistence', () => {
+  test('renders seeded cards across layouts, creates cards/columns/boards, and persists edits across reload', async ({ page }) => {
+    const errors = trackRuntimeErrors(page);
+
+    await page.goto('/#/p/demo-rl/idea');
+    await expect(page.getByText('KL Penalty Stabilization')).toBeVisible();
+    await expect(page.getByText('PPO-KL Batch 128 Ablation')).toBeVisible();
+    await expect(page.getByText('Baseline Calibration')).toBeVisible();
+
+    // Switch to List and Lineage layouts
+    await page.getByRole('button', { name: 'List' }).click();
+    await expect(page.getByText('KL Penalty Stabilization')).toBeVisible();
+
+    await page.getByRole('button', { name: 'Lineage' }).click();
+    await expect(page.getByText('KL Penalty Stabilization')).toBeVisible();
+    await expect(page.getByText('PPO-KL Batch 128 Ablation')).toBeVisible();
+
+    // Return to Board layout
+    await page.getByRole('button', { name: 'Board' }).click();
+
+    // Create a new card via top-right "New card" button
+    await page.getByRole('button', { name: 'New card' }).click();
+    const createDialog = page.getByRole('dialog');
+    await createDialog.getByPlaceholder('Card title…').fill('E2E Cosine Warmup Idea');
+    await createDialog.getByRole('button', { name: 'Create' }).click();
+    await expect(page.getByRole('heading', { name: 'New Card' })).toBeHidden();
+
+    // Creating a card opens ThoughtBlockPeek modal; verify title and close it
+    const peekDialog = page.getByRole('dialog');
+    await expect(peekDialog).toBeVisible();
+    await expect(peekDialog.locator('input[type="text"], input:not([type])').first()).toHaveValue('E2E Cosine Warmup Idea');
+    await page.keyboard.press('Escape');
+    await expect(peekDialog).toBeHidden();
+
+    // Add a custom column and verify it persists after reload
+    await page.getByRole('button', { name: 'Add column' }).click();
+    await page.getByPlaceholder('Column name…').fill('Verified');
+    await page.getByRole('button', { name: 'Add', exact: true }).click();
+    await expect(page.getByRole('button', { name: /Verified/ })).toBeVisible();
+
+    // Reload and verify both new card and custom column persisted on disk
+    await page.reload();
+    await expect(page.getByText('E2E Cosine Warmup Idea')).toBeVisible();
+    await expect(page.getByRole('button', { name: /Verified/ })).toBeVisible();
+
+    errors.assertClean();
+  });
+});

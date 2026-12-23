@@ -35,7 +35,8 @@ Each worktree owns its own `.venv` and `web/node_modules` (symlinked or cross-ch
 | `make check-docs` | Offline local Markdown link target check for owned docs |
 | `make test` | Full offline Python regression suite (`tests/unit`, `tests/visml`, `tests/infra`) |
 | `make test-backend` | Fast Vis-ML + infra Python tests (`tests/visml`, `tests/infra`) |
-| `make test-web` | Node test runner over compiled `web/src` TypeScript pure functions & architecture layer checks |
+| `make test-web` | Node unit tests over compiled `web/src` TypeScript modules + Vitest React component tests |
+| `make test-e2e` | Builds `web/dist` and runs the Playwright Chromium E2E suite against an isolated live backend (run `cd web && npx playwright install chromium` once) |
 | `make build-web` | TypeScript check + Vite production build |
 | `make ci` | Exact local mirror of `.github/workflows/visml-ci.yml` (`check-backend`, `test`, `check-web`, `test-web`, `build-web`) |
 | `make format` | Format owned Python paths with Ruff (never stages files) |

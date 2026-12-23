@@ -19,6 +19,7 @@ BACKEND_PATHS = [
     "tests/infra",
     "benchmarks/k6/seed.py",
     "benchmarks/k6/run.py",
+    "web/e2e/server.py",
     "scripts/dev.py",
     "scripts/worktree.py",
     "scripts/hooks.py",
@@ -185,6 +186,8 @@ def clean() -> None:
         ".venv",
         "web/node_modules",
         "web/dist",
+        "web/playwright-report",
+        "web/test-results",
         ".pytest_cache",
         ".ruff_cache",
         ".mypy_cache",
@@ -302,6 +305,7 @@ def main() -> int:
             "benchmark-memory",
             "benchmark-load",
             "test-web",
+            "test-e2e",
             "build-web",
             "format",
             "dev",
@@ -368,6 +372,10 @@ def main() -> int:
             run([python(), "benchmarks/k6/run.py"])
         elif args.command == "test-web":
             web("test")
+        elif args.command == "test-e2e":
+            python()
+            web("build")
+            web("test:e2e")
         elif args.command == "build-web":
             web("build")
         elif args.command == "format":
