@@ -684,40 +684,85 @@ def query_runs(
 ):
     if not 1 <= limit <= 500 or offset < 0:
         raise ValueError("limit must be 1..500 and offset nonnegative")
+    if not isinstance(sort_by, str) or not sort_by:
+        raise ValueError("sort_by must be a non-empty string")
+    norm_filters: list[tuple[str, str, Any]] = []
+    if filters is not None:
+        if not isinstance(filters, list) or len(filters) > 30:
+            raise ValueError("filters must be a list of at most 30 rules")
+        for f in filters:
+            if not isinstance(f, dict):
+                raise ValueError("Each filter rule must be an object")
+            key = f.get("field")
+            op = f.get("op")
+            want = f.get("value")
+            if not isinstance(key, str) or not key.strip():
+                raise ValueError("Filter rule requires a non-empty string 'field'")
+            if not isinstance(op, str) or op not in (
+                "eq",
+                "ne",
+                "gt",
+                "gte",
+                "lt",
+                "lte",
+                "in",
+                "contains",
+                "exists",
+            ):
+                raise ValueError(f"Unsupported filter: {op}")
+            if op == "in" and not isinstance(want, (list, tuple, set, str)):
+                raise ValueError("Filter op 'in' requires a list or string value")
+            norm_filters.append((key, op, want))
     result = runs(project)
     if group_id:
         result = [r for r in result if group_id in r["groups"]]
-    for f in filters or []:
-        key, op, want = f["field"], f["op"], f.get("value")
-        if op not in ("eq", "ne", "gt", "gte", "lt", "lte", "in", "contains", "exists"):
-            raise ValueError(f"Unsupported filter: {op}")
+    for key, op, want in norm_filters:
 
-        def match(r):
-            got = field(r, key)
-            if op == "exists":
-                return (got is not None) == bool(want)
-            if op == "eq":
-                return got == want
-            if op == "ne":
-                return got != want
-            if op == "in":
-                return got in want
-            if op == "contains":
-                return got is not None and want in got
+        def match(r, _key=key, _op=op, _want=want):
+            got = field(r, _key)
+            if _op == "exists":
+                return (got is not None) == bool(_want)
+            if _op == "eq":
+                return got == _want
+            if _op == "ne":
+                return got != _want
+            if _op == "in":
+                if isinstance(_want, str):
+                    return isinstance(got, str) and got in _want
+                try:
+                    return got in _want
+                except TypeError:
+                    return False
+            if _op == "contains":
+                if got is None:
+                    return False
+                if isinstance(got, str):
+                    return isinstance(_want, str) and _want in got
+                if isinstance(got, (list, tuple, set, dict)):
+                    try:
+                        return _want in got
+                    except TypeError:
+                        return False
+                return False
             if (
                 got is None
-                or type(got) is not type(want)
-                and not (
-                    isinstance(got, (int, float)) and isinstance(want, (int, float))
-                )
+                or _want is None
+                or isinstance(got, bool)
+                or isinstance(_want, bool)
             ):
                 return False
+            if isinstance(got, (int, float)) and isinstance(_want, (int, float)):
+                pass
+            elif isinstance(got, str) and isinstance(_want, str):
+                pass
+            else:
+                return False
             return {
-                "gt": lambda: got > want,
-                "gte": lambda: got >= want,
-                "lt": lambda: got < want,
-                "lte": lambda: got <= want,
-            }[op]()
+                "gt": lambda: got > _want,
+                "gte": lambda: got >= _want,
+                "lt": lambda: got < _want,
+                "lte": lambda: got <= _want,
+            }[_op]()
 
         result = [r for r in result if match(r)]
     nonnull = [r for r in result if field(r, sort_by) is not None]

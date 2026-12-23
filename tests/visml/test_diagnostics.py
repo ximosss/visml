@@ -258,6 +258,21 @@ def test_hatch_build_hook_skips_editable_and_reuses_sdist_prebuilt_dist(
     hook.initialize("standard", sdist_wheel_data)
     assert "force_include" not in sdist_wheel_data
 
+    # VISML_WEB_FORCE_REBUILD=1 must override a stale prebuilt visml/_web_dist.
+    (tmp_path / "web" / "dist" / "index.html").write_text(
+        "<html>rebuilt</html>", encoding="utf-8"
+    )
+    monkeypatch.setenv("VISML_WEB_FORCE_REBUILD", "1")
+    monkeypatch.setenv("SKIP_FRONTEND_BUILD", "1")
+    rebuilt_wheel_data: dict = {}
+    hook.initialize("standard", rebuilt_wheel_data)
+    assert (
+        rebuilt_wheel_data["force_include"][str(tmp_path / "web" / "dist")]
+        == "visml/_web_dist"
+    )
+    monkeypatch.delenv("VISML_WEB_FORCE_REBUILD", raising=False)
+    monkeypatch.delenv("SKIP_FRONTEND_BUILD", raising=False)
+
     # Upstream trackio/frontend is skipped by default and built only with BUILD_TRACKIO_FRONTEND=1.
     (tmp_path / "trackio" / "frontend").mkdir(parents=True)
     (tmp_path / "trackio" / "frontend" / "package.json").write_text(
@@ -363,3 +378,54 @@ def test_ws_metrics_producer_recovers_from_transient_sqlite_lock(
             msg = ws.receive_json()
             assert msg["type"] in ("metrics.changed", "workspace.changed")
             assert calls["n"] >= 2
+
+
+def test_runs_query_malformed_filters_return_400_and_episode_conflict_hierarchy(
+    isolated_storage,
+):
+    from starlette.testclient import TestClient
+
+    from trackio.sqlite_storage import SQLiteStorage
+    from visml import admission, episodes, tracking
+    from visml.app import API, create_app
+
+    assert issubclass(episodes.Conflict, admission.Conflict)
+
+    tracking.create_project("filter-guard")
+    SQLiteStorage.bulk_log(
+        "filter-guard",
+        "r1",
+        [{"loss": 0.5}],
+        steps=[1],
+        config={"seed": 42, "nested": {"k": "v"}, "flag": True},
+        run_id="r1",
+    )
+
+    with TestClient(create_app(lock=False), base_url="http://localhost") as client:
+        for bad_filters in (
+            [{"field": "name"}],
+            [{"op": "eq", "value": "r1"}],
+            [{"field": "", "op": "eq", "value": "r1"}],
+            [{"field": "name", "op": "in", "value": 123}],
+            [{"field": "name", "op": "bogus", "value": "r1"}],
+        ):
+            resp = client.post(
+                f"{API}/projects/filter-guard/runs/query",
+                json={"filters": bad_filters},
+            )
+            assert resp.status_code == 400
+            assert resp.json()["error"]["code"] == "invalid_request"
+
+        # Valid filter shapes against incompatible field types must return 200 (non-match), never 500.
+        for safe_filters in (
+            [{"field": "config.seed", "op": "contains", "value": "4"}],
+            [{"field": "config.nested", "op": "gt", "value": {"k": "a"}}],
+            [{"field": "config.flag", "op": "gt", "value": 0}],
+            [{"field": "config.seed", "op": "in", "value": "42"}],
+        ):
+            resp = client.post(
+                f"{API}/projects/filter-guard/runs/query",
+                json={"filters": safe_filters},
+            )
+            assert resp.status_code == 200
+            assert resp.json()["total"] == 0

@@ -594,6 +594,9 @@ def _compute_ideas_digest(
         ext_sigs = tuple(_optional_db_file_sig(p) for p in ext_projects)
         cur_key = (notes_sig, db_sections["runs"], db_sections["groups"], ext_sigs)
         if not notes_racy and cur_key == cached_key:
+            with _STATE_LOCK:
+                if _IDEAS_STATE_CACHE.get(project) is cached:
+                    _IDEAS_STATE_CACHE.move_to_end(project)
             return cached_rev
         # Secondary factual check: if only external DB file signatures changed
         # (e.g. an unrelated layout save or unreferenced run append in a referenced
@@ -625,6 +628,7 @@ def _compute_ideas_digest(
                             cached_rev,
                             cached_observed_ns,
                         )
+                        _IDEAS_STATE_CACHE.move_to_end(project)
                 return cached_rev
 
     # Double-check local & cross-project factual inputs BEFORE and AFTER computing

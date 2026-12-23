@@ -59,6 +59,7 @@ class CustomBuildHook(BuildHookInterface):
                 build_hint="cd trackio/frontend && npm ci && npm run build",
             )
         packaged_web = root / "visml" / "_web_dist"
+        force_web_rebuild = os.environ.get("VISML_WEB_FORCE_REBUILD") == "1"
         web_dist = self._build_frontend_dir(
             root / "web",
             force_env="VISML_WEB_FORCE_REBUILD",
@@ -68,11 +69,12 @@ class CustomBuildHook(BuildHookInterface):
         )
         # Never inject a static snapshot into editable installs (they serve `web/dist`
         # live from the source checkout), and never duplicate `visml/_web_dist` when
-        # building a wheel from an sdist that already bundles it inside `visml/`.
+        # building a wheel from an sdist that already bundles it inside `visml/`
+        # unless VISML_WEB_FORCE_REBUILD=1 explicitly requests overriding it.
         if (
             version != "editable"
             and web_dist is not None
-            and not (packaged_web / "index.html").is_file()
+            and (force_web_rebuild or not (packaged_web / "index.html").is_file())
         ):
             build_data.setdefault("force_include", {})[str(web_dist)] = (
                 "visml/_web_dist"

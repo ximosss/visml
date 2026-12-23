@@ -668,3 +668,29 @@ def test_lru_caches_evict_oldest_without_stampede_clear(isolated_storage, monkey
     sigs: dict[str, tuple[tuple[int, int, int], ...]] = {}
     assert app_runtime.poll_inbox_once(sigs) is True
     assert app_runtime.poll_inbox_once(sigs) is False
+
+    # A quarantined episode spool inside inbox/episodes/quarantine/ must NOT defeat idle backoff.
+    from visml import episodes, subscriptions
+
+    quarantine_dir = episodes.episode_spool_dir() / "quarantine"
+    quarantine_dir.mkdir(parents=True, exist_ok=True)
+    (quarantine_dir / "bad.epbatch").write_bytes(b"corrupt")
+    assert app_runtime.poll_inbox_once(sigs) is False
+
+    # _IDEAS_STATE_CACHE promotes hit projects via LRU so hot projects are not evicted FIFO.
+    tracking.create_project("ideas-lru-1")
+    tracking.create_project("ideas-lru-2")
+    tracking.create_project("ideas-lru-3")
+    monkeypatch.setattr(subscriptions, "_STATE_CACHE_MAX", 2)
+    subscriptions.invalidate_cache()
+    monkeypatch.setattr(subscriptions, "_notes_sig_is_racy", lambda *_a, **_kw: False)
+
+    subscriptions.state("ideas-lru-1")
+    subscriptions.state("ideas-lru-2")
+    # Hit ideas-lru-1 so ideas-lru-2 becomes least-recently-used.
+    subscriptions.state("ideas-lru-1")
+    subscriptions.state("ideas-lru-3")
+
+    with subscriptions._STATE_LOCK:
+        cached_ideas = list(subscriptions._IDEAS_STATE_CACHE.keys())
+    assert cached_ideas == ["ideas-lru-1", "ideas-lru-3"]

@@ -31,6 +31,7 @@ from typing import Any
 import orjson
 
 from visml import episode_spool, read_guard, rollout_index, trace_index
+from visml.admission import Conflict as _AdmissionConflict
 from visml.episode_spool import (
     episode_spool_dir as episode_spool_dir,
 )
@@ -86,7 +87,7 @@ def _unpack_streams(packed: dict[str, str]) -> dict[str, list[float]]:
     return out
 
 
-class Conflict(ValueError):
+class Conflict(_AdmissionConflict):
     """An existing episode ID/identity has different content or ownership."""
 
 

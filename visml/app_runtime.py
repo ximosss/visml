@@ -236,17 +236,31 @@ def poll_inbox_once(
     inbox = local_inbox_dir()
     if inbox.is_dir():
         with os.scandir(inbox) as it:
-            if any(it):
-                import_inbox_dir()
-                active = True
+            has_inbox_entries = any(entry.name != "episodes" for entry in it)
+        if has_inbox_entries and import_inbox_dir() > 0:
+            active = True
     ep_spool = episodes.episode_spool_dir()
     if ep_spool.is_dir() and not ep_spool.is_symlink():
         with os.scandir(ep_spool) as it:
-            if any(
+            has_ep_batches = any(
                 entry.name.endswith(".epbatch") and not entry.name.startswith(".")
                 for entry in it
+            )
+        if has_ep_batches:
+            stats = episodes.replay_episode_spool()
+            still_pending = False
+            if ep_spool.is_dir() and not ep_spool.is_symlink():
+                with os.scandir(ep_spool) as it:
+                    still_pending = any(
+                        entry.name.endswith(".epbatch")
+                        and not entry.name.startswith(".")
+                        for entry in it
+                    )
+            if (
+                stats["replayed_batches"] > 0
+                or stats["quarantined"] > 0
+                or still_pending
             ):
-                episodes.replay_episode_spool()
                 active = True
 
     for project in tracking.projects():
