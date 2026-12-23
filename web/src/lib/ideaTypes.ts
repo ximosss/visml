@@ -164,6 +164,27 @@ export interface NoteAssetUpload {
   size_bytes: number;
 }
 
+export interface NoteAssetItem {
+  path: string;
+  project: string | null;
+  name: string;
+  mime: string;
+  size_bytes: number;
+  mtime: number;
+  referenced_by: string[];
+}
+
+export interface NoteAssetRenameResult {
+  path: string;
+  old_path: string;
+  updated_notes: string[];
+}
+
+export interface NoteAssetDeleteResult {
+  path: string;
+  deleted: boolean;
+}
+
 export interface IdeaCreateRequest {
   title: string;
   hypothesis?: string;

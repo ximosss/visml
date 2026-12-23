@@ -1,4 +1,4 @@
-import type { IdeaCard, IdeaStatus, NoteListItem } from './api';
+import type { IdeaCard, IdeaStatus, NoteAssetItem, NoteListItem } from './api';
 
 export const BOARDS_NOTE_FILENAME = '.visml-boards.md';
 
@@ -124,9 +124,10 @@ export function replaceNoteBody(raw: string, nextBody: string): string {
 export interface NoteTreeNode {
   name: string;
   path: string;
-  kind: 'directory' | 'file';
+  kind: 'directory' | 'file' | 'asset';
   isCurrentProject: boolean;
   children: NoteTreeNode[];
+  asset?: NoteAssetItem;
 }
 
 export interface GlobalNoteProjectGroup {
@@ -135,6 +136,7 @@ export interface GlobalNoteProjectGroup {
   label: string;
   isCurrentProject: boolean;
   noteCount: number;
+  assetCount: number;
   tree: NoteTreeNode[];
 }
 
@@ -154,8 +156,13 @@ export function extractNoteProject(
   return null;
 }
 
-/** Builds a clean relative tree for notes belonging to a single scope (stripping optional path prefix for display). */
-function buildScopedSubtree(paths: string[], stripPrefix: string, isCurrentProject: boolean): NoteTreeNode[] {
+/** Builds a clean relative tree for notes and image assets belonging to a single scope. */
+function buildScopedSubtree(
+  notePaths: string[],
+  assets: NoteAssetItem[],
+  stripPrefix: string,
+  isCurrentProject: boolean,
+): NoteTreeNode[] {
   const byPath = new Map<string, NoteTreeNode>();
   const topLevel: NoteTreeNode[] = [];
 
@@ -182,30 +189,40 @@ function buildScopedSubtree(paths: string[], stripPrefix: string, isCurrentProje
     return node;
   }
 
-  for (const fullPath of paths) {
+  function insertLeaf(fullPath: string, kind: 'file' | 'asset', asset?: NoteAssetItem) {
     const rel = stripPrefix && fullPath.startsWith(`${stripPrefix}/`)
       ? fullPath.slice(stripPrefix.length + 1)
       : fullPath;
     const parts = rel.split('/');
     const name = parts[parts.length - 1] ?? fullPath;
-    const fileNode: NoteTreeNode = {
+    const leaf: NoteTreeNode = {
       name,
       path: fullPath,
-      kind: 'file',
+      kind,
       isCurrentProject,
       children: [],
+      ...(asset ? { asset } : {}),
     };
     if (parts.length === 1) {
-      topLevel.push(fileNode);
+      topLevel.push(leaf);
     } else {
       const parent = getOrCreateDir(parts.slice(0, -1).join('/'));
-      parent.children.push(fileNode);
+      parent.children.push(leaf);
     }
+  }
+
+  for (const fullPath of notePaths) {
+    insertLeaf(fullPath, 'file');
+  }
+  for (const asset of assets) {
+    insertLeaf(asset.path, 'asset', asset);
   }
 
   function sortTree(nodes: NoteTreeNode[]): NoteTreeNode[] {
     nodes.sort((a, b) => {
-      if (a.kind !== b.kind) return a.kind === 'directory' ? -1 : 1;
+      const aIsDir = a.kind === 'directory';
+      const bIsDir = b.kind === 'directory';
+      if (aIsDir !== bIsDir) return aIsDir ? -1 : 1;
       return a.name.localeCompare(b.name);
     });
     for (const node of nodes) {
@@ -218,7 +235,7 @@ function buildScopedSubtree(paths: string[], stripPrefix: string, isCurrentProje
 }
 
 /**
- * Groups all notes across the entire Vis-ML system by project for the Global Notes Navigator:
+ * Groups all notes (and optional image assets) across the Vis-ML system by project:
  * 1. Current project first
  * 2. Other projects alphabetically
  * 3. Shared/root notes (outside projects/) last if present
@@ -227,15 +244,24 @@ export function buildGlobalNoteGroups(
   allNotes: Pick<NoteListItem, 'path' | 'frontmatter'>[],
   currentProjectId: string,
   projects: { id: string; name?: string | null }[] = [],
+  allAssets: NoteAssetItem[] = [],
 ): GlobalNoteProjectGroup[] {
   const filtered = allNotes.filter(n => !isInternalBoardNote(n.path));
-  const byProject = new Map<string | null, string[]>();
+  const notesByProject = new Map<string | null, string[]>();
+  const assetsByProject = new Map<string | null, NoteAssetItem[]>();
 
   for (const note of filtered) {
     const owner = extractNoteProject(note.path, note.frontmatter);
-    const list = byProject.get(owner) ?? [];
+    const list = notesByProject.get(owner) ?? [];
     list.push(note.path);
-    byProject.set(owner, list);
+    notesByProject.set(owner, list);
+  }
+
+  for (const asset of allAssets) {
+    const owner = asset.project ?? extractNoteProject(asset.path);
+    const list = assetsByProject.get(owner) ?? [];
+    list.push(asset);
+    assetsByProject.set(owner, list);
   }
 
   const projectNames = new Map<string, string>();
@@ -243,8 +269,15 @@ export function buildGlobalNoteGroups(
     projectNames.set(p.id, p.name?.trim() || p.id);
   }
 
+  const allOwners = new Set<string | null>([
+    ...notesByProject.keys(),
+    ...assetsByProject.keys(),
+  ]);
+
   const groups: GlobalNoteProjectGroup[] = [];
-  for (const [projId, paths] of byProject.entries()) {
+  for (const projId of allOwners) {
+    const paths = notesByProject.get(projId) ?? [];
+    const assets = assetsByProject.get(projId) ?? [];
     const isCurrent = projId === currentProjectId;
     const prefix = projId ? `projects/${projId}` : '';
     groups.push({
@@ -252,7 +285,8 @@ export function buildGlobalNoteGroups(
       label: projId ? (projectNames.get(projId) ?? projId) : 'Shared',
       isCurrentProject: isCurrent,
       noteCount: paths.length,
-      tree: buildScopedSubtree(paths, prefix, isCurrent),
+      assetCount: assets.length,
+      tree: buildScopedSubtree(paths, assets, prefix, isCurrent),
     });
   }
 
@@ -355,4 +389,53 @@ export function buildRenamedNotePath(currentPath: string, nextFileName: string):
   if (normalized === '.md') return null;
   const slashIdx = currentPath.lastIndexOf('/');
   return slashIdx >= 0 ? `${currentPath.slice(0, slashIdx + 1)}${normalized}` : normalized;
+}
+
+/** Builds a safe sibling path when renaming a raster image asset in place, preserving its extension. */
+export function buildRenamedAssetPath(currentPath: string, nextFileName: string): string | null {
+  const raw = nextFileName.trim();
+  if (!raw || raw.includes('/') || raw.includes('\\') || raw === '.' || raw === '..') {
+    return null;
+  }
+  const extMatch = /\.(png|jpe?g|webp|gif)$/i.exec(currentPath);
+  if (!extMatch) return null;
+  const currentExt = extMatch[0].toLowerCase();
+  const rawExtMatch = /\.[a-z0-9]+$/i.exec(raw);
+  let normalized: string;
+  if (rawExtMatch) {
+    const providedExt = rawExtMatch[0].toLowerCase();
+    const sameFormat =
+      providedExt === currentExt ||
+      ((currentExt === '.jpg' || currentExt === '.jpeg') &&
+        (providedExt === '.jpg' || providedExt === '.jpeg'));
+    if (!sameFormat) return null;
+    normalized = raw;
+  } else {
+    normalized = `${raw}${currentExt}`;
+  }
+  if (normalized.toLowerCase() === currentExt || normalized.startsWith('.')) return null;
+  const slashIdx = currentPath.lastIndexOf('/');
+  return slashIdx >= 0 ? `${currentPath.slice(0, slashIdx + 1)}${normalized}` : normalized;
+}
+
+/** Computes a portable relative POSIX path from `fromNotePath`'s directory to `assetPath`. */
+export function relativeAssetMarkdownPath(assetPath: string, fromNotePath?: string | null): string {
+  const targetParts = assetPath.split('/').filter(Boolean);
+  if (!fromNotePath) {
+    const assetsIdx = targetParts.lastIndexOf('assets');
+    if (assetsIdx >= 0) return targetParts.slice(assetsIdx).join('/');
+    return targetParts[targetParts.length - 1] ?? assetPath;
+  }
+  const fromDir = fromNotePath.split('/').filter(Boolean).slice(0, -1);
+  let common = 0;
+  while (
+    common < fromDir.length &&
+    common < targetParts.length - 1 &&
+    fromDir[common] === targetParts[common]
+  ) {
+    common += 1;
+  }
+  const ups = Array.from({ length: fromDir.length - common }, () => '..');
+  const rest = targetParts.slice(common);
+  return [...ups, ...rest].join('/');
 }

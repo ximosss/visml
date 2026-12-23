@@ -253,11 +253,22 @@ def parser():
 
     s = sub.add_parser(
         "note",
-        help="List, read, write, rename, delete, search notes, or attach image assets",
+        help="List, read, write, rename, delete, search notes, or manage image assets",
     )
     s.add_argument(
         "action",
-        choices=["list", "show", "write", "rename", "delete", "search", "asset"],
+        choices=[
+            "list",
+            "show",
+            "write",
+            "rename",
+            "delete",
+            "search",
+            "asset",
+            "assets",
+            "asset-rename",
+            "asset-delete",
+        ],
     )
     s.add_argument("--path")
     s.add_argument("--old", help="Source note path for rename (defaults to --path)")
@@ -608,6 +619,32 @@ def execute(a):
                     "/notes/rename",
                     {"old_path": old_path, "new_path": a.new},
                 )
+            )
+        if a.action == "assets":
+            if a.offline:
+                return notes.list_note_assets(a.project)
+            qs = "?" + urlencode({"project": a.project}) if a.project else ""
+            return request("GET", "/notes-assets" + qs)
+        if a.action == "asset-rename":
+            old_path = a.old or a.path
+            if not old_path or not a.new:
+                raise ValueError("--old (or --path) and --new are required")
+            return (
+                notes.rename_note_asset(old_path, a.new)
+                if a.offline
+                else request(
+                    "POST",
+                    "/notes-assets/rename",
+                    {"old_path": old_path, "new_path": a.new},
+                )
+            )
+        if a.action == "asset-delete":
+            if not a.path:
+                raise ValueError("--path is required")
+            return (
+                notes.delete_note_asset(a.path)
+                if a.offline
+                else request("DELETE", "/notes-assets/" + quote(a.path, safe="/"))
             )
         if a.action == "asset":
             if a.file is None:

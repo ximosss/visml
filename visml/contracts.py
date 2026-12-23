@@ -107,6 +107,12 @@ class NoteRename(RequestModel):
     new_path: str = Field(min_length=1, max_length=1024)
 
 
+class NoteAssetRename(RequestModel):
+    old_path: str = Field(min_length=1, max_length=1024)
+    new_path: str = Field(min_length=1, max_length=1024)
+    update_references: bool = True
+
+
 class IdeaCreate(RequestModel):
     title: str = Field(min_length=1, max_length=500)
     hypothesis: str = ""

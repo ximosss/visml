@@ -121,3 +121,51 @@ test('resolves local note images, vis:// media, and external URLs while blocking
   assert.match(html, /<span class="nb-img-blocked">\[Image: Blocked\]<\/span>/);
   assert.ok(!html.includes('bad.svg'));
 });
+
+test('note asset tree merger, rename path builder, and relative link computation work cleanly', () => {
+  const {
+    buildGlobalNoteGroups,
+    buildRenamedAssetPath,
+    relativeAssetMarkdownPath,
+  } = require('../.test-build/lib/boards.js');
+
+  const notes = [{ path: 'projects/p/cards/idea-1.md', frontmatter: { project: 'p' } }];
+  const assets = [
+    {
+      path: 'projects/p/cards/assets/557a0005.png',
+      project: 'p',
+      name: '557a0005.png',
+      mime: 'image/png',
+      size_bytes: 1024,
+      mtime: 100,
+      referenced_by: ['projects/p/cards/idea-1.md'],
+    },
+  ];
+  const groups = buildGlobalNoteGroups(notes, 'p', [{ id: 'p', name: 'P' }], assets);
+  assert.equal(groups.length, 1);
+  assert.equal(groups[0].noteCount, 1);
+  assert.equal(groups[0].assetCount, 1);
+  const cardsDir = groups[0].tree.find(n => n.name === 'cards');
+  assert.ok(cardsDir);
+  const assetsDir = cardsDir.children.find(n => n.name === 'assets');
+  assert.ok(assetsDir);
+  assert.equal(assetsDir.children[0].kind, 'asset');
+  assert.equal(assetsDir.children[0].asset.name, '557a0005.png');
+
+  assert.equal(
+    buildRenamedAssetPath('projects/p/cards/assets/557a0005.png', 'reward-curve'),
+    'projects/p/cards/assets/reward-curve.png',
+  );
+  assert.equal(
+    buildRenamedAssetPath('projects/p/cards/assets/557a0005.png', 'wrong.gif'),
+    null,
+  );
+  assert.equal(
+    relativeAssetMarkdownPath('projects/p/cards/assets/reward-curve.png', 'projects/p/cards/idea-1.md'),
+    'assets/reward-curve.png',
+  );
+  assert.equal(
+    relativeAssetMarkdownPath('projects/p/cards/assets/reward-curve.png', 'projects/p/notes/report.md'),
+    '../cards/assets/reward-curve.png',
+  );
+});

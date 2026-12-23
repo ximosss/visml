@@ -1,17 +1,19 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check, ChevronDown, ChevronLeft, ChevronRight, Columns2, Copy, CopyPlus,
-  Eye, FilePlus, FileText, Folder, FolderPlus, GitFork, Globe, Kanban, Link2,
-  List, PanelLeftClose, PanelLeftOpen, Pencil, Plus, Save, Search, Trash2, X,
+  Download, Eye, FilePlus, FileText, Folder, FolderPlus, GitFork, Globe,
+  Image as ImageIcon, Kanban, Link2, List, PanelLeftClose, PanelLeftOpen,
+  Pencil, Plus, Save, Search, Trash2, X,
 } from 'lucide-react';
 import type {
-  Api, IdeaSnapshot, NoteFile, NoteListItem,
+  Api, IdeaSnapshot, NoteAssetItem, NoteFile, NoteListItem,
   NoteSearchHit, Project, RunGroup,
 } from '../../lib/api';
 import { buildThoughtBlocks, type ThoughtBlock } from '../../lib/thoughtBlocks';
 import {
-  boardsNotePath, buildGlobalNoteGroups, cardKey, buildRenamedNotePath, defaultProjectBoards,
-  extractNoteProject, isInternalBoardNote, parseBoardsNote, prepareCopiedNoteContent,
+  boardsNotePath, buildGlobalNoteGroups, buildRenamedAssetPath, buildRenamedNotePath,
+  cardKey, defaultProjectBoards, extractNoteProject, isInternalBoardNote,
+  parseBoardsNote, prepareCopiedNoteContent, relativeAssetMarkdownPath,
   resolveCardColumn, serializeBoardsNote, suggestCopyTargetPath,
   type BoardColumn, type GlobalNoteProjectGroup, type IdeaBoard, type NoteTreeNode,
   type ProjectBoardsDoc,
@@ -28,6 +30,7 @@ import { RunStatusDot } from '../../components/notebook/StatusGlyph';
 import {
   MarkdownSplitReader, type MarkdownReaderMode,
 } from '../../components/notebook/MarkdownSplitReader';
+import { NoteAssetViewer } from '../../components/notebook/NoteAssetViewer';
 import { matchIdeaCard, type IdeaCardJumpIntent } from '../../lib/liveRoute';
 import { ThoughtBlockPeek } from './ThoughtBlockPeek';
 
@@ -158,20 +161,26 @@ export function IdeaView({
   }, [draggingNotesSidebar]);
   const [notesScope, setNotesScope] = useState<'current' | 'global'>('current');
   const [allSystemNotes, setAllSystemNotes] = useState<NoteListItem[]>([]);
+  const [allSystemAssets, setAllSystemAssets] = useState<NoteAssetItem[]>([]);
   const [globalNotesRev, setGlobalNotesRev] = useState(0);
   const [collapsedDirs, setCollapsedDirs] = useState<Set<string>>(() => new Set());
   const [collapsedProjects, setCollapsedProjects] = useState<Set<string>>(() => new Set());
   const [selectedNotePath, setSelectedNotePath] = useState<string | null>(null);
+  const [selectedAssetPath, setSelectedAssetPath] = useState<string | null>(null);
   const [noteFile, setNoteFile] = useState<NoteFile | null>(null);
   const [noteDraft, setNoteDraft] = useState('');
   const [noteReaderMode, setNoteReaderMode] = useState<MarkdownReaderMode>('preview');
   const [copiedMarkdown, setCopiedMarkdown] = useState(false);
+  const [copiedAssetMarkdown, setCopiedAssetMarkdown] = useState(false);
+  const [confirmDeleteAssetPath, setConfirmDeleteAssetPath] = useState<string | null>(null);
+  const [deletingAsset, setDeletingAsset] = useState(false);
   const [savingNote, setSavingNote] = useState(false);
   const [noteError, setNoteError] = useState<string | null>(null);
   const [noteToast, setNoteToast] = useState<string | null>(null);
 
-  // Inline note rename (sidebar tree & header)
+  // Inline note/asset rename (sidebar tree & header)
   const [renamingNotePath, setRenamingNotePath] = useState<string | null>(null);
+  const [renamingKind, setRenamingKind] = useState<'note' | 'asset'>('note');
   const [renamingInHeader, setRenamingInHeader] = useState(false);
   const [renameNoteDraft, setRenameNoteDraft] = useState('');
   const [renamingBusy, setRenamingBusy] = useState(false);
@@ -278,7 +287,7 @@ export function IdeaView({
     void persistBoards(nextDoc);
   }, [boardsDoc, activeBoard.id, persistBoards]);
 
-  // Load all notes across the entire Vis-ML system for Global Navigation & cross-project copying
+  // Load all notes and image assets across the Vis-ML system for Global Navigation & asset management
   useEffect(() => {
     const ctrl = new AbortController();
     api
@@ -291,13 +300,37 @@ export function IdeaView({
         }
       })
       .catch(() => { /* keep existing list if temporarily unavailable */ });
+    api
+      .listNoteAssets(undefined, ctrl.signal)
+      .then(list => {
+        if (!ctrl.signal.aborted) {
+          setAllSystemAssets(list);
+        }
+      })
+      .catch(() => { /* keep existing asset list if temporarily unavailable */ });
     return () => ctrl.abort();
   }, [api, projectId, section, snapshot?.revision, globalNotesRev]);
 
   const globalNoteGroups = useMemo<GlobalNoteProjectGroup[]>(
-    () => buildGlobalNoteGroups(allSystemNotes, projectId, projects),
-    [allSystemNotes, projectId, projects],
+    () => buildGlobalNoteGroups(allSystemNotes, projectId, projects, allSystemAssets),
+    [allSystemNotes, projectId, projects, allSystemAssets],
   );
+
+  const selectedAsset = useMemo<NoteAssetItem | null>(
+    () => (selectedAssetPath ? allSystemAssets.find(a => a.path === selectedAssetPath) ?? null : null),
+    [allSystemAssets, selectedAssetPath],
+  );
+
+  const matchingAssetSearchHits = useMemo<NoteAssetItem[]>(() => {
+    const q = noteSearchQuery.trim().toLowerCase();
+    if (!q) return [];
+    return allSystemAssets.filter(asset => {
+      if (notesScope === 'current' && asset.project !== projectId) return false;
+      return asset.name.toLowerCase().includes(q) || asset.path.toLowerCase().includes(q);
+    });
+  }, [allSystemAssets, noteSearchQuery, notesScope, projectId]);
+
+  const activeTreeSelectedPath = selectedAsset ? selectedAsset.path : selectedNotePath;
 
   const currentProjectGroup = useMemo(
     () => globalNoteGroups.find(g => g.isCurrentProject) ?? null,
@@ -325,6 +358,8 @@ export function IdeaView({
   const openNoteByPath = useCallback((path: string) => {
     const owner = extractNoteProject(path);
     setSection('notes');
+    setSelectedAssetPath(null);
+    setConfirmDeleteAssetPath(null);
     if (owner && owner !== projectId) {
       setNotesScope('global');
       setCollapsedProjects(prev => {
@@ -487,12 +522,46 @@ export function IdeaView({
     [noteFile],
   );
   const isForeignNote = Boolean(noteFile && activeNoteOwner !== projectId);
+  const isForeignAsset = Boolean(selectedAsset && selectedAsset.project !== projectId);
+
+  function selectNoteFile(path: string) {
+    setSelectedAssetPath(null);
+    setConfirmDeleteAssetPath(null);
+    setSelectedNotePath(path);
+  }
+
+  function selectAssetFile(path: string) {
+    setSelectedAssetPath(path);
+    setConfirmDeleteAssetPath(null);
+    setNoteError(null);
+    setCollapsedDirs(prev => {
+      const next = new Set(prev);
+      const parts = path.split('/');
+      let cur = '';
+      for (let i = 0; i < parts.length - 1; i += 1) {
+        cur = cur ? `${cur}/${parts[i]}` : parts[i];
+        next.delete(cur);
+      }
+      return next;
+    });
+  }
 
   function startRenameNote(path: string, inHeader = false) {
     const fileName = path.split('/').pop() ?? path;
+    setRenamingKind('note');
     setRenamingNotePath(path);
     setRenamingInHeader(inHeader);
     setRenameNoteDraft(fileName.endsWith('.md') ? fileName.slice(0, -3) : fileName);
+    setNoteError(null);
+  }
+
+  function startRenameAsset(path: string, inHeader = false) {
+    const fileName = path.split('/').pop() ?? path;
+    const stem = fileName.replace(/\.(png|jpe?g|webp|gif)$/i, '');
+    setRenamingKind('asset');
+    setRenamingNotePath(path);
+    setRenamingInHeader(inHeader);
+    setRenameNoteDraft(stem);
     setNoteError(null);
   }
 
@@ -504,6 +573,10 @@ export function IdeaView({
 
   async function handleConfirmRenameNote(oldPath: string) {
     if (renamingBusy) return;
+    if (renamingKind === 'asset') {
+      await handleConfirmRenameAsset(oldPath);
+      return;
+    }
     const nextPath = buildRenamedNotePath(oldPath, renameNoteDraft);
     if (!nextPath || nextPath === oldPath) {
       cancelRenameNote();
@@ -529,6 +602,63 @@ export function IdeaView({
       setNoteError(err instanceof Error ? err.message : 'Failed to rename note');
     } finally {
       setRenamingBusy(false);
+    }
+  }
+
+  async function handleConfirmRenameAsset(oldPath: string) {
+    if (renamingBusy) return;
+    const nextPath = buildRenamedAssetPath(oldPath, renameNoteDraft);
+    if (!nextPath || nextPath === oldPath) {
+      cancelRenameNote();
+      return;
+    }
+    setRenamingBusy(true);
+    setNoteError(null);
+    try {
+      if (noteFile && noteDirty) {
+        await api.writeNote(noteFile.path, noteDraft, noteFile.hash);
+      }
+      const renamed = await api.renameNoteAsset(oldPath, nextPath, true);
+      cancelRenameNote();
+      if (selectedAssetPath === oldPath) {
+        setSelectedAssetPath(renamed.path);
+      }
+      if (noteFile && renamed.updated_notes.includes(noteFile.path)) {
+        const refreshed = await api.readNote(noteFile.path);
+        setNoteFile(refreshed);
+        setNoteDraft(refreshed.text);
+      }
+      setGlobalNotesRev(v => v + 1);
+      onRefresh();
+      const shortName = renamed.path.split('/').pop() ?? renamed.path;
+      setNoteToast(
+        renamed.updated_notes.length > 0
+          ? t('notes.assetRenamedUpdatedToast', { name: shortName, n: renamed.updated_notes.length })
+          : t('notes.assetRenamedToast', { name: shortName }),
+      );
+    } catch (err) {
+      setNoteError(err instanceof Error ? err.message : 'Failed to rename image');
+    } finally {
+      setRenamingBusy(false);
+    }
+  }
+
+  async function handleDeleteAsset(assetPath: string) {
+    if (deletingAsset) return;
+    setDeletingAsset(true);
+    setNoteError(null);
+    try {
+      await api.deleteNoteAsset(assetPath);
+      setConfirmDeleteAssetPath(null);
+      if (selectedAssetPath === assetPath) {
+        setSelectedAssetPath(null);
+      }
+      setGlobalNotesRev(v => v + 1);
+      setNoteToast(t('notes.assetDeletedToast', { name: assetPath.split('/').pop() ?? assetPath }));
+    } catch (err) {
+      setNoteError(err instanceof Error ? err.message : 'Failed to delete image');
+    } finally {
+      setDeletingAsset(false);
     }
   }
 
@@ -1328,10 +1458,10 @@ export function IdeaView({
 
               <div className="flex-1 overflow-y-auto p-2 pr-2.5">
                 {noteSearchHits ? (
-                  noteSearchHits.length === 0 ? (
+                  noteSearchHits.length === 0 && matchingAssetSearchHits.length === 0 ? (
                     <p className="px-2 py-4 text-xs text-[var(--ink-muted)]">{t('notes.noMatches')}</p>
                   ) : (
-                    <div className="space-y-1.5">
+                    <div className="space-y-2">
                       {noteSearchHits.map(hit => {
                         const hitOwner = extractNoteProject(hit.path, hit.frontmatter);
                         const isForeignHit = hitOwner !== projectId;
@@ -1377,6 +1507,30 @@ export function IdeaView({
                           </div>
                         );
                       })}
+                      {matchingAssetSearchHits.length > 0 && (
+                        <div className="space-y-1.5 pt-1">
+                          <div className="px-1 text-[11px] font-medium text-[var(--ink-muted)]">
+                            {t('notes.assetSearchGroup')} ({matchingAssetSearchHits.length})
+                          </div>
+                          {matchingAssetSearchHits.map(asset => (
+                            <button
+                              key={asset.path}
+                              type="button"
+                              onClick={() => selectAssetFile(asset.path)}
+                              className="flex w-full items-center gap-2 rounded-lg border border-[var(--border-subtle)] p-2 text-left text-xs hover:bg-[var(--bg-hover)] cursor-pointer"
+                            >
+                              <ImageIcon className="h-3.5 w-3.5 shrink-0 text-[var(--ink-muted)]" />
+                              <div className="min-w-0 flex-1">
+                                <div className="truncate font-mono-num font-medium">{asset.name}</div>
+                                <div className="truncate font-mono-num text-[10px] text-[var(--ink-muted)]">{asset.path}</div>
+                              </div>
+                              {asset.referenced_by.length === 0 && (
+                                <Badge variant="warn" className="shrink-0">{t('notes.assetUnused')}</Badge>
+                              )}
+                            </button>
+                          ))}
+                        </div>
+                      )}
                     </div>
                   )
                 ) : notesScope === 'current' ? (
@@ -1389,7 +1543,7 @@ export function IdeaView({
                           key={node.path}
                           node={node}
                           depth={0}
-                          selectedPath={selectedNotePath}
+                          selectedPath={activeTreeSelectedPath}
                           collapsedDirs={collapsedDirs}
                           allowCopy={false}
                           allowRename={true}
@@ -1398,6 +1552,7 @@ export function IdeaView({
                           renamingBusy={renamingBusy}
                           onChangeRenameDraft={setRenameNoteDraft}
                           onStartRename={p => startRenameNote(p, false)}
+                          onStartRenameAsset={p => startRenameAsset(p, false)}
                           onConfirmRename={p => void handleConfirmRenameNote(p)}
                           onCancelRename={cancelRenameNote}
                           onToggleDir={dirPath => {
@@ -1408,7 +1563,12 @@ export function IdeaView({
                               return next;
                             });
                           }}
-                          onSelectFile={setSelectedNotePath}
+                          onSelectFile={selectNoteFile}
+                          onSelectAsset={selectAssetFile}
+                          onRequestDeleteAsset={p => {
+                            selectAssetFile(p);
+                            setConfirmDeleteAssetPath(p);
+                          }}
                         />
                       ))}
                     </div>
@@ -1420,13 +1580,14 @@ export function IdeaView({
                       <ProjectNotesGroupSection
                         group={currentProjectGroup}
                         collapsed={collapsedProjects.has(currentProjectGroup.projectId ?? '__shared__')}
-                        selectedPath={selectedNotePath}
+                        selectedPath={activeTreeSelectedPath}
                         collapsedDirs={collapsedDirs}
                         renamingPath={!renamingInHeader ? renamingNotePath : null}
                         renameDraft={renameNoteDraft}
                         renamingBusy={renamingBusy}
                         onChangeRenameDraft={setRenameNoteDraft}
                         onStartRename={p => startRenameNote(p, false)}
+                        onStartRenameAsset={p => startRenameAsset(p, false)}
                         onConfirmRename={p => void handleConfirmRenameNote(p)}
                         onCancelRename={cancelRenameNote}
                         onToggleGroup={() => {
@@ -1446,7 +1607,12 @@ export function IdeaView({
                             return next;
                           });
                         }}
-                        onSelectFile={setSelectedNotePath}
+                        onSelectFile={selectNoteFile}
+                        onSelectAsset={selectAssetFile}
+                        onRequestDeleteAsset={p => {
+                          selectAssetFile(p);
+                          setConfirmDeleteAssetPath(p);
+                        }}
                       />
                     )}
 
@@ -1466,7 +1632,7 @@ export function IdeaView({
                               key={groupKey}
                               group={group}
                               collapsed={collapsedProjects.has(groupKey)}
-                              selectedPath={selectedNotePath}
+                              selectedPath={activeTreeSelectedPath}
                               collapsedDirs={collapsedDirs}
                               onToggleGroup={() => {
                                 setCollapsedProjects(prev => {
@@ -1484,7 +1650,8 @@ export function IdeaView({
                                   return next;
                                 });
                               }}
-                              onSelectFile={setSelectedNotePath}
+                              onSelectFile={selectNoteFile}
+                              onSelectAsset={selectAssetFile}
                               onCopyToCurrent={openCopyToCurrentDialog}
                             />
                           );
@@ -1525,7 +1692,7 @@ export function IdeaView({
             </>
           )}
 
-          {/* Main Notes Reader / Split Editor Pane */}
+          {/* Main Notes Reader / Split Editor / Image Asset Viewer Pane */}
           <section className="flex min-w-0 flex-1 flex-col overflow-hidden">
             <div className="flex h-11 shrink-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4">
               <div className="flex min-w-0 items-center gap-2">
@@ -1534,7 +1701,35 @@ export function IdeaView({
                     <PanelLeftOpen className="h-4 w-4" />
                   </Button>
                 )}
-                {noteFile && renamingInHeader && renamingNotePath === noteFile.path && (
+                {selectedAsset && renamingInHeader && renamingKind === 'asset' && renamingNotePath === selectedAsset.path && (
+                  <form
+                    onSubmit={e => {
+                      e.preventDefault();
+                      void handleConfirmRenameAsset(selectedAsset.path);
+                    }}
+                    className="flex min-w-0 items-center gap-1"
+                  >
+                    <Input
+                      value={renameNoteDraft}
+                      onChange={e => setRenameNoteDraft(e.target.value)}
+                      onKeyDown={e => { if (e.key === 'Escape') cancelRenameNote(); }}
+                      disabled={renamingBusy}
+                      placeholder={t('notes.renamePlaceholder')}
+                      className="h-7 w-48 font-mono-num text-xs"
+                      autoFocus
+                    />
+                    <span className="font-mono-num text-xs text-[var(--ink-muted)]">
+                      {selectedAsset.name.match(/\.(png|jpe?g|webp|gif)$/i)?.[0] ?? ''}
+                    </span>
+                    <Button type="submit" size="icon-sm" variant="ghost" disabled={renamingBusy} title={t('common.save')} aria-label={t('common.save')}>
+                      <Check className="h-3.5 w-3.5 text-[var(--status-ok)]" />
+                    </Button>
+                    <Button type="button" size="icon-sm" variant="ghost" onClick={cancelRenameNote} title={t('common.cancel')} aria-label={t('common.cancel')}>
+                      <X className="h-3.5 w-3.5" />
+                    </Button>
+                  </form>
+                )}
+                {!selectedAsset && noteFile && renamingInHeader && renamingKind === 'note' && renamingNotePath === noteFile.path && (
                   <form
                     onSubmit={e => {
                       e.preventDefault();
@@ -1560,21 +1755,80 @@ export function IdeaView({
                     </Button>
                   </form>
                 )}
-                {noteDirty && (
+                {!selectedAsset && noteDirty && (
                   <span
                     className="h-2 w-2 shrink-0 rounded-full"
                     style={{ background: 'var(--accent)' }}
                     title={t('notes.saveChanges')}
                   />
                 )}
-                {isForeignNote && (
+                {selectedAsset && isForeignAsset && (
+                  <Badge variant="accent" className="shrink-0">
+                    {selectedAsset.project ?? t('notes.globalShared')}
+                  </Badge>
+                )}
+                {!selectedAsset && isForeignNote && (
                   <Badge variant="accent" className="shrink-0">
                     {activeNoteOwner ?? t('notes.globalShared')}
                   </Badge>
                 )}
               </div>
 
-              {noteFile && (
+              {selectedAsset ? (
+                <div className="flex shrink-0 items-center gap-1.5">
+                  {!isForeignAsset && !(renamingInHeader && renamingKind === 'asset') && (
+                    <Button
+                      size="icon-sm"
+                      variant="ghost"
+                      onClick={() => startRenameAsset(selectedAsset.path, true)}
+                      title={t('notes.assetRename')}
+                      aria-label={t('notes.assetRename')}
+                    >
+                      <Pencil className="h-3.5 w-3.5 text-[var(--ink-muted)]" />
+                    </Button>
+                  )}
+
+                  <Button
+                    size="icon-sm"
+                    variant="ghost"
+                    onClick={() => {
+                      const rel = relativeAssetMarkdownPath(selectedAsset.path, selectedNotePath);
+                      const alt = selectedAsset.name.replace(/\.[^.]+$/, '') || 'image';
+                      void navigator.clipboard?.writeText(`![${alt}](${rel})`);
+                      setCopiedAssetMarkdown(true);
+                      window.setTimeout(() => setCopiedAssetMarkdown(false), 1500);
+                    }}
+                    title={copiedAssetMarkdown ? t('common.copied') : t('notes.assetCopyMarkdown')}
+                    aria-label={t('notes.assetCopyMarkdown')}
+                  >
+                    {copiedAssetMarkdown ? <Check className="h-3.5 w-3.5 text-[var(--status-ok)]" /> : <Copy className="h-3.5 w-3.5" />}
+                  </Button>
+
+                  <a
+                    href={api.noteAssetUrl(selectedAsset.path)}
+                    download={selectedAsset.name}
+                    title={t('notes.assetDownload')}
+                    aria-label={t('notes.assetDownload')}
+                    className="inline-flex h-7 w-7 items-center justify-center rounded-md text-[var(--ink-secondary)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--ink-primary)]"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                  </a>
+
+                  {!isForeignAsset && (
+                    <Button
+                      size="icon-sm"
+                      variant="ghost"
+                      disabled={deletingAsset}
+                      onClick={() => setConfirmDeleteAssetPath(selectedAsset.path)}
+                      title={t('notes.assetDelete')}
+                      aria-label={t('notes.assetDelete')}
+                      className="text-[var(--ink-muted)] hover:text-[var(--status-err)]"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </Button>
+                  )}
+                </div>
+              ) : noteFile && (
                 <div className="flex shrink-0 items-center gap-1.5">
                   {noteDirty && (
                     <Button
@@ -1645,7 +1899,7 @@ export function IdeaView({
             </div>
 
             {/* Cross-project viewing banner */}
-            {noteFile && isForeignNote && (
+            {!selectedAsset && noteFile && isForeignNote && (
               <div className="flex shrink-0 items-center justify-between gap-3 border-b border-[var(--border-subtle)] bg-[var(--accent-soft)] px-4 py-1.5 text-xs">
                 <span className="truncate text-[var(--ink-secondary)]">
                   {t('notes.viewingOtherProject', { project: activeNoteOwner ?? t('notes.globalShared') })}
@@ -1676,7 +1930,18 @@ export function IdeaView({
               </div>
             )}
 
-            {noteFile ? (
+            {selectedAsset ? (
+              <NoteAssetViewer
+                asset={selectedAsset}
+                src={`${api.noteAssetUrl(selectedAsset.path)}?v=${Math.round(selectedAsset.mtime * 1000)}`}
+                confirmingDelete={confirmDeleteAssetPath === selectedAsset.path}
+                deleting={deletingAsset}
+                onCancelDelete={() => setConfirmDeleteAssetPath(null)}
+                onConfirmDelete={() => void handleDeleteAsset(selectedAsset.path)}
+                onRequestDelete={() => setConfirmDeleteAssetPath(selectedAsset.path)}
+                onOpenNote={openNoteByPath}
+              />
+            ) : noteFile ? (
               <MarkdownSplitReader
                 value={noteDraft}
                 notePath={noteFile.path}
@@ -1684,7 +1949,14 @@ export function IdeaView({
                 onChange={setNoteDraft}
                 onSave={() => { if (noteDirty && !savingNote) void handleSaveNote(); }}
                 onVisLink={onVisLink}
-                onUploadImage={file => api.uploadNoteAsset(file, { notePath: noteFile.path, filename: file.name })}
+                onUploadImage={async file => {
+                  const uploaded = await api.uploadNoteAsset(file, {
+                    notePath: noteFile.path,
+                    filename: file.name,
+                  });
+                  setGlobalNotesRev(v => v + 1);
+                  return uploaded;
+                }}
                 placeholder={t('block.markdownPlaceholder')}
               />
             ) : (
@@ -1946,11 +2218,14 @@ function ProjectNotesGroupSection({
   renamingBusy,
   onChangeRenameDraft,
   onStartRename,
+  onStartRenameAsset,
   onConfirmRename,
   onCancelRename,
   onToggleGroup,
   onToggleDir,
   onSelectFile,
+  onSelectAsset,
+  onRequestDeleteAsset,
   onCopyToCurrent,
 }: {
   group: GlobalNoteProjectGroup;
@@ -1962,11 +2237,14 @@ function ProjectNotesGroupSection({
   renamingBusy?: boolean;
   onChangeRenameDraft?: (next: string) => void;
   onStartRename?: (path: string) => void;
+  onStartRenameAsset?: (path: string) => void;
   onConfirmRename?: (path: string) => void;
   onCancelRename?: () => void;
   onToggleGroup: () => void;
   onToggleDir: (path: string) => void;
   onSelectFile: (path: string) => void;
+  onSelectAsset?: (path: string) => void;
+  onRequestDeleteAsset?: (path: string) => void;
   onCopyToCurrent?: (path: string) => void;
 }) {
   const { t } = useI18n();
@@ -2006,10 +2284,13 @@ function ProjectNotesGroupSection({
               renamingBusy={renamingBusy}
               onChangeRenameDraft={onChangeRenameDraft}
               onStartRename={onStartRename}
+              onStartRenameAsset={onStartRenameAsset}
               onConfirmRename={onConfirmRename}
               onCancelRename={onCancelRename}
               onToggleDir={onToggleDir}
               onSelectFile={onSelectFile}
+              onSelectAsset={onSelectAsset}
+              onRequestDeleteAsset={onRequestDeleteAsset}
               onCopyToCurrent={onCopyToCurrent}
             />
           ))}
@@ -2031,10 +2312,13 @@ function NoteTreeBranch({
   renamingBusy = false,
   onChangeRenameDraft,
   onStartRename,
+  onStartRenameAsset,
   onConfirmRename,
   onCancelRename,
   onToggleDir,
   onSelectFile,
+  onSelectAsset,
+  onRequestDeleteAsset,
   onCopyToCurrent,
 }: {
   node: NoteTreeNode;
@@ -2048,10 +2332,13 @@ function NoteTreeBranch({
   renamingBusy?: boolean;
   onChangeRenameDraft?: (next: string) => void;
   onStartRename?: (path: string) => void;
+  onStartRenameAsset?: (path: string) => void;
   onConfirmRename?: (path: string) => void;
   onCancelRename?: () => void;
   onToggleDir: (path: string) => void;
   onSelectFile: (path: string) => void;
+  onSelectAsset?: (path: string) => void;
+  onRequestDeleteAsset?: (path: string) => void;
   onCopyToCurrent?: (path: string) => void;
 }) {
   const { t } = useI18n();
@@ -2085,10 +2372,13 @@ function NoteTreeBranch({
             renamingBusy={renamingBusy}
             onChangeRenameDraft={onChangeRenameDraft}
             onStartRename={onStartRename}
+            onStartRenameAsset={onStartRenameAsset}
             onConfirmRename={onConfirmRename}
             onCancelRename={onCancelRename}
             onToggleDir={onToggleDir}
             onSelectFile={onSelectFile}
+            onSelectAsset={onSelectAsset}
+            onRequestDeleteAsset={onRequestDeleteAsset}
             onCopyToCurrent={onCopyToCurrent}
           />
         ))}
@@ -2096,8 +2386,10 @@ function NoteTreeBranch({
     );
   }
 
+  const isAsset = node.kind === 'asset';
   const active = selectedPath === node.path;
   const isRenaming = renamingPath === node.path;
+  const isUnusedAsset = isAsset && (node.asset?.referenced_by.length ?? 0) === 0;
 
   if (isRenaming) {
     return (
@@ -2109,7 +2401,9 @@ function NoteTreeBranch({
         style={{ paddingLeft: 14 + depth * 12 }}
         className="flex items-center gap-1 rounded-lg bg-[var(--bg-subtle)] py-1 pr-1"
       >
-        <FileText className="h-3.5 w-3.5 shrink-0 opacity-60" strokeWidth={1.6} />
+        {isAsset
+          ? <ImageIcon className="h-3.5 w-3.5 shrink-0 opacity-60" strokeWidth={1.6} />
+          : <FileText className="h-3.5 w-3.5 shrink-0 opacity-60" strokeWidth={1.6} />}
         <input
           type="text"
           value={renameDraft}
@@ -2141,18 +2435,27 @@ function NoteTreeBranch({
     >
       <button
         type="button"
-        onClick={() => onSelectFile(node.path)}
+        onClick={() => (isAsset ? onSelectAsset?.(node.path) : onSelectFile(node.path))}
         style={{ paddingLeft: 18 + depth * 12 }}
         className={cn(
           'flex min-w-0 flex-1 items-center gap-2 py-1.5 pr-1 text-left text-xs cursor-pointer',
           active && 'font-medium',
         )}
-        title={node.path}
+        title={isUnusedAsset ? `${node.path} (${t('notes.assetUnused')})` : node.path}
       >
-        <FileText className="h-3.5 w-3.5 shrink-0 opacity-60" strokeWidth={1.6} />
+        {isAsset
+          ? <ImageIcon className="h-3.5 w-3.5 shrink-0 opacity-70" strokeWidth={1.6} />
+          : <FileText className="h-3.5 w-3.5 shrink-0 opacity-60" strokeWidth={1.6} />}
         <span className="truncate">{node.name}</span>
+        {isUnusedAsset && (
+          <span
+            className="h-1.5 w-1.5 shrink-0 rounded-full"
+            style={{ background: 'var(--status-warn)' }}
+            title={t('notes.assetUnused')}
+          />
+        )}
       </button>
-      {allowRename && onStartRename && (
+      {allowRename && !isAsset && onStartRename && (
         <button
           type="button"
           onClick={e => {
@@ -2166,7 +2469,35 @@ function NoteTreeBranch({
           <Pencil className="h-3 w-3" />
         </button>
       )}
-      {allowCopy && onCopyToCurrent && (
+      {allowRename && isAsset && onStartRenameAsset && (
+        <button
+          type="button"
+          onClick={e => {
+            e.stopPropagation();
+            onStartRenameAsset(node.path);
+          }}
+          title={t('notes.assetRename')}
+          aria-label={t('notes.assetRename')}
+          className="rounded p-1 text-[var(--ink-muted)] opacity-0 transition-opacity hover:bg-[var(--bg-surface)] hover:text-[var(--ink-primary)] group-hover:opacity-100 cursor-pointer"
+        >
+          <Pencil className="h-3 w-3" />
+        </button>
+      )}
+      {allowRename && isAsset && onRequestDeleteAsset && (
+        <button
+          type="button"
+          onClick={e => {
+            e.stopPropagation();
+            onRequestDeleteAsset(node.path);
+          }}
+          title={t('notes.assetDelete')}
+          aria-label={t('notes.assetDelete')}
+          className="rounded p-1 text-[var(--ink-muted)] opacity-0 transition-opacity hover:bg-[var(--bg-surface)] hover:text-[var(--status-err)] group-hover:opacity-100 cursor-pointer"
+        >
+          <Trash2 className="h-3 w-3" />
+        </button>
+      )}
+      {allowCopy && !isAsset && onCopyToCurrent && (
         <button
           type="button"
           onClick={e => {

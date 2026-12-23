@@ -854,8 +854,28 @@ def create_app(
             headers={**headers, "Content-Length": str(size)},
         )
 
+    route(
+        "/notes-assets",
+        "GET",
+        lambda req: notes.list_note_assets(req.query_params.get("project") or None),
+    )
+    route(
+        "/notes-assets/rename",
+        "POST",
+        lambda req, **kw: notes.rename_note_asset(
+            kw["old_path"],
+            kw["new_path"],
+            update_references=kw.get("update_references", True),
+        ),
+        c.NoteAssetRename,
+    )
     route("/notes-assets", "POST", upload_note_asset)
     route("/notes-assets/{path:path}", "GET", serve_note_asset)
+    route(
+        "/notes-assets/{path:path}",
+        "DELETE",
+        lambda req, path: notes.delete_note_asset(path),
+    )
     route(
         "/projects/{p}/ideas",
         "POST",

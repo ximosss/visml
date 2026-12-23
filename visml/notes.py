@@ -16,8 +16,9 @@ import tempfile
 import threading
 import time
 from datetime import date, datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
+from urllib.parse import unquote
 
 import yaml
 
@@ -722,6 +723,295 @@ def open_note_asset(name: str) -> tuple[int, int, str, int]:
     except Exception:
         os.close(fd)
         raise
+
+
+_MD_IMG_RE = re.compile(
+    r'!\[[^\]]*\]\(\s*(?:<([^>\n]+)>|([^\s()]+(?:\([^\s()]*\)[^\s()]*)*))(\s+(?:"[^"]*"|\'[^\']*\'))?\s*\)'
+)
+_HTML_IMG_RE = re.compile(r'<img\b[^>]*\bsrc=["\']([^"\']+)["\']', re.IGNORECASE)
+_CLEANABLE_ASSET_DIRS = frozenset({"assets", "figures", "images"})
+
+
+def _asset_project(rel_posix: str) -> str | None:
+    parts = PurePosixPath(rel_posix).parts
+    if len(parts) >= 3 and parts[0] == "projects":
+        return parts[1]
+    return None
+
+
+def _resolve_rel_asset_ref(note_rel: str, raw_href: str) -> str | None:
+    href = raw_href.strip()
+    if (
+        not href
+        or "\\" in href
+        or href.startswith("/")
+        or re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", href)
+    ):
+        return None
+    clean = re.split(r"[?#]", href, maxsplit=1)[0]
+    if not clean or PurePosixPath(clean).suffix.lower() not in _ALLOWED_ASSET_EXTS:
+        return None
+    base_parts = list(PurePosixPath(note_rel).parent.parts)
+    if base_parts == ["."]:
+        base_parts = []
+    resolved = list(base_parts)
+    for raw_seg in clean.split("/"):
+        if not raw_seg or raw_seg == ".":
+            continue
+        seg = unquote(raw_seg)
+        if seg == "..":
+            if not resolved:
+                return None
+            resolved.pop()
+            continue
+        if seg == ".git" or "/" in seg or "\\" in seg:
+            return None
+        resolved.append(seg)
+    return "/".join(resolved) if resolved else None
+
+
+def _extract_markdown_image_refs(note_rel: str, text: str) -> set[str]:
+    refs: set[str] = set()
+    for match in _MD_IMG_RE.finditer(text):
+        href = match.group(1) or match.group(2) or ""
+        target = _resolve_rel_asset_ref(note_rel, href)
+        if target:
+            refs.add(target)
+    for match in _HTML_IMG_RE.finditer(text):
+        target = _resolve_rel_asset_ref(note_rel, match.group(1))
+        if target:
+            refs.add(target)
+    return refs
+
+
+def _build_asset_ref_index() -> dict[str, list[str]]:
+    refs_by_asset: dict[str, set[str]] = {}
+    for item in list_notes():
+        note_path = item["path"]
+        try:
+            text = read_note(note_path)["text"]
+        except (FileNotFoundError, ValueError, OSError):
+            continue
+        for asset_rel in _extract_markdown_image_refs(note_path, text):
+            refs_by_asset.setdefault(asset_rel, set()).add(note_path)
+    return {k: sorted(v) for k, v in refs_by_asset.items()}
+
+
+def _compute_relative_href(note_rel: str, target_rel: str, old_href: str) -> str:
+    note_dir = PurePosixPath(note_rel).parent
+    rel = os.path.relpath(
+        target_rel, "." if str(note_dir) in ("", ".") else str(note_dir)
+    ).replace("\\", "/")
+    if old_href.startswith("./") and not rel.startswith(("./", "../")):
+        rel = f"./{rel}"
+    return rel
+
+
+def _rewrite_note_asset_refs(
+    note_rel: str, text: str, old_rel: str, new_rel: str
+) -> str:
+    def _replace_md(match: re.Match[str]) -> str:
+        bracketed = match.group(1)
+        plain = match.group(2)
+        href = bracketed or plain or ""
+        if _resolve_rel_asset_ref(note_rel, href) != old_rel:
+            return match.group(0)
+        suffix_match = re.search(r"([?#].*)$", href)
+        suffix = suffix_match.group(1) if suffix_match else ""
+        base_href = href[: -len(suffix)] if suffix else href
+        updated_href = _compute_relative_href(note_rel, new_rel, base_href) + suffix
+        title_part = match.group(3) or ""
+        alt_prefix = match.group(0)[: match.group(0).index("(") + 1]
+        if bracketed is not None:
+            return f"{alt_prefix}<{updated_href}>{title_part})"
+        return f"{alt_prefix}{updated_href}{title_part})"
+
+    def _replace_html(match: re.Match[str]) -> str:
+        href = match.group(1)
+        if _resolve_rel_asset_ref(note_rel, href) != old_rel:
+            return match.group(0)
+        suffix_match = re.search(r"([?#].*)$", href)
+        suffix = suffix_match.group(1) if suffix_match else ""
+        base_href = href[: -len(suffix)] if suffix else href
+        updated_href = _compute_relative_href(note_rel, new_rel, base_href) + suffix
+        full = match.group(0)
+        start, end = match.span(1)
+        mstart = match.start()
+        return full[: start - mstart] + updated_href + full[end - mstart :]
+
+    updated = _MD_IMG_RE.sub(_replace_md, text)
+    return _HTML_IMG_RE.sub(_replace_html, updated)
+
+
+def _prune_empty_asset_dir(dir_path: Path) -> None:
+    base = root()
+    if (
+        dir_path == base
+        or not dir_path.is_relative_to(base)
+        or dir_path.is_symlink()
+        or dir_path.name not in _CLEANABLE_ASSET_DIRS
+    ):
+        return
+    try:
+        dir_path.rmdir()
+    except OSError:
+        pass
+
+
+def list_note_assets(project: str | None = None) -> list[dict[str, Any]]:
+    """List verified raster image assets under ``<data_root>/notes`` with note backlinks."""
+    base = (data_root() / "notes").resolve()
+    if not base.is_dir():
+        return []
+    refs_by_asset = _build_asset_ref_index()
+    results: list[dict[str, Any]] = []
+    stack: list[tuple[str, str]] = [(str(base), "")]
+    while stack:
+        cur_dir, prefix = stack.pop()
+        try:
+            with os.scandir(cur_dir) as it:
+                for entry in it:
+                    name = entry.name
+                    if name == ".git" or name.startswith("."):
+                        continue
+                    try:
+                        if entry.is_symlink():
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append((entry.path, f"{prefix}{name}/"))
+                            continue
+                        if not entry.is_file(follow_symlinks=False):
+                            continue
+                        if Path(name).suffix.lower() not in _ALLOWED_ASSET_EXTS:
+                            continue
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if st.st_size <= 0 or st.st_size > MAX_NOTE_ASSET_BYTES:
+                        continue
+                    rel_posix = f"{prefix}{name}"
+                    owner = _asset_project(rel_posix)
+                    if project is not None and owner != project:
+                        continue
+                    try:
+                        fd = os.open(
+                            entry.path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                        )
+                        try:
+                            header = os.pread(fd, 16, 0)
+                            _ext, mime = sniff_image_format(header)
+                        finally:
+                            os.close(fd)
+                    except (OSError, ValueError):
+                        continue
+                    results.append(
+                        {
+                            "path": rel_posix,
+                            "project": owner,
+                            "name": name,
+                            "mime": mime,
+                            "size_bytes": int(st.st_size),
+                            "mtime": float(st.st_mtime),
+                            "referenced_by": refs_by_asset.get(rel_posix, []),
+                        }
+                    )
+        except OSError:
+            continue
+    results.sort(key=lambda item: item["path"])
+    return results
+
+
+def rename_note_asset(
+    old_name: str, new_name: str, *, update_references: bool = True
+) -> dict[str, Any]:
+    """Atomically rename/move a raster image asset and optionally rewrite Markdown links."""
+    old_path = safe_asset_path(old_name)
+    new_path = safe_asset_path(new_name)
+    old_rel = old_path.relative_to(root()).as_posix()
+    new_rel = new_path.relative_to(root()).as_posix()
+    if old_rel == new_rel:
+        if not old_path.is_file() or old_path.is_symlink():
+            raise FileNotFoundError(f"Note asset not found: {old_name}")
+        return {"path": new_rel, "old_path": old_rel, "updated_notes": []}
+
+    updated_notes: list[str] = []
+    with write_lock():
+        _no_asset_symlinks(old_name)
+        _no_asset_symlinks(new_name)
+        if not old_path.is_file():
+            raise FileNotFoundError(f"Note asset not found: {old_name}")
+        if new_path.exists():
+            raise Conflict(f"Note asset already exists: {new_name}")
+        # Verify file magic matches the target extension's image format.
+        fd = os.open(str(old_path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        try:
+            header = os.pread(fd, 16, 0)
+            src_ext, _src_mime = sniff_image_format(header)
+        finally:
+            os.close(fd)
+        dst_ext = new_path.suffix.lower()
+        dst_norm = ".jpg" if dst_ext == ".jpeg" else dst_ext
+        if dst_norm != src_ext:
+            raise ValueError(
+                f"Target extension {dst_ext} does not match image format {src_ext}"
+            )
+        new_path.parent.mkdir(parents=True, exist_ok=True)
+        _no_asset_symlinks(new_name)
+        new_path = safe_asset_path(new_name)
+        old_parent = old_path.parent
+        os.replace(old_path, new_path)
+        _prune_empty_asset_dir(old_parent)
+
+        if update_references:
+            for item in list_notes():
+                note_rel = item["path"]
+                try:
+                    current_note = read_note(note_rel)
+                except (FileNotFoundError, ValueError, OSError):
+                    continue
+                old_text = current_note["text"]
+                new_text = _rewrite_note_asset_refs(
+                    note_rel, old_text, old_rel, new_rel
+                )
+                if new_text == old_text:
+                    continue
+                note_file = safe_path(note_rel)
+                _no_symlinks(note_rel)
+                tmp_fd, tmp = tempfile.mkstemp(prefix=".vis-", dir=note_file.parent)
+                try:
+                    with os.fdopen(tmp_fd, "w") as handle:
+                        handle.write(new_text)
+                        handle.flush()
+                        os.fsync(handle.fileno())
+                    os.replace(tmp, note_file)
+                finally:
+                    if os.path.exists(tmp):
+                        os.unlink(tmp)
+                _evict_note_cache(
+                    root(), note_rel, note_file.relative_to(root()).as_posix()
+                )
+                git_commit(note_file)
+                updated_notes.append(note_rel)
+
+    return {
+        "path": new_rel,
+        "old_path": old_rel,
+        "updated_notes": updated_notes,
+    }
+
+
+def delete_note_asset(name: str) -> dict[str, Any]:
+    """Delete a verified raster image asset inside ``<data_root>/notes``."""
+    path = safe_asset_path(name)
+    rel = path.relative_to(root()).as_posix()
+    with write_lock():
+        _no_asset_symlinks(name)
+        if not path.is_file():
+            raise FileNotFoundError(f"Note asset not found: {name}")
+        parent = path.parent
+        path.unlink()
+        _prune_empty_asset_dir(parent)
+    return {"path": rel, "deleted": True}
 
 
 def create_card(project, title, hypothesis="", groups=None, parent=None):

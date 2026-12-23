@@ -5,7 +5,8 @@ import type {
 import type {
   IdeaCard, IdeaCreateRequest, IdeaLineage,
   IdeaSnapshot, IdeaStatus, IdeaUpdateRequest,
-  NoteAssetUpload, NoteDeleteResult, NoteFile, NoteListItem, NoteSearchHit, NoteTreeEntry,
+  NoteAssetDeleteResult, NoteAssetItem, NoteAssetRenameResult, NoteAssetUpload,
+  NoteDeleteResult, NoteFile, NoteListItem, NoteSearchHit, NoteTreeEntry,
   ProjectPatchRequest, RunGroup, RunGroupSaveRequest,
 } from './ideaTypes';
 import type {
@@ -196,6 +197,38 @@ export class Api {
 
   renameNote(oldPath: string, newPath: string, signal?: AbortSignal): Promise<NoteFile> {
     return this.request('/notes/rename', signal, { old_path: oldPath, new_path: newPath }, 'POST');
+  }
+
+  noteAssetUrl(path: string): string {
+    return `${base}/notes-assets/${path.split('/').map(encodeURIComponent).join('/')}`;
+  }
+
+  listNoteAssets(project?: string, signal?: AbortSignal): Promise<NoteAssetItem[]> {
+    const query = project ? `?project=${encodeURIComponent(project)}` : '';
+    return this.request(`/notes-assets${query}`, signal);
+  }
+
+  renameNoteAsset(
+    oldPath: string,
+    newPath: string,
+    updateReferences = true,
+    signal?: AbortSignal,
+  ): Promise<NoteAssetRenameResult> {
+    return this.request(
+      '/notes-assets/rename',
+      signal,
+      { old_path: oldPath, new_path: newPath, update_references: updateReferences },
+      'POST',
+    );
+  }
+
+  deleteNoteAsset(path: string, signal?: AbortSignal): Promise<NoteAssetDeleteResult> {
+    return this.request(
+      `/notes-assets/${path.split('/').map(encodeURIComponent).join('/')}`,
+      signal,
+      undefined,
+      'DELETE',
+    );
   }
 
   async uploadNoteAsset(

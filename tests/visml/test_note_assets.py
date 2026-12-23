@@ -182,3 +182,110 @@ def test_cli_note_asset_offline_and_git_clean(isolated_storage, tmp_path, capsys
     ).splitlines()
     assert "projects/p/notes/findings.md" in tracked
     assert out["path"] not in tracked
+
+
+def test_note_asset_list_rename_backlinks_and_delete(isolated_storage, capsys):
+    client = TestClient(visml_app.create_app())
+    headers = {"Host": "127.0.0.1:7861"}
+
+    # Upload 2 PNGs under project p (one referenced by a note, one unused)
+    up1 = client.post(
+        "/api/vis/v1/notes-assets",
+        params={"note_path": "projects/p/notes/report.md"},
+        content=PNG_1X1,
+        headers=headers,
+    ).json()
+    up2 = client.post(
+        "/api/vis/v1/notes-assets",
+        params={"note_path": "projects/p/notes/report.md"},
+        content=GIF_1X1,
+        headers=headers,
+    ).json()
+
+    notes.write_note(
+        "projects/p/notes/report.md",
+        f'# Report\n\n![Curve]({up1["relative_path"]} "loss")\n',
+        force=True,
+    )
+
+    # GET /notes-assets?project=p lists both with accurate referenced_by
+    listed = client.get(
+        "/api/vis/v1/notes-assets", params={"project": "p"}, headers=headers
+    )
+    assert listed.status_code == 200
+    items = {item["path"]: item for item in listed.json()}
+    assert items[up1["path"]]["referenced_by"] == ["projects/p/notes/report.md"]
+    assert items[up2["path"]]["referenced_by"] == []
+
+    # Rename PNG with update_references=True -> rewrites Markdown link automatically
+    new_png_path = "projects/p/notes/assets/loss-curve.png"
+    ren = client.post(
+        "/api/vis/v1/notes-assets/rename",
+        json={
+            "old_path": up1["path"],
+            "new_path": new_png_path,
+            "update_references": True,
+        },
+        headers=headers,
+    )
+    assert ren.status_code == 200
+    assert ren.json()["path"] == new_png_path
+    assert ren.json()["updated_notes"] == ["projects/p/notes/report.md"]
+    assert (
+        '![Curve](assets/loss-curve.png "loss")'
+        in notes.read_note("projects/p/notes/report.md")["text"]
+    )
+
+    # Reject format mismatch on rename (.png -> .gif)
+    bad_ext = client.post(
+        "/api/vis/v1/notes-assets/rename",
+        json={
+            "old_path": new_png_path,
+            "new_path": "projects/p/notes/assets/wrong.gif",
+        },
+        headers=headers,
+    )
+    assert bad_ext.status_code == 400
+
+    # Delete unused GIF -> succeeds; deleting last asset prunes empty assets/ dir
+    del1 = client.delete(f"/api/vis/v1/notes-assets/{up2['path']}", headers=headers)
+    assert del1.status_code == 200
+    assert del1.json()["deleted"] is True
+
+    # CLI assets list + asset-delete offline
+    capsys.readouterr()
+    assert (
+        cli.main(
+            [
+                "--data-dir",
+                isolated_storage,
+                "note",
+                "assets",
+                "--project",
+                "p",
+                "--offline",
+            ]
+        )
+        == 0
+    )
+    cli_items = json.loads(capsys.readouterr().out)
+    assert [i["path"] for i in cli_items] == [new_png_path]
+
+    assert (
+        cli.main(
+            [
+                "--data-dir",
+                isolated_storage,
+                "note",
+                "asset-delete",
+                "--path",
+                new_png_path,
+                "--offline",
+            ]
+        )
+        == 0
+    )
+    assert json.loads(capsys.readouterr().out)["deleted"] is True
+    assert not (
+        Path(isolated_storage) / "notes" / "projects" / "p" / "notes" / "assets"
+    ).exists()

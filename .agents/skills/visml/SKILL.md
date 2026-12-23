@@ -111,6 +111,9 @@ EOF
 vis note rename --old projects/PROJECT/notes/draft.md --new projects/PROJECT/notes/findings.md
 vis note delete --path projects/PROJECT/notes/old.md
 vis note asset --file ./loss_curve.png --path projects/PROJECT/notes/findings.md
+vis note assets --project PROJECT
+vis note asset-rename --old projects/PROJECT/notes/assets/OLD.png --new projects/PROJECT/notes/assets/loss_curve.png
+vis note asset-delete --path projects/PROJECT/notes/assets/unused.png
 ```
 
 When editing an existing note, read its `hash` via `vis note show` first and pass `--expected-hash HASH` so concurrent human edits raise a conflict (reload and merge) instead of being silently overwritten; omit `--expected-hash` only for new files or intentional direct overwrites.
