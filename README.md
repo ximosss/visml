@@ -7,7 +7,7 @@
 
   <h1>Vis-ML</h1>
 
-  <p><strong>Humans understand and decide. Agents execute. Vis-ML provides everything you need to understand.</strong></p>
+  <p><strong>Agents execute. Humans understand and decide. Vis-ML provides everything you need to understand.</strong></p>
   <p>Local-first experiment tracking, rollout inspection, and Git-backed Markdown research notes for solo ML researchers.</p>
 
   <p>
@@ -34,10 +34,10 @@
 ---
 
 <p align="center">
-  <img src="assets/demo.gif" width="100%" alt="Vis-ML walkthrough: Overview, Metrics curves with crosshair hover, Rollouts trace viewer with token-level advantage heatmap, and Ideas board with Git-backed Markdown notes" />
+  <img src="assets/demo.gif" width="100%" alt="Vis-ML real-data walkthrough: Overview, grouped RL Metrics with synchronized crosshair hover, Rollouts trace inspector across 228k SQL episodes, multi-project switching, Ideas board & paper evolution lineage, and Git-backed split Markdown notes" />
 </p>
 <p align="center">
-  <sub>Overview &rarr; Metrics (grouped runs &amp; interactive hover) &rarr; Rollouts (trace viewer &amp; token heatmap) &rarr; Ideas board &amp; Git-backed Markdown notes.</sub>
+  <sub>Real-data walkthrough: Overview &rarr; Metrics (grouped RL curves &amp; synced crosshair) &rarr; Rollouts (228k SQL traces &amp; reward breakdown) &rarr; Project switch &rarr; Ideas (Board, paper evolution Lineage &amp; card details) &rarr; Git-backed split Markdown notes.</sub>
 </p>
 
 Vis-ML is a self-contained, local-first alternative to cloud experiment trackers:

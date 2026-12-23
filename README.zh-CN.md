@@ -7,7 +7,7 @@
 
   <h1>Vis-ML</h1>
 
-  <p><strong>人类理解并决策，Agent 执行。Vis-ML 提供你理解实验所需的一切。</strong></p>
+  <p><strong>Agent 执行，人类理解并决策。Vis-ML 提供你理解实验所需的一切。</strong></p>
   <p>面向个人机器学习研究者的本地优先实验追踪、Rollout 轨迹检视与 Git 托管 Markdown 研究笔记工作区。</p>
 
   <p>
@@ -34,10 +34,10 @@
 ---
 
 <p align="center">
-  <img src="assets/demo.gif" width="100%" alt="Vis-ML 功能演示：Overview 总览、支持十字准星悬停的 Metrics 曲线、带 token 级 advantage 热力图的 Rollouts 轨迹检视器，以及搭配 Git 托管 Markdown 笔记的 Ideas 看板" />
+  <img src="assets/demo.gif" width="100%" alt="Vis-ML 真实项目功能演示：Overview 总览、支持同步十字准星悬停的分组 RL Metrics 曲线、22.8 万条真实 SQL Rollouts 轨迹检视器、多项目切换、论文演进 Lineage 谱系与 Ideas 看板，以及 Git 托管的左右分栏 Markdown 笔记" />
 </p>
 <p align="center">
-  <sub>Overview 总览 &rarr; Metrics（分组 Run 与交互悬停）&rarr; Rollouts（轨迹检视器与 token 热力图）&rarr; Ideas 看板与 Git 托管的 Markdown 研究笔记。</sub>
+  <sub>真实数据全流程演示：Overview 总览 &rarr; Metrics（分组 RL 曲线与同步十字准星）&rarr; Rollouts（22.8 万条真实轨迹与奖励拆解）&rarr; 多项目切换 &rarr; Ideas（看板、论文演进 Lineage 谱系与卡片详情）&rarr; Git 托管的左右分栏 Markdown 研究笔记。</sub>
 </p>
 
 Vis-ML 是一款自包含、本地优先的云端实验追踪替代方案：
