@@ -4,9 +4,7 @@ from __future__ import annotations
 
 import json
 import math
-import re
 import sqlite3
-import threading
 import time
 from datetime import datetime
 from pathlib import Path
@@ -24,7 +22,22 @@ from visml import (
     read_guard,
     series_cache,
 )
+from visml import (
+    groups as _groups_mod,
+)
 from visml.definitions import compile_definitions, resolve_compiled_definition
+from visml.groups import (
+    create_project,
+    delete_group,
+    group_member,
+    groups,
+    open_project,
+    project_info,
+    projects,
+    save_group,
+    update_group_runs,
+    update_project,
+)
 from visml.storage import (
     db,
     digest,
@@ -32,15 +45,11 @@ from visml.storage import (
     project_path,
     read_db_instance,
     read_run_instance_generations,
-    uid,
 )
 
 _SERIES_CACHE_MAX_POINTS = metric_projection.SERIES_CACHE_MAX_POINTS
 _STREAMING_RUN_THRESHOLD = metric_projection.STREAMING_RUN_THRESHOLD
 _NONFINITE_STRS = metric_projection.NONFINITE_STRS
-
-_PROJECT_META_LOCK = threading.Lock()
-_PROJECT_META_CACHE: dict[str, tuple[tuple[Any, ...], dict[str, Any]]] = {}
 
 _CATALOG_GATE = read_guard.KeyedGate()
 _RUNS_AGG_GATE = read_guard.KeyedGate()
@@ -56,6 +65,30 @@ _query_mem_put = facts.query_mem_put
 clear_query_mem_cache = facts.clear_query_mem_cache
 _read_mutation_seqs = facts.read_mutation_seqs
 _minmax_sample_tuples = metric_projection.minmax_sample_tuples
+_run_exists = _groups_mod.run_exists
+
+__all__ = [
+    "catalog",
+    "clean",
+    "clear_query_mem_cache",
+    "create_project",
+    "delete_group",
+    "field",
+    "group_member",
+    "groups",
+    "logs",
+    "metric_query",
+    "open_project",
+    "project_info",
+    "project_path",
+    "projects",
+    "query_runs",
+    "run_detail",
+    "runs",
+    "save_group",
+    "update_group_runs",
+    "update_project",
+]
 
 
 def _source_provenance(
@@ -96,96 +129,6 @@ def clean(value):
     if isinstance(value, (list, tuple)):
         return [clean(v) for v in value]
     return value
-
-
-def create_project(project: str, **info):
-    from trackio.sqlite_storage import SQLiteStorage
-
-    project_path(project, must_exist=False)
-    if project.startswith(("vis-", "registry-")):
-        raise ValueError("Reserved project prefix")
-    SQLiteStorage.init_db(project)
-    return update_project(project, info)
-
-
-project_info = facts.project_info
-
-
-def update_project(project, patch):
-    allowed = {"name", "brief", "repo", "primary_metric", "target", "baseline_run"}
-    if set(patch) - allowed:
-        raise ValueError(f"Unknown project fields: {sorted(set(patch) - allowed)}")
-    with db(project) as conn:
-        conn.execute("BEGIN IMMEDIATE")
-        row = conn.execute("SELECT payload FROM vis_project_info WHERE id=1").fetchone()
-        value = {**(json.loads(row[0]) if row else {}), **patch}
-        conn.execute(
-            "INSERT INTO vis_project_info VALUES(1,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload",
-            (dumps(value),),
-        )
-    with _PROJECT_META_LOCK:
-        _PROJECT_META_CACHE.pop(project, None)
-    return {"id": project, **value}
-
-
-def open_project(project):
-    """Explicit navigation receipt; reads alone do not reorder the homepage."""
-    info = project_info(project)
-    with db(project) as conn:
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS vis_project_access(id INTEGER PRIMARY KEY CHECK(id=1),opened_at REAL NOT NULL)"
-        )
-        opened_at = time.time()
-        conn.execute(
-            "INSERT INTO vis_project_access VALUES(1,?) ON CONFLICT(id) DO UPDATE SET opened_at=excluded.opened_at",
-            (opened_at,),
-        )
-    with _PROJECT_META_LOCK:
-        _PROJECT_META_CACHE.pop(project, None)
-    return {**info, "last_opened_at": opened_at}
-
-
-def projects():
-    from trackio.sqlite_storage import SQLiteStorage
-
-    result = []
-    for project in SQLiteStorage.get_projects():
-        if not re.fullmatch(
-            r"[A-Za-z0-9][A-Za-z0-9_-]{0,119}", project
-        ) or project.startswith(("registry-", "vis-")):
-            continue
-        try:
-            db_p = project_path(project)
-        except (FileNotFoundError, ValueError):
-            continue
-        sig = (str(db_p), _file_sig(db_p), _file_sig(Path(f"{db_p}-wal")))
-        with _PROJECT_META_LOCK:
-            cached = _PROJECT_META_CACHE.get(project)
-            if cached is not None and cached[0] == sig:
-                result.append(dict(cached[1]))
-                continue
-        with db(project, readonly=True) as conn:
-            info_row = conn.execute(
-                "SELECT payload FROM vis_project_info WHERE id=1"
-            ).fetchone()
-            info = {"id": project, **(orjson.loads(info_row[0]) if info_row else {})}
-            exists = conn.execute(
-                "SELECT 1 FROM sqlite_master WHERE name='vis_project_access'"
-            ).fetchone()
-            row = (
-                conn.execute(
-                    "SELECT opened_at FROM vis_project_access WHERE id=1"
-                ).fetchone()
-                if exists
-                else None
-            )
-        entry = {**info, "last_opened_at": row[0] if row else None}
-        with _PROJECT_META_LOCK:
-            if len(_PROJECT_META_CACHE) > 256:
-                _PROJECT_META_CACHE.clear()
-            _PROJECT_META_CACHE[project] = (sig, entry)
-        result.append(dict(entry))
-    return sorted(result, key=lambda item: (-(item["last_opened_at"] or 0), item["id"]))
 
 
 def _scan_single_run_agg(conn, rid: str) -> dict[str, Any] | None:
@@ -801,120 +744,6 @@ def query_runs(
 
 
 _group_source = facts.group_source
-
-
-def _run_exists(conn, rid: str) -> bool:
-    return (
-        conn.execute("SELECT 1 FROM configs WHERE run_id=? LIMIT 1", (rid,)).fetchone()
-        is not None
-        or conn.execute(
-            "SELECT 1 FROM vis_run_state WHERE run_id=? LIMIT 1", (rid,)
-        ).fetchone()
-        is not None
-        or conn.execute(
-            "SELECT 1 FROM metrics WHERE run_id=? LIMIT 1", (rid,)
-        ).fetchone()
-        is not None
-    )
-
-
-def groups(project):
-    with db(project, readonly=True) as conn:
-        result = [
-            dict(r)
-            for r in conn.execute("SELECT * FROM vis_groups ORDER BY created_at")
-        ]
-        members_by_group: dict[str, list[str]] = {}
-        for gid, rid in conn.execute(
-            "SELECT group_id,run_id FROM vis_group_runs ORDER BY group_id,run_id"
-        ):
-            members_by_group.setdefault(gid, []).append(rid)
-        for row in result:
-            row["runs"] = members_by_group.get(row["id"], [])
-            row["meta"] = json.loads(row["meta"])
-            row["source"] = _group_source(row)
-    return result
-
-
-def save_group(
-    project,
-    name,
-    id=None,
-    objective_metric=None,
-    goal=None,
-    replicate_key=None,
-    meta=None,
-):
-    if goal not in (None, "min", "max") or not name:
-        raise ValueError("Group needs a name and goal min/max/null")
-    gid = id or uid("group")
-    with db(project) as conn:
-        existing = conn.execute(
-            "SELECT meta,name FROM vis_groups WHERE id=?", (gid,)
-        ).fetchone()
-        merged_meta = dict(meta or {})
-        if "source" not in merged_meta:
-            if existing:
-                prev_meta = json.loads(existing["meta"])
-                merged_meta["source"] = _group_source(
-                    {"id": gid, "name": existing["name"], "meta": prev_meta}
-                )
-            else:
-                merged_meta["source"] = "manual"
-        conn.execute(
-            "INSERT INTO vis_groups VALUES(?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,objective_metric=excluded.objective_metric,goal=excluded.goal,replicate_key=excluded.replicate_key,meta=excluded.meta",
-            (
-                gid,
-                name,
-                objective_metric,
-                goal,
-                replicate_key,
-                dumps(merged_meta),
-                time.time(),
-            ),
-        )
-    return next(g for g in groups(project) if g["id"] == gid)
-
-
-def delete_group(project, gid):
-    with db(project) as conn:
-        cur = conn.execute("DELETE FROM vis_groups WHERE id=?", (gid,))
-        if cur.rowcount == 0:
-            raise FileNotFoundError("Group not found")
-    return {"id": gid, "deleted": True}
-
-
-def group_member(project, gid, rid, add=True):
-    with db(project) as conn:
-        if not _run_exists(conn, rid):
-            raise FileNotFoundError(f"Run not found: {rid}")
-        if not conn.execute("SELECT 1 FROM vis_groups WHERE id=?", (gid,)).fetchone():
-            raise FileNotFoundError("Group not found")
-        if add:
-            conn.execute("INSERT OR IGNORE INTO vis_group_runs VALUES(?,?)", (gid, rid))
-        else:
-            conn.execute(
-                "DELETE FROM vis_group_runs WHERE group_id=? AND run_id=?", (gid, rid)
-            )
-    return {"group_id": gid, "run_id": rid, "member": add}
-
-
-def update_group_runs(project, gid, add=None, remove=None):
-    add_ids = list(dict.fromkeys(add or []))
-    remove_ids = list(dict.fromkeys(remove or []))
-    with db(project) as conn:
-        conn.execute("BEGIN IMMEDIATE")
-        if not conn.execute("SELECT 1 FROM vis_groups WHERE id=?", (gid,)).fetchone():
-            raise FileNotFoundError("Group not found")
-        for rid in add_ids:
-            if not _run_exists(conn, rid):
-                raise FileNotFoundError(f"Run not found: {rid}")
-            conn.execute("INSERT OR IGNORE INTO vis_group_runs VALUES(?,?)", (gid, rid))
-        for rid in remove_ids:
-            conn.execute(
-                "DELETE FROM vis_group_runs WHERE group_id=? AND run_id=?", (gid, rid)
-            )
-    return next(g for g in groups(project) if g["id"] == gid)
 
 
 def _is_contiguous_bounds(bounds: tuple[int, int, int] | None) -> bool:

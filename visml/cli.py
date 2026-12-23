@@ -9,6 +9,7 @@ import sqlite3
 import sys
 import zlib
 from pathlib import Path
+from typing import Any
 from urllib.error import HTTPError
 from urllib.parse import quote, urlencode
 from urllib.request import Request, urlopen
@@ -440,38 +441,486 @@ def main(argv=None):
         return 1
 
 
-def execute(a):
-    from visml import tracking
+def _cmd_serve(a):
+    if a.host not in ("127.0.0.1", "localhost"):
+        raise ValueError(
+            "This release serves loopback only; use an SSH tunnel instead of binding publicly"
+        )
+    import uvicorn
+
+    from visml.app import create_app
+
+    os.environ["VISML_URL"] = f"http://{a.host}:{a.port}"
+    uvicorn.run(create_app(), host=a.host, port=a.port, workers=1)
+    return None
+
+
+def _cmd_doctor(a):
+    import trackio
+    from visml.diagnostics import report
     from visml.storage import data_root
 
-    cmd = a.command
-    if cmd == "serve":
-        if a.host not in ("127.0.0.1", "localhost"):
-            raise ValueError(
-                "This release serves loopback only; use an SSH tunnel instead of binding publicly"
-            )
-        import uvicorn
+    return {
+        "sdk_version": trackio.__version__,
+        "python": sys.version.split()[0],
+        "sqlite": sqlite3.sqlite_version,
+        "data_dir": str(data_root()),
+        "writable": os.access(data_root(), os.W_OK),
+        "trackio_baseline": trackio.__version__.split("+", 1)[0],
+        "storage": report(check_storage=a.check_storage),
+    }
 
-        from visml.app import create_app
 
-        os.environ["VISML_URL"] = f"http://{a.host}:{a.port}"
-        uvicorn.run(create_app(), host=a.host, port=a.port, workers=1)
-        return
-    if cmd == "doctor":
-        import sqlite3
+def _cmd_project(a):
+    from visml import tracking
 
-        import trackio
-        from visml.diagnostics import report
+    if a.action == "info":
+        return (
+            tracking.project_info(a.project)
+            if a.offline
+            else request("GET", f"/projects/{_seg(a.project)}")
+        )
+    patch = {
+        key: value
+        for key, value in (
+            ("name", a.name),
+            ("brief", a.brief),
+            ("repo", a.repo),
+            ("primary_metric", a.primary_metric),
+            ("target", a.target),
+            ("baseline_run", a.baseline_run),
+        )
+        if value is not None
+    }
+    if a.action == "create":
+        return (
+            tracking.create_project(a.project, **patch)
+            if a.offline
+            else request("POST", "/projects", {"id": a.project, **patch})
+        )
+    return (
+        tracking.update_project(a.project, patch)
+        if a.offline
+        else request("PATCH", f"/projects/{_seg(a.project)}", patch)
+    )
 
-        return {
-            "sdk_version": trackio.__version__,
-            "python": sys.version.split()[0],
-            "sqlite": sqlite3.sqlite_version,
-            "data_dir": str(data_root()),
-            "writable": os.access(data_root(), os.W_OK),
-            "trackio_baseline": "0.45.1",
-            "storage": report(check_storage=a.check_storage),
+
+def _cmd_group(a):
+    from visml import tracking
+
+    prefix = f"/projects/{_seg(a.project)}/groups"
+    if a.action == "list":
+        return tracking.groups(a.project) if a.offline else request("GET", prefix)
+    if a.action == "create":
+        if not a.name:
+            raise ValueError("--name is required")
+        payload = {
+            "name": a.name,
+            "id": a.id,
+            "objective_metric": a.objective,
+            "goal": a.goal,
+            "replicate_key": a.replicate_key,
         }
+        return (
+            tracking.save_group(a.project, **payload)
+            if a.offline
+            else request("POST", prefix, payload)
+        )
+    if not a.id:
+        raise ValueError("--id is required")
+    if a.action == "delete":
+        return (
+            tracking.delete_group(a.project, a.id)
+            if a.offline
+            else request("DELETE", f"{prefix}/{_seg(a.id)}")
+        )
+    if not a.run:
+        raise ValueError("--run is required")
+    if a.offline:
+        return tracking.group_member(a.project, a.id, a.run, add=a.action == "add")
+    return request(
+        "PUT" if a.action == "add" else "DELETE",
+        f"{prefix}/{_seg(a.id)}/runs/{_seg(a.run)}",
+    )
+
+
+def _cmd_note(a):
+    from visml import notes
+
+    if a.action == "list":
+        if a.offline:
+            return notes.list_notes(a.project)
+        qs = "?" + urlencode({"project": a.project}) if a.project else ""
+        return request("GET", "/notes" + qs)
+    if a.action == "search":
+        if a.offline:
+            return notes.search_notes(a.query, project=a.project, limit=a.limit)
+        params: dict[str, object] = {"q": a.query, "limit": a.limit}
+        if a.project:
+            params["project"] = a.project
+        return request("GET", "/notes/search?" + urlencode(params))
+    if a.action == "rename":
+        old_path = a.old or a.path
+        if not old_path or not a.new:
+            raise ValueError("--old (or --path) and --new are required")
+        return (
+            notes.rename_note(old_path, a.new)
+            if a.offline
+            else request(
+                "POST",
+                "/notes/rename",
+                {"old_path": old_path, "new_path": a.new},
+            )
+        )
+    if a.action == "assets":
+        if a.offline:
+            return notes.list_note_assets(a.project)
+        qs = "?" + urlencode({"project": a.project}) if a.project else ""
+        return request("GET", "/notes-assets" + qs)
+    if a.action == "asset-rename":
+        old_path = a.old or a.path
+        if not old_path or not a.new:
+            raise ValueError("--old (or --path) and --new are required")
+        return (
+            notes.rename_note_asset(old_path, a.new)
+            if a.offline
+            else request(
+                "POST",
+                "/notes-assets/rename",
+                {"old_path": old_path, "new_path": a.new},
+            )
+        )
+    if a.action == "asset-delete":
+        if not a.path:
+            raise ValueError("--path is required")
+        return (
+            notes.delete_note_asset(a.path)
+            if a.offline
+            else request("DELETE", "/notes-assets/" + quote(a.path, safe="/"))
+        )
+    if a.action == "asset":
+        if a.file is None:
+            raise ValueError("--file is required for note asset")
+        raw_bytes = (
+            sys.stdin.buffer.read() if str(a.file) == "-" else a.file.read_bytes()
+        )
+        filename = None if str(a.file) == "-" else a.file.name
+        if a.offline:
+            return notes.save_note_asset(raw_bytes, note_path=a.path, filename=filename)
+        asset_params: dict[str, str] = {}
+        if a.path:
+            asset_params["note_path"] = a.path
+        if filename:
+            asset_params["filename"] = filename
+        qs = ("?" + urlencode(asset_params)) if asset_params else ""
+        return request_bytes("POST", "/notes-assets" + qs, raw_bytes)
+    if not a.path:
+        raise ValueError("--path is required")
+    if a.action == "show":
+        return (
+            notes.read_note(a.path)
+            if a.offline
+            else request("GET", "/notes/" + quote(a.path, safe="/"))
+        )
+    if a.action == "delete":
+        return (
+            notes.delete_note(a.path)
+            if a.offline
+            else request("DELETE", "/notes/" + quote(a.path, safe="/"))
+        )
+    text = _read_text_input(a.file, a.text)
+    if a.offline:
+        if a.expected_hash is not None:
+            return notes.write_note(a.path, text, a.expected_hash)
+        return notes.write_note(a.path, text, force=True)
+    body: dict = {"text": text}
+    if a.expected_hash is not None:
+        body["expected_hash"] = a.expected_hash
+    else:
+        body["force"] = True
+    return request("PUT", "/notes/" + quote(a.path, safe="/"), body)
+
+
+def _cmd_compare_or_aggregate(a):
+    cmp_payload: dict[str, object] = {
+        "metric_keys": a.keys.split(","),
+        "x_axis": a.axis,
+        "max_points": a.max_points,
+    }
+    if a.range is not None:
+        cmp_payload["x_range"] = list(a.range)
+    if a.command == "compare":
+        if a.offline:
+            from visml import comparison
+
+            return comparison.compare_runs(
+                a.project,
+                left_run_id=a.left,
+                right_run_id=a.right,
+                metric_keys=a.keys.split(","),
+                x_axis=a.axis,
+                max_points=a.max_points,
+                x_range=a.range,
+                include_code=a.include_code,
+            )
+        cmp_payload.update(
+            left_run_id=a.left, right_run_id=a.right, include_code=a.include_code
+        )
+        return request("POST", f"/projects/{_seg(a.project)}/runs/compare", cmp_payload)
+    if a.offline:
+        from visml import comparison
+
+        return comparison.aggregate_group(
+            a.project,
+            a.group,
+            metric_keys=a.keys.split(","),
+            x_axis=a.axis,
+            max_points=a.max_points,
+            x_range=a.range,
+            partial_metrics=a.partial_metrics,
+        )
+    if a.partial_metrics:
+        cmp_payload["partial_metrics"] = True
+    return request(
+        "POST",
+        f"/projects/{_seg(a.project)}/groups/{_seg(a.group)}/aggregate",
+        cmp_payload,
+    )
+
+
+def _cmd_layout(a):
+    prefix = f"/projects/{_seg(a.project)}/layouts/{_seg(a.name)}"
+    qs = "?include_catalog=0" if a.no_catalog else ""
+    if a.action == "show":
+        if a.offline:
+            from visml import layouts
+
+            return (
+                layouts.get_saved_layout(a.project, a.name)
+                if a.no_catalog
+                else layouts.get_layout(a.project, a.name)
+            )
+        return request("GET", prefix + qs)
+    if a.file is None or a.expected_revision is None:
+        raise ValueError("--file and --expected-revision are required")
+    layout_payload = _read_json_input(a.file)
+    if a.offline:
+        from visml import layouts
+
+        return (
+            layouts.commit_layout(
+                a.project, layout_payload, a.expected_revision, name=a.name
+            )
+            if a.no_catalog
+            else layouts.save_layout(
+                a.project, layout_payload, a.expected_revision, name=a.name
+            )
+        )
+    return request(
+        "PUT",
+        prefix + qs,
+        {
+            "payload": layout_payload,
+            "expected_revision": a.expected_revision,
+        },
+    )
+
+
+def _cmd_import_job(a):
+    from visml import import_jobs
+
+    if a.action == "list":
+        return import_jobs.list_import_jobs(a.project)
+    if a.action == "create":
+        if not a.file:
+            raise ValueError("--file is required")
+        kwargs = {}
+        if a.max_rows is not None:
+            kwargs["max_rows"] = a.max_rows
+        return import_jobs.create_import_job(a.project, a.file, **kwargs)
+    if not a.id:
+        raise ValueError("--id is required")
+    if a.action == "show":
+        return import_jobs.get_import_job(a.project, a.id)
+    if a.action == "cancel":
+        return import_jobs.cancel_import_job(a.project, a.id)
+    return import_jobs.run_import_job(
+        a.project, a.id, batch_size=a.batch_size, max_batches=a.max_batches
+    )
+
+
+def _cmd_idea(a):
+    from visml import ideas
+
+    prefix = f"/projects/{_seg(a.project)}"
+    if a.action == "list":
+        return (
+            ideas.snapshot(a.project)
+            if a.offline
+            else request("GET", prefix + "/ideas")
+        )
+    if a.action == "lineage":
+        return (
+            ideas.lineage(a.project)
+            if a.offline
+            else request("GET", prefix + "/ideas/lineage")
+        )
+    if a.action == "tree":
+        return (
+            ideas.file_tree(a.project)
+            if a.offline
+            else request("GET", prefix + "/notes/tree")
+        )
+    if a.action == "search":
+        return (
+            ideas.search(a.project, a.query)
+            if a.offline
+            else request("GET", prefix + "/notes/search?" + urlencode({"q": a.query}))
+        )
+    if not a.file:
+        raise ValueError("--file is required")
+    payload = _read_json_input(a.file)
+    if a.action == "create":
+        return (
+            ideas.create_card(a.project, **payload)
+            if a.offline
+            else request("POST", prefix + "/ideas", payload)
+        )
+    if a.offline:
+        expected_hash = payload.get("expected_hash")
+        force = payload.get("force", expected_hash is None)
+        return ideas.update_card(
+            payload["path"],
+            payload["patch"],
+            expected_hash,
+            force=force,
+            body=payload.get("body"),
+        )
+    return request("PATCH", "/ideas/properties", payload)
+
+
+def _cmd_episode(a):
+    from visml import episodes
+
+    prefix = f"/projects/{_seg(a.project)}"
+    if a.action == "show":
+        if not a.id:
+            raise ValueError("--id is required")
+        return (
+            episodes.get_episode(a.project, a.id)
+            if a.offline
+            else request("GET", prefix + "/episodes/" + quote(a.id, safe=""))
+        )
+    if a.action == "put":
+        if not a.run or not a.file:
+            raise ValueError("--run and --file are required")
+        payload = _read_json_input(a.file)
+        return (
+            episodes.record_episode(a.project, a.run, **payload)
+            if a.offline
+            else request(
+                "POST",
+                prefix + "/runs/" + quote(a.run, safe="") + "/episodes",
+                payload,
+            )
+        )
+    if a.action == "import":
+        if not a.file or str(a.file) == "-":
+            raise ValueError("--file must point to a local JSONL file")
+        return episodes.import_episodes_jsonl(
+            a.project, a.file, run_id=a.run, batch_size=a.batch_size
+        )
+    if a.action == "compare" and not a.sample:
+        raise ValueError("--sample is required")
+    query = _read_json_input(a.file) if a.file else {}
+    query.update(
+        {
+            "limit": a.limit,
+            "offset": a.offset,
+            "sort_by": a.sort_by,
+            "descending": a.descending,
+        }
+    )
+    if a.run:
+        query["run_id"] = a.run
+    if a.include_native:
+        query["include_native"] = True
+    if a.search_content:
+        query["search_content"] = True
+    if a.sample:
+        query["sample_id"] = a.sample
+    if a.live:
+        query["live"] = True
+    if a.snapshot:
+        query["snapshot"] = a.snapshot
+    if a.runs:
+        query["run_ids"] = a.runs.split(",")
+    if a.search:
+        query["search"] = a.search
+    if a.filters is not None:
+        query["filters"] = a.filters
+    return (
+        episodes.list_episodes(a.project, **query)
+        if a.offline
+        else request("POST", prefix + "/episodes/query", query)
+    )
+
+
+def _cmd_table(a):
+    from visml import tables
+
+    prefix = f"/projects/{_seg(a.project)}"
+    if a.action == "catalog":
+        return (
+            tables.table_catalog(a.project)
+            if a.offline
+            else request("GET", prefix + "/tables/catalog")
+        )
+    query: dict[str, Any] = {
+        "limit": a.limit,
+        "offset": a.offset,
+        "sort_by": a.sort_by,
+        "descending": a.descending,
+    }
+    if a.key:
+        query["keys"] = [k for k in a.key.split(",") if k]
+    if a.live:
+        query["live"] = True
+    if a.snapshot:
+        query["snapshot"] = a.snapshot
+    if a.runs:
+        query["run_ids"] = [r for r in a.runs.split(",") if r]
+    if a.search:
+        query["search"] = a.search
+    if a.filters is not None:
+        query["filters"] = a.filters
+    return (
+        tables.query_tables(a.project, **query)
+        if a.offline
+        else request("POST", prefix + "/tables/query", query)
+    )
+
+
+def _cmd_artifact(a):
+    if a.action == "list":
+        if a.offline:
+            from visml import lifecycle
+
+            return lifecycle.artifact_catalog(a.project)
+        return request("GET", f"/projects/{_seg(a.project)}/artifacts")
+    if not a.run:
+        raise ValueError("--run is required")
+    if a.offline:
+        from trackio.sqlite_storage import SQLiteStorage
+
+        return SQLiteStorage.get_run_artifacts(a.project, run_name=None, run_id=a.run)
+    return request("GET", f"/projects/{_seg(a.project)}/runs/{_seg(a.run)}/artifacts")
+
+
+def _cmd_tracking_query(a):
+    from visml import tracking
+
+    cmd = a.command
     if cmd == "overview":
         if a.offline:
             from visml import overview
@@ -487,36 +936,6 @@ def execute(a):
         return request("POST", "/resolve", kw)
     if cmd == "projects":
         return tracking.projects() if a.offline else request("GET", "/projects")
-    if cmd == "project":
-        if a.action == "info":
-            return (
-                tracking.project_info(a.project)
-                if a.offline
-                else request("GET", f"/projects/{_seg(a.project)}")
-            )
-        patch = {
-            key: value
-            for key, value in (
-                ("name", a.name),
-                ("brief", a.brief),
-                ("repo", a.repo),
-                ("primary_metric", a.primary_metric),
-                ("target", a.target),
-                ("baseline_run", a.baseline_run),
-            )
-            if value is not None
-        }
-        if a.action == "create":
-            return (
-                tracking.create_project(a.project, **patch)
-                if a.offline
-                else request("POST", "/projects", {"id": a.project, **patch})
-            )
-        return (
-            tracking.update_project(a.project, patch)
-            if a.offline
-            else request("PATCH", f"/projects/{_seg(a.project)}", patch)
-        )
     if cmd == "runs":
         kw = {
             "sort_by": a.sort_by,
@@ -557,138 +976,38 @@ def execute(a):
             if a.offline
             else request("POST", f"/projects/{_seg(a.project)}/metrics/query", kw)
         )
-    if cmd == "group":
-        prefix = f"/projects/{_seg(a.project)}/groups"
-        if a.action == "list":
-            return tracking.groups(a.project) if a.offline else request("GET", prefix)
-        if a.action == "create":
-            if not a.name:
-                raise ValueError("--name is required")
-            payload = {
-                "name": a.name,
-                "id": a.id,
-                "objective_metric": a.objective,
-                "goal": a.goal,
-                "replicate_key": a.replicate_key,
-            }
-            return (
-                tracking.save_group(a.project, **payload)
-                if a.offline
-                else request("POST", prefix, payload)
-            )
-        if not a.id:
-            raise ValueError("--id is required")
-        if a.action == "delete":
-            return (
-                tracking.delete_group(a.project, a.id)
-                if a.offline
-                else request("DELETE", f"{prefix}/{_seg(a.id)}")
-            )
-        if not a.run:
-            raise ValueError("--run is required")
+    if cmd == "console":
         if a.offline:
-            return tracking.group_member(a.project, a.id, a.run, add=a.action == "add")
-        return request(
-            "PUT" if a.action == "add" else "DELETE",
-            f"{prefix}/{_seg(a.id)}/runs/{_seg(a.run)}",
-        )
-    if cmd == "note":
-        from visml import notes
+            from visml.capture import captured_logs
 
-        if a.action == "list":
-            if a.offline:
-                return notes.list_notes(a.project)
-            qs = "?" + urlencode({"project": a.project}) if a.project else ""
-            return request("GET", "/notes" + qs)
-        if a.action == "search":
-            if a.offline:
-                return notes.search_notes(a.query, project=a.project, limit=a.limit)
-            params: dict[str, object] = {"q": a.query, "limit": a.limit}
-            if a.project:
-                params["project"] = a.project
-            return request("GET", "/notes/search?" + urlencode(params))
-        if a.action == "rename":
-            old_path = a.old or a.path
-            if not old_path or not a.new:
-                raise ValueError("--old (or --path) and --new are required")
-            return (
-                notes.rename_note(old_path, a.new)
-                if a.offline
-                else request(
-                    "POST",
-                    "/notes/rename",
-                    {"old_path": old_path, "new_path": a.new},
-                )
+            return captured_logs(
+                a.project, a.run, stream=a.stream, offset=a.offset, limit=a.limit
             )
-        if a.action == "assets":
-            if a.offline:
-                return notes.list_note_assets(a.project)
-            qs = "?" + urlencode({"project": a.project}) if a.project else ""
-            return request("GET", "/notes-assets" + qs)
-        if a.action == "asset-rename":
-            old_path = a.old or a.path
-            if not old_path or not a.new:
-                raise ValueError("--old (or --path) and --new are required")
-            return (
-                notes.rename_note_asset(old_path, a.new)
-                if a.offline
-                else request(
-                    "POST",
-                    "/notes-assets/rename",
-                    {"old_path": old_path, "new_path": a.new},
-                )
-            )
-        if a.action == "asset-delete":
-            if not a.path:
-                raise ValueError("--path is required")
-            return (
-                notes.delete_note_asset(a.path)
-                if a.offline
-                else request("DELETE", "/notes-assets/" + quote(a.path, safe="/"))
-            )
-        if a.action == "asset":
-            if a.file is None:
-                raise ValueError("--file is required for note asset")
-            raw_bytes = (
-                sys.stdin.buffer.read() if str(a.file) == "-" else a.file.read_bytes()
-            )
-            filename = None if str(a.file) == "-" else a.file.name
-            if a.offline:
-                return notes.save_note_asset(
-                    raw_bytes, note_path=a.path, filename=filename
-                )
-            asset_params: dict[str, str] = {}
-            if a.path:
-                asset_params["note_path"] = a.path
-            if filename:
-                asset_params["filename"] = filename
-            qs = ("?" + urlencode(asset_params)) if asset_params else ""
-            return request_bytes("POST", "/notes-assets" + qs, raw_bytes)
-        if not a.path:
-            raise ValueError("--path is required")
-        if a.action == "show":
-            return (
-                notes.read_note(a.path)
-                if a.offline
-                else request("GET", "/notes/" + quote(a.path, safe="/"))
-            )
-        if a.action == "delete":
-            return (
-                notes.delete_note(a.path)
-                if a.offline
-                else request("DELETE", "/notes/" + quote(a.path, safe="/"))
-            )
-        text = _read_text_input(a.file, a.text)
+        qs = urlencode({"stream": a.stream, "offset": a.offset, "limit": a.limit})
+        return request(
+            "GET", f"/projects/{_seg(a.project)}/runs/{_seg(a.run)}/console?{qs}"
+        )
+    if cmd == "search":
         if a.offline:
-            if a.expected_hash is not None:
-                return notes.write_note(a.path, text, a.expected_hash)
-            return notes.write_note(a.path, text, force=True)
-        body: dict = {"text": text}
-        if a.expected_hash is not None:
-            body["expected_hash"] = a.expected_hash
-        else:
-            body["force"] = True
-        return request("PUT", "/notes/" + quote(a.path, safe="/"), body)
+            from visml import context_index
+
+            return context_index.search(a.project, a.query, kinds=a.kind, limit=a.limit)
+        return request(
+            "POST",
+            f"/projects/{_seg(a.project)}/contexts/search",
+            {"query": a.query, "kinds": a.kind, "limit": a.limit},
+        )
+    if cmd == "state":
+        if a.offline:
+            from visml import subscriptions
+
+            return subscriptions.state(a.project)
+        return request("GET", f"/projects/{_seg(a.project)}/state")
+    raise ValueError(f"Unknown command: {cmd}")
+
+
+def _cmd_ops(a):
+    cmd = a.command
     if cmd == "move-run":
         from visml.run_moves import move_run
 
@@ -717,89 +1036,6 @@ def execute(a):
         return request(
             "GET", f"/projects/{_seg(a.project)}/runs/{_seg(a.run)}/resources"
         )
-    if cmd in ("compare", "aggregate"):
-        cmp_payload: dict[str, object] = {
-            "metric_keys": a.keys.split(","),
-            "x_axis": a.axis,
-            "max_points": a.max_points,
-        }
-        if a.range is not None:
-            cmp_payload["x_range"] = list(a.range)
-        if cmd == "compare":
-            if a.offline:
-                from visml import comparison
-
-                return comparison.compare_runs(
-                    a.project,
-                    left_run_id=a.left,
-                    right_run_id=a.right,
-                    metric_keys=a.keys.split(","),
-                    x_axis=a.axis,
-                    max_points=a.max_points,
-                    x_range=a.range,
-                    include_code=a.include_code,
-                )
-            cmp_payload.update(
-                left_run_id=a.left, right_run_id=a.right, include_code=a.include_code
-            )
-            return request(
-                "POST", f"/projects/{_seg(a.project)}/runs/compare", cmp_payload
-            )
-        if a.offline:
-            from visml import comparison
-
-            return comparison.aggregate_group(
-                a.project,
-                a.group,
-                metric_keys=a.keys.split(","),
-                x_axis=a.axis,
-                max_points=a.max_points,
-                x_range=a.range,
-                partial_metrics=a.partial_metrics,
-            )
-        if a.partial_metrics:
-            cmp_payload["partial_metrics"] = True
-        return request(
-            "POST",
-            f"/projects/{_seg(a.project)}/groups/{_seg(a.group)}/aggregate",
-            cmp_payload,
-        )
-    if cmd == "layout":
-        prefix = f"/projects/{_seg(a.project)}/layouts/{_seg(a.name)}"
-        qs = "?include_catalog=0" if a.no_catalog else ""
-        if a.action == "show":
-            if a.offline:
-                from visml import layouts
-
-                return (
-                    layouts.get_saved_layout(a.project, a.name)
-                    if a.no_catalog
-                    else layouts.get_layout(a.project, a.name)
-                )
-            return request("GET", prefix + qs)
-        if a.file is None or a.expected_revision is None:
-            raise ValueError("--file and --expected-revision are required")
-        layout_payload = _read_json_input(a.file)
-        if a.offline:
-            from visml import layouts
-
-            return (
-                layouts.commit_layout(
-                    a.project, layout_payload, a.expected_revision, name=a.name
-                )
-                if a.no_catalog
-                else layouts.save_layout(
-                    a.project, layout_payload, a.expected_revision, name=a.name
-                )
-            )
-        return request(
-            "PUT",
-            prefix + qs,
-            {
-                "payload": layout_payload,
-                "expected_revision": a.expected_revision,
-            },
-        )
     if cmd in ("backup", "restore"):
         from visml.backup import create_backup, restore_backup
 
@@ -813,224 +1049,6 @@ def execute(a):
         from visml.gc import collect_garbage
 
         return collect_garbage(a.project, dry_run=a.dry_run, full_vacuum=a.full_vacuum)
-    if cmd == "import-job":
-        from visml import import_jobs
-
-        if a.action == "list":
-            return import_jobs.list_import_jobs(a.project)
-        if a.action == "create":
-            if not a.file:
-                raise ValueError("--file is required")
-            kwargs = {}
-            if a.max_rows is not None:
-                kwargs["max_rows"] = a.max_rows
-            return import_jobs.create_import_job(a.project, a.file, **kwargs)
-        if not a.id:
-            raise ValueError("--id is required")
-        if a.action == "show":
-            return import_jobs.get_import_job(a.project, a.id)
-        if a.action == "cancel":
-            return import_jobs.cancel_import_job(a.project, a.id)
-        return import_jobs.run_import_job(
-            a.project, a.id, batch_size=a.batch_size, max_batches=a.max_batches
-        )
-    if cmd == "idea":
-        from visml import ideas
-
-        prefix = f"/projects/{_seg(a.project)}"
-        if a.action == "list":
-            return (
-                ideas.snapshot(a.project)
-                if a.offline
-                else request("GET", prefix + "/ideas")
-            )
-        if a.action == "lineage":
-            return (
-                ideas.lineage(a.project)
-                if a.offline
-                else request("GET", prefix + "/ideas/lineage")
-            )
-        if a.action == "tree":
-            return (
-                ideas.file_tree(a.project)
-                if a.offline
-                else request("GET", prefix + "/notes/tree")
-            )
-        if a.action == "search":
-            return (
-                ideas.search(a.project, a.query)
-                if a.offline
-                else request(
-                    "GET", prefix + "/notes/search?" + urlencode({"q": a.query})
-                )
-            )
-        if not a.file:
-            raise ValueError("--file is required")
-        payload = _read_json_input(a.file)
-        if a.action == "create":
-            return (
-                ideas.create_card(a.project, **payload)
-                if a.offline
-                else request("POST", prefix + "/ideas", payload)
-            )
-        if a.offline:
-            expected_hash = payload.get("expected_hash")
-            force = payload.get("force", expected_hash is None)
-            return ideas.update_card(
-                payload["path"],
-                payload["patch"],
-                expected_hash,
-                force=force,
-                body=payload.get("body"),
-            )
-        return request("PATCH", "/ideas/properties", payload)
-    if cmd == "episode":
-        from visml import episodes
-
-        prefix = f"/projects/{_seg(a.project)}"
-        if a.action == "show":
-            if not a.id:
-                raise ValueError("--id is required")
-            return (
-                episodes.get_episode(a.project, a.id)
-                if a.offline
-                else request("GET", prefix + "/episodes/" + quote(a.id, safe=""))
-            )
-        if a.action == "put":
-            if not a.run or not a.file:
-                raise ValueError("--run and --file are required")
-            payload = _read_json_input(a.file)
-            return (
-                episodes.record_episode(a.project, a.run, **payload)
-                if a.offline
-                else request(
-                    "POST",
-                    prefix + "/runs/" + quote(a.run, safe="") + "/episodes",
-                    payload,
-                )
-            )
-        if a.action == "import":
-            if not a.file or str(a.file) == "-":
-                raise ValueError("--file must point to a local JSONL file")
-            return episodes.import_episodes_jsonl(
-                a.project, a.file, run_id=a.run, batch_size=a.batch_size
-            )
-        if a.action == "compare" and not a.sample:
-            raise ValueError("--sample is required")
-        query = _read_json_input(a.file) if a.file else {}
-        query.update(
-            {
-                "limit": a.limit,
-                "offset": a.offset,
-                "sort_by": a.sort_by,
-                "descending": a.descending,
-            }
-        )
-        if a.run:
-            query["run_id"] = a.run
-        if a.include_native:
-            query["include_native"] = True
-        if a.search_content:
-            query["search_content"] = True
-        if a.sample:
-            query["sample_id"] = a.sample
-        if a.live:
-            query["live"] = True
-        if a.snapshot:
-            query["snapshot"] = a.snapshot
-        if a.runs:
-            query["run_ids"] = a.runs.split(",")
-        if a.search:
-            query["search"] = a.search
-        if a.filters is not None:
-            query["filters"] = a.filters
-        return (
-            episodes.list_episodes(a.project, **query)
-            if a.offline
-            else request("POST", prefix + "/episodes/query", query)
-        )
-    if cmd == "table":
-        from visml import tables
-
-        prefix = f"/projects/{_seg(a.project)}"
-        if a.action == "catalog":
-            return (
-                tables.table_catalog(a.project)
-                if a.offline
-                else request("GET", prefix + "/tables/catalog")
-            )
-        query = {
-            "limit": a.limit,
-            "offset": a.offset,
-            "sort_by": a.sort_by,
-            "descending": a.descending,
-        }
-        if a.key:
-            query["keys"] = [k for k in a.key.split(",") if k]
-        if a.live:
-            query["live"] = True
-        if a.snapshot:
-            query["snapshot"] = a.snapshot
-        if a.runs:
-            query["run_ids"] = [r for r in a.runs.split(",") if r]
-        if a.search:
-            query["search"] = a.search
-        if a.filters is not None:
-            query["filters"] = a.filters
-        return (
-            tables.query_tables(a.project, **query)
-            if a.offline
-            else request("POST", prefix + "/tables/query", query)
-        )
-    if cmd == "console":
-        if a.offline:
-            from visml.capture import captured_logs
-
-            return captured_logs(
-                a.project, a.run, stream=a.stream, offset=a.offset, limit=a.limit
-            )
-        qs = urlencode({"stream": a.stream, "offset": a.offset, "limit": a.limit})
-        return request(
-            "GET", f"/projects/{_seg(a.project)}/runs/{_seg(a.run)}/console?{qs}"
-        )
-    if cmd == "artifact":
-        if a.action == "list":
-            if a.offline:
-                from visml import lifecycle
-
-                return lifecycle.artifact_catalog(a.project)
-            return request("GET", f"/projects/{_seg(a.project)}/artifacts")
-        if not a.run:
-            raise ValueError("--run is required")
-        if a.offline:
-            from trackio.sqlite_storage import SQLiteStorage
-
-            return SQLiteStorage.get_run_artifacts(
-                a.project, run_name=None, run_id=a.run
-            )
-        return request(
-            "GET", f"/projects/{_seg(a.project)}/runs/{_seg(a.run)}/artifacts"
-        )
-    if cmd == "search":
-        if a.offline:
-            from visml import context_index
-
-            return context_index.search(a.project, a.query, kinds=a.kind, limit=a.limit)
-        return request(
-            "POST",
-            f"/projects/{_seg(a.project)}/contexts/search",
-            {
-                "query": a.query,
-                "kinds": a.kind,
-                "limit": a.limit,
-            },
-        )
-    if cmd == "state":
-        if a.offline:
-            from visml import subscriptions
-
-            return subscriptions.state(a.project)
-        return request("GET", f"/projects/{_seg(a.project)}/state")
     if cmd == "convert-export":
         from visml.imports import convert_export
 
@@ -1058,6 +1076,54 @@ def execute(a):
             name=a.name,
         )
         raise SystemExit(code)
+    raise ValueError(f"Unknown command: {cmd}")
+
+
+_COMMAND_DISPATCH = {
+    "serve": _cmd_serve,
+    "doctor": _cmd_doctor,
+    "project": _cmd_project,
+    "group": _cmd_group,
+    "note": _cmd_note,
+    "compare": _cmd_compare_or_aggregate,
+    "aggregate": _cmd_compare_or_aggregate,
+    "layout": _cmd_layout,
+    "import-job": _cmd_import_job,
+    "idea": _cmd_idea,
+    "episode": _cmd_episode,
+    "table": _cmd_table,
+    "artifact": _cmd_artifact,
+    "overview": _cmd_tracking_query,
+    "show": _cmd_tracking_query,
+    "projects": _cmd_tracking_query,
+    "runs": _cmd_tracking_query,
+    "run-info": _cmd_tracking_query,
+    "catalog": _cmd_tracking_query,
+    "metrics": _cmd_tracking_query,
+    "console": _cmd_tracking_query,
+    "search": _cmd_tracking_query,
+    "state": _cmd_tracking_query,
+    "move-run": _cmd_ops,
+    "recover-moves": _cmd_ops,
+    "export-project": _cmd_ops,
+    "import-project": _cmd_ops,
+    "import-resources": _cmd_ops,
+    "resources": _cmd_ops,
+    "backup": _cmd_ops,
+    "restore": _cmd_ops,
+    "gc": _cmd_ops,
+    "convert-export": _cmd_ops,
+    "export-wandb": _cmd_ops,
+    "import": _cmd_ops,
+    "run": _cmd_ops,
+}
+
+
+def execute(a):
+    handler = _COMMAND_DISPATCH.get(a.command)
+    if handler is None:
+        raise ValueError(f"Unknown command: {a.command}")
+    return handler(a)
 
 
 if __name__ == "__main__":
