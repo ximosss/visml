@@ -16,6 +16,7 @@ from __future__ import annotations
 import hashlib
 import json
 import threading
+from collections import OrderedDict
 from pathlib import Path
 from time import monotonic, time_ns
 from typing import Any
@@ -30,9 +31,12 @@ from visml.storage import (
 )
 
 _STATE_LOCK = threading.Lock()
-_DB_STATE_CACHE: dict[str, tuple[tuple[Any, ...], dict[str, str]]] = {}
-_NOTES_ONLY_CACHE: dict[str, tuple[tuple[Any, ...], str, int]] = {}
-_IDEAS_STATE_CACHE: dict[
+_STATE_CACHE_MAX = 64
+_DB_STATE_CACHE: OrderedDict[str, tuple[tuple[Any, ...], dict[str, str]]] = (
+    OrderedDict()
+)
+_NOTES_ONLY_CACHE: OrderedDict[str, tuple[tuple[Any, ...], str, int]] = OrderedDict()
+_IDEAS_STATE_CACHE: OrderedDict[
     str,
     tuple[
         tuple[Any, ...],
@@ -42,7 +46,7 @@ _IDEAS_STATE_CACHE: dict[
         str,
         int,
     ],
-] = {}
+] = OrderedDict()
 
 
 class MetricWatch:
@@ -194,6 +198,7 @@ def _compute_db_sections(project: str, db_sig: tuple[Any, ...]) -> dict[str, str
     with _STATE_LOCK:
         cached_db = _DB_STATE_CACHE.get(project)
         if cached_db is not None and cached_db[0] == db_sig:
+            _DB_STATE_CACHE.move_to_end(project)
             return cached_db[1]
 
     with db(project, readonly=True) as conn:
@@ -340,9 +345,10 @@ def _compute_db_sections(project: str, db_sig: tuple[Any, ...]) -> dict[str, str
     }
     if not has_active_shared:
         with _STATE_LOCK:
-            if len(_DB_STATE_CACHE) > 64:
-                _DB_STATE_CACHE.clear()
             _DB_STATE_CACHE[project] = (db_sig, db_sections)
+            _DB_STATE_CACHE.move_to_end(project)
+            while len(_DB_STATE_CACHE) > _STATE_CACHE_MAX:
+                _DB_STATE_CACHE.popitem(last=False)
     return db_sections
 
 
@@ -358,14 +364,16 @@ def _compute_notes_digest(project: str, notes_sig: tuple[Any, ...]) -> str:
             and cached[0] == notes_sig
             and not _notes_sig_is_racy(notes_sig, cached[2])
         ):
+            _NOTES_ONLY_CACHE.move_to_end(project)
             return cached[1]
     observed_at_ns = time_ns()
     val = digest(notes.list_notes(project))
     if _notes_dir_sig(project) == notes_sig:
         with _STATE_LOCK:
-            if len(_NOTES_ONLY_CACHE) > 64:
-                _NOTES_ONLY_CACHE.clear()
             _NOTES_ONLY_CACHE[project] = (notes_sig, val, observed_at_ns)
+            _NOTES_ONLY_CACHE.move_to_end(project)
+            while len(_NOTES_ONLY_CACHE) > _STATE_CACHE_MAX:
+                _NOTES_ONLY_CACHE.popitem(last=False)
     return val
 
 
@@ -620,7 +628,7 @@ def _compute_ideas_digest(
                 return cached_rev
 
     # Double-check local & cross-project factual inputs BEFORE and AFTER computing
-    # `ideas.snapshot(project)` (A3): if any external DB or Markdown file changed
+    # `ideas.snapshot(project)`: if any external DB or Markdown file changed
     # factually mid-flight, return uncached so the very next stable poll catches up.
     observed_at_ns = time_ns()
     before_deps = ideas.external_dependencies(project)
@@ -667,8 +675,6 @@ def _compute_ideas_digest(
                 after_ext_sigs,
             )
             stable_ext_facts = tuple(before_ext_facts.get(p) for p in after_ext)
-            if len(_IDEAS_STATE_CACHE) > 64:
-                _IDEAS_STATE_CACHE.clear()
             _IDEAS_STATE_CACHE[project] = (
                 full_key,
                 after_ext,
@@ -677,6 +683,9 @@ def _compute_ideas_digest(
                 val,
                 observed_at_ns,
             )
+            _IDEAS_STATE_CACHE.move_to_end(project)
+            while len(_IDEAS_STATE_CACHE) > _STATE_CACHE_MAX:
+                _IDEAS_STATE_CACHE.popitem(last=False)
         else:
             _IDEAS_STATE_CACHE.pop(project, None)
     return val

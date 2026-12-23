@@ -639,3 +639,32 @@ def test_runs_agg_updates_incrementally_without_project_wide_group_by(
     assert group_by_scans == [], (
         f"Unexpected project-wide GROUP BY scan: {group_by_scans}"
     )
+
+
+def test_lru_caches_evict_oldest_without_stampede_clear(isolated_storage, monkeypatch):
+    """In-memory note and migration caches evict only the least-recently-used entries."""
+    from visml import app_runtime, notes
+
+    monkeypatch.setattr(notes, "_NOTE_CACHE_MAX", 2)
+    with notes._NOTE_CACHE_LOCK:
+        notes._NOTE_CACHE.clear()
+
+    notes.write_note("n1.md", "# one\n", force=True)
+    notes.write_note("n2.md", "# two\n", force=True)
+    notes.write_note("n3.md", "# three\n", force=True)
+
+    notes.read_note("n1.md")
+    notes.read_note("n2.md")
+    # Touch n1 so n2 becomes the oldest entry.
+    notes.read_note("n1.md")
+    notes.read_note("n3.md")
+
+    with notes._NOTE_CACHE_LOCK:
+        cached_paths = [key[1] for key in notes._NOTE_CACHE]
+    assert cached_paths == ["n1.md", "n3.md"]
+
+    # Idle inbox poll returns True on first scan (reconcile/sig capture), then False when idle.
+    tracking.create_project("idle-poll")
+    sigs: dict[str, tuple[tuple[int, int, int], ...]] = {}
+    assert app_runtime.poll_inbox_once(sigs) is True
+    assert app_runtime.poll_inbox_once(sigs) is False

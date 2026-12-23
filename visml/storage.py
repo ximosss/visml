@@ -13,6 +13,7 @@ import threading
 import time
 import uuid
 import warnings
+from collections import OrderedDict
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -51,7 +52,7 @@ __all__ = [
 ]
 
 _MIGRATED_LOCK = threading.Lock()
-_MIGRATED_DBS: set[tuple[str, int]] = set()
+_MIGRATED_DBS: OrderedDict[tuple[str, int], None] = OrderedDict()
 _MIGRATED_DBS_MAX = 512
 
 _FS_DETECT_LOCK = threading.Lock()
@@ -464,6 +465,16 @@ def _configured_mmap_size() -> int:
         return 268435456
 
 
+def _configured_cache_size_kb() -> int:
+    raw = os.environ.get("TRACKIO_SQLITE_CACHE_KB")
+    if raw is None or not raw.strip():
+        return 32000
+    try:
+        return max(2000, int(raw.strip()))
+    except ValueError:
+        return 32000
+
+
 def dumps(value) -> str:
     return json.dumps(
         value,
@@ -632,6 +643,8 @@ def db(
 
         with _MIGRATED_LOCK:
             already_migrated = st_ino != 0 and db_key in _MIGRATED_DBS
+            if already_migrated:
+                _MIGRATED_DBS.move_to_end(db_key)
 
         timeout_s = max(0.05, busy_timeout_ms / 1000.0)
         if readonly:
@@ -650,11 +663,14 @@ def db(
         else:
             conn.execute("PRAGMA synchronous=NORMAL")
         conn.execute("PRAGMA temp_store=MEMORY")
+        cache_kb = _configured_cache_size_kb()
         if streaming_scan or is_network_fs:
-            conn.execute(f"PRAGMA cache_size={-16000 if streaming_scan else -64000}")
+            conn.execute(
+                f"PRAGMA cache_size={-min(16000, cache_kb) if streaming_scan else -cache_kb}"
+            )
             conn.execute("PRAGMA mmap_size=0")
         else:
-            conn.execute("PRAGMA cache_size=-64000")
+            conn.execute(f"PRAGMA cache_size={-cache_kb}")
             conn.execute(f"PRAGMA mmap_size={_configured_mmap_size()}")
         try:
             if not already_migrated:
@@ -714,9 +730,10 @@ def db(
                         conn.commit()
                 if migrated_ok and st_ino != 0:
                     with _MIGRATED_LOCK:
-                        if len(_MIGRATED_DBS) >= _MIGRATED_DBS_MAX:
-                            _MIGRATED_DBS.clear()
-                        _MIGRATED_DBS.add(db_key)
+                        _MIGRATED_DBS[db_key] = None
+                        _MIGRATED_DBS.move_to_end(db_key)
+                        while len(_MIGRATED_DBS) > _MIGRATED_DBS_MAX:
+                            _MIGRATED_DBS.popitem(last=False)
             if readonly:
                 read_guard.install_progress_handler(conn)
             yield conn

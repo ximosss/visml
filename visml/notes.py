@@ -15,6 +15,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections import OrderedDict
 from datetime import date, datetime
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -34,10 +35,10 @@ _RACY_STAT_NS = 0 if sys.platform == "darwin" else 20_000_000
 _COARSE_FS_RACY_NS = 2_000_000_000
 # Key: (resolved_notes_root, rel_posix_path)
 # Value: (stat_sig, cached_at_ns, parsed_record)
-_NOTE_CACHE: dict[
+_NOTE_CACHE: OrderedDict[
     tuple[str, str],
     tuple[tuple[int, int, int, int, int], int, dict[str, Any]],
-] = {}
+] = OrderedDict()
 
 
 def racy_stat_window_ns(path: Path | None = None) -> int:
@@ -235,6 +236,8 @@ def _read_note_cached(
         window_ns = racy_stat_window_ns(base)
         with _NOTE_CACHE_LOCK:
             hit = _NOTE_CACHE.get(cache_key)
+            if hit is not None:
+                _NOTE_CACHE.move_to_end(cache_key)
         if (
             hit is not None
             and hit[0] == known_stat
@@ -262,6 +265,8 @@ def read_note(name):
     window_ns = racy_stat_window_ns(base)
     with _NOTE_CACHE_LOCK:
         hit = _NOTE_CACHE.get(cache_key)
+        if hit is not None:
+            _NOTE_CACHE.move_to_end(cache_key)
     if (
         hit is not None
         and hit[0] == sig
@@ -293,9 +298,10 @@ def read_note(name):
         with _NOTE_CACHE_LOCK:
             existing = _NOTE_CACHE.get(cache_key)
             if existing is None or existing[1] <= read_started_ns:
-                if len(_NOTE_CACHE) >= _NOTE_CACHE_MAX:
-                    _NOTE_CACHE.clear()
                 _NOTE_CACHE[cache_key] = (sig, read_started_ns, record)
+                _NOTE_CACHE.move_to_end(cache_key)
+                while len(_NOTE_CACHE) > _NOTE_CACHE_MAX:
+                    _NOTE_CACHE.popitem(last=False)
     return _clone_note(record)
 
 

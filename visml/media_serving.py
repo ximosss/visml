@@ -12,6 +12,7 @@ import tempfile
 import threading
 import time
 import zlib
+from collections import OrderedDict
 from pathlib import Path
 
 from trackio.utils import canonical_project_name
@@ -30,7 +31,9 @@ _PREVIEW_CACHE_MAX_FILES = 512
 _BORROWED_MEDIA_LOCK = threading.Lock()
 # Cache a row locator, never an authorization decision. SQLite WAL commits
 # need not change the main DB file, and a second run may share the same file.
-_BORROWED_MEDIA_CACHE: dict[tuple[str, str], tuple[str, str, int | str]] = {}
+_BORROWED_MEDIA_CACHE: OrderedDict[tuple[str, str], tuple[str, str, int | str]] = (
+    OrderedDict()
+)
 _BORROWED_MEDIA_CACHE_MAX = 512
 
 _MEDIA_PREVIEW_GATE = read_guard.KeyedGate()
@@ -56,6 +59,8 @@ def project_references_borrowed_media(project: str, relative_path: str) -> bool:
         key = (str(project_path(project)), relative_path)
         with _BORROWED_MEDIA_LOCK:
             cached = _BORROWED_MEDIA_CACHE.get(key)
+            if cached is not None:
+                _BORROWED_MEDIA_CACHE.move_to_end(key)
         root = data_root()
 
         def matches(table, field, raw):
@@ -99,12 +104,13 @@ def project_references_borrowed_media(project: str, relative_path: str) -> bool:
                     for row_id, raw in conn.execute(sql, args):
                         if matches(table, field, raw):
                             with _BORROWED_MEDIA_LOCK:
-                                if (
-                                    len(_BORROWED_MEDIA_CACHE)
-                                    >= _BORROWED_MEDIA_CACHE_MAX
-                                ):
-                                    _BORROWED_MEDIA_CACHE.clear()
                                 _BORROWED_MEDIA_CACHE[key] = (table, field, row_id)
+                                _BORROWED_MEDIA_CACHE.move_to_end(key)
+                                while (
+                                    len(_BORROWED_MEDIA_CACHE)
+                                    > _BORROWED_MEDIA_CACHE_MAX
+                                ):
+                                    _BORROWED_MEDIA_CACHE.popitem(last=False)
                             return True
     except (FileNotFoundError, ValueError, sqlite3.Error, OSError):
         return False

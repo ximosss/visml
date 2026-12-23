@@ -6,6 +6,7 @@ import json
 import re
 import threading
 import time
+from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
@@ -15,7 +16,10 @@ from visml import facts
 from visml.storage import db, dumps, project_path, uid
 
 _PROJECT_META_LOCK = threading.Lock()
-_PROJECT_META_CACHE: dict[str, tuple[tuple[Any, ...], dict[str, Any]]] = {}
+_PROJECT_META_CACHE: OrderedDict[str, tuple[tuple[Any, ...], dict[str, Any]]] = (
+    OrderedDict()
+)
+_PROJECT_META_CACHE_MAX = 256
 
 project_info = facts.project_info
 
@@ -87,6 +91,7 @@ def projects():
         with _PROJECT_META_LOCK:
             cached = _PROJECT_META_CACHE.get(project)
             if cached is not None and cached[0] == sig:
+                _PROJECT_META_CACHE.move_to_end(project)
                 result.append(dict(cached[1]))
                 continue
         with db(project, readonly=True) as conn:
@@ -106,9 +111,10 @@ def projects():
             )
         entry = {**info, "last_opened_at": row[0] if row else None}
         with _PROJECT_META_LOCK:
-            if len(_PROJECT_META_CACHE) > 256:
-                _PROJECT_META_CACHE.clear()
             _PROJECT_META_CACHE[project] = (sig, entry)
+            _PROJECT_META_CACHE.move_to_end(project)
+            while len(_PROJECT_META_CACHE) > _PROJECT_META_CACHE_MAX:
+                _PROJECT_META_CACHE.popitem(last=False)
         result.append(dict(entry))
     return sorted(result, key=lambda item: (-(item["last_opened_at"] or 0), item["id"]))
 

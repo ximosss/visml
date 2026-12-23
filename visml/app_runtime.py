@@ -226,59 +226,73 @@ class EndpointRunner:
         )
 
 
-async def poll_inbox_loop() -> None:
-    """Replay local recovery inbox, episode spools, and reconcile active shared runs."""
+def poll_inbox_once(
+    idle_reconcile_sigs: dict[str, tuple[tuple[int, int, int], ...]],
+) -> bool:
+    """Run one recovery/reconcile pass; return True if any activity or active shared run was seen."""
     from trackio.fragments import import_inbox_dir, local_inbox_dir
 
-    # Cache per-project DB file signature when a project has no active sdk-shared runs
-    # so idle background polling avoids opening every project SQLite DB every second.
-    idle_reconcile_sigs: dict[str, tuple[tuple[int, int, int], ...]] = {}
+    active = False
+    inbox = local_inbox_dir()
+    if inbox.is_dir():
+        with os.scandir(inbox) as it:
+            if any(it):
+                import_inbox_dir()
+                active = True
+    ep_spool = episodes.episode_spool_dir()
+    if ep_spool.is_dir() and not ep_spool.is_symlink():
+        with os.scandir(ep_spool) as it:
+            if any(
+                entry.name.endswith(".epbatch") and not entry.name.startswith(".")
+                for entry in it
+            ):
+                episodes.replay_episode_spool()
+                active = True
 
-    def _poll_once() -> None:
-        inbox = local_inbox_dir()
-        if inbox.is_dir():
-            with os.scandir(inbox) as it:
-                if any(it):
-                    import_inbox_dir()
-        ep_spool = episodes.episode_spool_dir()
-        if ep_spool.is_dir() and not ep_spool.is_symlink():
-            with os.scandir(ep_spool) as it:
-                if any(
-                    entry.name.endswith(".epbatch") and not entry.name.startswith(".")
-                    for entry in it
-                ):
-                    episodes.replay_episode_spool()
-
-        for project in tracking.projects():
-            pid = project["id"]
-            try:
-                db_p = project_path(pid)
-            except (FileNotFoundError, ValueError):
-                continue
-            sig = (
+    for project in tracking.projects():
+        pid = project["id"]
+        try:
+            db_p = project_path(pid)
+        except (FileNotFoundError, ValueError):
+            continue
+        sig = (
+            sidecar.file_sig(db_p),
+            sidecar.file_sig(Path(f"{db_p}-wal")),
+        )
+        if idle_reconcile_sigs.get(pid) == sig:
+            continue
+        active = True
+        shared.reconcile(pid)
+        with db(pid, readonly=True) as conn:
+            has_active_shared = bool(
+                conn.execute(
+                    "SELECT 1 FROM vis_run_state WHERE source='sdk-shared' AND status='running' LIMIT 1"
+                ).fetchone()
+            )
+        if has_active_shared:
+            idle_reconcile_sigs.pop(pid, None)
+        else:
+            idle_reconcile_sigs[pid] = (
                 sidecar.file_sig(db_p),
                 sidecar.file_sig(Path(f"{db_p}-wal")),
             )
-            if idle_reconcile_sigs.get(pid) == sig:
-                continue
-            shared.reconcile(pid)
-            with db(pid, readonly=True) as conn:
-                has_active_shared = bool(
-                    conn.execute(
-                        "SELECT 1 FROM vis_run_state WHERE source='sdk-shared' AND status='running' LIMIT 1"
-                    ).fetchone()
-                )
-            if has_active_shared:
-                idle_reconcile_sigs.pop(pid, None)
-            else:
-                idle_reconcile_sigs[pid] = (
-                    sidecar.file_sig(db_p),
-                    sidecar.file_sig(Path(f"{db_p}-wal")),
-                )
+    return active
+
+
+async def poll_inbox_loop() -> None:
+    """Replay local recovery inbox, episode spools, and reconcile active shared runs.
+
+    Polls every 1s while work or shared producers are active, and backs off smoothly
+    up to 5s when idle to avoid unnecessary filesystem scans across large workspaces.
+    """
+    idle_reconcile_sigs: dict[str, tuple[tuple[int, int, int], ...]] = {}
+    sleep_s = 1.0
 
     while True:
         try:
-            await asyncio.to_thread(_poll_once)
+            active = await asyncio.to_thread(poll_inbox_once, idle_reconcile_sigs)
+            sleep_s = 1.0 if active else min(sleep_s * 2.0, 5.0)
         except Exception:
             logging.getLogger(__name__).exception("Local recovery inbox import failed")
-        await asyncio.sleep(1)
+            sleep_s = 1.0
+        await asyncio.sleep(sleep_s)
