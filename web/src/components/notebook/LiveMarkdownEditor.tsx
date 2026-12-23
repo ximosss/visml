@@ -213,9 +213,10 @@ export function LiveMarkdownEditor({
     const text = blocks[idx] ?? '';
     const isFence = text.trim().startsWith('```') || text.trim().startsWith('~~~');
 
-    // Escape finishes editing the active block and renders it immediately
+    // Escape finishes editing the active block and renders it immediately without closing parent dialogs
     if (event.key === 'Escape') {
       event.preventDefault();
+      event.stopPropagation();
       setActiveIdx(null);
       return;
     }
@@ -353,7 +354,7 @@ export function LiveMarkdownEditor({
             }}
             className="rounded-md px-1.5 py-0.5 -mx-1.5 transition-colors hover:bg-[var(--bg-hover)]/45 [&_.prose-notebook>*:first-child]:mt-0 [&_.prose-notebook>*:last-child]:mb-0"
           >
-            <MarkdownView content={block} notePath={notePath} onVisLink={onVisLink} />
+            <MarkdownView content={block} notePath={notePath} interactiveCheckboxes onVisLink={onVisLink} />
           </div>
         );
       })}

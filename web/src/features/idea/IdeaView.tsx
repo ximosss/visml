@@ -12,7 +12,7 @@ import type {
 import { buildThoughtBlocks, type ThoughtBlock } from '../../lib/thoughtBlocks';
 import {
   boardsNotePath, buildGlobalNoteGroups, buildRenamedAssetPath, buildRenamedNotePath,
-  cardKey, defaultProjectBoards, extractNoteProject, isInternalBoardNote,
+  cardKey, defaultProjectBoards, extractNoteProject, formatAssetMarkdownLink, isInternalBoardNote,
   parseBoardsNote, prepareCopiedNoteContent, relativeAssetMarkdownPath,
   resolveCardColumn, serializeBoardsNote, suggestCopyTargetPath,
   type BoardColumn, type GlobalNoteProjectGroup, type IdeaBoard, type NoteTreeNode,
@@ -163,6 +163,7 @@ export function IdeaView({
   const [allSystemNotes, setAllSystemNotes] = useState<NoteListItem[]>([]);
   const [allSystemAssets, setAllSystemAssets] = useState<NoteAssetItem[]>([]);
   const [globalNotesRev, setGlobalNotesRev] = useState(0);
+  const [noteAssetsRev, setNoteAssetsRev] = useState(0);
   const [collapsedDirs, setCollapsedDirs] = useState<Set<string>>(() => new Set());
   const [collapsedProjects, setCollapsedProjects] = useState<Set<string>>(() => new Set());
   const [selectedNotePath, setSelectedNotePath] = useState<string | null>(null);
@@ -215,6 +216,11 @@ export function IdeaView({
     setNewNotePath(`projects/${projectId}/notes/note.md`);
     setSelectedCardKey(null);
     setSelectedNotePath(null);
+    setSelectedAssetPath(null);
+    setConfirmDeleteAssetPath(null);
+    setRenamingNotePath(null);
+    setRenamingInHeader(false);
+    setRenameNoteDraft('');
     setNoteFile(null);
     setNoteDraft('');
   }, [projectId]);
@@ -309,7 +315,7 @@ export function IdeaView({
       })
       .catch(() => { /* keep existing asset list if temporarily unavailable */ });
     return () => ctrl.abort();
-  }, [api, projectId, section, snapshot?.revision, globalNotesRev]);
+  }, [api, projectId, section, snapshot?.revision, globalNotesRev, noteAssetsRev]);
 
   const globalNoteGroups = useMemo<GlobalNoteProjectGroup[]>(
     () => buildGlobalNoteGroups(allSystemNotes, projectId, projects, allSystemAssets),
@@ -411,14 +417,23 @@ export function IdeaView({
     }
   }, [section, selectedNotePath, allSystemNotes, projectId]);
 
-  // Load selected note content
+  const noteDirty = noteFile ? noteDraft !== noteFile.text : false;
+  const noteDirtyRef = useRef(false);
+  noteDirtyRef.current = noteDirty;
+  const noteFileRef = useRef<NoteFile | null>(null);
+  noteFileRef.current = noteFile;
+
+  // Load selected note content (never clobber unsaved local edits on same-file background refresh)
   useEffect(() => {
     if (section !== 'notes' || !selectedNotePath) return;
+    if (noteFileRef.current?.path === selectedNotePath && noteDirtyRef.current) return;
     const ctrl = new AbortController();
     setNoteError(null);
     api
       .readNote(selectedNotePath, ctrl.signal)
       .then(file => {
+        if (ctrl.signal.aborted) return;
+        if (noteFileRef.current?.path === selectedNotePath && noteDirtyRef.current) return;
         setNoteFile(file);
         setNoteDraft(file.text);
       })
@@ -459,8 +474,6 @@ export function IdeaView({
     const timer = window.setTimeout(() => setNoteToast(null), 3500);
     return () => window.clearTimeout(timer);
   }, [noteToast]);
-
-  const noteDirty = noteFile ? noteDraft !== noteFile.text : false;
 
   const handleSaveNote = useCallback(async () => {
     if (!noteFile) return;
@@ -586,7 +599,8 @@ export function IdeaView({
     setNoteError(null);
     try {
       if (noteFile && noteFile.path === oldPath && noteDirty) {
-        await api.writeNote(oldPath, noteDraft, noteFile.hash);
+        const saved = await api.writeNote(oldPath, noteDraft, noteFile.hash);
+        setNoteFile(saved);
       }
       const renamed = await api.renameNote(oldPath, nextPath);
       cancelRenameNote();
@@ -616,7 +630,8 @@ export function IdeaView({
     setNoteError(null);
     try {
       if (noteFile && noteDirty) {
-        await api.writeNote(noteFile.path, noteDraft, noteFile.hash);
+        const saved = await api.writeNote(noteFile.path, noteDraft, noteFile.hash);
+        setNoteFile(saved);
       }
       const renamed = await api.renameNoteAsset(oldPath, nextPath, true);
       cancelRenameNote();
@@ -858,6 +873,8 @@ export function IdeaView({
         null,
       );
       setNewNoteOpen(false);
+      setSelectedAssetPath(null);
+      setConfirmDeleteAssetPath(null);
       setSelectedNotePath(created.path);
       setNoteFile(created);
       setNoteDraft(created.text);
@@ -1793,8 +1810,7 @@ export function IdeaView({
                     variant="ghost"
                     onClick={() => {
                       const rel = relativeAssetMarkdownPath(selectedAsset.path, selectedNotePath);
-                      const alt = selectedAsset.name.replace(/\.[^.]+$/, '') || 'image';
-                      void navigator.clipboard?.writeText(`![${alt}](${rel})`);
+                      void navigator.clipboard?.writeText(formatAssetMarkdownLink(selectedAsset.name, rel));
                       setCopiedAssetMarkdown(true);
                       window.setTimeout(() => setCopiedAssetMarkdown(false), 1500);
                     }}
@@ -1954,7 +1970,7 @@ export function IdeaView({
                     notePath: noteFile.path,
                     filename: file.name,
                   });
-                  setGlobalNotesRev(v => v + 1);
+                  setNoteAssetsRev(v => v + 1);
                   return uploaded;
                 }}
                 placeholder={t('block.markdownPlaceholder')}

@@ -726,7 +726,7 @@ def open_note_asset(name: str) -> tuple[int, int, str, int]:
 
 
 _MD_IMG_RE = re.compile(
-    r'!\[[^\]]*\]\(\s*(?:<([^>\n]+)>|([^\s()]+(?:\([^\s()]*\)[^\s()]*)*))(\s+(?:"[^"]*"|\'[^\']*\'))?\s*\)'
+    r'(!\[[^\]]*\]\(\s*)(?:<([^>\n]+)>|([^\s()]+(?:\([^\s()]*\)[^\s()]*)*))(\s+(?:"[^"]*"|\'[^\']*\'))?\s*\)'
 )
 _HTML_IMG_RE = re.compile(r'<img\b[^>]*\bsrc=["\']([^"\']+)["\']', re.IGNORECASE)
 _CLEANABLE_ASSET_DIRS = frozenset({"assets", "figures", "images"})
@@ -773,7 +773,7 @@ def _resolve_rel_asset_ref(note_rel: str, raw_href: str) -> str | None:
 def _extract_markdown_image_refs(note_rel: str, text: str) -> set[str]:
     refs: set[str] = set()
     for match in _MD_IMG_RE.finditer(text):
-        href = match.group(1) or match.group(2) or ""
+        href = match.group(2) or match.group(3) or ""
         target = _resolve_rel_asset_ref(note_rel, href)
         if target:
             refs.add(target)
@@ -811,8 +811,9 @@ def _rewrite_note_asset_refs(
     note_rel: str, text: str, old_rel: str, new_rel: str
 ) -> str:
     def _replace_md(match: re.Match[str]) -> str:
-        bracketed = match.group(1)
-        plain = match.group(2)
+        alt_prefix = match.group(1)
+        bracketed = match.group(2)
+        plain = match.group(3)
         href = bracketed or plain or ""
         if _resolve_rel_asset_ref(note_rel, href) != old_rel:
             return match.group(0)
@@ -820,9 +821,8 @@ def _rewrite_note_asset_refs(
         suffix = suffix_match.group(1) if suffix_match else ""
         base_href = href[: -len(suffix)] if suffix else href
         updated_href = _compute_relative_href(note_rel, new_rel, base_href) + suffix
-        title_part = match.group(3) or ""
-        alt_prefix = match.group(0)[: match.group(0).index("(") + 1]
-        if bracketed is not None:
+        title_part = match.group(4) or ""
+        if bracketed is not None or re.search(r"[\s()<>]", updated_href):
             return f"{alt_prefix}<{updated_href}>{title_part})"
         return f"{alt_prefix}{updated_href}{title_part})"
 
@@ -925,10 +925,14 @@ def rename_note_asset(
     old_name: str, new_name: str, *, update_references: bool = True
 ) -> dict[str, Any]:
     """Atomically rename/move a raster image asset and optionally rewrite Markdown links."""
+    base = root()
     old_path = safe_asset_path(old_name)
-    new_path = safe_asset_path(new_name)
-    old_rel = old_path.relative_to(root()).as_posix()
-    new_rel = new_path.relative_to(root()).as_posix()
+    # Validate containment via safe_asset_path while preserving requested leaf casing
+    # (on case-insensitive filesystems like macOS APFS, Path.resolve() folds existing leaf names).
+    safe_asset_path(new_name)
+    new_rel = PurePosixPath(new_name).as_posix()
+    new_path = base / new_rel
+    old_rel = old_path.relative_to(base).as_posix()
     if old_rel == new_rel:
         if not old_path.is_file() or old_path.is_symlink():
             raise FileNotFoundError(f"Note asset not found: {old_name}")
@@ -940,8 +944,14 @@ def rename_note_asset(
         _no_asset_symlinks(new_name)
         if not old_path.is_file():
             raise FileNotFoundError(f"Note asset not found: {old_name}")
+        case_only_rename = False
         if new_path.exists():
-            raise Conflict(f"Note asset already exists: {new_name}")
+            try:
+                case_only_rename = os.path.samefile(old_path, new_path)
+            except OSError:
+                case_only_rename = False
+            if not case_only_rename:
+                raise Conflict(f"Note asset already exists: {new_name}")
         # Verify file magic matches the target extension's image format.
         fd = os.open(str(old_path), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
         try:
@@ -957,9 +967,19 @@ def rename_note_asset(
             )
         new_path.parent.mkdir(parents=True, exist_ok=True)
         _no_asset_symlinks(new_name)
-        new_path = safe_asset_path(new_name)
+        safe_asset_path(new_name)
         old_parent = old_path.parent
-        os.replace(old_path, new_path)
+        if case_only_rename:
+            # Two-step rename guarantees casing updates on case-insensitive filesystems.
+            hop_fd, hop_tmp = tempfile.mkstemp(
+                prefix=".vis-rename-", dir=new_path.parent
+            )
+            os.close(hop_fd)
+            os.unlink(hop_tmp)
+            os.replace(old_path, hop_tmp)
+            os.replace(hop_tmp, new_path)
+        else:
+            os.replace(old_path, new_path)
         _prune_empty_asset_dir(old_parent)
 
         if update_references:
@@ -979,11 +999,16 @@ def rename_note_asset(
                 _no_symlinks(note_rel)
                 tmp_fd, tmp = tempfile.mkstemp(prefix=".vis-", dir=note_file.parent)
                 try:
-                    with os.fdopen(tmp_fd, "w") as handle:
+                    with os.fdopen(tmp_fd, "w", encoding="utf-8") as handle:
                         handle.write(new_text)
                         handle.flush()
                         os.fsync(handle.fileno())
                     os.replace(tmp, note_file)
+                    dirfd = os.open(note_file.parent, os.O_DIRECTORY)
+                    try:
+                        os.fsync(dirfd)
+                    finally:
+                        os.close(dirfd)
                 finally:
                     if os.path.exists(tmp):
                         os.unlink(tmp)

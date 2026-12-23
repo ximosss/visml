@@ -97,3 +97,7 @@ def test_runtime_packaging_and_license_remain_in_place():
         "trackio",
         "visml",
     ]
+    assert project["project"]["urls"]["homepage"] == "https://github.com/ximosss/visml"
+    assert (
+        project["project"]["urls"]["repository"] == "https://github.com/ximosss/visml"
+    )

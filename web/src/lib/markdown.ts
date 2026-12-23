@@ -150,7 +150,12 @@ export function resolveMarkdownImageSrc(rawHref: string, notePath?: string): str
 
   const visMedia = /^vis:\/\/([^/]+)\/media\/(.+)$/.exec(href);
   if (visMedia) {
-    const project = decodeURIComponent(visMedia[1]);
+    let project: string;
+    try {
+      project = decodeURIComponent(visMedia[1]);
+    } catch {
+      return null;
+    }
     const relPath = visMedia[2];
     if (!project || !relPath) return null;
     return `/api/vis/v1/projects/${encodeURIComponent(project)}/media?path=${encodeURIComponent(relPath)}`;
@@ -228,7 +233,7 @@ markdownEngine.use({
  */
 export function renderMarkdownToHtml(
   markdown: string,
-  options?: { notePath?: string },
+  options?: { notePath?: string; interactiveCheckboxes?: boolean },
 ): string {
   const stripped = stripYamlFrontmatter(markdown || '');
   activeHeadingSlugger = makeHeadingSlugger();
@@ -241,5 +246,27 @@ export function renderMarkdownToHtml(
     activeNotePath = undefined;
   }
   // Strip raw <script> tags defensively for local markdown rendering.
-  return raw.replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, '');
+  const withoutScripts = raw.replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, '');
+  // Resolve and guard raw HTML <img> tags the same way as Markdown images (e.g. <img src="assets/plot.png" width="480" />).
+  const withImages = withoutScripts.replace(/<img\b([^>]*?)\s*\/?>/gi, (_full, rawAttrs: string) => {
+    const cleanedAttrs = rawAttrs.replace(/\s+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+)/gi, '');
+    const srcMatch = /\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/i.exec(cleanedAttrs);
+    const altMatch = /\balt\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/i.exec(cleanedAttrs);
+    const alt = altMatch ? (altMatch[1] ?? altMatch[2] ?? altMatch[3] ?? '') : '';
+    const rawSrc = srcMatch ? (srcMatch[1] ?? srcMatch[2] ?? srcMatch[3] ?? '') : '';
+    const resolved = resolveMarkdownImageSrc(rawSrc, options?.notePath);
+    if (!resolved) {
+      const label = alt ? `[Image: ${alt}]` : '[Image]';
+      return `<span class="nb-img-blocked">${escapeHtmlAttr(label)}</span>`;
+    }
+    const rewritten = cleanedAttrs.replace(
+      /\bsrc\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'=<>`]+)/i,
+      `src="${escapeHtmlAttr(resolved)}"`,
+    );
+    const loadingAttr = /\bloading\s*=/i.test(rewritten) ? '' : ' loading="lazy"';
+    const decodingAttr = /\bdecoding\s*=/i.test(rewritten) ? '' : ' decoding="async"';
+    return `<img${rewritten}${loadingAttr}${decodingAttr} />`;
+  });
+  if (!options?.interactiveCheckboxes) return withImages;
+  return withImages.replace(/<input\s+(checked=""\s+)?disabled=""\s+type="checkbox">/gi, '<input $1type="checkbox">');
 }

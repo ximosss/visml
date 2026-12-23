@@ -73,7 +73,8 @@ export function RunCompareDialog({
 
   const [leftId, setLeftId] = useState(initialLeftId ?? runs[0]?.id ?? '');
   const [rightId, setRightId] = useState(initialRightId ?? runs[1]?.id ?? runs[0]?.id ?? '');
-  const [xAxis, setXAxis] = useState<'step' | 'defined' | 'timestamp'>('defined');
+  // Backend /runs/compare requires explicit step_metric for x_axis='defined'; default to 'step' to match contracts.RunCompare.
+  const [xAxis, setXAxis] = useState<'step' | 'defined' | 'timestamp'>('step');
   const [includeCode, setIncludeCode] = useState(false);
 
   useEffect(() => {

@@ -59,8 +59,14 @@ export function MarkdownSplitReader({
   const previewRef = useRef<HTMLDivElement>(null);
   const valueRef = useRef(value);
   valueRef.current = value;
+  const notePathRef = useRef(notePath);
+  notePathRef.current = notePath;
   const scrollLockRef = useRef<'editor' | 'preview' | null>(null);
   const scrollTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    setUploadError(null);
+  }, [notePath]);
 
   const lineCount = useMemo(() => (value ? value.split('\n').length : 1), [value]);
   const frontmatterMeta = useMemo(() => extractPreviewFrontmatter(value), [value]);
@@ -197,6 +203,7 @@ export function MarkdownSplitReader({
 
   const handleUploadFiles = useCallback(async (files: File[]) => {
     if (!onUploadImage || files.length === 0) return;
+    const targetNotePath = notePathRef.current;
     setUploadError(null);
     setUploadingImage(true);
     try {
@@ -206,6 +213,8 @@ export function MarkdownSplitReader({
         const rawAlt = (file.name || 'image').replace(/\.[^.]+$/, '').replace(/[[\]()]/g, '').trim() || 'image';
         snippets.push(`![${rawAlt}](${uploaded.relative_path})`);
       }
+      // Do not insert uploaded links into a different note if the user switched files mid-upload.
+      if (notePathRef.current !== targetNotePath) return;
       const insertion = snippets.join('\n');
       const el = editorRef.current;
       const cur = valueRef.current;

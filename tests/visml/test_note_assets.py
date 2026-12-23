@@ -289,3 +289,44 @@ def test_note_asset_list_rename_backlinks_and_delete(isolated_storage, capsys):
     assert not (
         Path(isolated_storage) / "notes" / "projects" / "p" / "notes" / "assets"
     ).exists()
+
+
+def test_note_asset_rename_preserves_alt_parens_spaces_and_case_only_rename(
+    isolated_storage,
+):
+    saved = notes.save_note_asset(PNG_1X1, note_path="projects/p/notes/report.md")
+    notes.write_note(
+        "projects/p/notes/report.md",
+        "\n".join(
+            [
+                "# Report",
+                "",
+                f'![Loss curve (seed 42)]({saved["relative_path"]} "run-1")',
+                f'<img src="{saved["relative_path"]}" width="420" alt="loss" />',
+            ]
+        )
+        + "\n",
+        force=True,
+    )
+
+    # Rename to a filename with spaces -> alt text parentheses stay intact and dest uses <...>
+    spaced_path = "projects/p/notes/assets/loss curve (v2).png"
+    res1 = notes.rename_note_asset(saved["path"], spaced_path, update_references=True)
+    assert res1["path"] == spaced_path
+    assert res1["updated_notes"] == ["projects/p/notes/report.md"]
+    text1 = notes.read_note("projects/p/notes/report.md")["text"]
+    assert '![Loss curve (seed 42)](<assets/loss curve (v2).png> "run-1")' in text1
+    assert '<img src="assets/loss curve (v2).png" width="420" alt="loss" />' in text1
+
+    # Case-only rename must update both disk casing and note links even on case-insensitive FS
+    upper_path = "projects/p/notes/assets/Loss Curve (V2).png"
+    res2 = notes.rename_note_asset(spaced_path, upper_path, update_references=True)
+    assert res2["path"] == upper_path
+    assert res2["updated_notes"] == ["projects/p/notes/report.md"]
+    assets_dir = (
+        Path(isolated_storage) / "notes" / "projects" / "p" / "notes" / "assets"
+    )
+    assert [p.name for p in assets_dir.iterdir()] == ["Loss Curve (V2).png"]
+    text2 = notes.read_note("projects/p/notes/report.md")["text"]
+    assert '![Loss curve (seed 42)](<assets/Loss Curve (V2).png> "run-1")' in text2
+    assert '<img src="assets/Loss Curve (V2).png" width="420" alt="loss" />' in text2

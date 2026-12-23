@@ -439,3 +439,10 @@ export function relativeAssetMarkdownPath(assetPath: string, fromNotePath?: stri
   const rest = targetParts.slice(common);
   return [...ups, ...rest].join('/');
 }
+
+/** Formats a portable Markdown image embed, wrapping destinations with spaces/parens in <...>. */
+export function formatAssetMarkdownLink(assetName: string, relativePath: string): string {
+  const alt = assetName.replace(/\.[^.]+$/, '').replace(/[[\]]/g, '').trim() || 'image';
+  const dest = /[\s()<>]/.test(relativePath) ? `<${relativePath}>` : relativePath;
+  return `![${alt}](${dest})`;
+}
