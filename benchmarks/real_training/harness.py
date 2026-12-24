@@ -189,7 +189,19 @@ def run_distributed_training(
 
                     t_start = time.monotonic()
                     step = 0
-                    while step < steps or (soak_s > 0 and (time.monotonic() - t_start) < soak_s):
+                    # Rank 0 owns loop continuation and broadcasts the decision so every rank
+                    # executes the exact same number of collective backward() passes (no soak deadlock).
+                    while True:
+                        keep_going = (
+                            step < steps
+                            or (soak_s > 0 and (time.monotonic() - t_start) < soak_s)
+                        ) if is_primary else False
+                        flag = torch.tensor(
+                            [1 if keep_going else 0], dtype=torch.int32, device=device
+                        )
+                        dist.broadcast(flag, src=0)
+                        if int(flag.item()) == 0:
+                            break
                         step += 1
                         x = torch.randn(32, 64, device=device)
                         y = torch.randn(32, 16, device=device)
@@ -401,15 +413,16 @@ def run_large_checkpoint_check(data_dir: Path, checkpoint_mb: int) -> dict[str, 
             run.log_artifact(a2)
 
         cas_root = data_dir / "artifacts"
+        # Match blobs by exact SHA-256 digest (not just file size) so repeated runs against
+        # a persistent --data-dir with unrelated same-size artifacts do not false-fail.
         matching = [
             p
             for p in cas_root.rglob("*")
-            if p.is_file() and p.stat().st_size == size_bytes
+            if p.is_file()
+            and p.stat().st_size == size_bytes
+            and hashlib.sha256(p.read_bytes()).hexdigest() == expected_sha
         ]
-        sha_ok = (
-            len(matching) == 1
-            and hashlib.sha256(matching[0].read_bytes()).hexdigest() == expected_sha
-        )
+        sha_ok = len(matching) == 1
         return {
             "passed": sha_ok,
             "checkpoint_mb": checkpoint_mb,
@@ -453,6 +466,11 @@ def main() -> int:
     else:
         data_dir = _assert_safe_data_dir(args.data_dir)
         data_dir.mkdir(parents=True, exist_ok=True)
+
+    # Bind TRACKIO_DIR before importing any visml/trackio modules (trackio caches TRACKIO_DIR at import time).
+    os.environ["TRACKIO_DIR"] = str(data_dir)
+    os.environ["TRACKIO_STORAGE_MODE"] = "sqlite"
+    os.environ["HF_HUB_OFFLINE"] = "1"
 
     try:
         caps = detect_capabilities(data_dir)

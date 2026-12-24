@@ -176,6 +176,10 @@ def test_environment(directory: str) -> dict[str, str]:
     return env
 
 
+def perf_port_from_e2e(e2e_port: int) -> int:
+    return e2e_port + 10 if e2e_port <= 65525 else e2e_port - 10
+
+
 def e2e_environment() -> dict[str, str]:
     """Sanitized environment for Playwright E2E runs with worktree-isolated default port."""
     import hashlib
@@ -439,7 +443,9 @@ def main() -> int:
             node_check()
             env = e2e_environment()
             if not env.get("VISML_PERF_PORT"):
-                env["VISML_PERF_PORT"] = str(int(env["VISML_E2E_PORT"]) + 10)
+                env["VISML_PERF_PORT"] = str(
+                    perf_port_from_e2e(int(env["VISML_E2E_PORT"]))
+                )
             run(["npm", "run", "test:perf"], cwd=ROOT / "web", env=env)
         elif args.command == "test-web":
             web("test")

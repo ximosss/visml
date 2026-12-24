@@ -1,4 +1,4 @@
-import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import type { Api, Metric, Run, RunCompareResult, RunGroup } from '../../src/lib/api';
 import { I18nProvider } from '../../src/lib/i18n';
@@ -211,6 +211,10 @@ describe('RunsView & RunCompareDialog', () => {
       takeRecords() { return []; }
     }
     vi.stubGlobal('IntersectionObserver', ImmediateIntersectionObserver);
+  });
+
+  afterAll(() => {
+    vi.unstubAllGlobals();
   });
 
   beforeEach(() => {

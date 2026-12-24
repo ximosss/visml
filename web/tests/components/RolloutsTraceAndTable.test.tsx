@@ -1,4 +1,4 @@
-import { beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import type {
   Api,
@@ -193,6 +193,10 @@ describe('TraceViewer, DataTablePanel & RolloutsView', () => {
       takeRecords() { return []; }
     }
     vi.stubGlobal('IntersectionObserver', ImmediateIntersectionObserver);
+  });
+
+  afterAll(() => {
+    vi.unstubAllGlobals();
   });
   it('TraceInspector displays messages, tool events, reward breakdown, collapse/expand, and token stream view', () => {
     const { api } = buildMockApi();

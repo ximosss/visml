@@ -537,3 +537,48 @@ def test_real_training_harness_refuses_user_home_data_dir():
         mod._assert_safe_data_dir(home_vis)
     with pytest.raises(ValueError, match="~/.vis-ml"):
         mod._assert_safe_data_dir(home_vis / "nested-run")
+
+
+def test_real_training_harness_checkpoint_dedup_ignores_unrelated_same_size_blobs(
+    tmp_path,
+):
+    """Repeated checkpoint checks on a persistent dir must match by SHA-256, not just byte size."""
+    import importlib.util
+
+    harness_path = (
+        Path(__file__).resolve().parents[2] / "benchmarks/real_training/harness.py"
+    )
+    data_dir = (tmp_path / "persistent-real-env").resolve()
+    # Pre-populate an unrelated 1 MB blob in artifacts/ to simulate prior runs.
+    unrelated = data_dir / "artifacts" / "unrelated-other-run.bin"
+    unrelated.parent.mkdir(parents=True, exist_ok=True)
+    unrelated.write_bytes(b"\xab" * (1024 * 1024))
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(harness_path),
+            "--mode",
+            "checkpoints",
+            "--checkpoint-mb",
+            "1",
+            "--data-dir",
+            str(data_dir),
+        ],
+        env=_clean_env(str(data_dir)),
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert proc.returncode == 0, f"stderr:\n{proc.stderr}\nstdout:\n{proc.stdout}"
+    assert '"passed": true' in proc.stdout
+
+    # Also verify dev.py clamps VISML_PERF_PORT when VISML_E2E_PORT > 65525.
+    dev_path = Path(__file__).resolve().parents[2] / "scripts/dev.py"
+    dev_spec = importlib.util.spec_from_file_location("dev_port_test", dev_path)
+    assert dev_spec is not None and dev_spec.loader is not None
+    dev_mod = importlib.util.module_from_spec(dev_spec)
+    dev_spec.loader.exec_module(dev_mod)
+    assert dev_mod.perf_port_from_e2e(17869) == 17879
+    assert dev_mod.perf_port_from_e2e(65530) == 65520
+    assert 1 <= dev_mod.perf_port_from_e2e(65535) <= 65535

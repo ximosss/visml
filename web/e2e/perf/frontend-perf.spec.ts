@@ -126,7 +126,7 @@ run = wandb.init(
     auto_log_gpu=False,
     settings=wandb.Settings(disable_git=True),
 )
-for s in range(${LIVE_TICKS} * 3):
+for s in range(${Math.max(400, LIVE_TICKS * 20)}):
     if sentinel.exists():
         break
     payload = {mk: round(0.8 + 0.15 * math.sin((s + idx) / 4.0), 4) for idx, mk in enumerate(metric_keys)}
@@ -259,7 +259,10 @@ test.describe('Frontend large-project rendering & live-refresh performance bench
       });
 
       fs.writeFileSync(sentinel, '1');
-      await new Promise<void>(resolve => writer.on('exit', () => resolve()));
+      if (writer.exitCode === null && writer.signalCode === null) {
+        await new Promise<void>(resolve => writer.once('exit', () => resolve()));
+      }
+      expect(writer.exitCode, 'Live writer exited unexpectedly').toBe(0);
 
       await cdp.send('HeapProfiler.collectGarbage');
       const postMem = await readCdpMetrics(cdp);
@@ -293,7 +296,7 @@ test.describe('Frontend large-project rendering & live-refresh performance bench
       expect(frameStats.frames).toBeGreaterThan(20);
       expect(frameStats.severe100Pct, `Severe frame drops (>100ms) exceeded budget: ${frameStats.severe100Pct}%`).toBeLessThan(MAX_SEVERE_JANK_PCT);
     } finally {
-      if (writer.exitCode === null) {
+      if (writer.exitCode === null && writer.signalCode === null) {
         fs.writeFileSync(sentinel, '1');
         writer.kill();
       }
