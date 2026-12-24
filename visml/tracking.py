@@ -5,11 +5,14 @@ from __future__ import annotations
 import json
 import math
 import sqlite3
+import threading
 import time
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import orjson
 
 from visml import (
@@ -56,6 +59,17 @@ _CATALOG_GATE = read_guard.KeyedGate()
 _RUNS_AGG_GATE = read_guard.KeyedGate()
 _CATALOG_CHECKPOINT_ROWS = 50_000
 _CATALOG_CHECKPOINT_INTERVAL_S = 0.5
+
+
+@dataclass(slots=True)
+class _InflightMetricQuery:
+    event: threading.Event
+    result_bytes: bytes | None = None
+    error: BaseException | None = None
+
+
+_METRIC_QUERY_LOCK = threading.Lock()
+_METRIC_QUERY_INFLIGHT: dict[tuple[str, int, str, str, str], _InflightMetricQuery] = {}
 
 _SERIES_INCREMENTAL_MAX_DELTA = metric_projection.SERIES_INCREMENTAL_MAX_DELTA
 
@@ -1487,6 +1501,297 @@ def _finalize_series_tuples(
     }
 
 
+def _finalize_columnar_series_numpy(
+    rid: str,
+    key: str,
+    rev: int,
+    chunks: list[tuple[Any, ...]],
+    tail_tuples: list[tuple[Any, ...]],
+    *,
+    x_axis: str,
+    aux_key_name: str | None,
+    aux_arrays: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray | None]],
+    range_lo: float | None,
+    range_hi: float | None,
+    max_points: int,
+    smooth: float,
+    after: int,
+    raw: bool,
+    seed_stats: tuple[int, float | None, float | None, float] | None = None,
+) -> dict[str, Any] | None:
+    """Vectorized NumPy fast-path for finite columnar chunks (+ optional small numeric tail).
+
+    Returns `None` when any chunk or tail row requires the general Python tuple path
+    (e.g., `None`, `NaN`/`Infinity`, or >2^53 JSON-encoded integers).
+    """
+    if aux_key_name is not None and aux_key_name not in aux_arrays:
+        return None
+    unpacked = metric_projection.unpack_chunks_numpy(chunks, cursor_id=0)
+    if unpacked is None:
+        return None
+    ids_arr, steps_arr, vals_arr, y_is_int = unpacked
+
+    x_is_int: np.ndarray | None = None
+    if aux_key_name is not None:
+        a_ids, a_vals, a_is_int = aux_arrays[aux_key_name]
+        valid, x_arr, x_is_int = metric_projection.align_aux_x(
+            ids_arr, a_ids, a_vals, a_is_int
+        )
+        if not bool(np.all(valid)):
+            ids_arr = ids_arr[valid]
+            steps_arr = steps_arr[valid]
+            vals_arr = vals_arr[valid]
+            if y_is_int is not None:
+                y_is_int = y_is_int[valid]
+    elif x_axis == "record":
+        x_arr = ids_arr
+    else:
+        x_arr = steps_arr
+
+    tail_meta: dict[int, tuple[str, str | None]] = {}
+    if tail_tuples:
+        t_ids_l: list[int] = []
+        t_steps_l: list[int] = []
+        t_vals_l: list[float] = []
+        t_x_l: list[float] = []
+        t_y_int_l: list[bool] = []
+        t_x_int_l: list[bool] = []
+        any_t_y_int = False
+        any_t_x_int = False
+        for tx, ty, tstep, tid, tts, tnf, tprod in tail_tuples:
+            if tnf is not None:
+                return None
+            if (
+                not isinstance(ty, (int, float))
+                or isinstance(ty, bool)
+                or not math.isfinite(ty)
+            ):
+                return None
+            if (
+                not isinstance(tx, (int, float))
+                or isinstance(tx, bool)
+                or not math.isfinite(tx)
+            ):
+                return None
+            if (
+                isinstance(ty, int) and not isinstance(ty, bool) and abs(ty) > (1 << 53)
+            ) or (
+                isinstance(tx, int) and not isinstance(tx, bool) and abs(tx) > (1 << 53)
+            ):
+                return None
+            tid_i = int(tid)
+            t_ids_l.append(tid_i)
+            t_steps_l.append(int(tstep))
+            t_vals_l.append(float(ty))
+            t_x_l.append(float(tx))
+            yi = type(ty) is int
+            xi = type(tx) is int
+            t_y_int_l.append(yi)
+            t_x_int_l.append(xi)
+            if yi:
+                any_t_y_int = True
+            if xi:
+                any_t_x_int = True
+            if tts or tprod is not None:
+                tail_meta[tid_i] = (str(tts or ""), tprod)
+
+        t_ids_arr = np.asarray(t_ids_l, dtype=np.int64)
+        t_steps_arr = np.asarray(t_steps_l, dtype=np.int64)
+        t_vals_arr = np.asarray(t_vals_l, dtype=np.float64)
+        if aux_key_name is None:
+            t_x_arr = t_ids_arr if x_axis == "record" else t_steps_arr
+        else:
+            t_x_arr = np.asarray(t_x_l, dtype=np.float64)
+
+        if ids_arr.size == 0:
+            ids_arr = t_ids_arr
+            steps_arr = t_steps_arr
+            vals_arr = t_vals_arr
+            x_arr = t_x_arr
+            y_is_int = np.asarray(t_y_int_l, dtype=np.bool_) if any_t_y_int else None
+            x_is_int = (
+                np.asarray(t_x_int_l, dtype=np.bool_)
+                if aux_key_name is not None and any_t_x_int
+                else None
+            )
+        else:
+            base_n = int(ids_arr.size)
+            ids_arr = np.concatenate((ids_arr, t_ids_arr))
+            steps_arr = np.concatenate((steps_arr, t_steps_arr))
+            vals_arr = np.concatenate((vals_arr, t_vals_arr))
+            x_arr = np.concatenate((x_arr, t_x_arr))
+            if y_is_int is not None or any_t_y_int:
+                left_yi = (
+                    y_is_int
+                    if y_is_int is not None
+                    else np.zeros(base_n, dtype=np.bool_)
+                )
+                y_is_int = np.concatenate(
+                    (left_yi, np.asarray(t_y_int_l, dtype=np.bool_))
+                )
+            if aux_key_name is not None and (x_is_int is not None or any_t_x_int):
+                left_xi = (
+                    x_is_int
+                    if x_is_int is not None
+                    else np.zeros(base_n, dtype=np.bool_)
+                )
+                x_is_int = np.concatenate(
+                    (left_xi, np.asarray(t_x_int_l, dtype=np.bool_))
+                )
+
+    if seed_stats is not None:
+        stat_count, stat_min, stat_max, stat_sum = seed_stats
+    else:
+        stat_count = 0
+        stat_min = None
+        stat_max = None
+        stat_sum = 0.0
+
+    if vals_arr.size == 0:
+        return {
+            "run_id": rid,
+            "metric_key": key,
+            "revision": rev,
+            "points": [],
+            "original_count": 0,
+            "downsampled": False,
+            "algorithm": "none",
+            "next_cursor": None,
+            "statistics": {
+                "count": stat_count,
+                "min": stat_min,
+                "max": stat_max,
+                "mean": stat_sum / stat_count if stat_count else None,
+            },
+        }
+
+    if range_lo is not None and range_hi is not None:
+        in_range: np.ndarray | None = (x_arr >= range_lo) & (x_arr <= range_hi)
+    else:
+        in_range = None
+
+    vals_for_stats = vals_arr[in_range] if in_range is not None else vals_arr
+    if vals_for_stats.size > 0:
+        stat_count += int(vals_for_stats.size)
+        stat_sum += float(vals_for_stats.sum())
+        c_min = float(vals_for_stats.min())
+        c_max = float(vals_for_stats.max())
+        if stat_min is None or c_min < stat_min:
+            stat_min = c_min
+        if stat_max is None or c_max > stat_max:
+            stat_max = c_max
+
+    if smooth > 0.0:
+        out_y_arr = metric_projection.numpy_ema(vals_arr, smooth)
+        raw_y_arr: np.ndarray | None = vals_arr
+    else:
+        out_y_arr = vals_arr
+        raw_y_arr = None
+
+    if raw and after > 0:
+        after_mask = ids_arr > after
+        sel_mask: np.ndarray | None = (
+            after_mask if in_range is None else (in_range & after_mask)
+        )
+    else:
+        sel_mask = in_range
+
+    if sel_mask is not None and not bool(np.all(sel_mask)):
+        sel_x = x_arr[sel_mask]
+        sel_y = out_y_arr[sel_mask]
+        sel_steps = steps_arr[sel_mask]
+        sel_ids = ids_arr[sel_mask]
+        sel_raw_y = raw_y_arr[sel_mask] if raw_y_arr is not None else None
+        sel_x_int = x_is_int[sel_mask] if x_is_int is not None else None
+        sel_y_int = y_is_int[sel_mask] if y_is_int is not None else None
+    else:
+        sel_x = x_arr
+        sel_y = out_y_arr
+        sel_steps = steps_arr
+        sel_ids = ids_arr
+        sel_raw_y = raw_y_arr
+        sel_x_int = x_is_int
+        sel_y_int = y_is_int
+
+    total = int(sel_ids.size)
+    if total == 0:
+        return {
+            "run_id": rid,
+            "metric_key": key,
+            "revision": rev,
+            "points": [],
+            "original_count": 0,
+            "downsampled": False,
+            "algorithm": "none",
+            "next_cursor": None,
+            "statistics": {
+                "count": stat_count,
+                "min": stat_min,
+                "max": stat_max,
+                "mean": stat_sum / stat_count if stat_count else None,
+            },
+        }
+
+    if raw:
+        take = min(total, max_points)
+        picks = list(range(take))
+        cursor: int | None = int(sel_ids[take - 1]) if take < total else None
+    else:
+        picks = metric_projection.numpy_minmax_indices(sel_y, max_points)
+        cursor = None
+
+    shown: list[dict[str, Any]] = []
+    for idx in picks:
+        rec_id = int(sel_ids[idx])
+        rec_step = int(sel_steps[idx])
+        if aux_key_name is None:
+            x_out: Any = rec_id if x_axis == "record" else rec_step
+        elif sel_x_int is not None and bool(sel_x_int[idx]):
+            x_out = int(sel_x[idx])
+        else:
+            x_out = float(sel_x[idx])
+        if smooth > 0.0:
+            y_out: Any = float(sel_y[idx])
+        elif sel_y_int is not None and bool(sel_y_int[idx]):
+            y_out = int(sel_y[idx])
+        else:
+            y_out = float(sel_y[idx])
+        meta = tail_meta.get(rec_id)
+        point: dict[str, Any] = {
+            "x": x_out,
+            "y": y_out,
+            "step": rec_step,
+            "record_id": rec_id,
+            "timestamp": meta[0] if meta is not None else "",
+        }
+        if meta is not None and meta[1] is not None:
+            point["producer_id"] = meta[1]
+        if sel_raw_y is not None:
+            point["raw_y"] = (
+                int(sel_raw_y[idx])
+                if sel_y_int is not None and bool(sel_y_int[idx])
+                else float(sel_raw_y[idx])
+            )
+        shown.append(point)
+
+    return {
+        "run_id": rid,
+        "metric_key": key,
+        "revision": rev,
+        "points": shown,
+        "original_count": total,
+        "downsampled": not raw and len(shown) < total,
+        "algorithm": "minmax" if not raw and len(shown) < total else "none",
+        "next_cursor": cursor,
+        "statistics": {
+            "count": stat_count,
+            "min": stat_min,
+            "max": stat_max,
+            "mean": stat_sum / stat_count if stat_count else None,
+        },
+    }
+
+
 def _extract_run_series_cache(
     conn,
     rid: str,
@@ -1625,257 +1930,563 @@ def metric_query(
         and max_points <= _SERIES_CACHE_MAX_POINTS
     )
 
-    with db(project, readonly=True) as conn:
-        conn.execute(
-            "BEGIN"
-        )  # One consistent read watermark for revisions AND all points.
-        run_placeholders = ",".join("?" for _ in run_ids)
-        revisions = dict(
+    sf_key: tuple[str, int, str, str, str] | None = None
+    wait_slot: _InflightMetricQuery | None = None
+    leader_slot: _InflightMetricQuery | None = None
+
+    try:
+        with db(project, readonly=True) as conn:
             conn.execute(
-                f"SELECT run_id,revision FROM vis_data_revisions WHERE run_id IN ({run_placeholders})",
-                run_ids,
+                "BEGIN"
+            )  # One consistent read watermark for revisions AND all points.
+            run_placeholders = ",".join("?" for _ in run_ids)
+            revisions = dict(
+                conn.execute(
+                    f"SELECT run_id,revision FROM vis_data_revisions WHERE run_id IN ({run_placeholders})",
+                    run_ids,
+                )
             )
-        )
-        if x_axis == "defined":
-            for state in conn.execute(
-                f"SELECT run_id,metric_defs FROM vis_run_state WHERE run_id IN ({run_placeholders})",
-                run_ids,
-            ):
-                definitions[state[0]] = orjson.loads(state[1])
-        known = {
-            r[0]
-            for r in conn.execute(
-                f"SELECT run_id FROM configs WHERE run_id IN ({run_placeholders})",
-                run_ids,
-            )
-        }
-        for rid in set(run_ids) - known:
-            if conn.execute(
-                "SELECT 1 FROM metrics WHERE run_id=? LIMIT 1", (rid,)
-            ).fetchone():
-                known.add(rid)
-        if set(run_ids) - known:
-            raise FileNotFoundError(f"Unknown runs: {sorted(set(run_ids) - known)}")
-        if producer_ids:
-            known_producers = {
+            if x_axis == "defined":
+                for state in conn.execute(
+                    f"SELECT run_id,metric_defs FROM vis_run_state WHERE run_id IN ({run_placeholders})",
+                    run_ids,
+                ):
+                    definitions[state[0]] = orjson.loads(state[1])
+            known = {
                 r[0]
                 for r in conn.execute(
-                    f"SELECT id FROM vis_run_producers WHERE run_id IN ({run_placeholders})",
+                    f"SELECT run_id FROM configs WHERE run_id IN ({run_placeholders})",
                     run_ids,
                 )
             }
-            if set(producer_ids) - known_producers:
-                raise FileNotFoundError("Unknown producer IDs for the selected runs")
-
-        axis_cache = {}
-        for rid in run_ids:
-            if x_axis == "defined":
-                compiled = compile_definitions(definitions.get(rid, {}))
-                for key in metric_keys:
-                    axis_cache[(rid, key)] = resolve_compiled_definition(
-                        compiled, key
-                    ).get("step_metric")
-            else:
-                for key in metric_keys:
-                    axis_cache[(rid, key)] = None
-
-        schema = facts.tracked_schema(conn)
-        sources = facts.series_sources(conn, schema, run_ids)
-        root = Path(db_identity[0]).parent
-        db_instance = (
-            next(iter(sources.values())).instance if sources else read_db_instance(conn)
-        )
-        prov = query_cache.Provenance(db_identity[0], db_identity[1], db_instance)
-        run_to_keys, cached_bounds = _run_query_hints(
-            root, project, prov, run_ids, metric_keys, revisions, sources
-        )
-        if use_series_cache:
-            producers_runs = {
-                rid
-                for rid in run_ids
+            for rid in set(run_ids) - known:
                 if conn.execute(
-                    "SELECT 1 FROM vis_metric_producers WHERE run_id=? LIMIT 1",
-                    (rid,),
-                ).fetchone()
-                is not None
-            }
-            publish_budget = series_cache.PublishBudget()
-            series: list[dict[str, Any]] = []
-            for rid in run_ids:
-                read_guard.check_cancelled()
-                rev = revisions.get(rid, 0)
-                if rid in run_to_keys and not run_to_keys[rid]:
-                    for key in metric_keys:
-                        series.append(_empty_series(rid, key, rev))
-                    continue
-                run_defs = definitions.get(rid, {}) if x_axis == "defined" else {}
-                run_series = _get_or_build_run_series(
-                    db_identity,
-                    conn,
-                    rid,
-                    x_axis,
-                    rev,
-                    run_defs,
-                    run_to_keys.get(rid, metric_keys),
-                    max_points,
-                    cached_bounds.get(rid),
-                    source=sources.get(rid),
-                    publish_budget=publish_budget,
-                    include_producers=rid in producers_runs,
-                )
-                for key in metric_keys:
-                    item = run_series.get(key)
-                    series.append(
-                        item if item is not None else _empty_series(rid, key, rev)
+                    "SELECT 1 FROM metrics WHERE run_id=? LIMIT 1", (rid,)
+                ).fetchone():
+                    known.add(rid)
+            if set(run_ids) - known:
+                raise FileNotFoundError(f"Unknown runs: {sorted(set(run_ids) - known)}")
+            if producer_ids:
+                known_producers = {
+                    r[0]
+                    for r in conn.execute(
+                        f"SELECT id FROM vis_run_producers WHERE run_id IN ({run_placeholders})",
+                        run_ids,
                     )
-
-            return {
-                "series": series,
-                "watermark": {rid: revisions.get(rid, 0) for rid in run_ids},
-                "x_axis": x_axis,
-                "axis_definitions": {
-                    rid: {key: axis_cache[(rid, key)] for key in metric_keys}
-                    for rid in run_ids
                 }
-                if x_axis == "defined"
-                else None,
-                "producer_ids": producer_ids,
-                "smooth": smooth,
-                "read_at": time.time(),
-            }
-
-        # Non-standard path (range filter, raw cursor pagination, or producer-scoped runs).
-        cache_key = "metrics:" + digest(
-            [
-                "query-v4",
-                run_ids,
-                metric_keys,
-                x_axis,
-                range,
-                max_points,
-                smooth,
-                after,
-                raw,
-                producer_ids,
-            ]
-        )
-        watermark = digest(
-            [
-                {
-                    rid: (
-                        revisions.get(rid, 0),
-                        sources[rid].generation if rid in sources else 0,
-                        sources[rid].mutation if rid in sources else -1,
+                if set(producer_ids) - known_producers:
+                    raise FileNotFoundError(
+                        "Unknown producer IDs for the selected runs"
                     )
-                    for rid in run_ids
-                },
-                definitions if x_axis == "defined" else {},
-            ]
-        )
-        if schema and prov.valid:
-            cached_result = query_cache.read_blob(
-                root, project, prov, cache_key, watermark
-            )
-            if cached_result is not None:
-                return cached_result
-        points: dict[tuple[str, str], list[tuple[Any, ...]]] = {
-            (rid, key): [] for rid in run_ids for key in metric_keys
-        }
-        seed_stats: dict[
-            tuple[str, str], tuple[int, float | None, float | None, float]
-        ] = {}
-        runs_need_sort: set[str] = set()
 
-        for rid in run_ids:
-            run_keys = run_to_keys.get(rid, metric_keys)
-            if not run_keys:
-                continue
-            fetch_keys = sorted(
-                set(run_keys)
-                | {"_timestamp"}
-                | {axis_cache[(rid, key)] for key in run_keys if axis_cache[(rid, key)]}
+            axis_cache = {}
+            for rid in run_ids:
+                if x_axis == "defined":
+                    compiled = compile_definitions(definitions.get(rid, {}))
+                    for key in metric_keys:
+                        axis_cache[(rid, key)] = resolve_compiled_definition(
+                            compiled, key
+                        ).get("step_metric")
+                else:
+                    for key in metric_keys:
+                        axis_cache[(rid, key)] = None
+
+            schema = facts.tracked_schema(conn)
+            sources = facts.series_sources(conn, schema, run_ids)
+            root = Path(db_identity[0]).parent
+            db_instance = (
+                next(iter(sources.values())).instance
+                if sources
+                else read_db_instance(conn)
             )
-            key_to_idx = {key: idx for idx, key in enumerate(fetch_keys)}
-            ts_idx = key_to_idx["_timestamp"]
-            key_specs = [
-                (
-                    key,
-                    key_to_idx[key],
-                    axis_cache[(rid, key)],
-                    key_to_idx[axis_cache[(rid, key)]]
-                    if axis_cache[(rid, key)]
-                    else None,
-                    points[(rid, key)],
-                )
-                for key in run_keys
-            ]
-            paths = ["$." + json.dumps(key, ensure_ascii=False) for key in fetch_keys]
-            extract_paths = paths if len(paths) >= 2 else [paths[0], paths[0]]
-            extract_expr = (
-                "json_extract(m.metrics," + ",".join("?" for _ in extract_paths) + ")"
+            prov = query_cache.Provenance(db_identity[0], db_identity[1], db_instance)
+            run_to_keys, cached_bounds = _run_query_hints(
+                root, project, prov, run_ids, metric_keys, revisions, sources
             )
-            has_producers = (
-                producer_ids is not None
-                or conn.execute(
-                    "SELECT 1 FROM vis_metric_producers WHERE run_id=? LIMIT 1",
-                    (rid,),
-                ).fetchone()
-                is not None
-            )
-            col_watermark = 0
-            if not has_producers and schema:
-                run_mut = sources[rid].mutation if rid in sources else 0
-                col_watermark = columnar.read_chunk_watermark(
-                    conn, rid, mut_seq=run_mut
-                )
-            if col_watermark > 0:
-                needed_col_keys: set[str] = set(run_keys)
-                if x_axis == "timestamp":
-                    needed_col_keys.add(columnar.TS_KEY)
-                elif x_axis == "defined":
-                    for k in run_keys:
-                        ax = axis_cache[(rid, k)]
-                        if ax:
-                            needed_col_keys.add(ax)
-                can_prune_step = x_axis == "step" and range is not None and not smooth
-                can_skip_prefix = (
-                    raw
-                    and not smooth
-                    and after > 0
-                    and range is None
-                    and x_axis in ("step", "record")
-                )
-                if can_skip_prefix:
-                    prefix_stats = columnar.read_chunk_stats_up_to(
+            if use_series_cache:
+                producers_runs = {
+                    rid
+                    for rid in run_ids
+                    if conn.execute(
+                        "SELECT 1 FROM vis_metric_producers WHERE run_id=? LIMIT 1",
+                        (rid,),
+                    ).fetchone()
+                    is not None
+                }
+                publish_budget = series_cache.PublishBudget()
+                series: list[dict[str, Any]] = []
+                for rid in run_ids:
+                    read_guard.check_cancelled()
+                    rev = revisions.get(rid, 0)
+                    if rid in run_to_keys and not run_to_keys[rid]:
+                        for key in metric_keys:
+                            series.append(_empty_series(rid, key, rev))
+                        continue
+                    run_defs = definitions.get(rid, {}) if x_axis == "defined" else {}
+                    run_series = _get_or_build_run_series(
+                        db_identity,
                         conn,
                         rid,
-                        run_keys,
-                        max_last_id=min(after, col_watermark),
+                        x_axis,
+                        rev,
+                        run_defs,
+                        run_to_keys.get(rid, metric_keys),
+                        max_points,
+                        cached_bounds.get(rid),
+                        source=sources.get(rid),
+                        publish_budget=publish_budget,
+                        include_producers=rid in producers_runs,
                     )
-                    for p_key, p_st in prefix_stats.items():
-                        seed_stats[(rid, p_key)] = p_st
-                chunks_by_key = columnar.read_chunks_raw(
-                    conn,
-                    rid,
-                    needed_col_keys,
-                    after_id=after if can_skip_prefix else 0,
-                    max_id=col_watermark,
-                    step_lo=range[0] if can_prune_step and range else None,
-                    step_hi=range[1] if can_prune_step and range else None,
+                    for key in metric_keys:
+                        item = run_series.get(key)
+                        series.append(
+                            item if item is not None else _empty_series(rid, key, rev)
+                        )
+
+                return {
+                    "series": series,
+                    "watermark": {rid: revisions.get(rid, 0) for rid in run_ids},
+                    "x_axis": x_axis,
+                    "axis_definitions": {
+                        rid: {key: axis_cache[(rid, key)] for key in metric_keys}
+                        for rid in run_ids
+                    }
+                    if x_axis == "defined"
+                    else None,
+                    "producer_ids": producer_ids,
+                    "smooth": smooth,
+                    "read_at": time.time(),
+                }
+
+            # Non-standard path (range filter, raw cursor pagination, or producer-scoped runs).
+            cache_key = "metrics:" + digest(
+                [
+                    "query-v4",
+                    run_ids,
+                    metric_keys,
+                    x_axis,
+                    range,
+                    max_points,
+                    smooth,
+                    after,
+                    raw,
+                    producer_ids,
+                ]
+            )
+            watermark = digest(
+                [
+                    {
+                        rid: (
+                            revisions.get(rid, 0),
+                            sources[rid].generation if rid in sources else 0,
+                            sources[rid].mutation if rid in sources else -1,
+                        )
+                        for rid in run_ids
+                    },
+                    definitions if x_axis == "defined" else {},
+                ]
+            )
+            if schema and prov.valid:
+                cached_result = query_cache.read_blob(
+                    root, project, prov, cache_key, watermark
                 )
-                aux_x_map: dict[str, dict[int, float | int]] = {}
-                aux_needed: set[str] = set()
-                if x_axis == "timestamp":
-                    aux_needed.add(columnar.TS_KEY)
-                elif x_axis == "defined":
-                    aux_needed.update(
-                        ax for k in run_keys if (ax := axis_cache[(rid, k)]) is not None
+                if cached_result is not None:
+                    return cached_result
+
+                # Coalesce identical concurrent cache-miss queries so followers release
+                # the SQLite readonly lease immediately instead of duplicating scan + EMA.
+                sf_key = (
+                    db_identity[0],
+                    db_identity[1],
+                    db_instance,
+                    cache_key,
+                    watermark,
+                )
+                with _METRIC_QUERY_LOCK:
+                    existing_slot = _METRIC_QUERY_INFLIGHT.get(sf_key)
+                    if existing_slot is not None:
+                        wait_slot = existing_slot
+                    else:
+                        leader_slot = _InflightMetricQuery(event=threading.Event())
+                        _METRIC_QUERY_INFLIGHT[sf_key] = leader_slot
+
+            points: dict[tuple[str, str], list[tuple[Any, ...]]] = {
+                (rid, key): [] for rid in run_ids for key in metric_keys
+            }
+            seed_stats: dict[
+                tuple[str, str], tuple[int, float | None, float | None, float]
+            ] = {}
+            runs_need_sort: set[str] = set()
+            runs_need_producers: set[str] = set()
+            run_raw_chunks: dict[
+                str,
+                tuple[
+                    dict[str, list[tuple[Any, ...]]],
+                    list[str],
+                ],
+            ] = {}
+
+            if wait_slot is None:
+                for rid in run_ids:
+                    run_keys = run_to_keys.get(rid, metric_keys)
+                    if not run_keys:
+                        continue
+                    fetch_keys = sorted(
+                        set(run_keys)
+                        | {"_timestamp"}
+                        | {
+                            axis_cache[(rid, key)]
+                            for key in run_keys
+                            if axis_cache[(rid, key)]
+                        }
                     )
-                for ak in aux_needed:
+                    key_to_idx = {key: idx for idx, key in enumerate(fetch_keys)}
+                    ts_idx = key_to_idx["_timestamp"]
+                    key_specs = [
+                        (
+                            key,
+                            key_to_idx[key],
+                            axis_cache[(rid, key)],
+                            key_to_idx[axis_cache[(rid, key)]]
+                            if axis_cache[(rid, key)]
+                            else None,
+                            points[(rid, key)],
+                        )
+                        for key in run_keys
+                    ]
+                    paths = [
+                        "$." + json.dumps(key, ensure_ascii=False) for key in fetch_keys
+                    ]
+                    extract_paths = paths if len(paths) >= 2 else [paths[0], paths[0]]
+                    extract_expr = (
+                        "json_extract(m.metrics,"
+                        + ",".join("?" for _ in extract_paths)
+                        + ")"
+                    )
+                    has_producers = (
+                        producer_ids is not None
+                        or conn.execute(
+                            "SELECT 1 FROM vis_metric_producers WHERE run_id=? LIMIT 1",
+                            (rid,),
+                        ).fetchone()
+                        is not None
+                    )
+                    col_watermark = 0
+                    if producer_ids is None and schema:
+                        run_mut = sources[rid].mutation if rid in sources else 0
+                        col_watermark = columnar.read_chunk_watermark(
+                            conn, rid, mut_seq=run_mut
+                        )
+                    if col_watermark > 0:
+                        if has_producers:
+                            runs_need_producers.add(rid)
+                        needed_col_keys: set[str] = set(run_keys)
+                        if x_axis == "timestamp":
+                            needed_col_keys.add(columnar.TS_KEY)
+                        elif x_axis == "defined":
+                            for k in run_keys:
+                                ax = axis_cache[(rid, k)]
+                                if ax:
+                                    needed_col_keys.add(ax)
+                        can_prune_step = (
+                            x_axis == "step" and range is not None and not smooth
+                        )
+                        can_skip_prefix = (
+                            raw
+                            and not smooth
+                            and after > 0
+                            and range is None
+                            and x_axis in ("step", "record")
+                        )
+                        if can_skip_prefix:
+                            prefix_stats = columnar.read_chunk_stats_up_to(
+                                conn,
+                                rid,
+                                run_keys,
+                                max_last_id=min(after, col_watermark),
+                            )
+                            for p_key, p_st in prefix_stats.items():
+                                seed_stats[(rid, p_key)] = p_st
+                        chunks_by_key = columnar.read_chunks_raw(
+                            conn,
+                            rid,
+                            needed_col_keys,
+                            after_id=after if can_skip_prefix else 0,
+                            max_id=col_watermark,
+                            step_lo=range[0] if can_prune_step and range else None,
+                            step_hi=range[1] if can_prune_step and range else None,
+                        )
+                        # Defer zlib decompression + EMA + downsampling until AFTER
+                        # releasing the SQLite readonly connection.
+                        run_raw_chunks[rid] = (chunks_by_key, list(run_keys))
+                        max_row = conn.execute(
+                            "SELECT MAX(id) FROM metrics WHERE run_id=?", (rid,)
+                        ).fetchone()
+                        actual_max_id = int(max_row[0] or 0) if max_row else 0
+                        if actual_max_id <= col_watermark:
+                            continue
+                        # Only scan the small unchunked tail above col_watermark.
+                        if has_producers:
+                            query = (
+                                "SELECT m.id,m.step,m.timestamp,p.producer_id,"
+                                "CASE WHEN instr(m.metrics,'null')>0 THEN m.metrics ELSE NULL END,"
+                                f"CASE WHEN instr(m.metrics,'null')>0 THEN NULL ELSE {extract_expr} END"
+                                " FROM metrics AS m LEFT JOIN vis_metric_producers AS p"
+                                " ON p.log_id=m.log_id AND p.run_id=m.run_id"
+                                " WHERE m.run_id=? AND m.id>? ORDER BY m.id"
+                            )
+                        else:
+                            query = (
+                                "SELECT m.id,m.step,m.timestamp,NULL,"
+                                "CASE WHEN instr(m.metrics,'null')>0 THEN m.metrics ELSE NULL END,"
+                                f"CASE WHEN instr(m.metrics,'null')>0 THEN NULL ELSE {extract_expr} END"
+                                " FROM metrics AS m WHERE m.run_id=? AND m.id>? ORDER BY m.id"
+                            )
+                        q_args: tuple[Any, ...] = (*extract_paths, rid, col_watermark)
+                        id_ordered = True
+                    else:
+                        bounds = cached_bounds.get(rid)
+                        use_pk_scan = (
+                            not has_producers
+                            and bounds is not None
+                            and isinstance(bounds.get("min_id"), int)
+                            and isinstance(bounds.get("max_id"), int)
+                            and bounds["max_id"] >= bounds["min_id"]
+                            and (bounds["max_id"] - bounds["min_id"] + 1)
+                            <= max(bounds.get("n", 0) * 4, 10000)
+                        )
+                        if has_producers:
+                            query = (
+                                "SELECT m.id,m.step,m.timestamp,p.producer_id,"
+                                "CASE WHEN instr(m.metrics,'null')>0 THEN m.metrics ELSE NULL END,"
+                                f"CASE WHEN instr(m.metrics,'null')>0 THEN NULL ELSE {extract_expr} END"
+                                " FROM metrics AS m LEFT JOIN vis_metric_producers AS p"
+                                " ON p.log_id=m.log_id AND p.run_id=m.run_id WHERE m.run_id=?"
+                                + (
+                                    " AND p.producer_id IN (SELECT value FROM json_each(?))"
+                                    if producer_ids
+                                    else ""
+                                )
+                                + " ORDER BY m.id"
+                            )
+                            q_args = (
+                                *extract_paths,
+                                rid,
+                                *([dumps(producer_ids)] if producer_ids else []),
+                            )
+                            id_ordered = True
+                        elif use_pk_scan and bounds is not None:
+                            query = (
+                                "SELECT m.id,m.step,m.timestamp,NULL,"
+                                "CASE WHEN instr(m.metrics,'null')>0 THEN m.metrics ELSE NULL END,"
+                                f"CASE WHEN instr(m.metrics,'null')>0 THEN NULL ELSE {extract_expr} END"
+                                " FROM metrics AS m NOT INDEXED WHERE m.id BETWEEN ? AND ? AND m.run_id=? ORDER BY m.id"
+                            )
+                            q_args = (
+                                *extract_paths,
+                                bounds["min_id"],
+                                bounds["max_id"],
+                                rid,
+                            )
+                            id_ordered = True
+                        else:
+                            query = (
+                                "SELECT m.id,m.step,m.timestamp,NULL,"
+                                "CASE WHEN instr(m.metrics,'null')>0 THEN m.metrics ELSE NULL END,"
+                                f"CASE WHEN instr(m.metrics,'null')>0 THEN NULL ELSE {extract_expr} END"
+                                " FROM metrics AS m WHERE m.run_id=? ORDER BY m.step"
+                            )
+                            q_args = (*extract_paths, rid)
+                            id_ordered = False
+
+                    last_id = -1
+                    cursor = conn.execute(query, q_args)
+                    while True:
+                        read_guard.check_cancelled()
+                        batch_rows = cursor.fetchmany(2048)
+                        if not batch_rows:
+                            break
+                        for row in batch_rows:
+                            (
+                                rec_id,
+                                rec_step,
+                                rec_ts,
+                                rec_prod,
+                                raw_metrics,
+                                vals_json,
+                            ) = (
+                                row[0],
+                                row[1],
+                                row[2],
+                                row[3],
+                                row[4],
+                                row[5],
+                            )
+                            if not id_ordered:
+                                if rec_id < last_id:
+                                    runs_need_sort.add(rid)
+                                last_id = rec_id
+                            if raw_metrics is not None:
+                                values = orjson.loads(raw_metrics)
+                                for key, _, axis_name, _, bucket in key_specs:
+                                    if key not in values:
+                                        continue
+                                    if x_axis == "timestamp":
+                                        x = values.get("_timestamp")
+                                        if not isinstance(x, (int, float)):
+                                            x = datetime.fromisoformat(
+                                                rec_ts
+                                            ).timestamp()
+                                    elif x_axis == "record":
+                                        x = rec_id
+                                    elif x_axis == "defined":
+                                        x = (
+                                            values.get(axis_name)
+                                            if axis_name
+                                            else rec_step
+                                        )
+                                        if x is None:
+                                            continue
+                                    else:
+                                        x = rec_step
+                                    if (
+                                        not isinstance(x, (int, float))
+                                        or isinstance(x, bool)
+                                        or not math.isfinite(x)
+                                    ):
+                                        continue
+                                    value = values[key]
+                                    nonfinite = (
+                                        value
+                                        if isinstance(value, str)
+                                        and value in ("NaN", "Infinity", "-Infinity")
+                                        else None
+                                    )
+                                    if nonfinite:
+                                        value = None
+                                    if isinstance(value, bool) or not isinstance(
+                                        value, (int, float)
+                                    ):
+                                        if value is not None:
+                                            continue
+                                    bucket.append(
+                                        (
+                                            x,
+                                            value,
+                                            rec_step,
+                                            rec_id,
+                                            rec_ts,
+                                            nonfinite,
+                                            rec_prod,
+                                        )
+                                    )
+                            else:
+                                extracted = orjson.loads(vals_json)
+                                for (
+                                    _,
+                                    k_idx,
+                                    axis_name,
+                                    axis_idx,
+                                    bucket,
+                                ) in key_specs:
+                                    value = extracted[k_idx]
+                                    if value is None:
+                                        continue
+                                    if x_axis == "timestamp":
+                                        x = extracted[ts_idx]
+                                        if not isinstance(x, (int, float)):
+                                            x = datetime.fromisoformat(
+                                                rec_ts
+                                            ).timestamp()
+                                    elif x_axis == "record":
+                                        x = rec_id
+                                    elif x_axis == "defined":
+                                        x = (
+                                            extracted[axis_idx]
+                                            if axis_idx is not None
+                                            else rec_step
+                                        )
+                                        if x is None:
+                                            continue
+                                    else:
+                                        x = rec_step
+                                    if (
+                                        not isinstance(x, (int, float))
+                                        or isinstance(x, bool)
+                                        or not math.isfinite(x)
+                                    ):
+                                        continue
+                                    nonfinite = (
+                                        value
+                                        if isinstance(value, str)
+                                        and value in ("NaN", "Infinity", "-Infinity")
+                                        else None
+                                    )
+                                    if nonfinite:
+                                        value = None
+                                    elif isinstance(value, bool) or not isinstance(
+                                        value, (int, float)
+                                    ):
+                                        continue
+                                    bucket.append(
+                                        (
+                                            x,
+                                            value,
+                                            rec_step,
+                                            rec_id,
+                                            rec_ts,
+                                            nonfinite,
+                                            rec_prod,
+                                        )
+                                    )
+
+        if wait_slot is not None:
+            while not wait_slot.event.wait(0.05):
+                read_guard.check_cancelled()
+            if wait_slot.result_bytes is not None:
+                return orjson.loads(wait_slot.result_bytes)
+            if wait_slot.error is not None and not isinstance(
+                wait_slot.error, read_guard.ReadCancelled
+            ):
+                raise wait_slot.error
+            return metric_query(
+                project,
+                run_ids,
+                metric_keys,
+                x_axis=x_axis,
+                range=range,
+                max_points=max_points,
+                smooth=smooth,
+                after=after,
+                raw=raw,
+                producer_ids=producer_ids,
+            )
+
+        # Release the SQLite readonly connection and WAL read-mark BEFORE running
+        # chunk decompression, NumPy/Python sorting, EMA smoothing, and downsampling
+        # so concurrent writers and background WAL checkpoints are never starved.
+        range_lo = range[0] if range else None
+        range_hi = range[1] if range else None
+        precomputed_series: dict[tuple[str, str], dict[str, Any]] = {}
+
+        for rid, (chunks_by_key, run_keys) in run_raw_chunks.items():
+            aux_arrays: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray | None]] = {}
+            aux_dict_cache: dict[str, dict[int, float | int]] = {}
+            aux_needed: set[str] = set()
+            if x_axis == "timestamp":
+                aux_needed.add(columnar.TS_KEY)
+            elif x_axis == "defined":
+                aux_needed.update(
+                    ax for k in run_keys if (ax := axis_cache[(rid, k)]) is not None
+                )
+            for ak in aux_needed:
+                ak_chunks = chunks_by_key.get(ak, [])
+                built = metric_projection.build_aux_x_arrays(ak_chunks)
+                if built is not None:
+                    aux_arrays[ak] = built
+                else:
                     amap: dict[int, float | int] = {}
-                    for _, _, pc, _, _, _, _, codec, payload in chunks_by_key.get(
-                        ak, ()
-                    ):
+                    for _, _, pc, _, _, _, _, codec, payload in ak_chunks:
                         read_guard.check_cancelled()
                         c_ids, _, c_vals, c_tags = columnar.unpack_chunk(
                             codec, payload, pc
@@ -1890,328 +2501,213 @@ def metric_query(
                                     amap[int(raw_id)] = float(c_vals[i])
                                 elif tg == 1:
                                     amap[int(raw_id)] = int(c_vals[i])
-                    aux_x_map[ak] = amap
-                for key in run_keys:
-                    read_guard.check_cancelled()
-                    bucket = points[(rid, key)]
-                    ax_map: dict[int, float | int] | None = None
-                    if x_axis == "timestamp":
-                        ax_map = aux_x_map.get(columnar.TS_KEY, {})
-                    elif x_axis == "defined":
-                        ax_name = axis_cache[(rid, key)]
-                        if ax_name:
-                            ax_map = aux_x_map.get(ax_name, {})
-                    for _, _, pc, _, _, _, _, codec, payload in chunks_by_key.get(
-                        key, ()
-                    ):
+                    aux_dict_cache[ak] = amap
+
+            def _aux_dict(
+                ak: str,
+                _cache: dict[str, dict[int, float | int]] = aux_dict_cache,
+                _arrs: dict[
+                    str, tuple[np.ndarray, np.ndarray, np.ndarray | None]
+                ] = aux_arrays,
+            ) -> dict[int, float | int]:
+                d = _cache.get(ak)
+                if d is not None:
+                    return d
+                arr_t = _arrs.get(ak)
+                if arr_t is None:
+                    return {}
+                a_ids, a_vals, a_is_int = arr_t
+                if a_is_int is None:
+                    d = dict(zip(a_ids.tolist(), a_vals.tolist(), strict=False))
+                else:
+                    d = {
+                        rid_i: (int(v) if is_i else float(v))
+                        for rid_i, v, is_i in zip(
+                            a_ids.tolist(),
+                            a_vals.tolist(),
+                            a_is_int.tolist(),
+                            strict=False,
+                        )
+                    }
+                _cache[ak] = d
+                return d
+
+            for key in run_keys:
+                read_guard.check_cancelled()
+                key_chunks = chunks_by_key.get(key, [])
+                tail_tuples = points[(rid, key)]
+                aux_key_name: str | None = None
+                if x_axis == "timestamp":
+                    aux_key_name = columnar.TS_KEY
+                elif x_axis == "defined":
+                    aux_key_name = axis_cache[(rid, key)]
+
+                if key_chunks:
+                    fast = _finalize_columnar_series_numpy(
+                        rid,
+                        key,
+                        revisions.get(rid, 0),
+                        key_chunks,
+                        tail_tuples,
+                        x_axis=x_axis,
+                        aux_key_name=aux_key_name,
+                        aux_arrays=aux_arrays,
+                        range_lo=range_lo,
+                        range_hi=range_hi,
+                        max_points=max_points,
+                        smooth=smooth,
+                        after=after,
+                        raw=raw,
+                        seed_stats=seed_stats.get((rid, key)),
+                    )
+                    if fast is not None:
+                        precomputed_series[(rid, key)] = fast
+                        continue
+
+                    # Fallback for nonfinite / None / bigint JSON chunks: decode chunks
+                    # ahead of any unchunked tail rows and let _finalize_series_tuples run.
+                    chunk_tuples: list[tuple[Any, ...]] = []
+                    ax_map = (
+                        _aux_dict(aux_key_name) if aux_key_name is not None else None
+                    )
+                    for _, _, pc, _, _, _, _, codec, payload in key_chunks:
                         c_ids, c_steps, c_vals, c_tags = columnar.unpack_chunk(
                             codec, payload, pc
                         )
-                        if ax_map is None and c_tags is None:
-                            if x_axis == "record":
-                                for i, raw_id in enumerate(c_ids):
-                                    rec_id = int(raw_id)
-                                    bucket.append(
-                                        (
-                                            rec_id,
-                                            float(c_vals[i]),
-                                            int(c_steps[i]),
-                                            rec_id,
-                                            "",
-                                            None,
-                                            None,
-                                        )
-                                    )
+                        for i, raw_id in enumerate(c_ids):
+                            rec_id = int(raw_id)
+                            rec_step = int(c_steps[i])
+                            if ax_map is not None:
+                                xv = ax_map.get(rec_id)
+                                if xv is None:
+                                    continue
+                                x_out: Any = xv
+                            elif x_axis == "record":
+                                x_out = rec_id
                             else:
-                                for i, raw_id in enumerate(c_ids):
-                                    rec_step = int(c_steps[i])
-                                    bucket.append(
-                                        (
-                                            rec_step,
-                                            float(c_vals[i]),
-                                            rec_step,
-                                            int(raw_id),
-                                            "",
-                                            None,
-                                            None,
-                                        )
-                                    )
-                        else:
-                            for i, raw_id in enumerate(c_ids):
-                                rec_id = int(raw_id)
-                                rec_step = int(c_steps[i])
-                                if ax_map is not None:
-                                    xv = ax_map.get(rec_id)
-                                    if xv is None:
-                                        continue
-                                    x_out: Any = xv
-                                elif x_axis == "record":
-                                    x_out = rec_id
-                                else:
-                                    x_out = rec_step
-                                if c_tags is None:
-                                    v_out: Any = float(c_vals[i])
-                                    nf_out: str | None = None
-                                else:
-                                    v_out, nf_out = columnar.decode_point_value(
-                                        c_vals[i], c_tags[i]
-                                    )
-                                bucket.append(
-                                    (
-                                        x_out,
-                                        v_out,
-                                        rec_step,
-                                        rec_id,
-                                        "",
-                                        nf_out,
-                                        None,
-                                    )
+                                x_out = rec_step
+                            if c_tags is None:
+                                v_out: Any = float(c_vals[i])
+                                nf_out: str | None = None
+                            else:
+                                v_out, nf_out = columnar.decode_point_value(
+                                    c_vals[i], c_tags[i]
                                 )
-                max_row = conn.execute(
-                    "SELECT MAX(id) FROM metrics WHERE run_id=?", (rid,)
-                ).fetchone()
-                actual_max_id = int(max_row[0] or 0) if max_row else 0
-                if actual_max_id <= col_watermark:
-                    continue
-                # Only scan the small unchunked tail above col_watermark.
-                query = (
-                    "SELECT m.id,m.step,m.timestamp,NULL,"
-                    "CASE WHEN instr(m.metrics,'null')>0 THEN m.metrics ELSE NULL END,"
-                    f"CASE WHEN instr(m.metrics,'null')>0 THEN NULL ELSE {extract_expr} END"
-                    " FROM metrics AS m WHERE m.run_id=? AND m.id>? ORDER BY m.id"
-                )
-                q_args = (*extract_paths, rid, col_watermark)
-                id_ordered = True
-            else:
-                bounds = cached_bounds.get(rid)
-                use_pk_scan = (
-                    not has_producers
-                    and bounds is not None
-                    and isinstance(bounds.get("min_id"), int)
-                    and isinstance(bounds.get("max_id"), int)
-                    and bounds["max_id"] >= bounds["min_id"]
-                    and (bounds["max_id"] - bounds["min_id"] + 1)
-                    <= max(bounds.get("n", 0) * 4, 10000)
-                )
-                if has_producers:
-                    query = (
-                        "SELECT m.id,m.step,m.timestamp,p.producer_id,"
-                        "CASE WHEN instr(m.metrics,'null')>0 THEN m.metrics ELSE NULL END,"
-                        f"CASE WHEN instr(m.metrics,'null')>0 THEN NULL ELSE {extract_expr} END"
-                        " FROM metrics AS m LEFT JOIN vis_metric_producers AS p"
-                        " ON p.log_id=m.log_id AND p.run_id=m.run_id WHERE m.run_id=?"
-                        + (
-                            " AND p.producer_id IN (SELECT value FROM json_each(?))"
-                            if producer_ids
-                            else ""
-                        )
-                        + " ORDER BY m.id"
-                    )
-                    q_args = (
-                        *extract_paths,
-                        rid,
-                        *([dumps(producer_ids)] if producer_ids else []),
-                    )
-                    id_ordered = True
-                elif use_pk_scan and bounds is not None:
-                    query = (
-                        "SELECT m.id,m.step,m.timestamp,NULL,"
-                        "CASE WHEN instr(m.metrics,'null')>0 THEN m.metrics ELSE NULL END,"
-                        f"CASE WHEN instr(m.metrics,'null')>0 THEN NULL ELSE {extract_expr} END"
-                        " FROM metrics AS m NOT INDEXED WHERE m.id BETWEEN ? AND ? AND m.run_id=? ORDER BY m.id"
-                    )
-                    q_args = (*extract_paths, bounds["min_id"], bounds["max_id"], rid)
-                    id_ordered = True
-                else:
-                    query = (
-                        "SELECT m.id,m.step,m.timestamp,NULL,"
-                        "CASE WHEN instr(m.metrics,'null')>0 THEN m.metrics ELSE NULL END,"
-                        f"CASE WHEN instr(m.metrics,'null')>0 THEN NULL ELSE {extract_expr} END"
-                        " FROM metrics AS m WHERE m.run_id=? ORDER BY m.step"
-                    )
-                    q_args = (*extract_paths, rid)
-                    id_ordered = False
+                            chunk_tuples.append(
+                                (
+                                    x_out,
+                                    v_out,
+                                    rec_step,
+                                    rec_id,
+                                    "",
+                                    nf_out,
+                                    None,
+                                )
+                            )
+                    if tail_tuples:
+                        chunk_tuples.extend(tail_tuples)
+                    points[(rid, key)] = chunk_tuples
 
-            last_id = -1
-            cursor = conn.execute(query, q_args)
-            while True:
-                read_guard.check_cancelled()
-                batch_rows = cursor.fetchmany(2048)
-                if not batch_rows:
-                    break
-                for row in batch_rows:
-                    rec_id, rec_step, rec_ts, rec_prod, raw_metrics, vals_json = (
-                        row[0],
-                        row[1],
-                        row[2],
-                        row[3],
-                        row[4],
-                        row[5],
-                    )
-                    if not id_ordered:
-                        if rec_id < last_id:
-                            runs_need_sort.add(rid)
-                        last_id = rec_id
-                    if raw_metrics is not None:
-                        values = orjson.loads(raw_metrics)
-                        for key, _, axis_name, _, bucket in key_specs:
-                            if key not in values:
-                                continue
-                            if x_axis == "timestamp":
-                                x = values.get("_timestamp")
-                                if not isinstance(x, (int, float)):
-                                    x = datetime.fromisoformat(rec_ts).timestamp()
-                            elif x_axis == "record":
-                                x = rec_id
-                            elif x_axis == "defined":
-                                x = values.get(axis_name) if axis_name else rec_step
-                                if x is None:
-                                    continue
-                            else:
-                                x = rec_step
-                            if (
-                                not isinstance(x, (int, float))
-                                or isinstance(x, bool)
-                                or not math.isfinite(x)
-                            ):
-                                continue
-                            value = values[key]
-                            nonfinite = (
-                                value
-                                if isinstance(value, str)
-                                and value in ("NaN", "Infinity", "-Infinity")
-                                else None
-                            )
-                            if nonfinite:
-                                value = None
-                            if isinstance(value, bool) or not isinstance(
-                                value, (int, float)
-                            ):
-                                if value is not None:
-                                    continue
-                            bucket.append(
-                                (
-                                    x,
-                                    value,
-                                    rec_step,
-                                    rec_id,
-                                    rec_ts,
-                                    nonfinite,
-                                    rec_prod,
-                                )
-                            )
-                    else:
-                        extracted = orjson.loads(vals_json)
-                        for _, k_idx, axis_name, axis_idx, bucket in key_specs:
-                            value = extracted[k_idx]
-                            if value is None:
-                                continue
-                            if x_axis == "timestamp":
-                                x = extracted[ts_idx]
-                                if not isinstance(x, (int, float)):
-                                    x = datetime.fromisoformat(rec_ts).timestamp()
-                            elif x_axis == "record":
-                                x = rec_id
-                            elif x_axis == "defined":
-                                x = (
-                                    extracted[axis_idx]
-                                    if axis_idx is not None
-                                    else rec_step
-                                )
-                                if x is None:
-                                    continue
-                            else:
-                                x = rec_step
-                            if (
-                                not isinstance(x, (int, float))
-                                or isinstance(x, bool)
-                                or not math.isfinite(x)
-                            ):
-                                continue
-                            nonfinite = (
-                                value
-                                if isinstance(value, str)
-                                and value in ("NaN", "Infinity", "-Infinity")
-                                else None
-                            )
-                            if nonfinite:
-                                value = None
-                            elif isinstance(value, bool) or not isinstance(
-                                value, (int, float)
-                            ):
-                                continue
-                            bucket.append(
-                                (
-                                    x,
-                                    value,
-                                    rec_step,
-                                    rec_id,
-                                    rec_ts,
-                                    nonfinite,
-                                    rec_prod,
-                                )
-                            )
-    # Release the SQLite readonly connection and WAL read-mark BEFORE running
-    # pure-Python sorting, EMA smoothing, and downsampling so concurrent writers
-    # and background WAL checkpoints are never starved by CPU post-processing.
-    range_lo = range[0] if range else None
-    range_hi = range[1] if range else None
-    series = []
-    for (rid, key), source in points.items():
-        if rid in runs_need_sort and source:
-            source.sort(key=lambda t: t[3])
-        series.append(
-            _finalize_series_tuples(
-                rid,
-                key,
-                revisions.get(rid, 0),
-                source,
-                range_lo=range_lo,
-                range_hi=range_hi,
-                max_points=max_points,
-                smooth=smooth,
-                after=after,
-                raw=raw,
-                seed_stats=seed_stats.get((rid, key)),
+        series = []
+        for (rid, key), source in points.items():
+            done_item = precomputed_series.get((rid, key))
+            if done_item is not None:
+                series.append(done_item)
+                continue
+            if rid in runs_need_sort and source:
+                source.sort(key=lambda t: t[3])
+            series.append(
+                _finalize_series_tuples(
+                    rid,
+                    key,
+                    revisions.get(rid, 0),
+                    source,
+                    range_lo=range_lo,
+                    range_hi=range_hi,
+                    max_points=max_points,
+                    smooth=smooth,
+                    after=after,
+                    raw=raw,
+                    seed_stats=seed_stats.get((rid, key)),
+                )
             )
-        )
-    missing_ts_ids = [
-        int(pt["record_id"])
-        for s_item in series
-        for pt in s_item["points"]
-        if not pt["timestamp"]
-    ]
-    if missing_ts_ids:
-        with db(project, readonly=True) as ts_conn:
-            ts_lookup = columnar.lookup_timestamps(ts_conn, missing_ts_ids)
-        for s_item in series:
-            for pt in s_item["points"]:
-                if not pt["timestamp"]:
-                    pt["timestamp"] = ts_lookup.get(int(pt["record_id"]), "")
-    result = {
-        "series": series,
-        "watermark": {rid: revisions.get(rid, 0) for rid in run_ids},
-        "x_axis": x_axis,
-        "axis_definitions": {
-            rid: {key: axis_cache[(rid, key)] for key in metric_keys} for rid in run_ids
+        missing_ts_ids = [
+            int(pt["record_id"])
+            for s_item in series
+            for pt in s_item["points"]
+            if not pt["timestamp"]
+        ]
+        missing_prod_by_run: dict[str, list[int]] = {}
+        if runs_need_producers:
+            for s_item in series:
+                s_rid = s_item["run_id"]
+                if s_rid not in runs_need_producers:
+                    continue
+                for pt in s_item["points"]:
+                    if "producer_id" not in pt:
+                        missing_prod_by_run.setdefault(s_rid, []).append(
+                            int(pt["record_id"])
+                        )
+        if missing_ts_ids or missing_prod_by_run:
+            with db(project, readonly=True) as ts_conn:
+                ts_lookup = (
+                    columnar.lookup_timestamps(ts_conn, missing_ts_ids)
+                    if missing_ts_ids
+                    else {}
+                )
+                prod_lookup: dict[str, dict[int, str]] = {
+                    p_rid: columnar.lookup_producers(ts_conn, p_rid, p_ids)
+                    for p_rid, p_ids in missing_prod_by_run.items()
+                }
+            for s_item in series:
+                s_rid = s_item["run_id"]
+                p_map = prod_lookup.get(s_rid)
+                for pt in s_item["points"]:
+                    rec_id_i = int(pt["record_id"])
+                    if not pt["timestamp"]:
+                        pt["timestamp"] = ts_lookup.get(rec_id_i, "")
+                    if p_map is not None and "producer_id" not in pt:
+                        prod_val = p_map.get(rec_id_i)
+                        if prod_val is not None:
+                            pt["producer_id"] = prod_val
+        result = {
+            "series": series,
+            "watermark": {rid: revisions.get(rid, 0) for rid in run_ids},
+            "x_axis": x_axis,
+            "axis_definitions": {
+                rid: {key: axis_cache[(rid, key)] for key in metric_keys}
+                for rid in run_ids
+            }
+            if x_axis == "defined"
+            else None,
+            "producer_ids": producer_ids,
+            "smooth": smooth,
+            "read_at": time.time(),
         }
-        if x_axis == "defined"
-        else None,
-        "producer_ids": producer_ids,
-        "smooth": smooth,
-        "read_at": time.time(),
-    }
-    if schema and prov.valid:
-        query_cache.write_blob(
-            root,
-            project,
-            prov,
-            cache_key,
-            watermark,
-            orjson.dumps(result),
-            prune_metrics=True,
-        )
-    return result
+        result_bytes = orjson.dumps(result)
+        if leader_slot is not None:
+            leader_slot.result_bytes = result_bytes
+        if schema and prov.valid:
+            query_cache.write_blob(
+                root,
+                project,
+                prov,
+                cache_key,
+                watermark,
+                result_bytes,
+                prune_metrics=True,
+            )
+        return result
+    except BaseException as exc:
+        if leader_slot is not None:
+            leader_slot.error = exc
+        raise
+    finally:
+        if leader_slot is not None and sf_key is not None:
+            with _METRIC_QUERY_LOCK:
+                if _METRIC_QUERY_INFLIGHT.get(sf_key) is leader_slot:
+                    _METRIC_QUERY_INFLIGHT.pop(sf_key, None)
+            leader_slot.event.set()
 
 
 def logs(project, rid, after=0, limit=200):

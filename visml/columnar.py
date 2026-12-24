@@ -997,3 +997,26 @@ def lookup_timestamps(
         ):
             out[int(row[0])] = str(row[1]) if row[1] is not None else ""
     return out
+
+
+def lookup_producers(
+    conn: sqlite3.Connection, run_id: str, record_ids: Iterable[int]
+) -> dict[int, str]:
+    """Look up producer_id by metric record id for only the sampled output points."""
+    unique_ids = sorted(set(record_ids))
+    if not unique_ids:
+        return {}
+    out: dict[int, str] = {}
+    for start in range(0, len(unique_ids), 500):
+        batch = unique_ids[start : start + 500]
+        marks = ",".join("?" for _ in batch)
+        for row in conn.execute(
+            "SELECT m.id, p.producer_id FROM metrics AS m "
+            "JOIN vis_metric_producers AS p "
+            "ON p.log_id = m.log_id AND p.run_id = m.run_id "
+            f"WHERE m.run_id = ? AND m.id IN ({marks})",
+            [run_id, *batch],
+        ):
+            if row[1] is not None:
+                out[int(row[0])] = str(row[1])
+    return out

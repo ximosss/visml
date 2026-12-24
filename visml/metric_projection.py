@@ -1,11 +1,13 @@
 """Compute series from one pinned facts snapshot and immutable per-key prefixes."""
 
+import array as _array
 import math
 import threading
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import orjson
 
 from visml import columnar, facts, read_guard, series_cache
@@ -358,6 +360,243 @@ def materialize_cached_series(
     }
 
 
+def numpy_minmax_indices(vals: np.ndarray, budget: int) -> list[int]:
+    """Fast C-speed minmax bucket downsampling indices on a 1-D finite float64 array."""
+    n = int(vals.shape[0])
+    if n <= budget:
+        return list(range(n))
+    if budget < 4:
+        return [0, n - 1]
+    buckets = (budget - 2) // 2
+    n_int = n - 2
+    picks: list[int] = [0]
+    for b in range(buckets):
+        start = 1 + (b * n_int // buckets)
+        end = 1 + ((b + 1) * n_int // buckets)
+        if start >= end:
+            continue
+        sub = vals[start:end]
+        lo = start + int(np.argmin(sub))
+        hi = start + int(np.argmax(sub))
+        if lo == hi:
+            picks.append(lo)
+        elif lo < hi:
+            picks.append(lo)
+            picks.append(hi)
+        else:
+            picks.append(hi)
+            picks.append(lo)
+    picks.append(n - 1)
+    return picks
+
+
+def numpy_ema(vals: np.ndarray, smooth: float) -> np.ndarray:
+    """Exact bias-corrected EMA via 2-level block prefix (O(N) vectorized C ops)."""
+    n = int(vals.shape[0])
+    if n == 0:
+        return np.empty(0, dtype=np.float64)
+    if smooth <= 0.0:
+        return vals
+    one_m_s = 1.0 - smooth
+    block = 64
+    if n <= block:
+        out = np.empty(n, dtype=np.float64)
+        last = 0.0
+        sp = 1.0
+        for i in range(n):
+            last = last * smooth + one_m_s * float(vals[i])
+            sp *= smooth
+            out[i] = last / (1.0 - sp)
+        return out
+    m = (n + block - 1) // block
+    padded = np.zeros(m * block, dtype=np.float64)
+    padded[:n] = vals
+    blk = padded.reshape(m, block)
+    blk[:, 0] *= one_m_s
+    for j in range(1, block):
+        blk[:, j] = blk[:, j - 1] * smooth + blk[:, j] * one_m_s
+    s_block = smooth**block
+    ends = blk[:, -1].tolist()
+    carries = [0.0] * m
+    c = 0.0
+    for i in range(1, m):
+        c = c * s_block + ends[i - 1]
+        carries[i] = c
+    s_pows = smooth ** np.arange(1, block + 1, dtype=np.float64)
+    blk += np.asarray(carries, dtype=np.float64)[:, None] * s_pows[None, :]
+    raw_ema = padded[:n]
+    denom = 1.0 - (smooth ** np.arange(1, n + 1, dtype=np.float64))
+    return raw_ema / denom
+
+
+def unpack_chunks_numpy(
+    chunks: list[tuple[Any, ...]],
+    *,
+    cursor_id: int = 0,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray | None] | None:
+    """Unpack binary columnar chunks into NumPy arrays if all points are finite int/float.
+
+    Returns `(ids, steps, vals, is_int)` or `None` when any chunk contains nonfinite,
+    `None`, or bigint JSON values (caller should fall back to general tuple decoding).
+    """
+    ids_parts: list[np.ndarray] = []
+    steps_parts: list[np.ndarray] = []
+    vals_parts: list[np.ndarray] = []
+    int_parts: list[np.ndarray] = []
+    any_int = False
+    for _, last_cid, pc, _, _, _, _, codec, payload in chunks:
+        if cursor_id and last_cid <= cursor_id:
+            continue
+        read_guard.check_cancelled()
+        c_ids, c_steps, c_vals, c_tags = columnar.unpack_chunk(codec, payload, pc)
+        if not isinstance(c_vals, _array.array):
+            return None
+        a_ids = np.frombuffer(c_ids, dtype=np.int64)
+        a_steps = np.frombuffer(c_steps, dtype=np.int64)
+        a_vals = np.frombuffer(c_vals, dtype=np.float64)
+        if c_tags is None:
+            a_int: np.ndarray | None = None
+        else:
+            t_arr = np.frombuffer(c_tags, dtype=np.uint8)
+            if not bool(np.all((t_arr == 0) | (t_arr == 1))):
+                return None
+            a_int = t_arr == 1
+            if bool(np.any(a_int)):
+                any_int = True
+            else:
+                a_int = None
+        if cursor_id:
+            cut = int(np.searchsorted(a_ids, cursor_id, side="right"))
+            if cut >= a_ids.size:
+                continue
+            if cut > 0:
+                a_ids = a_ids[cut:]
+                a_steps = a_steps[cut:]
+                a_vals = a_vals[cut:]
+                if a_int is not None:
+                    a_int = a_int[cut:]
+        ids_parts.append(a_ids)
+        steps_parts.append(a_steps)
+        vals_parts.append(a_vals)
+        if a_int is not None:
+            int_parts.append(a_int)
+        elif any_int:
+            int_parts.append(np.zeros(a_ids.size, dtype=np.bool_))
+
+    if not ids_parts:
+        empty_i = np.empty(0, dtype=np.int64)
+        empty_f = np.empty(0, dtype=np.float64)
+        return empty_i, empty_i, empty_f, None
+
+    if len(ids_parts) == 1:
+        ids_arr = ids_parts[0]
+        steps_arr = steps_parts[0]
+        vals_arr = vals_parts[0]
+        is_int_arr = int_parts[0] if any_int and int_parts else None
+        return ids_arr, steps_arr, vals_arr, is_int_arr
+
+    ids_arr = np.concatenate(ids_parts)
+    steps_arr = np.concatenate(steps_parts)
+    vals_arr = np.concatenate(vals_parts)
+    if any_int:
+        # Backfill leading non-int chunks that preceded the first chunk with int tags.
+        if len(int_parts) < len(ids_parts):
+            prefix = [
+                np.zeros(p.size, dtype=np.bool_)
+                for p in ids_parts[: len(ids_parts) - len(int_parts)]
+            ]
+            int_parts = prefix + int_parts
+        is_int_arr = np.concatenate(int_parts)
+    else:
+        is_int_arr = None
+    return ids_arr, steps_arr, vals_arr, is_int_arr
+
+
+def build_aux_x_arrays(
+    chunks: list[tuple[Any, ...]],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None] | None:
+    """Build sorted `(ids, vals, is_int)` arrays for an auxiliary x-axis key."""
+    ids_parts: list[np.ndarray] = []
+    vals_parts: list[np.ndarray] = []
+    int_parts: list[np.ndarray] = []
+    any_int = False
+    for _, _, pc, _, _, _, _, codec, payload in chunks:
+        read_guard.check_cancelled()
+        c_ids, _, c_vals, c_tags = columnar.unpack_chunk(codec, payload, pc)
+        if not isinstance(c_vals, _array.array):
+            return None
+        a_ids = np.frombuffer(c_ids, dtype=np.int64)
+        a_vals = np.frombuffer(c_vals, dtype=np.float64)
+        if c_tags is None:
+            a_int: np.ndarray | None = None
+        else:
+            t_arr = np.frombuffer(c_tags, dtype=np.uint8)
+            valid = (t_arr == 0) | (t_arr == 1)
+            if not bool(np.all(valid)):
+                a_ids = a_ids[valid]
+                a_vals = a_vals[valid]
+                t_arr = t_arr[valid]
+            if a_ids.size == 0:
+                continue
+            a_int = t_arr == 1
+            if bool(np.any(a_int)):
+                any_int = True
+            else:
+                a_int = None
+        ids_parts.append(a_ids)
+        vals_parts.append(a_vals)
+        if a_int is not None:
+            int_parts.append(a_int)
+        elif any_int:
+            int_parts.append(np.zeros(a_ids.size, dtype=np.bool_))
+
+    if not ids_parts:
+        return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float64), None
+    if len(ids_parts) == 1:
+        return (
+            ids_parts[0],
+            vals_parts[0],
+            int_parts[0] if any_int and int_parts else None,
+        )
+    ids_arr = np.concatenate(ids_parts)
+    vals_arr = np.concatenate(vals_parts)
+    if any_int:
+        if len(int_parts) < len(ids_parts):
+            prefix = [
+                np.zeros(p.size, dtype=np.bool_)
+                for p in ids_parts[: len(ids_parts) - len(int_parts)]
+            ]
+            int_parts = prefix + int_parts
+        is_int_arr: np.ndarray | None = np.concatenate(int_parts)
+    else:
+        is_int_arr = None
+    return ids_arr, vals_arr, is_int_arr
+
+
+def align_aux_x(
+    ids_arr: np.ndarray,
+    aux_ids: np.ndarray,
+    aux_vals: np.ndarray,
+    aux_is_int: np.ndarray | None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
+    """Align sorted `ids_arr` against sorted `aux_ids`, returning `(valid_mask, x_vals, x_is_int)`."""
+    if aux_ids.size == 0 or ids_arr.size == 0:
+        empty_mask = np.zeros(ids_arr.size, dtype=np.bool_)
+        return empty_mask, np.empty(0, dtype=np.float64), None
+    pos = np.searchsorted(aux_ids, ids_arr)
+    in_bounds = pos < aux_ids.size
+    safe_pos = np.where(in_bounds, pos, 0)
+    valid = in_bounds & (aux_ids[safe_pos] == ids_arr)
+    if bool(np.all(valid)):
+        x_vals = aux_vals[safe_pos]
+        x_is_int = aux_is_int[safe_pos] if aux_is_int is not None else None
+        return valid, x_vals, x_is_int
+    matched_pos = safe_pos[valid]
+    x_vals = aux_vals[matched_pos]
+    x_is_int = aux_is_int[matched_pos] if aux_is_int is not None else None
+    return valid, x_vals, x_is_int
+
+
 def _downsample_float_arrays(
     ids: Any,
     steps: Any,
@@ -370,124 +609,23 @@ def _downsample_float_arrays(
     n = len(ids)
     if n == 0:
         return []
-    if n <= budget:
-        return [
-            (
-                int(ids[i]) if is_record else int(steps[i]),
-                float(vals[i]),
-                int(steps[i]),
-                int(ids[i]),
-                "",
-                None,
-            )
-            for i in range(n)
-        ]
-    if budget < 4:
-        return [
-            (
-                int(ids[i]) if is_record else int(steps[i]),
-                float(vals[i]),
-                int(steps[i]),
-                int(ids[i]),
-                "",
-                None,
-            )
-            for i in (0, n - 1)
-        ]
-    buckets = (budget - 2) // 2
-    n_int = n - 2
-    out: list[tuple[Any, ...]] = [
-        (
-            int(ids[0]) if is_record else int(steps[0]),
-            float(vals[0]),
-            int(steps[0]),
-            int(ids[0]),
-            "",
-            None,
-        )
-    ]
-    for b in range(buckets):
-        start = 1 + (b * n_int // buckets)
-        end = 1 + ((b + 1) * n_int // buckets)
-        if start >= end:
-            continue
-        lo_i = start
-        hi_i = start
-        lo_v = vals[start]
-        hi_v = lo_v
-        for i in range(start + 1, end):
-            v = vals[i]
-            if v < lo_v:
-                lo_v = v
-                lo_i = i
-            elif v > hi_v:
-                hi_v = v
-                hi_i = i
-        if lo_i == hi_i:
-            out.append(
-                (
-                    int(ids[lo_i]) if is_record else int(steps[lo_i]),
-                    float(lo_v),
-                    int(steps[lo_i]),
-                    int(ids[lo_i]),
-                    "",
-                    None,
-                )
-            )
-        elif lo_i < hi_i:
-            out.append(
-                (
-                    int(ids[lo_i]) if is_record else int(steps[lo_i]),
-                    float(lo_v),
-                    int(steps[lo_i]),
-                    int(ids[lo_i]),
-                    "",
-                    None,
-                )
-            )
-            out.append(
-                (
-                    int(ids[hi_i]) if is_record else int(steps[hi_i]),
-                    float(hi_v),
-                    int(steps[hi_i]),
-                    int(ids[hi_i]),
-                    "",
-                    None,
-                )
-            )
-        else:
-            out.append(
-                (
-                    int(ids[hi_i]) if is_record else int(steps[hi_i]),
-                    float(hi_v),
-                    int(steps[hi_i]),
-                    int(ids[hi_i]),
-                    "",
-                    None,
-                )
-            )
-            out.append(
-                (
-                    int(ids[lo_i]) if is_record else int(steps[lo_i]),
-                    float(lo_v),
-                    int(steps[lo_i]),
-                    int(ids[lo_i]),
-                    "",
-                    None,
-                )
-            )
-    last = n - 1
-    out.append(
-        (
-            int(ids[last]) if is_record else int(steps[last]),
-            float(vals[last]),
-            int(steps[last]),
-            int(ids[last]),
-            "",
-            None,
-        )
+    vals_np = (
+        np.frombuffer(vals, dtype=np.float64)
+        if isinstance(vals, _array.array)
+        else np.asarray(vals, dtype=np.float64)
     )
-    return out
+    picks = numpy_minmax_indices(vals_np, budget)
+    return [
+        (
+            int(ids[i]) if is_record else int(steps[i]),
+            float(vals[i]),
+            int(steps[i]),
+            int(ids[i]),
+            "",
+            None,
+        )
+        for i in picks
+    ]
 
 
 def _extract_from_columnar(
@@ -501,11 +639,9 @@ def _extract_from_columnar(
     chunk_last_id: int,
     max_id: int,
     chunk_size: int,
+    include_producers: bool = False,
 ) -> dict[str, tuple[int, int, float | None, float | None, float, list[list[Any]]]]:
     """Extract requested (or all) scalar keys directly from binary columnar chunks."""
-    import array as _array
-
-    is_step = x_axis == "step"
     is_record = x_axis == "record"
     is_ts = x_axis == "timestamp"
     is_defined = x_axis == "defined"
@@ -540,29 +676,56 @@ def _extract_from_columnar(
                 "step_metric"
             )
 
-    # Build auxiliary rec_id -> x lookup only for timestamp / defined step_metric axes.
-    aux_x: dict[str, dict[int, float | int]] = {}
+    # Build auxiliary rec_id -> x arrays (or dict fallback for JSON-bigint chunks).
+    aux_arrays: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray | None]] = {}
+    aux_x_dict: dict[str, dict[int, float | int]] = {}
     aux_keys: set[str] = set()
     if is_ts:
         aux_keys.add(columnar.TS_KEY)
     elif is_defined:
         aux_keys.update(a for a in resolved_axes.values() if a)
     for ak in aux_keys:
-        mapping: dict[int, float | int] = {}
-        for _, _, pc, _, _, _, _, codec, payload in chunks_by_key.get(ak, ()):
-            read_guard.check_cancelled()
-            ids, _, vals, tags = columnar.unpack_chunk(codec, payload, pc)
-            if tags is None:
-                for i in range(pc):
-                    mapping[int(ids[i])] = float(vals[i])
-            else:
-                for i in range(pc):
-                    tag = tags[i]
-                    if tag == 0:
+        ak_chunks = chunks_by_key.get(ak, [])
+        built = build_aux_x_arrays(ak_chunks)
+        if built is not None:
+            aux_arrays[ak] = built
+        else:
+            mapping: dict[int, float | int] = {}
+            for _, _, pc, _, _, _, _, codec, payload in ak_chunks:
+                read_guard.check_cancelled()
+                ids, _, vals, tags = columnar.unpack_chunk(codec, payload, pc)
+                if tags is None:
+                    for i in range(pc):
                         mapping[int(ids[i])] = float(vals[i])
-                    elif tag == 1:
-                        mapping[int(ids[i])] = int(vals[i])
-        aux_x[ak] = mapping
+                else:
+                    for i in range(pc):
+                        tag = tags[i]
+                        if tag == 0:
+                            mapping[int(ids[i])] = float(vals[i])
+                        elif tag == 1:
+                            mapping[int(ids[i])] = int(vals[i])
+            aux_x_dict[ak] = mapping
+
+    def _get_aux_dict(ak: str) -> dict[int, float | int]:
+        d = aux_x_dict.get(ak)
+        if d is not None:
+            return d
+        arr_tuple = aux_arrays.get(ak)
+        if arr_tuple is None:
+            return {}
+        a_ids, a_vals, a_is_int = arr_tuple
+        ids_l = a_ids.tolist()
+        vals_l = a_vals.tolist()
+        if a_is_int is None:
+            d = dict(zip(ids_l, vals_l, strict=False))
+        else:
+            int_l = a_is_int.tolist()
+            d = {
+                rid_i: (int(v) if is_i else float(v))
+                for rid_i, v, is_i in zip(ids_l, vals_l, int_l, strict=False)
+            }
+        aux_x_dict[ak] = d
+        return d
 
     has_tail = max_id > chunk_last_id
     extracted: dict[
@@ -576,79 +739,85 @@ def _extract_from_columnar(
         if not key_chunks:
             continue
         cursor_id = cursors[key] if cursors else 0
-        # Ultra-fast path: step/record axis, no cursor cutoff inside chunks, all finite floats.
-        if (is_step or is_record) and cursor_id == 0 and not has_tail:
-            all_float = True
-            total_pts = 0
-            stat_count = 0
-            stat_min: float | None = None
-            stat_max: float | None = None
-            stat_sum = 0.0
-            unpacked: list[tuple[Any, Any, Any, bytes | None]] = []
-            for _, _, pc, sc, smin, smax, ssum, codec, payload in key_chunks:
-                ids, steps, vals, tags = columnar.unpack_chunk(codec, payload, pc)
-                unpacked.append((ids, steps, vals, tags))
-                if tags is not None:
-                    all_float = False
-                total_pts += pc
-                stat_count += sc
-                stat_sum += ssum
-                if smin is not None and (stat_min is None or smin < stat_min):
-                    stat_min = smin
-                if smax is not None and (stat_max is None or smax > stat_max):
-                    stat_max = smax
-            if all_float and total_pts > 0:
-                if len(unpacked) == 1:
-                    c_ids, c_steps, c_vals, _ = unpacked[0]
-                    pts = _downsample_float_arrays(
-                        c_ids,
-                        c_steps,
-                        c_vals,
-                        is_record=is_record,
-                        budget=SERIES_CACHE_MAX_POINTS,
-                    )
-                else:
-                    # Concatenate compact C arrays in C speed then downsample once.
-                    all_ids = _array.array("q")
-                    all_steps = _array.array("q")
-                    all_vals = _array.array("d")
-                    for u_ids, u_steps, u_vals, _ in unpacked:
-                        all_ids.extend(u_ids)
-                        all_steps.extend(u_steps)
-                        all_vals.extend(u_vals)
-                    pts = _downsample_float_arrays(
-                        all_ids,
-                        all_steps,
-                        all_vals,
-                        is_record=is_record,
-                        budget=SERIES_CACHE_MAX_POINTS,
-                    )
-                for pt in pts:
-                    sampled_ids.add(int(pt[3]))
-                extracted[key] = (
-                    total_pts,
-                    stat_count,
-                    stat_min,
-                    stat_max,
-                    stat_sum,
-                    [list(pt) for pt in pts],
-                )
-                continue
 
-        # General columnar path (handles tags/None/int/nonfinite, defined/ts axis, cursors).
-        axis_map: dict[int, float | int] | None = None
+        # Resolve auxiliary x-axis if needed.
+        aux_key_name: str | None = None
         if is_ts:
-            axis_map = aux_x.get(columnar.TS_KEY, {})
+            aux_key_name = columnar.TS_KEY
         elif is_defined:
-            axis_name = resolved_axes.get(key)
-            if axis_name:
-                axis_map = aux_x.get(axis_name, {})
+            aux_key_name = resolved_axes.get(key)
+
+        # Vectorized NumPy fast-path for binary chunks with finite float/int values.
+        can_use_numpy = aux_key_name is None or aux_key_name in aux_arrays
+        np_unpacked = (
+            unpack_chunks_numpy(key_chunks, cursor_id=cursor_id)
+            if can_use_numpy
+            else None
+        )
+        if np_unpacked is not None:
+            ids_arr, steps_arr, vals_arr, y_is_int = np_unpacked
+            if ids_arr.size == 0:
+                continue
+            x_is_int: np.ndarray | None = None
+            if aux_key_name is not None:
+                a_ids, a_vals, a_is_int = aux_arrays[aux_key_name]
+                valid, x_arr, x_is_int = align_aux_x(ids_arr, a_ids, a_vals, a_is_int)
+                if not bool(np.all(valid)):
+                    ids_arr = ids_arr[valid]
+                    steps_arr = steps_arr[valid]
+                    vals_arr = vals_arr[valid]
+                    if y_is_int is not None:
+                        y_is_int = y_is_int[valid]
+                if ids_arr.size == 0:
+                    continue
+            elif is_record:
+                x_arr = ids_arr
+            else:
+                x_arr = steps_arr
+
+            total_pts = int(vals_arr.size)
+            stat_count = total_pts
+            stat_min = float(vals_arr.min())
+            stat_max = float(vals_arr.max())
+            stat_sum = float(vals_arr.sum())
+            picks = numpy_minmax_indices(vals_arr, SERIES_CACHE_MAX_POINTS)
+            compact: list[list[Any]] = []
+            for idx in picks:
+                rec_id = int(ids_arr[idx])
+                rec_step = int(steps_arr[idx])
+                if aux_key_name is None:
+                    x_out: Any = rec_id if is_record else rec_step
+                elif x_is_int is not None and bool(x_is_int[idx]):
+                    x_out = int(x_arr[idx])
+                else:
+                    x_out = float(x_arr[idx])
+                y_out: Any = (
+                    int(vals_arr[idx])
+                    if y_is_int is not None and bool(y_is_int[idx])
+                    else float(vals_arr[idx])
+                )
+                sampled_ids.add(rec_id)
+                compact.append([x_out, y_out, rec_step, rec_id, "", None])
+            extracted[key] = (
+                total_pts,
+                stat_count,
+                stat_min,
+                stat_max,
+                stat_sum,
+                compact,
+            )
+            continue
+
+        # General columnar path (handles None/nonfinite/bigint JSON chunks).
+        axis_map: dict[int, float | int] | None = (
+            _get_aux_dict(aux_key_name) if aux_key_name is not None else None
+        )
 
         pts_list: list[tuple[Any, ...]] = []
         sc = 0
-        smin = None
-        smax = None
-        ssum = 0.0
+        smin_g: float | None = None
+        smax_g: float | None = None
+        ssum_g = 0.0
         for _, last_cid, pc, _, _, _, _, codec, payload in key_chunks:
             if cursor_id and last_cid <= cursor_id:
                 continue
@@ -674,11 +843,11 @@ def _extract_from_columnar(
                     val, nonfinite = columnar.decode_point_value(vals[i], tags[i])
                 if val is not None:
                     sc += 1
-                    ssum += val
-                    if smin is None or val < smin:
-                        smin = val
-                    if smax is None or val > smax:
-                        smax = val
+                    ssum_g += val
+                    if smin_g is None or val < smin_g:
+                        smin_g = val
+                    if smax_g is None or val > smax_g:
+                        smax_g = val
                 pts_list.append((x, val, rec_step, rec_id, "", nonfinite))
         if pts_list:
             sampled = minmax_sample_tuples(pts_list, SERIES_CACHE_MAX_POINTS)
@@ -687,17 +856,27 @@ def _extract_from_columnar(
             extracted[key] = (
                 len(pts_list),
                 sc,
-                smin,
-                smax,
-                ssum,
+                smin_g,
+                smax_g,
+                ssum_g,
                 [list(pt) for pt in sampled],
             )
 
     if sampled_ids:
         ts_map = columnar.lookup_timestamps(conn, sampled_ids)
+        prod_map = (
+            columnar.lookup_producers(conn, rid, sampled_ids)
+            if include_producers
+            else None
+        )
         for entry in extracted.values():
             for pt_row in entry[5]:
-                pt_row[4] = ts_map.get(int(pt_row[3]), "")
+                rec_id_i = int(pt_row[3])
+                pt_row[4] = ts_map.get(rec_id_i, "")
+                if prod_map is not None:
+                    prod = prod_map.get(rec_id_i)
+                    if prod is not None:
+                        pt_row.append(prod)
 
     # Seamlessly merge any small unchunked tail (e.g. raw SQL appends or <16-row flushes).
     if has_tail:
@@ -714,7 +893,7 @@ def _extract_from_columnar(
                 requested=requested,
                 cursors=tail_cursors,
                 chunk_size=chunk_size,
-                include_producers=False,
+                include_producers=include_producers,
                 _allow_columnar=False,
             )
         else:
@@ -728,7 +907,7 @@ def _extract_from_columnar(
                 requested=None,
                 cursors={"__tail__": chunk_last_id},
                 chunk_size=chunk_size,
-                include_producers=False,
+                include_producers=include_producers,
                 _allow_columnar=False,
             )
         for key, tail_entry in tail.items():
@@ -757,7 +936,7 @@ def extract_run_series_cache(
     _allow_columnar: bool = True,
 ) -> dict[str, tuple[int, int, float | None, float | None, float, list[list[Any]]]]:
     """Extract a complete run or one explicitly scoped set of scalar keys."""
-    if _allow_columnar and not include_producers:
+    if _allow_columnar:
         if facts.tracked_schema(conn):
             mut_row = conn.execute(
                 "SELECT mutation_seq FROM vis_metrics_mutations WHERE run_id=?",
@@ -787,6 +966,7 @@ def extract_run_series_cache(
                         chunk_last_id=chunk_last_id,
                         max_id=actual_max_id,
                         chunk_size=chunk_size,
+                        include_producers=include_producers,
                     )
     is_step = x_axis == "step"
     is_record = x_axis == "record"
@@ -1032,7 +1212,7 @@ def _build_missing(
     if cold:
         col_info = (
             columnar.read_run_columnar_info(conn, rid, mut_seq=source.mutation)
-            if (not include_producers and source is not None)
+            if source is not None
             else None
         )
         if not bounds or "min_id" not in bounds:
