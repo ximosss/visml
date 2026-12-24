@@ -42,6 +42,7 @@ __all__ = [
     "digest",
     "dumps",
     "ensure_db_instance",
+    "maybe_checkpoint_wal",
     "migrate",
     "project_path",
     "sanitize_json_value",
@@ -460,11 +461,11 @@ _SCHEMA_CHECKSUM = hashlib.sha256(SCHEMA.encode()).hexdigest()
 def _configured_mmap_size() -> int:
     raw = os.environ.get("TRACKIO_SQLITE_MMAP_SIZE")
     if raw is None or not raw.strip():
-        return 268435456
+        return 0
     try:
         return max(0, int(raw.strip()))
     except ValueError:
-        return 268435456
+        return 0
 
 
 def _configured_cache_size_kb() -> int:
@@ -475,6 +476,212 @@ def _configured_cache_size_kb() -> int:
         return max(2000, int(raw.strip()))
     except ValueError:
         return 32000
+
+
+def _configured_wal_checkpoint_bytes() -> int:
+    raw = os.environ.get("VISML_WAL_CHECKPOINT_MB")
+    if raw is None or not raw.strip():
+        return 32 * 1024 * 1024
+    try:
+        mb = float(raw.strip())
+    except ValueError:
+        return 32 * 1024 * 1024
+    if not math.isfinite(mb) or mb <= 0:
+        return 0
+    return int(mb * 1024 * 1024)
+
+
+class _WalReadGate:
+    """Per-project reader drain gate allowing bounded WAL TRUNCATE checkpoints.
+
+    Shares ``_WAL_GATES_LOCK`` as its condition mutex so registry lookup, idle
+    eviction, ``active_readers``, and ``checkpointing`` state transitions are
+    atomically synchronized under one lock.
+    """
+
+    __slots__ = ("cond", "active_readers", "checkpointing", "last_attempt")
+
+    def __init__(self, lock: threading.Lock) -> None:
+        self.cond = threading.Condition(lock)
+        self.active_readers = 0
+        self.checkpointing = False
+        self.last_attempt = 0.0
+
+
+_WAL_GATES_LOCK = threading.Lock()
+_WAL_GATES: OrderedDict[str, _WalReadGate] = OrderedDict()
+_WAL_GATES_MAX = 256
+_WAL_THREAD_DEPTH = threading.local()
+
+
+def _wal_gate_locked(key: str) -> _WalReadGate:
+    """Return (or create) the gate for ``key``; caller must hold ``_WAL_GATES_LOCK``."""
+    gate = _WAL_GATES.get(key)
+    if gate is not None:
+        _WAL_GATES.move_to_end(key)
+        return gate
+    gate = _WalReadGate(_WAL_GATES_LOCK)
+    _WAL_GATES[key] = gate
+    if len(_WAL_GATES) > _WAL_GATES_MAX:
+        for k in list(_WAL_GATES):
+            if len(_WAL_GATES) <= _WAL_GATES_MAX:
+                break
+            if k == key:
+                continue
+            candidate = _WAL_GATES[k]
+            if candidate.active_readers == 0 and not candidate.checkpointing:
+                _WAL_GATES.pop(k, None)
+    return gate
+
+
+@contextlib.contextmanager
+def _readonly_wal_lease(path: Path, *, wait_s: float = 2.0):
+    """Track active in-process read connections so WAL checkpoints can drain cleanly."""
+    key = str(path.resolve())
+    depths: dict[str, int] | None = getattr(_WAL_THREAD_DEPTH, "depths", None)
+    if depths is None:
+        depths = {}
+        _WAL_THREAD_DEPTH.depths = depths
+    prev = depths.get(key, 0)
+    if prev > 0:
+        depths[key] = prev + 1
+        try:
+            yield
+        finally:
+            depths[key] = prev
+        return
+
+    with _WAL_GATES_LOCK:
+        gate = _wal_gate_locked(key)
+        if gate.checkpointing:
+            deadline = time.monotonic() + wait_s
+            while gate.checkpointing:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                gate.cond.wait(timeout=rem)
+        gate.active_readers += 1
+    depths[key] = 1
+    try:
+        yield
+    finally:
+        depths.pop(key, None)
+        with _WAL_GATES_LOCK:
+            gate.active_readers = max(0, gate.active_readers - 1)
+            if gate.active_readers == 0 and gate.checkpointing:
+                gate.cond.notify_all()
+
+
+def _wal_file_size(path: Path) -> int:
+    """Return regular -wal file size in bytes (0 if absent, unreadable, or symlink)."""
+    import stat
+
+    try:
+        st = os.lstat(f"{path}-wal")
+    except OSError:
+        return 0
+    if not stat.S_ISREG(st.st_mode):
+        return 0
+    return int(st.st_size)
+
+
+def maybe_checkpoint_wal(
+    project: str,
+    *,
+    threshold_bytes: int | None = None,
+    cooldown_s: float = 15.0,
+    drain_timeout_s: float = 2.0,
+    busy_timeout_ms: int = 1000,
+) -> dict[str, Any] | None:
+    """Drain in-process readers briefly and run ``wal_checkpoint(TRUNCATE)`` if WAL exceeds threshold.
+
+    Prevents SQLite WAL checkpoint starvation under continuous concurrent read+write load.
+    Returns ``None`` when below threshold, disabled, or within per-project cooldown.
+    """
+    limit = (
+        _configured_wal_checkpoint_bytes()
+        if threshold_bytes is None
+        else int(threshold_bytes)
+    )
+    if limit <= 0:
+        return None
+    with admission(data_dir=data_root()):
+        try:
+            path = project_path(project)
+        except (FileNotFoundError, ValueError):
+            return None
+        wal_before = _wal_file_size(path)
+        if wal_before < limit:
+            return None
+
+        key = str(path.resolve())
+        depths: dict[str, int] | None = getattr(_WAL_THREAD_DEPTH, "depths", None)
+        if depths and depths.get(key, 0) > 0:
+            return {
+                "checkpointed": False,
+                "reason": "readers_busy",
+                "wal_before": wal_before,
+                "wal_after": wal_before,
+            }
+
+        now = time.monotonic()
+        with _WAL_GATES_LOCK:
+            gate = _wal_gate_locked(key)
+            if gate.checkpointing:
+                return None
+            if cooldown_s > 0 and (now - gate.last_attempt) < cooldown_s:
+                return None
+            gate.checkpointing = True
+            gate.last_attempt = now
+            deadline = time.monotonic() + drain_timeout_s
+            while gate.active_readers > 0:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    gate.checkpointing = False
+                    gate.cond.notify_all()
+                    return {
+                        "checkpointed": False,
+                        "reason": "readers_busy",
+                        "wal_before": wal_before,
+                        "wal_after": _wal_file_size(path),
+                    }
+                gate.cond.wait(timeout=rem)
+
+        try:
+            timeout_s = max(0.1, busy_timeout_ms / 1000.0)
+            conn = sqlite3.connect(
+                path.resolve().as_uri() + "?mode=rw",
+                uri=True,
+                timeout=timeout_s,
+            )
+            try:
+                conn.execute(f"PRAGMA busy_timeout={int(busy_timeout_ms)}")
+                conn.execute("PRAGMA mmap_size=0")
+                row = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            finally:
+                conn.close()
+            busy = int(row[0]) if row else 1
+            log_frames = int(row[1]) if row else 0
+            ckpt_frames = int(row[2]) if row else 0
+            return {
+                "checkpointed": busy == 0,
+                "busy": busy,
+                "log_frames": log_frames,
+                "checkpointed_frames": ckpt_frames,
+                "wal_before": wal_before,
+                "wal_after": _wal_file_size(path),
+            }
+        except sqlite3.Error as exc:
+            return {
+                "checkpointed": False,
+                "reason": str(exc),
+                "wal_before": wal_before,
+                "wal_after": _wal_file_size(path),
+            }
+        finally:
+            with _WAL_GATES_LOCK:
+                gate.checkpointing = False
+                gate.cond.notify_all()
 
 
 def sanitize_json_value(value: Any) -> Any:
@@ -693,110 +900,112 @@ def db(
                 _MIGRATED_DBS.move_to_end(db_key)
 
         timeout_s = max(0.05, busy_timeout_ms / 1000.0)
-        if readonly:
-            conn = sqlite3.connect(
-                path.resolve().as_uri() + "?mode=ro",
-                uri=True,
-                timeout=timeout_s,
-            )
-        else:
-            conn = sqlite3.connect(path, timeout=timeout_s)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA foreign_keys=ON")
-        conn.execute(f"PRAGMA busy_timeout={int(busy_timeout_ms)}")
-        if readonly:
-            conn.execute("PRAGMA query_only=ON")
-        else:
-            conn.execute("PRAGMA synchronous=NORMAL")
-        conn.execute("PRAGMA temp_store=MEMORY")
-        cache_kb = _configured_cache_size_kb()
-        if streaming_scan or is_network_fs:
-            conn.execute(
-                f"PRAGMA cache_size={-min(16000, cache_kb) if streaming_scan else -cache_kb}"
-            )
-            conn.execute("PRAGMA mmap_size=0")
-        else:
-            conn.execute(f"PRAGMA cache_size={-cache_kb}")
-            conn.execute(f"PRAGMA mmap_size={_configured_mmap_size()}")
-        try:
-            if not already_migrated:
-                has_migrations = bool(
-                    conn.execute(
-                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='vis_migrations'"
-                    ).fetchone()
+        lease_cm = _readonly_wal_lease(path) if readonly else contextlib.nullcontext()
+        with lease_cm:
+            if readonly:
+                conn = sqlite3.connect(
+                    path.resolve().as_uri() + "?mode=ro",
+                    uri=True,
+                    timeout=timeout_s,
                 )
-                prev_v1 = (
-                    conn.execute(
-                        "SELECT checksum FROM vis_migrations WHERE version=1"
-                    ).fetchone()
-                    if has_migrations
-                    else None
-                )
-                migrated_ok = True
-                if prev_v1 is not None:
-                    if prev_v1[0] != _SCHEMA_CHECKSUM:
-                        raise RuntimeError(
-                            "Vis-ML migration checksum mismatch; do not edit applied migrations"
-                        )
+            else:
+                conn = sqlite3.connect(path, timeout=timeout_s)
+            try:
+                conn.row_factory = sqlite3.Row
+                conn.execute("PRAGMA foreign_keys=ON")
+                conn.execute(f"PRAGMA busy_timeout={int(busy_timeout_ms)}")
+                if readonly:
+                    conn.execute("PRAGMA query_only=ON")
                 else:
-                    if readonly:
-                        if not onboard:
-                            migrated_ok = False
-                        else:
-                            # One-time onboarding for an unmigrated raw Trackio DB when writable;
-                            # never mutates an already-initialized DB on read paths.
-                            try:
-                                wconn = sqlite3.connect(path, timeout=timeout_s)
-                            except sqlite3.OperationalError as exc:
-                                if (
-                                    "readonly" in str(exc).lower()
-                                    or "unable to open" in str(exc).lower()
-                                ):
-                                    migrated_ok = False
-                                else:
-                                    raise
+                    conn.execute("PRAGMA synchronous=NORMAL")
+                conn.execute("PRAGMA temp_store=MEMORY")
+                cache_kb = _configured_cache_size_kb()
+                if streaming_scan or is_network_fs:
+                    conn.execute(
+                        f"PRAGMA cache_size={-min(16000, cache_kb) if streaming_scan else -cache_kb}"
+                    )
+                    conn.execute("PRAGMA mmap_size=0")
+                else:
+                    conn.execute(f"PRAGMA cache_size={-cache_kb}")
+                    conn.execute(f"PRAGMA mmap_size={_configured_mmap_size()}")
+                if not already_migrated:
+                    has_migrations = bool(
+                        conn.execute(
+                            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='vis_migrations'"
+                        ).fetchone()
+                    )
+                    prev_v1 = (
+                        conn.execute(
+                            "SELECT checksum FROM vis_migrations WHERE version=1"
+                        ).fetchone()
+                        if has_migrations
+                        else None
+                    )
+                    migrated_ok = True
+                    if prev_v1 is not None:
+                        if prev_v1[0] != _SCHEMA_CHECKSUM:
+                            raise RuntimeError(
+                                "Vis-ML migration checksum mismatch; do not edit applied migrations"
+                            )
+                    else:
+                        if readonly:
+                            if not onboard:
+                                migrated_ok = False
                             else:
+                                # One-time onboarding for an unmigrated raw Trackio DB when writable;
+                                # never mutates an already-initialized DB on read paths.
                                 try:
-                                    wconn.execute(
-                                        f"PRAGMA busy_timeout={int(busy_timeout_ms)}"
-                                    )
-                                    wconn.execute("BEGIN IMMEDIATE")
-                                    migrate(wconn)
-                                    wconn.commit()
+                                    wconn = sqlite3.connect(path, timeout=timeout_s)
                                 except sqlite3.OperationalError as exc:
-                                    if "readonly" in str(exc).lower():
+                                    if (
+                                        "readonly" in str(exc).lower()
+                                        or "unable to open" in str(exc).lower()
+                                    ):
                                         migrated_ok = False
                                     else:
                                         raise
-                                finally:
-                                    wconn.close()
-                    else:
-                        conn.execute("BEGIN IMMEDIATE")
-                        migrate(conn)
-                        conn.commit()
-                if migrated_ok and st_ino != 0:
-                    with _MIGRATED_LOCK:
-                        _MIGRATED_DBS[db_key] = None
-                        _MIGRATED_DBS.move_to_end(db_key)
-                        while len(_MIGRATED_DBS) > _MIGRATED_DBS_MAX:
-                            _MIGRATED_DBS.popitem(last=False)
-            if readonly:
-                read_guard.install_progress_handler(conn)
-            yield conn
-            if not readonly:
-                conn.commit()
-                if section != "cache":
-                    with _HOOKS_LOCK:
-                        hooks = tuple(_COMMIT_HOOKS)
-                    for hook in hooks:
-                        hook(project, section)
-        except BaseException:
-            if not readonly:
-                conn.rollback()
-            raise
-        finally:
-            read_guard.clear_progress_handler(conn)
-            conn.close()
+                                else:
+                                    try:
+                                        wconn.execute(
+                                            f"PRAGMA busy_timeout={int(busy_timeout_ms)}"
+                                        )
+                                        wconn.execute("BEGIN IMMEDIATE")
+                                        migrate(wconn)
+                                        wconn.commit()
+                                    except sqlite3.OperationalError as exc:
+                                        if "readonly" in str(exc).lower():
+                                            migrated_ok = False
+                                        else:
+                                            raise
+                                    finally:
+                                        wconn.close()
+                        else:
+                            conn.execute("BEGIN IMMEDIATE")
+                            migrate(conn)
+                            conn.commit()
+                    if migrated_ok and st_ino != 0:
+                        with _MIGRATED_LOCK:
+                            _MIGRATED_DBS[db_key] = None
+                            _MIGRATED_DBS.move_to_end(db_key)
+                            while len(_MIGRATED_DBS) > _MIGRATED_DBS_MAX:
+                                _MIGRATED_DBS.popitem(last=False)
+                if readonly:
+                    read_guard.install_progress_handler(conn)
+                yield conn
+                if not readonly:
+                    conn.commit()
+                    if section != "cache":
+                        with _HOOKS_LOCK:
+                            hooks = tuple(_COMMIT_HOOKS)
+                        for hook in hooks:
+                            hook(project, section)
+            except BaseException:
+                if not readonly:
+                    conn.rollback()
+                raise
+            finally:
+                read_guard.clear_progress_handler(conn)
+                conn.close()
 
 
 def delete_run_extensions(cursor, run_id: str):

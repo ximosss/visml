@@ -19,7 +19,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.responses import JSONResponse, Response
 
 from visml import episodes, notes, read_guard, run_moves, shared, sidecar, tracking
-from visml.storage import db, project_path, uid
+from visml.storage import db, maybe_checkpoint_wal, project_path, uid
 
 MAX_JSON_BODY_BYTES = 2_100_000
 
@@ -274,6 +274,13 @@ def poll_inbox_once(
             sidecar.file_sig(Path(f"{db_p}-wal")),
         )
         if idle_reconcile_sigs.get(pid) == sig:
+            ckpt = maybe_checkpoint_wal(pid)
+            if ckpt is not None:
+                active = True
+                idle_reconcile_sigs[pid] = (
+                    sidecar.file_sig(db_p),
+                    sidecar.file_sig(Path(f"{db_p}-wal")),
+                )
             continue
         active = True
         shared.reconcile(pid)
@@ -283,6 +290,7 @@ def poll_inbox_once(
                     "SELECT 1 FROM vis_run_state WHERE status='running' AND source IN ('sdk', 'sdk-shared') LIMIT 1"
                 ).fetchone()
             )
+        maybe_checkpoint_wal(pid)
         if has_active_runs:
             idle_reconcile_sigs.pop(pid, None)
         else:

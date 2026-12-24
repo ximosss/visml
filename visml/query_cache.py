@@ -39,18 +39,14 @@ _VERIFIED_CATALOG_RUNS: OrderedDict[tuple[Any, ...], None] = OrderedDict()
 
 
 def _sidecar_change_token(path: Path) -> tuple[Any, ...]:
-    """Cheap file-level change token catching both main-DB and WAL-mode writes."""
+    """Cheap file-level change token catching both main-DB and WAL-mode writes.
+
+    Uses stat metadata only (never raw open()/close() on live SQLite files, which
+    drops POSIX fcntl advisory locks held by other threads in the same process).
+    """
     main_sig = _stat_sig(path)
     wal_sig = _stat_sig(path.with_name(path.name + "-wal"))
-    change_counter = b""
-    try:
-        with path.open("rb") as fh:
-            hdr = fh.read(28)
-            if len(hdr) >= 28:
-                change_counter = hdr[24:28]
-    except OSError:
-        pass
-    return (main_sig, wal_sig, change_counter)
+    return (main_sig, wal_sig)
 
 
 def _verified_catalog_has(key: tuple[Any, ...]) -> bool:

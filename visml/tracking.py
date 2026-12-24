@@ -2151,39 +2151,43 @@ def metric_query(
                                     rec_prod,
                                 )
                             )
-        range_lo = range[0] if range else None
-        range_hi = range[1] if range else None
-        series = []
-        for (rid, key), source in points.items():
-            if rid in runs_need_sort and source:
-                source.sort(key=lambda t: t[3])
-            series.append(
-                _finalize_series_tuples(
-                    rid,
-                    key,
-                    revisions.get(rid, 0),
-                    source,
-                    range_lo=range_lo,
-                    range_hi=range_hi,
-                    max_points=max_points,
-                    smooth=smooth,
-                    after=after,
-                    raw=raw,
-                    seed_stats=seed_stats.get((rid, key)),
-                )
+    # Release the SQLite readonly connection and WAL read-mark BEFORE running
+    # pure-Python sorting, EMA smoothing, and downsampling so concurrent writers
+    # and background WAL checkpoints are never starved by CPU post-processing.
+    range_lo = range[0] if range else None
+    range_hi = range[1] if range else None
+    series = []
+    for (rid, key), source in points.items():
+        if rid in runs_need_sort and source:
+            source.sort(key=lambda t: t[3])
+        series.append(
+            _finalize_series_tuples(
+                rid,
+                key,
+                revisions.get(rid, 0),
+                source,
+                range_lo=range_lo,
+                range_hi=range_hi,
+                max_points=max_points,
+                smooth=smooth,
+                after=after,
+                raw=raw,
+                seed_stats=seed_stats.get((rid, key)),
             )
-        missing_ts_ids = [
-            int(pt["record_id"])
-            for s_item in series
-            for pt in s_item["points"]
-            if not pt["timestamp"]
-        ]
-        if missing_ts_ids:
-            ts_lookup = columnar.lookup_timestamps(conn, missing_ts_ids)
-            for s_item in series:
-                for pt in s_item["points"]:
-                    if not pt["timestamp"]:
-                        pt["timestamp"] = ts_lookup.get(int(pt["record_id"]), "")
+        )
+    missing_ts_ids = [
+        int(pt["record_id"])
+        for s_item in series
+        for pt in s_item["points"]
+        if not pt["timestamp"]
+    ]
+    if missing_ts_ids:
+        with db(project, readonly=True) as ts_conn:
+            ts_lookup = columnar.lookup_timestamps(ts_conn, missing_ts_ids)
+        for s_item in series:
+            for pt in s_item["points"]:
+                if not pt["timestamp"]:
+                    pt["timestamp"] = ts_lookup.get(int(pt["record_id"]), "")
     result = {
         "series": series,
         "watermark": {rid: revisions.get(rid, 0) for rid in run_ids},
