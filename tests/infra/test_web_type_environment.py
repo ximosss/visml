@@ -32,6 +32,7 @@ def test_browser_and_vite_node_type_checks_are_both_required():
         "vite.config.ts",
         "vitest.config.ts",
         "playwright.config.ts",
+        "playwright.perf.config.ts",
     ]
     assert node["compilerOptions"]["types"] == ["node"]
     # Even if an enclosing checkout has @types/node, it cannot hide a missing local one.

@@ -37,6 +37,9 @@ Each worktree owns its own `.venv` and `web/node_modules` (symlinked or cross-ch
 | `make test-backend` | Fast Vis-ML + infra Python tests (`tests/visml`, `tests/infra`) |
 | `make test-web` | Node unit tests over compiled `web/src` TypeScript modules + Vitest React component tests |
 | `make test-e2e` | Builds `web/dist` and runs the Playwright Chromium E2E suite against an isolated live backend (run `cd web && npx playwright install chromium` once) |
+| `make test-real-env` | Runs the opt-in real training environment harness (PyTorch DDP/FSDP or multi-process `shared` fallback, hardware telemetry, multi-MB checkpoints, target FS check) |
+| `make benchmark-ci` | Runs the fast offline backend latency/memory regression guard enforced in CI |
+| `make benchmark-web` | Runs the Playwright CDP large-project browser render FPS & JS heap benchmark (52 runs × 24 panels live streaming) |
 | `make build-web` | TypeScript check + Vite production build |
 | `make ci` | Exact local mirror of `.github/workflows/visml-ci.yml` (`check-backend`, `test`, `check-web`, `test-web`, `build-web`) |
 | `make format` | Format owned Python paths with Ruff (never stages files) |
@@ -95,11 +98,22 @@ No automated publishing or tagging is configured; releases are always explicit a
 
 ---
 
-## 5. Performance Benchmarks (Opt-In)
+## 5. Performance Benchmarks & Real-Training Validation
 
-Benchmarks are isolated from real data (`~/.vis-ml/` is rejected) and excluded from default `make ci`:
+`make benchmark-ci` (backend latency/memory guard) and `VISML_PERF_PROFILE=ci make benchmark-web` (browser render/heap guard) run automatically in `.github/workflows/visml-ci.yml`. Heavier opt-in benchmarks and real-environment harnesses are isolated from real data (`~/.vis-ml/` is rejected):
 
 ```sh
+# Fast CI performance regression guard
+make benchmark-ci
+
+# Browser large-project render FPS & JS heap benchmark (Playwright + CDP)
+make benchmark-web
+VISML_PERF_RUNS=60 VISML_PERF_METRICS=32 make benchmark-web
+
+# Real training environment harness (PyTorch DDP/FSDP when torch installed, hardware telemetry, checkpoints, custom FS)
+make test-real-env
+.venv/bin/python benchmarks/real_training/harness.py --mode all --world-size 4 --steps 100 --soak-seconds 60 --data-dir /tmp/visml-real-test
+
 # Python latency suite (pytest-benchmark -> .local/benchmarks/)
 make benchmark
 make benchmark BENCH_COMPARE=0001 BENCH_FAIL=median:20%

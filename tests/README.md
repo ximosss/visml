@@ -2,10 +2,13 @@
 
 Run tests from the repository root via `Makefile` (install dependencies first with `make install`; see [docs/DEVELOPMENT.md](../docs/DEVELOPMENT.md)):
 
-- `make test` — full offline Python regression suite (`tests/unit`, `tests/visml`, `tests/infra`)
+- `make test` — full offline Python regression suite (`tests/unit`, `tests/visml`, `tests/infra`), including real-training environment simulations (`test_real_training_env.py`)
 - `make test-backend` — Vis-ML and infrastructure Python tests (`tests/visml`, `tests/infra`)
-- `make test-web` — TypeScript unit tests (`web/tests/*.test.cjs`) and Vitest React component tests (`web/tests/components/*.test.tsx`)
-- `make test-e2e` — Playwright Chromium end-to-end suite (`web/e2e/*.spec.ts`) against an isolated live backend
+- `make test-web` — TypeScript unit tests (`web/tests/*.test.cjs`) and Vitest React component tests (`web/tests/components/*.test.tsx`, covering Shell, Ideas, Markdown, Charts, Media, Runs, Compare, Rollouts, TraceViewer, and DataTablePanel)
+- `make test-e2e` — Playwright Chromium end-to-end suite (`web/e2e/*.spec.ts`) against an isolated live backend, including ground-truth UI fidelity, chart transforms/zoom, X-axis switching, custom panels, and browser media decoding
+- `make benchmark-ci` — fast offline backend latency/memory regression guard enforced in CI
+- `make benchmark-web` — Playwright CDP browser render FPS & JS heap benchmark on large multi-run live workspaces
+- `make test-real-env` — opt-in real training environment harness (`benchmarks/real_training/harness.py`) for PyTorch DDP/FSDP, hardware telemetry, multi-MB checkpoints, and NFS/FUSE targets
 - `make ci` — complete local quality gate (backend + frontend checks, unit/component tests, and web build)
 
 ### Suite Layout

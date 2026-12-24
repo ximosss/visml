@@ -43,6 +43,8 @@ jobs:
         run: make check-backend
       - name: Test backend
         run: make test
+      - name: Run CI performance regression guard
+        run: make benchmark-ci
 
   web:
     name: Web (Node 22)
@@ -100,6 +102,10 @@ jobs:
         run: npx playwright install --with-deps chromium
       - name: Run Playwright E2E suite
         run: make test-e2e
+      - name: Run browser performance budget check
+        env:
+          VISML_PERF_PROFILE: ci
+        run: make benchmark-web
       - name: Upload Playwright artifacts on failure
         if: failure()
         uses: actions/upload-artifact@v4

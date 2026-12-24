@@ -26,6 +26,7 @@ const pythonBin = process.platform === 'win32'
 
 export default defineConfig({
   testDir: './e2e',
+  testIgnore: ['**/perf/**'],
   fullyParallel: false,
   workers: 1,
   retries: process.env.CI ? 1 : 0,

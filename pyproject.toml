@@ -153,7 +153,7 @@ cache-keys = [{ file = "pyproject.toml" }, { file = "trackio/package.json" }]
 
 [tool.mypy]
 python_version = "3.11"
-files = ["visml", "benchmarks/k6/seed.py", "benchmarks/k6/run.py", "web/e2e/server.py", "scripts/dev.py", "scripts/worktree.py", "scripts/hooks.py", "scripts/version.py", "scripts/check_docs.py"]
+files = ["visml", "benchmarks/ci_perf_guard.py", "benchmarks/real_training/harness.py", "benchmarks/k6/seed.py", "benchmarks/k6/run.py", "web/e2e/server.py", "scripts/dev.py", "scripts/worktree.py", "scripts/hooks.py", "scripts/version.py", "scripts/check_docs.py"]
 check_untyped_defs = true
 follow_imports = "silent"
 warn_unused_ignores = true

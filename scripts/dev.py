@@ -17,6 +17,8 @@ BACKEND_PATHS = [
     "visml",
     "tests/visml",
     "tests/infra",
+    "benchmarks/ci_perf_guard.py",
+    "benchmarks/real_training/harness.py",
     "benchmarks/k6/seed.py",
     "benchmarks/k6/run.py",
     "web/e2e/server.py",
@@ -199,7 +201,10 @@ def e2e_environment() -> dict[str, str]:
         key: value
         for key, value in os.environ.items()
         if not key.startswith(blocked_prefixes)
-        and not (key.startswith("VISML_") and not key.startswith("VISML_E2E_"))
+        and not (
+            key.startswith("VISML_")
+            and not key.startswith(("VISML_E2E_", "VISML_PERF_"))
+        )
         and key not in blocked
     }
     env.update(
@@ -352,9 +357,12 @@ def main() -> int:
             "check-web",
             "test",
             "test-backend",
+            "test-real-env",
             "benchmark",
+            "benchmark-ci",
             "benchmark-memory",
             "benchmark-load",
+            "benchmark-web",
             "test-web",
             "test-e2e",
             "build-web",
@@ -386,6 +394,8 @@ def main() -> int:
             tests(REGRESSION_TESTS)
         elif args.command == "test-backend":
             tests(["tests/visml", "tests/infra"])
+        elif args.command == "test-real-env":
+            run([python(), "benchmarks/real_training/harness.py"])
         elif args.command == "benchmark":
             options = [
                 "tests/visml/bench_tracking.py",
@@ -410,6 +420,8 @@ def main() -> int:
                     raise ValueError("BENCH_FAIL requires BENCH_COMPARE")
                 options.append(f"--benchmark-compare-fail={limit}")
             tests(options)
+        elif args.command == "benchmark-ci":
+            run([python(), "benchmarks/ci_perf_guard.py"])
         elif args.command == "benchmark-memory":
             if os.name == "nt":
                 raise ValueError(
@@ -421,6 +433,14 @@ def main() -> int:
             tests(options)
         elif args.command == "benchmark-load":
             run([python(), "benchmarks/k6/run.py"])
+        elif args.command == "benchmark-web":
+            python()
+            web("build")
+            node_check()
+            env = e2e_environment()
+            if not env.get("VISML_PERF_PORT"):
+                env["VISML_PERF_PORT"] = str(int(env["VISML_E2E_PORT"]) + 10)
+            run(["npm", "run", "test:perf"], cwd=ROOT / "web", env=env)
         elif args.command == "test-web":
             web("test")
         elif args.command == "test-e2e":
