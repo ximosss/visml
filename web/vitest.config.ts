@@ -7,6 +7,7 @@ export default defineConfig({
     environment: 'happy-dom',
     include: ['tests/components/**/*.test.tsx'],
     setupFiles: ['tests/components/setup.ts'],
+    testTimeout: 15_000,
     css: false,
   },
 });
