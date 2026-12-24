@@ -574,3 +574,101 @@ def test_review_2087c00_regressions_reuse_order_cursor_mixed_and_tail_append(
     cat_by_key = {m["key"]: m for m in tracking.catalog(p_tail)}
     assert cat_by_key["loss"]["count"] == 16384
     assert cat_by_key["key0"]["count"] == 3
+
+
+def test_append_batch_coalesces_small_flushes_after_256_batches(isolated_storage):
+    """Small (<16-row) flushes past chunk_batches=256 coalesce every 256 rows instead of stalling."""
+    proj = "live-tail-coalesce"
+    tracking.create_project(proj)
+
+    def _insert(step_start: int, n: int) -> None:
+        with storage.db(proj) as c:
+            c.execute("BEGIN IMMEDIATE")
+            SQLiteStorage._insert_metric_rows(
+                c,
+                project=proj,
+                run="r-live",
+                run_id="r-live",
+                metrics_list=[
+                    {"train/loss": round(1.0 / (s + 1), 6), "global_step": s}
+                    for s in range(step_start, step_start + n)
+                ],
+                steps=list(range(step_start, step_start + n)),
+            )
+
+    # Drive 256 small 12-row flushes (reaches the chunk_batches == 256 boundary)
+    step = 0
+    for _ in range(256):
+        _insert(step, 12)
+        step += 12
+
+    with storage.db(proj, readonly=True) as conn:
+        meta_256 = tuple(
+            conn.execute(
+                "SELECT last_metric_id, chunk_last_id, chunk_batches, row_count "
+                "FROM vis_run_columnar_meta WHERE run_id='r-live'"
+            ).fetchone()
+        )
+    assert meta_256 == (3072, 3072, 256, 3072)
+
+    # Flush 10 more 12-row batches (120 rows < 256): deferred cleanly, no 12-row fragments
+    for _ in range(10):
+        _insert(step, 12)
+        step += 12
+    with storage.db(proj, readonly=True) as conn:
+        meta_mid = tuple(
+            conn.execute(
+                "SELECT last_metric_id, chunk_last_id, chunk_batches, row_count "
+                "FROM vis_run_columnar_meta WHERE run_id='r-live'"
+            ).fetchone()
+        )
+    assert meta_mid == (3192, 3072, 256, 3192)
+
+    # Flush 12 more 12-row batches (144 more -> 264 pending >= 256): triggers 1 coalesced chunk!
+    for _ in range(12):
+        _insert(step, 12)
+        step += 12
+    with storage.db(proj, readonly=True) as conn:
+        meta_coalesced = conn.execute(
+            "SELECT last_metric_id, chunk_last_id, chunk_batches, row_count "
+            "FROM vis_run_columnar_meta WHERE run_id='r-live'"
+        ).fetchone()
+        last_chunk = conn.execute(
+            "SELECT first_id, last_id, point_count FROM vis_metric_chunks "
+            "WHERE run_id='r-live' AND metric_key='train/loss' ORDER BY first_id DESC LIMIT 1"
+        ).fetchone()
+    assert meta_coalesced[0] == 3336
+    assert meta_coalesced[3] == 3336
+    # Tail was coalesced at 264 rows (chunk #257) so remaining unchunked tail stays < 256
+    assert meta_coalesced[0] - meta_coalesced[1] < 256
+    assert meta_coalesced[2] == 257
+    assert last_chunk is not None and last_chunk[2] >= 256
+
+    # Next 30 small flushes (360 rows) coalesce again cleanly without BackgroundMaterializer
+    for _ in range(30):
+        _insert(step, 12)
+        step += 12
+    with storage.db(proj, readonly=True) as conn:
+        meta_end = conn.execute(
+            "SELECT last_metric_id, chunk_last_id, chunk_batches, row_count "
+            "FROM vis_run_columnar_meta WHERE run_id='r-live'"
+        ).fetchone()
+    assert meta_end[0] == step
+    assert meta_end[3] == step
+    assert meta_end[0] - meta_end[1] < 256
+    assert meta_end[2] == 258
+
+    # Verify metric_query (both smooth=0 and smooth=0.6) matches exact count & statistics
+    for sm in (0.0, 0.6):
+        res = tracking.metric_query(
+            proj,
+            ["r-live"],
+            ["train/loss"],
+            x_axis="defined",
+            max_points=128,
+            smooth=sm,
+        )
+        s = res["series"][0]
+        assert s["original_count"] == step
+        assert s["statistics"]["count"] == step
+        assert len(s["points"]) > 0

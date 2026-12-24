@@ -21,6 +21,7 @@ import orjson
 
 TS_KEY = "\x00_vis_ts"
 CHUNK_MAX_ROWS = 2048
+_COALESCE_TAIL_ROWS = 256
 COLUMNAR_FORMAT_VERSION = 2
 _MAX_SAFE_INT = 1 << 53
 _NONFINITE_STRS = frozenset(("NaN", "Infinity", "-Infinity"))
@@ -535,8 +536,8 @@ def append_batch(
     new_chunk_last_id = prev_chunk_last_id
     new_chunk_batches = prev_chunk_batches
 
-    # Only append columnar chunks when contiguous with chunk_last_id and batch size/width
-    # avoids tiny-chunk fragmentation on very wide 1-row-per-flush streams.
+    # Only append columnar chunks immediately when contiguous with chunk_last_id and
+    # batch size/width avoids tiny-chunk fragmentation on very wide 1-row-per-flush streams.
     allow_chunks = prev_chunk_last_id == before_max_id and (
         n_rows >= 16
         or (len(key_stats) <= 64 and prev_chunk_batches < 256)
@@ -556,6 +557,62 @@ def append_batch(
             )
             new_chunk_last_id = new_last_id
             new_chunk_batches = prev_chunk_batches + slices
+    elif (new_last_id - prev_chunk_last_id) >= _COALESCE_TAIL_ROWS:
+        # Once small deferred flushes (e.g. <16 rows/flush after batch 256) accumulate
+        # at least _COALESCE_TAIL_ROWS for this run, coalesce them into one dense chunk
+        # right here so long-running live runs never build an unbounded unchunked tail
+        # when the background materializer yields to foreground reads.
+        has_enough = cursor.execute(
+            "SELECT 1 FROM metrics WHERE run_id=? AND id>? "
+            "ORDER BY id LIMIT 1 OFFSET ?",
+            (run_id, prev_chunk_last_id, _COALESCE_TAIL_ROWS - 1),
+        ).fetchone()
+        if has_enough is not None:
+            t_ids: list[int] = []
+            t_steps: list[int] = []
+            t_ts: list[str] = []
+            t_metrics: list[dict[str, Any]] = []
+            tail_ok = True
+            for rec in cursor.execute(
+                "SELECT id, step, timestamp, metrics FROM metrics "
+                "WHERE run_id=? AND id>? ORDER BY id LIMIT ?",
+                (run_id, prev_chunk_last_id, CHUNK_MAX_ROWS),
+            ):
+                raw_payload = rec[3]
+                if raw_payload is None:
+                    tail_ok = False
+                    break
+                payload_bytes = (
+                    bytes(raw_payload)
+                    if isinstance(raw_payload, (bytes, bytearray, memoryview))
+                    else str(raw_payload).encode("utf-8")
+                )
+                try:
+                    parsed = orjson.loads(payload_bytes)
+                except ValueError:
+                    tail_ok = False
+                    break
+                if type(parsed) is not dict:
+                    tail_ok = False
+                    break
+                t_ids.append(int(rec[0]))
+                t_steps.append(int(rec[1]) if rec[1] is not None else 0)
+                t_ts.append(str(rec[2]) if rec[2] is not None else "")
+                t_metrics.append(parsed)
+            if tail_ok and t_ids:
+                chunk_rows, slices = _build_chunk_rows(
+                    run_id, t_ids, t_steps, t_ts, t_metrics
+                )
+                if chunk_rows:
+                    cursor.executemany(
+                        """INSERT INTO vis_metric_chunks(
+                            run_id, metric_key, first_id, last_id, min_step, max_step,
+                            point_count, stat_count, stat_min, stat_max, stat_sum, codec, payload
+                        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        chunk_rows,
+                    )
+                    new_chunk_last_id = t_ids[-1]
+                    new_chunk_batches = prev_chunk_batches + slices
 
     cursor.execute(
         """INSERT INTO vis_run_columnar_meta(
