@@ -43,7 +43,7 @@ test.describe('Ideas Board, List, Lineage & Persistence', () => {
     await peekDialog.getByRole('link', { name: 'Open in tab' }).click();
     await expect(page).toHaveURL(/#\/p\/demo-rl\/view\/note\?/);
     await expect(peekDialog).toBeHidden();
-    await page.getByRole('button', { name: 'Ideas' }).click();
+    await page.getByRole('button', { name: 'Ideas', exact: true }).click();
 
     // Add a custom column and verify it persists after reload
     await page.getByRole('button', { name: 'Add column' }).click();
