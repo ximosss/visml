@@ -104,6 +104,11 @@ export function ExpandedMetricPanelBody({
     [],
   );
   const summaryResize = useResizableColumns(summaryColSpecs, 'metrics:expanded-summary');
+  const chartHeight = focus ? 520 : 360;
+  const hasChartData = view.isBar
+    ? view.barItems.length > 0
+    : view.chartSeries.length > 0 || view.bandSeries.length > 0;
+  const showInitialLoading = !hasChartData && (view.pending || loadingMetrics);
 
   return (
     <>
@@ -160,11 +165,18 @@ export function ExpandedMetricPanelBody({
       </DialogHeader>
       <div className="flex-1 space-y-4 overflow-y-auto px-6 py-5">
         {metricError && <p role="alert" className="text-xs text-[var(--status-err)]">{metricError}</p>}
-        {loadingMetrics && <p role="status" className="text-xs text-[var(--ink-muted)]">{t('common.loading')}</p>}
-        {view.isBar ? (
+        {showInitialLoading ? (
+          <div
+            role="status"
+            style={{ height: chartHeight }}
+            className="flex items-center justify-center rounded-lg bg-[var(--bg-subtle)]/70 text-xs text-[var(--ink-muted)]"
+          >
+            {t('common.loading')}
+          </div>
+        ) : view.isBar ? (
           <ScalarBarChart
             items={view.barItems}
-            height={focus ? 520 : 360}
+            height={chartHeight}
             theme={theme}
             handleRef={expandedBarHandleRef}
             onInspectRun={rid => {
@@ -177,7 +189,7 @@ export function ExpandedMetricPanelBody({
           <NotebookChart
             series={view.chartSeries}
             bandSeries={view.bandSeries}
-            height={focus ? 520 : 360}
+            height={chartHeight}
             theme={theme}
             logX={view.logX}
             logY={view.logY}

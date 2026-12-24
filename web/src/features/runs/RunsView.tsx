@@ -498,7 +498,7 @@ export function RunsView({
   const aggregateKeys = JSON.stringify(allMetricKeysNeeded.slice(0, 30));
   const desiredMaxPoints = focus || (expandedMetric && !target) ? 512 : layout.pointAggregation === 'full' ? 450 : 250;
   const {
-    scopes, loading: loadingMetrics, error: metricError, refresh: refreshMetrics, isKeyPending,
+    scopes, syncing: syncingMetrics, error: metricError, refresh: refreshMetrics, isKeyPending,
   } = useWorkspaceMetrics(
     api, projectId, selectedRunList,
     viewMode === 'full-table' || !layout.layoutLoaded || needsAutoCollapse ? [] : chartPanels,
@@ -789,16 +789,19 @@ export function RunsView({
       : layout.gridCols === 4 ? 'grid-cols-1 md:grid-cols-2 xl:grid-cols-4'
       : 'grid-cols-1 md:grid-cols-2 xl:grid-cols-3';
 
-  const expandedMetricBody = expandedMetric ? (
+  const expandedView = expandedMetric
+    ? buildLineChartView(expandedMetric.panel, expandedMetric.keys, expandedMetric.spec, true)
+    : null;
+  const expandedMetricBody = expandedMetric && expandedView ? (
     <ExpandedMetricPanelBody
       expandedMetric={expandedMetric}
-      view={buildLineChartView(expandedMetric.panel, expandedMetric.keys, expandedMetric.spec, true)}
+      view={expandedView}
       expandedScope={metricScope(expandedMetric.spec).scope}
       focus={Boolean(focus)}
       evidence={!!target}
       smoothing={target ? 0 : layout.smoothing}
       metricError={target ? null : metricError}
-      loadingMetrics={!target && loadingMetrics}
+      loadingMetrics={!target && expandedView.pending}
       theme={theme}
       tooltipMode={layout.tooltipMode}
       hoverBus={hoverBus}
@@ -965,7 +968,7 @@ export function RunsView({
               samplesRevision={samplesRevision} theme={theme} showLegend={layout.showLegend}
               syncCrosshair={layout.syncCrosshair} tooltipMode={layout.tooltipMode}
               relativeTime={layout.relativeTime} gridClass={gridClass} sectionPageSize={layout.sectionPageSize}
-              loadingMetrics={loadingMetrics} layoutError={layout.layoutError}
+              loadingMetrics={syncingMetrics} layoutError={layout.layoutError}
               layoutConflict={Boolean(layout.layoutConflict)} metricError={metricError}
               queryError={queryError} aggregateError={aggregateError}
               onReloadLayout={layout.reloadLayout} onKeepLocalLayout={layout.keepLocal}

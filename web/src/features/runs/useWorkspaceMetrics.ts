@@ -47,6 +47,9 @@ const MAX_CACHED_SCOPE_KEYS_PER_PROJECT = 320;
 const MAX_CONCURRENT_P0 = 3;
 const MAX_CONCURRENT_P1 = 1;
 const P1_PREFETCH_DELAY_MS = 120;
+const SYNC_INITIAL_SHOW_DELAY_MS = 400;
+const SYNC_LIVE_STALL_DELAY_MS = 2500;
+const SYNC_MIN_VISIBLE_MS = 500;
 
 const PROJECT_METRIC_CACHE = new Map<string, MetricCacheEntry>();
 
@@ -147,6 +150,9 @@ export function useWorkspaceMetrics(
     return cached ? { projectId: cached.projectId, scopes: cached.scopes } : null;
   });
   const [inFlightP0, setInFlightP0] = useState(false);
+  const [envSettled, setEnvSettled] = useState(() => Boolean(getProjectMetricCache(projectId, envKey)));
+  const [syncing, setSyncing] = useState(false);
+  const syncShownAtRef = useRef<number | null>(null);
   const [failure, setFailure] = useState<{ envKey: string; message: string } | null>(null);
 
   const cacheRef = useRef<MetricCacheEntry>({
@@ -218,7 +224,9 @@ export function useWorkspaceMetrics(
     if (moduleCached) {
       cacheRef.current = moduleCached;
       setState({ projectId, scopes: moduleCached.scopes });
+      setEnvSettled(true);
     } else {
+      setEnvSettled(false);
       const sameProject = cacheRef.current.projectId === projectId;
       if (!sameProject) {
         cacheRef.current = {
@@ -468,6 +476,7 @@ export function useWorkspaceMetrics(
       }
 
       if (opts?.force) {
+        setEnvSettled(false);
         cacheRef.current.loadedRunRevs = new Map();
         retryAttemptsRef.current.clear();
         backoffUntilRef.current.clear();
@@ -552,6 +561,13 @@ export function useWorkspaceMetrics(
         return;
       }
 
+      if (
+        backoffUntilRef.current.size === 0 &&
+        target.scopesRequested.some(s => s.items.some(it => it.priority === 0 && it.runIds.length > 0))
+      ) {
+        setEnvSettled(true);
+      }
+
       if (activeP1 < MAX_CONCURRENT_P1) {
         if (opts?.allowP1Now) {
           const p1Tasks = pickNextMetricTasks({
@@ -633,9 +649,12 @@ export function useWorkspaceMetrics(
         const sk = scopeMetricId(scope, mk);
         const loaded = cacheRef.current.loadedRunRevs.get(sk);
         for (const rid of targetRunIds) {
-          const wantRev = revs?.get(rid) ?? 0;
           const loadedRev = loaded?.get(rid);
-          if (loadedRev !== undefined && loadedRev >= wantRev) continue;
+          // Once a (scope, key, run) has completed at least one fetch in this environment,
+          // subsequent live-revision refreshes must not flip it back to initial-loading state
+          // (which would unmount/remount empty charts or flash skeletons every live tick).
+          if (loadedRev !== undefined) continue;
+          const wantRev = revs?.get(rid) ?? 0;
           const tok = `${sk}\u0001${rid}\u0001${wantRev}`;
           if (backoffUntilRef.current.get(tok) === Number.POSITIVE_INFINITY) {
             continue;
@@ -653,12 +672,43 @@ export function useWorkspaceMetrics(
   const hasP0Work = scopesRequested.some(s =>
     s.items.some(it => it.priority === 0 && it.runIds.length > 0),
   );
+  const loading = hasP0Work && (inFlightP0 || (!scopes && !error));
+
+  // Suppress rapid live-refresh flicker: routine background updates after initial load
+  // stay silent unless a fetch actually stalls, while cold/config loads wait briefly
+  // before showing and hold long enough to never strobe.
+  useEffect(() => {
+    if (loading) {
+      if (syncing) return;
+      const delayMs = envSettled ? SYNC_LIVE_STALL_DELAY_MS : SYNC_INITIAL_SHOW_DELAY_MS;
+      const timer = window.setTimeout(() => {
+        syncShownAtRef.current = Date.now();
+        setSyncing(true);
+      }, delayMs);
+      return () => window.clearTimeout(timer);
+    }
+    if (!syncing) return;
+    const elapsed =
+      syncShownAtRef.current !== null ? Date.now() - syncShownAtRef.current : SYNC_MIN_VISIBLE_MS;
+    const remaining = Math.max(0, SYNC_MIN_VISIBLE_MS - elapsed);
+    if (remaining === 0) {
+      syncShownAtRef.current = null;
+      setSyncing(false);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      syncShownAtRef.current = null;
+      setSyncing(false);
+    }, remaining);
+    return () => window.clearTimeout(timer);
+  }, [loading, envSettled, syncing]);
 
   return {
     scopes,
     error,
     refresh,
-    loading: hasP0Work && (inFlightP0 || (!scopes && !error)),
+    loading,
+    syncing,
     isKeyPending,
   };
 }

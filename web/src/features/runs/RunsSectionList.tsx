@@ -367,7 +367,6 @@ export function RunsSectionList({
               <div className="flex items-center gap-2">
                 <span>
                   {t('metrics.summaryCount', { m: numericMetricsCount, s: sections.length })}
-                  {loadingMetrics ? ` · ${t('metrics.syncing')}` : ''}
                 </span>
                 {hiddenMetrics.length > 0 && (
                   <Popover>
@@ -409,6 +408,14 @@ export function RunsSectionList({
                       </div>
                     </PopoverContent>
                   </Popover>
+                )}
+                {loadingMetrics && (
+                  <>
+                    {hiddenMetrics.length === 0 && <span aria-hidden="true">·</span>}
+                    <span role="status" className="text-[var(--ink-muted)]">
+                      {t('metrics.syncing')}
+                    </span>
+                  </>
                 )}
               </div>
               {sections.length > 1 && (

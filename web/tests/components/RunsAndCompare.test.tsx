@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
-import type { Api, Metric, Run, RunCompareResult, RunGroup } from '../../src/lib/api';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import type { Api, Metric, MetricQuery, MetricQueryResult, Run, RunCompareResult, RunGroup } from '../../src/lib/api';
+import { createHoverSyncBus } from '../../src/lib/chartSync';
 import { I18nProvider } from '../../src/lib/i18n';
 import { createApiResourceStore, ResourceStoreProvider } from '../../src/lib/useResourceStore';
 import { ActivityScopeProvider } from '../../src/lib/useActivity';
@@ -32,8 +33,11 @@ vi.mock('echarts', () => ({
   format: { encodeHTML: (s: string) => s },
 }));
 
+import { Dialog, DialogContent, PageSurface } from '../../src/components/ui/dialog';
 import { RunsView } from '../../src/features/runs/RunsView';
+import { ExpandedMetricPanelBody } from '../../src/features/runs/RunsExpandedModals';
 import { RunCompareDialog } from '../../src/features/runs/RunCompareDialog';
+import type { BuiltLineChartView, ExpandedMetricInfo } from '../../src/features/runs/runsViewTypes';
 
 const RUNS: Run[] = [
   {
@@ -305,5 +309,267 @@ describe('RunsView & RunCompareDialog', () => {
     fireEvent.click(metricsTab);
     expect(await screen.findByText('+0.17')).toBeTruthy();
     expect(screen.getByText('Matching')).toBeTruthy();
+  });
+
+  it('ExpandedMetricPanelBody keeps chart steady during live refreshes in both modal and tab modes', () => {
+    const hoverBus = createHoverSyncBus();
+    const expandedMetric: ExpandedMetricInfo = {
+      kind: 'logged',
+      metricKey: 'train/loss',
+      section: 'train',
+      keys: ['train/loss'],
+      panel: undefined,
+      spec: { keys: ['train/loss'], axis: 'defined', smooth: 0, range: null, runIds: ['base-1'] },
+      title: 'loss',
+    };
+    const baseView: BuiltLineChartView = {
+      chartSeries: [],
+      bandSeries: [],
+      pending: true,
+      isBar: false,
+      barItems: [],
+      hasNaN: false,
+      xAxisFormat: 'number',
+      logX: false,
+      logY: false,
+      xMin: null,
+      xMax: null,
+      yMin: null,
+      yMax: null,
+      xLabel: 'global_step',
+      yLabel: undefined,
+      chartStyle: 'line',
+      showLegend: true,
+      legendPosition: 'south',
+      fontSize: 'auto',
+      ignoreOutliers: false,
+    };
+    const loadedView: BuiltLineChartView = {
+      ...baseView,
+      pending: true,
+      chartSeries: [
+        {
+          runId: 'base-1',
+          label: 'baseline-s1',
+          color: '#2563eb',
+          points: [
+            { x: 0, y: 1.0, step: 0, record_id: 1, timestamp: '2026-01-01T00:00:00Z' },
+            { x: 1, y: 0.6, step: 1, record_id: 2, timestamp: '2026-01-01T00:00:01Z' },
+          ],
+        },
+      ],
+    };
+
+    const commonProps = {
+      evidence: false,
+      expandedMetric,
+      smoothing: 0,
+      metricError: null,
+      loadingMetrics: true,
+      theme: 'light' as const,
+      tooltipMode: 'all' as const,
+      hoverBus,
+      panelRange: () => null,
+      runColorMap: new Map([['base-1', '#2563eb']]),
+      runLabelMap: new Map([['base-1', 'baseline-s1']]),
+      clickedStepJump: null,
+      hasSampleTables: false,
+      expandedChartHandleRef: { current: null },
+      expandedBarHandleRef: { current: null },
+      onClose: () => {},
+      onClearClickedStepJump: () => {},
+      onSetClickedStepJump: () => {},
+      onInspectRun: () => {},
+      onLegendClick: () => {},
+    };
+
+    // 1. Cold open in new tab (focus=true) before any data arrives -> fixed-height Loading placeholder
+    const { rerender } = render(
+      <I18nProvider locale="en" onChangeLocale={() => {}}>
+        <PageSurface>
+          <ExpandedMetricPanelBody {...commonProps} focus view={baseView} />
+        </PageSurface>
+      </I18nProvider>,
+    );
+    const status = screen.getByRole('status');
+    expect(status.textContent).toContain('Loading');
+    expect((status as HTMLElement).style.height).toBe('520px');
+
+    // 2. Once curves are rendered in new tab (focus=true), live refreshes (loadingMetrics=true, pending=true)
+    // must NOT render a Loading banner above the chart.
+    rerender(
+      <I18nProvider locale="en" onChangeLocale={() => {}}>
+        <PageSurface>
+          <ExpandedMetricPanelBody {...commonProps} focus view={loadedView} />
+        </PageSurface>
+      </I18nProvider>,
+    );
+    expect(screen.queryByRole('status')).toBeNull();
+
+    // 3. Same guarantee in expanded modal (focus=false): no Loading banner while live-refreshing existing curves.
+    rerender(
+      <I18nProvider locale="en" onChangeLocale={() => {}}>
+        <Dialog open>
+          <DialogContent>
+            <ExpandedMetricPanelBody {...commonProps} focus={false} view={loadedView} />
+          </DialogContent>
+        </Dialog>
+      </I18nProvider>,
+    );
+    expect(screen.queryByRole('status')).toBeNull();
+  });
+
+  it('RunsView suppresses Syncing indicator flicker during rapid live metric updates', async () => {
+    const { api } = buildMockApi();
+    let interceptLive = false;
+    let resolveNext: (() => void) | null = null;
+    let callCount = 0;
+    const baseQuery = api.query;
+    api.query = vi.fn((projectId: string, body: MetricQuery, signal?: AbortSignal): Promise<MetricQueryResult> => {
+      callCount += 1;
+      if (!interceptLive) {
+        return baseQuery(projectId, body, signal);
+      }
+      return new Promise<MetricQueryResult>(resolve => {
+        resolveNext = () => {
+          void baseQuery(projectId, body, signal).then(resolve);
+        };
+      });
+    });
+    const store = createApiResourceStore(api);
+
+    const renderView = (liveRev: number) => (
+      <I18nProvider locale="en" onChangeLocale={() => {}}>
+        <ActivityScopeProvider active>
+          <ResourceStoreProvider store={store}>
+            <RunsView
+              api={api}
+              projectId="demo-live-no-flicker"
+              runs={RUNS}
+              groups={GROUPS}
+              catalog={CATALOG}
+              revision={1}
+              liveRunRevisions={new Map([['base-1', liveRev], ['imp-1', 1]])}
+              theme="light"
+              activeGroupId={null}
+              selectedRunIds={new Set(['base-1', 'imp-1'])}
+              onSetSelectedRunIds={() => {}}
+              onToggleRun={() => {}}
+              onSelectGroup={() => {}}
+              onInspectRun={() => {}}
+            />
+          </ResourceStoreProvider>
+        </ActivityScopeProvider>
+      </I18nProvider>
+    );
+
+    const { rerender } = render(renderView(1));
+    await waitFor(() => {
+      expect(callCount).toBeGreaterThanOrEqual(1);
+    });
+    // Wait for initial load to settle
+    await act(async () => {
+      await new Promise(r => window.setTimeout(r, 40));
+    });
+    expect(screen.queryByText(/Syncing/)).toBeNull();
+
+    // Trigger a live revision update and genuinely hold the request in-flight for 150ms
+    interceptLive = true;
+    rerender(renderView(2));
+    await waitFor(() => {
+      expect(resolveNext).not.toBeNull();
+    });
+    await act(async () => {
+      await new Promise(r => window.setTimeout(r, 150));
+    });
+    // Must remain calm and not flash Syncing during routine live updates
+    expect(screen.queryByText(/Syncing/)).toBeNull();
+
+    const finish = resolveNext as (() => void) | null;
+    expect(finish).not.toBeNull();
+    finish?.();
+    await act(async () => {
+      await new Promise(r => window.setTimeout(r, 30));
+    });
+    expect(screen.queryByText(/Syncing/)).toBeNull();
+  });
+
+  it('RunsView focus tab does not re-show Loading for an empty panel during live refreshes', async () => {
+    const { api } = buildMockApi();
+    let resolveCold: (() => void) | null = null;
+    let resolveLive: (() => void) | null = null;
+    let callCount = 0;
+    api.query = vi.fn((_projectId: string, body: MetricQuery): Promise<MetricQueryResult> => {
+      callCount += 1;
+      const rev = callCount === 1 ? 1 : 2;
+      const emptyResult: MetricQueryResult = {
+        x_axis: body.x_axis ?? 'defined',
+        axis_definitions: {},
+        producer_ids: null,
+        smooth: body.smooth ?? 0,
+        read_at: 1,
+        series: [],
+        watermark: Object.fromEntries(body.run_ids.map(rid => [rid, rev])),
+      };
+      return new Promise<MetricQueryResult>(resolve => {
+        if (callCount === 1) {
+          resolveCold = () => resolve(emptyResult);
+        } else {
+          resolveLive = () => resolve(emptyResult);
+        }
+      });
+    });
+    const store = createApiResourceStore(api);
+
+    const renderFocus = (liveRev: number) => (
+      <I18nProvider locale="en" onChangeLocale={() => {}}>
+        <ActivityScopeProvider active>
+          <ResourceStoreProvider store={store}>
+            <RunsView
+              api={api}
+              projectId="demo-empty-focus-live"
+              runs={RUNS}
+              groups={GROUPS}
+              catalog={CATALOG}
+              revision={1}
+              liveRunRevisions={new Map([['base-1', liveRev]])}
+              theme="light"
+              activeGroupId={null}
+              selectedRunIds={new Set(['base-1'])}
+              focus={{ kind: 'panel', panel: 'logged', id: 'eval/acc' }}
+              onSetSelectedRunIds={() => {}}
+              onToggleRun={() => {}}
+              onSelectGroup={() => {}}
+              onInspectRun={() => {}}
+            />
+          </ResourceStoreProvider>
+        </ActivityScopeProvider>
+      </I18nProvider>
+    );
+
+    const { rerender } = render(renderFocus(1));
+    await waitFor(() => {
+      expect(resolveCold).not.toBeNull();
+    });
+    expect(screen.getByRole('status').textContent).toContain('Loading');
+
+    // Finish cold fetch with 0 points for eval/acc
+    (resolveCold as (() => void) | null)?.();
+    await waitFor(() => {
+      expect(screen.queryByRole('status')).toBeNull();
+    });
+
+    // Live revision tick arrives while eval/acc still has 0 points: must stay mounted without Loading
+    rerender(renderFocus(2));
+    await waitFor(() => {
+      expect(resolveLive).not.toBeNull();
+    });
+    expect(screen.queryByRole('status')).toBeNull();
+
+    (resolveLive as (() => void) | null)?.();
+    await act(async () => {
+      await new Promise(r => window.setTimeout(r, 30));
+    });
+    expect(screen.queryByRole('status')).toBeNull();
   });
 });
