@@ -75,16 +75,19 @@ def safe_path(value) -> Path:
 
 def _probe_process_identity(pid: int) -> str | None:
     """Return process identity, ``"exited"`` if absent/zombie, or ``None`` on transient probe failure."""
-    try:
-        # Linux start time prevents accepting a recycled PID as the original producer.
-        stat_fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
-        return (
-            "exited"
-            if stat_fields[0] == "Z"
-            else "linux:" + _BOOT_ID + ":" + stat_fields[19]
-        )
-    except (OSError, IndexError):
-        pass
+    if sys.platform.startswith("linux"):
+        try:
+            # Linux start time prevents accepting a recycled PID as the original producer.
+            stat_fields = (
+                Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+            )
+            return (
+                "exited"
+                if stat_fields[0] == "Z"
+                else "linux:" + _BOOT_ID + ":" + stat_fields[19]
+            )
+        except (OSError, IndexError):
+            pass
     if sys.platform == "darwin":
         try:
             proc = subprocess.run(

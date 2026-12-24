@@ -95,6 +95,12 @@ def test_darwin_process_identity_uses_utc_handles_zombies_and_probe_timeout(
 
     monkeypatch.setattr(admission.sys, "platform", "darwin")
     monkeypatch.setattr(admission.os, "kill", lambda pid, sig: None)
+    # Guard against Linux hosts where /proc/<pid>/stat exists even when testing darwin.
+    monkeypatch.setattr(
+        admission.Path,
+        "read_text",
+        lambda self, *a, **kw: "1 (py) S " + " ".join(["0"] * 18 + ["12345"]),
+    )
 
     seen_envs: list[dict[str, str]] = []
 
