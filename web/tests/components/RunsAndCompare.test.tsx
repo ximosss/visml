@@ -572,4 +572,151 @@ describe('RunsView & RunCompareDialog', () => {
     });
     expect(screen.queryByRole('status')).toBeNull();
   });
+
+  it('RunsView still settles envSettled after a cold catch-up token is superseded by a newer live revision', async () => {
+    const { api } = buildMockApi();
+    const baseQuery = api.query;
+    let mode: 'catchup' | 'succeed' | 'hold' = 'catchup';
+    let resolveHeld: (() => void) | null = null;
+    let callCount = 0;
+
+    api.query = vi.fn((projectId: string, body: MetricQuery, signal?: AbortSignal): Promise<MetricQueryResult> => {
+      callCount += 1;
+      if (mode === 'catchup') {
+        return baseQuery(projectId, body, signal).then(res => ({
+          ...res,
+          // base-1 watermark lags behind target liveRev=1, scheduling a 500ms catchup token for rev=1
+          watermark: { 'base-1': 0, 'imp-1': 1 },
+        }));
+      }
+      if (mode === 'succeed') {
+        return baseQuery(projectId, body, signal).then(res => ({
+          ...res,
+          watermark: { 'base-1': 2, 'imp-1': 1 },
+        }));
+      }
+      return new Promise<MetricQueryResult>(resolve => {
+        resolveHeld = () => {
+          void baseQuery(projectId, body, signal).then(res =>
+            resolve({ ...res, watermark: { 'base-1': 3, 'imp-1': 1 } }),
+          );
+        };
+      });
+    });
+    const store = createApiResourceStore(api);
+
+    const renderView = (liveRev: number) => (
+      <I18nProvider locale="en" onChangeLocale={() => {}}>
+        <ActivityScopeProvider active>
+          <ResourceStoreProvider store={store}>
+            <RunsView
+              api={api}
+              projectId="demo-catchup-settles"
+              runs={RUNS}
+              groups={GROUPS}
+              catalog={CATALOG}
+              revision={1}
+              liveRunRevisions={new Map([['base-1', liveRev], ['imp-1', 1]])}
+              theme="light"
+              activeGroupId={null}
+              selectedRunIds={new Set(['base-1', 'imp-1'])}
+              onSetSelectedRunIds={() => {}}
+              onToggleRun={() => {}}
+              onSelectGroup={() => {}}
+              onInspectRun={() => {}}
+            />
+          </ResourceStoreProvider>
+        </ActivityScopeProvider>
+      </I18nProvider>
+    );
+
+    // 1. Cold open gets a lagging watermark -> writes stale rev=1 catchup entry into backoffUntilRef
+    const { rerender } = render(renderView(1));
+    await waitFor(() => {
+      expect(callCount).toBeGreaterThanOrEqual(1);
+    });
+    await act(async () => {
+      await new Promise(r => window.setTimeout(r, 40));
+    });
+
+    // 2. Before the 500ms catchup timer expires, a newer WS revision (rev=2) arrives and succeeds
+    mode = 'succeed';
+    const prevCalls = callCount;
+    rerender(renderView(2));
+    await waitFor(() => {
+      expect(callCount).toBeGreaterThan(prevCalls);
+    });
+    await act(async () => {
+      await new Promise(r => window.setTimeout(r, 40));
+    });
+
+    // 3. A subsequent live refresh (rev=3) held for 500ms (>400ms initial delay, <2500ms live-stall delay)
+    // must NOT flash Syncing because envSettled must have transitioned to true.
+    mode = 'hold';
+    rerender(renderView(3));
+    await waitFor(() => {
+      expect(resolveHeld).not.toBeNull();
+    });
+    await act(async () => {
+      await new Promise(r => window.setTimeout(r, 500));
+    });
+    expect(screen.queryByText(/Syncing/)).toBeNull();
+
+    (resolveHeld as (() => void) | null)?.();
+    await act(async () => {
+      await new Promise(r => window.setTimeout(r, 30));
+    });
+    expect(screen.queryByText(/Syncing/)).toBeNull();
+  });
+
+  it('RunsView focus tab stops showing Loading once initial query fails and retries are exhausted', async () => {
+    vi.useFakeTimers();
+    try {
+      const { api } = buildMockApi();
+      let attempts = 0;
+      api.query = vi.fn((): Promise<MetricQueryResult> => {
+        attempts += 1;
+        return Promise.reject(new Error('backend unavailable'));
+      });
+      const store = createApiResourceStore(api);
+
+      render(
+        <I18nProvider locale="en" onChangeLocale={() => {}}>
+          <ActivityScopeProvider active>
+            <ResourceStoreProvider store={store}>
+              <RunsView
+                api={api}
+                projectId="demo-cold-error-exhausted"
+                runs={RUNS}
+                groups={GROUPS}
+                catalog={CATALOG}
+                revision={1}
+                theme="light"
+                activeGroupId={null}
+                selectedRunIds={new Set(['base-1'])}
+                focus={{ kind: 'panel', panel: 'logged', id: 'train/loss' }}
+                onSetSelectedRunIds={() => {}}
+                onToggleRun={() => {}}
+                onSelectGroup={() => {}}
+                onInspectRun={() => {}}
+              />
+            </ResourceStoreProvider>
+          </ActivityScopeProvider>
+        </I18nProvider>,
+      );
+
+      // Flush layout load -> initial attempt, then 3 exponential backoff retries (1s, 2s, 4s)
+      for (const stepMs of [50, 1_100, 2_100, 4_100, 100]) {
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(stepMs);
+        });
+      }
+
+      expect(attempts).toBe(4);
+      expect(screen.getByRole('alert').textContent).toContain('backend unavailable');
+      expect(screen.queryByRole('status')).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

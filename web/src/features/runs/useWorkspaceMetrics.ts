@@ -561,10 +561,14 @@ export function useWorkspaceMetrics(
         return;
       }
 
-      if (
-        backoffUntilRef.current.size === 0 &&
-        target.scopesRequested.some(s => s.items.some(it => it.priority === 0 && it.runIds.length > 0))
-      ) {
+      const hasLoadedP0 = target.scopesRequested.some(s =>
+        s.items.some(it => {
+          if (it.priority !== 0 || it.runIds.length === 0) return false;
+          const loaded = cacheRef.current.loadedRunRevs.get(scopeMetricId(s.scope, it.key));
+          return Boolean(loaded && it.runIds.some(rid => loaded.has(rid)));
+        }),
+      );
+      if (hasLoadedP0) {
         setEnvSettled(true);
       }
 
@@ -641,7 +645,7 @@ export function useWorkspaceMetrics(
   const isKeyPending = useCallback(
     (scope: string, keys: readonly string[], targetRunIds: readonly string[]): boolean => {
       if (!targetRunIds.length || !keys.length) return false;
-      if (!state || state.projectId !== projectId || cacheRef.current.envKey !== envKey) {
+      if ((state && state.projectId !== projectId) || cacheRef.current.envKey !== envKey) {
         return true;
       }
       const revs = desiredRef.current.runRevisions;
