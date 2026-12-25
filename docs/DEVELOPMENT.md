@@ -128,3 +128,5 @@ make benchmark-load
 # 4-workload profiling suite (visual_ssl, world_model, rl_rollout, live_mixed)
 .venv/bin/python benchmarks/workloads.py --profile all --scale quick
 ```
+
+For end-to-end 1-hour real-GPU soak verification results (concurrent CUDA training, multi-rank shared DDP writes, HTTP/WS concurrency, and live Chromium rendering), see [GPU_SOAK_REPORT.md](GPU_SOAK_REPORT.md).
