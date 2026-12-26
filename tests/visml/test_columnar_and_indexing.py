@@ -346,11 +346,13 @@ def test_progressive_indexing_rest_and_websocket_events(isolated_storage):
 
         # Verify WebSocket broadcasts indexing.progress on update -> finish.
         seen_events: list[dict] = []
+        active_received = threading.Event()
         with client.websocket_connect(f"ws://localhost{API}/events") as ws:
             ws.send_json({"project": proj})
 
             def _drive_progress():
-                time.sleep(0.15)
+                # Publish active progress and wait until the client receives it
+                # before finishing (avoids racing the 0.5s idle poll under load).
                 indexing.update(
                     proj,
                     "catalog",
@@ -359,19 +361,24 @@ def test_progressive_indexing_rest_and_websocket_events(isolated_storage):
                     rows_scanned=5000,
                     rows_total=20000,
                 )
-                time.sleep(0.45)
+                active_received.wait(timeout=5.0)
                 indexing.finish(proj, "catalog")
 
             driver = threading.Thread(target=_drive_progress, daemon=True)
             driver.start()
-            deadline = time.monotonic() + 5.0
-            while time.monotonic() < deadline:
-                msg = ws.receive_json()
-                if msg.get("type") == "indexing.progress":
-                    seen_events.append(msg)
-                    if msg.get("active") is False:
-                        break
-            driver.join(timeout=2.0)
+            try:
+                deadline = time.monotonic() + 8.0
+                while time.monotonic() < deadline:
+                    msg = ws.receive_json()
+                    if msg.get("type") == "indexing.progress":
+                        seen_events.append(msg)
+                        if msg.get("active") is True:
+                            active_received.set()
+                        elif msg.get("active") is False:
+                            break
+            finally:
+                active_received.set()
+                driver.join(timeout=2.0)
 
         assert any(
             e.get("active") is True
@@ -672,3 +679,144 @@ def test_append_batch_coalesces_small_flushes_after_256_batches(isolated_storage
         assert s["original_count"] == step
         assert s["statistics"]["count"] == step
         assert len(s["points"]) > 0
+
+
+def test_append_batch_mixed_small_then_large_batches_drains_pending_tail(
+    isolated_storage,
+):
+    """Large (>CHUNK_MAX_ROWS) batches after a deferred small flush drain pending tail to 0."""
+    proj = "mixed-batch-drain"
+    run = "r-mixed"
+    tracking.create_project(proj)
+    step = 0
+
+    def _insert(n: int) -> None:
+        nonlocal step
+        SQLiteStorage.bulk_log(
+            proj,
+            run,
+            [{"loss": s * 0.5} for s in range(step, step + n)],
+            steps=list(range(step, step + n)),
+            run_id=run,
+        )
+        step += n
+
+    # 256 1-row flushes hit chunk_batches == 256; 257th 1-row flush defers cleanly.
+    for _ in range(256):
+        _insert(1)
+    _insert(1)
+    with storage.db(proj, readonly=True) as conn:
+        last_id, chunk_last_id, batches = conn.execute(
+            "SELECT last_metric_id, chunk_last_id, chunk_batches "
+            "FROM vis_run_columnar_meta WHERE run_id=?",
+            (run,),
+        ).fetchone()
+    assert (last_id, chunk_last_id, batches) == (257, 256, 256)
+
+    # Subsequent >2048-row batches must coalesce the deferred row + entire batch cleanly.
+    for _ in range(3):
+        _insert(4096)
+        with storage.db(proj, readonly=True) as conn:
+            last_id, chunk_last_id = conn.execute(
+                "SELECT last_metric_id, chunk_last_id "
+                "FROM vis_run_columnar_meta WHERE run_id=?",
+                (run,),
+            ).fetchone()
+            pending = conn.execute(
+                "SELECT COUNT(*) FROM metrics WHERE run_id=? AND id>?",
+                (run, chunk_last_id),
+            ).fetchone()[0]
+        assert last_id == step
+        assert chunk_last_id == step
+        assert pending == 0
+
+    for sm in (0.0, 0.6):
+        series = tracking.metric_query(
+            proj, [run], ["loss"], max_points=100, smooth=sm
+        )["series"][0]
+        assert series["statistics"]["count"] == step
+        assert series["original_count"] == step
+        assert abs(series["statistics"]["mean"] - (step - 1) / 4.0) < 1e-6
+
+
+def test_metric_query_deduplicates_keys_and_runs_without_corrupting_points(
+    isolated_storage,
+):
+    """Duplicate metric_keys or run_ids must never duplicate points, stats, or EMA."""
+    proj = "dup-query-dedup"
+    tracking.create_project(proj)
+    # 65 keys with 9 single-row flushes: first 8 chunked, 9th stays in unchunked tail.
+    for s in range(9):
+        SQLiteStorage.bulk_log(
+            proj,
+            "r",
+            [{"loss": s, **{f"k{i}": i for i in range(64)}}],
+            steps=[s],
+            run_id="r",
+        )
+
+    with TestClient(
+        create_app(lock=False, allowed_hosts=["testserver"], materialize_legacy=False)
+    ) as client:
+        base_default = client.post(
+            f"{API}/projects/{proj}/metrics/query",
+            json={"run_ids": ["r"], "metric_keys": ["loss"]},
+        ).json()["series"]
+        base_smooth = client.post(
+            f"{API}/projects/{proj}/metrics/query",
+            json={"run_ids": ["r"], "metric_keys": ["loss"], "smooth": 0.6},
+        ).json()["series"]
+
+        for payload in (
+            {"run_ids": ["r"], "metric_keys": ["loss", "loss"]},
+            {"run_ids": ["r", "r"], "metric_keys": ["loss"]},
+            {"run_ids": ["r", "r"], "metric_keys": ["loss", "loss"]},
+            {"run_ids": ["r"], "metric_keys": ["loss", "loss"], "raw": True},
+            {"run_ids": ["r", "r"], "metric_keys": ["loss"], "raw": True},
+            {"run_ids": ["r"], "metric_keys": ["loss", "loss"], "max_points": 512},
+            {"run_ids": ["r", "r"], "metric_keys": ["loss"], "max_points": 512},
+        ):
+            resp = client.post(f"{API}/projects/{proj}/metrics/query", json=payload)
+            assert resp.status_code == 200, resp.text
+            series = resp.json()["series"]
+            assert len(series) == 1
+            assert series[0]["statistics"] == base_default[0]["statistics"]
+            assert series[0]["original_count"] == 9
+            assert [p["record_id"] for p in series[0]["points"]] == list(range(1, 10))
+
+        dup_smooth = client.post(
+            f"{API}/projects/{proj}/metrics/query",
+            json={
+                "run_ids": ["r", "r"],
+                "metric_keys": ["loss", "loss"],
+                "smooth": 0.6,
+            },
+        ).json()["series"]
+        assert len(dup_smooth) == 1
+        assert dup_smooth[0]["statistics"] == base_smooth[0]["statistics"]
+        assert [p["y"] for p in dup_smooth[0]["points"]] == [
+            p["y"] for p in base_smooth[0]["points"]
+        ]
+
+    # Non-columnar run must also stay exact when keys/runs repeat.
+    proj_nc = "dup-query-noncol"
+    tracking.create_project(proj_nc)
+    SQLiteStorage.bulk_log(
+        proj_nc,
+        "r",
+        [{"loss": float(s)} for s in range(10)],
+        steps=list(range(10)),
+        run_id="r",
+    )
+    with storage.db(proj_nc) as conn:
+        conn.execute("DELETE FROM vis_metric_chunks")
+        conn.execute("DELETE FROM vis_run_columnar_meta")
+    nc_single = tracking.metric_query(proj_nc, ["r"], ["loss"], max_points=1000)[
+        "series"
+    ]
+    nc_dup = tracking.metric_query(
+        proj_nc, ["r", "r"], ["loss", "loss"], max_points=1000
+    )["series"]
+    assert len(nc_dup) == 1
+    assert nc_dup[0]["original_count"] == 10
+    assert nc_dup[0]["statistics"] == nc_single[0]["statistics"]

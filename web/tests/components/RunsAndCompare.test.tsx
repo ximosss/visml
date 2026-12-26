@@ -467,11 +467,14 @@ describe('RunsView & RunCompareDialog', () => {
     await waitFor(() => {
       expect(callCount).toBeGreaterThanOrEqual(1);
     });
-    // Wait for initial load to settle
+    // Wait for initial load to settle (including any SYNC_MIN_VISIBLE_MS hold
+    // if initial render exceeded SYNC_INITIAL_SHOW_DELAY_MS under heavy CPU load).
     await act(async () => {
       await new Promise(r => window.setTimeout(r, 40));
     });
-    expect(screen.queryByText(/Syncing/)).toBeNull();
+    await waitFor(() => {
+      expect(screen.queryByText(/Syncing/)).toBeNull();
+    }, { timeout: 2000 });
 
     // Trigger a live revision update and genuinely hold the request in-flight for 150ms
     interceptLive = true;
@@ -649,6 +652,9 @@ describe('RunsView & RunCompareDialog', () => {
     await act(async () => {
       await new Promise(r => window.setTimeout(r, 40));
     });
+    await waitFor(() => {
+      expect(screen.queryByText(/Syncing/)).toBeNull();
+    }, { timeout: 2000 });
 
     // 3. A subsequent live refresh (rev=3) held for 500ms (>400ms initial delay, <2500ms live-stall delay)
     // must NOT flash Syncing because envSettled must have transitioned to true.

@@ -1917,6 +1917,8 @@ def metric_query(
         raise ValueError(
             f"Require 1..{contracts.MAX_METRIC_QUERY_PRODUCERS} producer IDs when filtering"
         )
+    run_ids = list(dict.fromkeys(run_ids))
+    metric_keys = list(dict.fromkeys(metric_keys))
     producer_ids = sorted(set(producer_ids)) if producer_ids is not None else None
     definitions: dict[str, Any] = {}
     db_identity = _db_identity(project)

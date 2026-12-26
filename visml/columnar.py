@@ -559,25 +559,35 @@ def append_batch(
             new_chunk_batches = prev_chunk_batches + slices
     elif (new_last_id - prev_chunk_last_id) >= _COALESCE_TAIL_ROWS:
         # Once small deferred flushes (e.g. <16 rows/flush after batch 256) accumulate
-        # at least _COALESCE_TAIL_ROWS for this run, coalesce them into one dense chunk
-        # right here so long-running live runs never build an unbounded unchunked tail
-        # when the background materializer yields to foreground reads.
-        has_enough = cursor.execute(
-            "SELECT 1 FROM metrics WHERE run_id=? AND id>? "
-            "ORDER BY id LIMIT 1 OFFSET ?",
-            (run_id, prev_chunk_last_id, _COALESCE_TAIL_ROWS - 1),
-        ).fetchone()
-        if has_enough is not None:
+        # at least _COALESCE_TAIL_ROWS for this run, coalesce them right here so
+        # long-running live runs never build an unbounded unchunked tail when the
+        # background materializer yields to foreground reads.
+        should_coalesce = n_rows >= _COALESCE_TAIL_ROWS or (
+            cursor.execute(
+                "SELECT 1 FROM metrics WHERE run_id=? AND id>? "
+                "ORDER BY id LIMIT 1 OFFSET ?",
+                (run_id, prev_chunk_last_id, _COALESCE_TAIL_ROWS - 1),
+            ).fetchone()
+            is not None
+        )
+        if should_coalesce:
+            prior_limit = (
+                CHUNK_MAX_ROWS if n_rows < CHUNK_MAX_ROWS else n_rows + CHUNK_MAX_ROWS
+            )
             t_ids: list[int] = []
             t_steps: list[int] = []
             t_ts: list[str] = []
             t_metrics: list[dict[str, Any]] = []
             tail_ok = True
+            prior_truncated = False
             for rec in cursor.execute(
                 "SELECT id, step, timestamp, metrics FROM metrics "
-                "WHERE run_id=? AND id>? ORDER BY id LIMIT ?",
-                (run_id, prev_chunk_last_id, CHUNK_MAX_ROWS),
+                "WHERE run_id=? AND id>? AND id<=? ORDER BY id LIMIT ?",
+                (run_id, prev_chunk_last_id, before_max_id, prior_limit + 1),
             ):
+                if len(t_ids) >= prior_limit:
+                    prior_truncated = True
+                    break
                 raw_payload = rec[3]
                 if raw_payload is None:
                     tail_ok = False
@@ -599,6 +609,14 @@ def append_batch(
                 t_steps.append(int(rec[1]) if rec[1] is not None else 0)
                 t_ts.append(str(rec[2]) if rec[2] is not None else "")
                 t_metrics.append(parsed)
+            if tail_ok and not prior_truncated:
+                # All prior deferred rows were loaded; append the already-parsed
+                # current batch in memory so large (>2048-row) batches drain to 0
+                # pending rows without re-reading or re-parsing them from SQLite.
+                t_ids.extend(int(rid_i) for rid_i in row_ids)
+                t_steps.extend(int(st) for st in steps)
+                t_ts.extend(str(ts) for ts in timestamps)
+                t_metrics.extend(metrics_list)
             if tail_ok and t_ids:
                 chunk_rows, slices = _build_chunk_rows(
                     run_id, t_ids, t_steps, t_ts, t_metrics
