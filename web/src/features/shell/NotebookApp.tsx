@@ -619,6 +619,7 @@ function NotebookAppShell({ api }: { api: Api }) {
             connectionStatus={connectionStatus}
             autoRefresh={syncState.autoRefresh}
             pendingUpdates={syncState.pendingUpdates}
+            backgroundRefreshing={Boolean(indexingProgress?.active)}
             connectionError={effectiveConnectionError}
             onToggleAutoRefresh={() => resourceStore.setAutoRefresh(!syncState.autoRefresh)}
             onSelectProject={id => void handleSelectProject(id)}

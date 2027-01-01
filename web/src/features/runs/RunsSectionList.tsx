@@ -227,8 +227,6 @@ export function RunsSectionList({
   };
   const isCatalogIndexing =
     catalogLoading || Boolean(indexingProgress?.active && indexingProgress.phase === 'catalog');
-  const isMaterializing =
-    Boolean(indexingProgress?.active && indexingProgress.phase === 'materializing');
   const progressPct = (() => {
     if (!indexingProgress?.active) return null;
     if (indexingProgress.rows_total && indexingProgress.rows_total > 0) {
@@ -242,22 +240,6 @@ export function RunsSectionList({
 
   return (
     <>
-      {isMaterializing && indexingProgress && (
-        <div
-          role="status"
-          className="mb-3 flex items-center justify-between gap-3 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs text-[var(--ink-secondary)]"
-        >
-          <span>
-            {t('metrics.materializingBackground', {
-              done: indexingProgress.runs_done,
-              total: indexingProgress.runs_total,
-            })}
-          </span>
-          {progressPct !== null && (
-            <span className="tabular-nums text-[11px] text-[var(--ink-muted)]">{progressPct}%</span>
-          )}
-        </div>
-      )}
       {layoutError && (
         <div role="alert" className="mb-3 flex flex-wrap items-center gap-2 text-xs text-[var(--status-err)]">
           <span>{layoutError}</span>

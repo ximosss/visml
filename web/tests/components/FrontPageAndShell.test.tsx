@@ -1,8 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import type { Project } from '../../src/lib/api';
 import { I18nProvider } from '../../src/lib/i18n';
 import { AllProjectsPage, FrontPage } from '../../src/features/shell/FrontPage';
+import { TopBar } from '../../src/features/shell/TopBar';
 import { NotebookErrorBoundary } from '../../src/components/notebook/ErrorBoundary';
 
 const NOW = Math.floor(Date.now() / 1000);
@@ -100,5 +101,86 @@ describe('FrontPage, AllProjectsPage & NotebookErrorBoundary', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
     expect(screen.getByText('Recovered content')).toBeTruthy();
     spy.mockRestore();
+  });
+
+  it('TopBar spins the existing refresh icon with anti-flicker debounce during background indexing', async () => {
+    vi.useFakeTimers();
+    try {
+      const onRefresh = vi.fn();
+      const renderBar = (backgroundRefreshing: boolean) => (
+        <I18nProvider locale="en" onChangeLocale={() => {}}>
+          <TopBar
+            project={PROJECTS[0]}
+            projects={PROJECTS}
+            activeSection="workspace"
+            openTabs={[]}
+            connectionStatus="live"
+            autoRefresh
+            pendingUpdates={false}
+            backgroundRefreshing={backgroundRefreshing}
+            connectionError={null}
+            onToggleAutoRefresh={() => {}}
+            onSelectProject={() => {}}
+            onGoHome={() => {}}
+            onShowAllProjects={() => {}}
+            onOpenAbout={() => {}}
+            onNavigate={() => {}}
+            onSelectTab={() => {}}
+            onCloseTab={() => {}}
+            onOpenSettings={() => {}}
+            onRefresh={onRefresh}
+          />
+        </I18nProvider>
+      );
+
+      const { rerender } = render(renderBar(false));
+      const idleBtn = screen.getByRole('button', { name: 'Refresh' });
+      expect(idleBtn.getAttribute('aria-busy')).toBeNull();
+      expect(idleBtn.querySelector('svg')?.getAttribute('class') ?? '').not.toContain('animate-spin');
+
+      // Short <250ms burst must not twitch the icon.
+      rerender(renderBar(true));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(150);
+      });
+      rerender(renderBar(false));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(300);
+      });
+      expect(screen.getByRole('button', { name: 'Refresh' }).getAttribute('aria-busy')).toBeNull();
+
+      // Sustained background indexing starts spinning after 250ms without adding text clutter
+      // and keeps aria-label="Refresh" stable while exposing aria-busy + tooltip.
+      rerender(renderBar(true));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(260);
+      });
+      const busyBtn = screen.getByRole('button', { name: 'Refresh' });
+      expect(busyBtn.getAttribute('aria-busy')).toBe('true');
+      expect(busyBtn.getAttribute('title')).toBe('Refreshing…');
+      expect(busyBtn.querySelector('svg')?.getAttribute('class') ?? '').toContain('animate-spin');
+      expect(screen.queryByText(/runs\)/i)).toBeNull();
+
+      // Manual refresh remains clickable while spinning.
+      fireEvent.click(busyBtn);
+      expect(onRefresh).toHaveBeenCalledTimes(1);
+
+      // Stopping shortly after spin starts finishes the 600ms minimum smooth spin, then settles idle.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(100);
+      });
+      rerender(renderBar(false));
+      expect(screen.getByRole('button', { name: 'Refresh' }).getAttribute('aria-busy')).toBe('true');
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(550);
+      });
+      const settledBtn = screen.getByRole('button', { name: 'Refresh' });
+      expect(settledBtn.getAttribute('aria-busy')).toBeNull();
+      expect(settledBtn.getAttribute('title')).toBe('Refresh');
+      expect(settledBtn.querySelector('svg')?.getAttribute('class') ?? '').not.toContain('animate-spin');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

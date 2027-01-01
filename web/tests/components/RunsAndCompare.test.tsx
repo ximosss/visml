@@ -725,4 +725,49 @@ describe('RunsView & RunCompareDialog', () => {
       vi.useRealTimers();
     }
   });
+
+  it('RunsView omits the Preparing metrics banner during background materializing so charts never shift', async () => {
+    const { api } = buildMockApi();
+    const store = createApiResourceStore(api);
+
+    render(
+      <I18nProvider locale="en" onChangeLocale={() => {}}>
+        <ActivityScopeProvider active>
+          <ResourceStoreProvider store={store}>
+            <RunsView
+              api={api}
+              projectId="demo-no-materializing-banner"
+              runs={RUNS}
+              groups={GROUPS}
+              catalog={CATALOG}
+              indexingProgress={{
+                project: 'demo-no-materializing-banner',
+                active: true,
+                phase: 'materializing',
+                runs_done: 359,
+                runs_total: 360,
+                rows_scanned: 1000,
+                rows_total: 1000,
+                seq: 1,
+                started_at: 1699999990,
+                updated_at: 1700000000,
+              }}
+              revision={1}
+              theme="light"
+              activeGroupId={null}
+              selectedRunIds={new Set(['base-1'])}
+              onSetSelectedRunIds={() => {}}
+              onToggleRun={() => {}}
+              onSelectGroup={() => {}}
+              onInspectRun={() => {}}
+            />
+          </ResourceStoreProvider>
+        </ActivityScopeProvider>
+      </I18nProvider>,
+    );
+
+    expect(await screen.findByText('loss')).toBeTruthy();
+    expect(screen.queryByText(/Preparing metrics/i)).toBeNull();
+    expect(screen.queryByText(/359\/360/)).toBeNull();
+  });
 });

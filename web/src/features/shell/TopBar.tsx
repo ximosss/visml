@@ -1,3 +1,4 @@
+import { useEffect, useRef, useState } from 'react';
 import {
   Activity, Check, Columns2, FileText, FolderKanban, GitCompare, Home, Info, LineChart, ListTree,
   MoreHorizontal, Radio, RefreshCw, Rows3, Settings2, Table2, X, type LucideIcon,
@@ -49,6 +50,9 @@ interface TopBarProps {
   connectionStatus: ConnectionStatus;
   autoRefresh: boolean;
   pendingUpdates: boolean;
+  backgroundRefreshing?: boolean;
+  refreshSpinDelayMs?: number;
+  refreshMinSpinMs?: number;
   connectionError: string | null;
   onToggleAutoRefresh: () => void;
   onSelectProject: (id: string) => void;
@@ -70,6 +74,9 @@ export function TopBar({
   connectionStatus,
   autoRefresh,
   pendingUpdates,
+  backgroundRefreshing = false,
+  refreshSpinDelayMs = 250,
+  refreshMinSpinMs = 600,
   connectionError,
   onToggleAutoRefresh,
   onSelectProject,
@@ -83,6 +90,27 @@ export function TopBar({
   onRefresh,
 }: TopBarProps) {
   const { t } = useI18n();
+  const [refreshSpinning, setRefreshSpinning] = useState(false);
+  const spinStartedAtRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (backgroundRefreshing) {
+      if (refreshSpinning) return;
+      const timer = setTimeout(() => {
+        spinStartedAtRef.current = Date.now();
+        setRefreshSpinning(true);
+      }, refreshSpinDelayMs);
+      return () => clearTimeout(timer);
+    }
+    if (!refreshSpinning) return;
+    const elapsed = spinStartedAtRef.current === null ? refreshMinSpinMs : Date.now() - spinStartedAtRef.current;
+    const remaining = Math.max(0, refreshMinSpinMs - elapsed);
+    const timer = setTimeout(() => {
+      spinStartedAtRef.current = null;
+      setRefreshSpinning(false);
+    }, remaining);
+    return () => clearTimeout(timer);
+  }, [backgroundRefreshing, refreshSpinning, refreshSpinDelayMs, refreshMinSpinMs]);
 
   const isPaused = connectionStatus === 'live' && !autoRefresh;
   const showStatusPill = connectionStatus !== 'live' || isPaused;
@@ -301,9 +329,16 @@ export function TopBar({
           size="icon-sm"
           onClick={onRefresh}
           aria-label={t('nav.refresh')}
-          title={t('nav.refresh')}
+          aria-busy={refreshSpinning || undefined}
+          title={refreshSpinning ? t('nav.refreshing') : t('nav.refresh')}
         >
-          <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.6} />
+          <RefreshCw
+            className={cn(
+              'h-3.5 w-3.5',
+              refreshSpinning && 'animate-spin [animation-duration:1.5s] text-[var(--ink-secondary)]',
+            )}
+            strokeWidth={1.6}
+          />
         </Button>
 
         {/* Concise [...] menu: Auto-refresh toggle, Settings */}
