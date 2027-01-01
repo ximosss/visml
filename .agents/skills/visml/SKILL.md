@@ -8,7 +8,7 @@ description: Investigate ML experiments, query runs/metrics/tables/rollouts/logs
 Vis-ML is a local-first ML experiment tracking and Markdown research workspace.
 Use the `vis` CLI to inspect projects, runs, metrics, tables, rollout traces, logs, and artifacts, and write findings directly into Git-backed Markdown Notes and Idea cards with no permission walls.
 
-All commands talk to a running `vis serve` over localhost (`VISML_URL`, default `http://127.0.0.1:7861`, loopback `Host`/`Origin` checks, no token required). Core read and write commands also accept `--offline` (with optional `--data-dir PATH`) to access local storage directly when no server is running.
+All commands talk to a running `vis serve` over localhost (`VISML_URL`, default `http://127.0.0.1:7861`, loopback `Host`/`Origin` checks, no token required). Core read and write commands also accept `--offline` to access local storage directly when no server is running; when overriding storage root, pass `--data-dir PATH` **before** the subcommand (`vis --data-dir PATH projects --offline`).
 
 ## 1. Fast Discovery (Start Here)
 
@@ -20,7 +20,7 @@ vis overview PROJECT                        # Runs, metric keys, groups, tables,
 vis search PROJECT "query"                  # Search runs, groups, metrics, tables, episodes, notes, ideas, code
 vis search PROJECT "loss" --kind metric --kind table --kind note
 vis catalog PROJECT                         # List all metric keys, sections, and runs
-vis idea list PROJECT                       # Structured hypotheses, progress, and conclusions
+vis idea list PROJECT                       # Research cards, progress, linked runs/notes, and lineage
 ```
 
 ## 2. Inspecting Runs, Metrics & Comparisons
@@ -35,8 +35,10 @@ vis metrics PROJECT --runs RUN_A --keys train/loss --producers PRODUCER_ID
 vis compare PROJECT LEFT_RUN RIGHT_RUN --keys train/loss,eval/acc --axis defined --include-code
 vis compare PROJECT LEFT_RUN RIGHT_RUN --keys train/loss --range 1000 1500
 vis aggregate PROJECT GROUP_ID --keys train/loss,eval/acc --axis defined --partial-metrics
+vis aggregate PROJECT GROUP_ID --keys eval/acc --axis defined --replicate-key seed
 vis group list PROJECT
 vis group create PROJECT --name "ablation-v2" --objective eval/acc --goal max --replicate-key seed
+vis group update PROJECT --id GROUP_ID --replicate-key seed
 vis group add PROJECT --id GROUP_ID --run RUN_A
 vis group remove PROJECT --id GROUP_ID --run RUN_A
 vis group delete PROJECT --id GROUP_ID
@@ -132,7 +134,7 @@ vis idea update PROJECT --file update.json
 ```
 
 - `create` JSON: `{"title": "...", "parent": "IDEA_ID", "runs": ["vis://PROJECT/run/RUN_ID"], "groups": ["vis://PROJECT/group/GROUP_ID"], "related_cards": ["IDEA_ID"], "related_notes": ["projects/PROJECT/notes/findings.md"], "target_steps": 1000}` (`title` is required; all other fields are optional).
-- `update` JSON: `{"path": "projects/PROJECT/cards/IDEA_ID.md", "expected_hash": "NOTE_SHA256", "patch": {"status": "doing", "runs": [...], "groups": [...], "related_cards": ["OTHER_IDEA_ID"], "related_notes": ["projects/PROJECT/notes/findings.md"]}, "body": "..."}` (`body` is optional and commits frontmatter + Markdown body in a single CAS write).
+- `update` JSON: `{"path": "projects/PROJECT/cards/IDEA_ID.md", "expected_hash": "NOTE_SHA256", "patch": {"status": "doing", "runs": [...], "groups": [...], "related_cards": ["OTHER_IDEA_ID"], "related_notes": ["projects/PROJECT/notes/findings.md"]}, "body": "..."}` (`patch` must be a non-empty dict of editable card properties; `body` is optional and commits frontmatter + Markdown body in a single CAS write—for body-only edits without patching frontmatter, use `vis note write --expected-hash`).
   - **Freeform Markdown body**: Write research context, findings, tables, math, and deterministic `vis://` step ranges or episode URIs directly in the card's Markdown `body` (or linked notes) in whatever structure best fits the task—no fixed hypothesis/conclusion template is required. Use frontmatter primarily for `title`, `status`, `parent`, `runs`, `groups`, `related_cards`, and `related_notes`.
   - **Human-review handoff**: Keep `"status": "doing"` while recording verified findings and uncertainties in the card body / linked notes. Once linked runs finish, the card automatically enters the UI's **Needs review** stage so the human researcher can verify and mark it `"done"` or `"dropped"`. Only set `"done"` / `"dropped"` directly when explicitly instructed by the user.
   - Pass `"expected_hash"` from `vis idea list` / `vis note show` when updating an existing card so concurrent edits are detected; pass `"force": true` only for intentional unconditional overwrites.
