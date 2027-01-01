@@ -9,6 +9,7 @@ managed_path fields cannot declare a file dependency without a declared `_type`.
 from __future__ import annotations
 
 import json
+import zlib
 from collections.abc import Iterator
 
 MEDIA_COLUMNS = (
@@ -68,7 +69,13 @@ def media_paths(
     """Read one factual field, after any CAS/zlib payload decoding by caller."""
     if raw is None or field not in MEDIA_FIELDS.get(table, ()):
         return
-    text = raw if isinstance(raw, str) else bytes(raw).decode("utf-8")
+    if isinstance(raw, str):
+        text = raw
+    else:
+        raw_bytes = bytes(raw)
+        if raw_bytes[:2] == b"Z1":
+            raw_bytes = zlib.decompress(raw_bytes[2:])
+        text = raw_bytes.decode("utf-8")
     if "file_path" not in text and "media" not in text and r"\u" not in text:
         return
     data = json.loads(text)

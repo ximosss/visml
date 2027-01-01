@@ -7,6 +7,7 @@ import math
 import sqlite3
 import threading
 import time
+import zlib
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -2712,6 +2713,14 @@ def metric_query(
             leader_slot.event.set()
 
 
+def _decode_system_metrics_payload(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, memoryview):
+        raw = raw.tobytes()
+    if isinstance(raw, (bytes, bytearray)) and raw[:2] == b"Z1":
+        raw = zlib.decompress(raw[2:])
+    return clean(orjson.loads(raw))
+
+
 def logs(project, rid, after=0, limit=200):
     if not 1 <= limit <= 1000:
         raise ValueError("limit must be 1..1000")
@@ -2723,7 +2732,11 @@ def logs(project, rid, after=0, limit=200):
         ).fetchall()
     return {
         "items": [
-            {"id": r[0], "timestamp": r[1], "data": clean(json.loads(r[2]))}
+            {
+                "id": r[0],
+                "timestamp": r[1],
+                "data": _decode_system_metrics_payload(r[2]),
+            }
             for r in rows
         ],
         "next_cursor": rows[-1][0] if len(rows) == limit else None,

@@ -992,3 +992,102 @@ test('Keep-alive workspace child ActivityScope suspends workspace-only resources
   rootScope.dispose();
   store.dispose();
 });
+
+test('Interleaved workspace.changed and in-flight catch-up honor metricsMetadataCoalesceMs while idle workspace.changed fires immediately', async () => {
+  let fakeNow = 10_000;
+  const scheduled = [];
+  const pendingRuns = [];
+  const { calls, fetchers } = makeFakeFetchers({
+    runs: () => new Promise(resolve => {
+      pendingRuns.push(resolve);
+    }),
+  });
+  const store = new ProjectResourceStore({
+    fetchers,
+    metricsMetadataCoalesceMs: 4000,
+    now: () => fakeNow,
+    setTimer: (fn, ms) => {
+      const id = { fn, ms, cleared: false };
+      scheduled.push(id);
+      return id;
+    },
+    clearTimer: id => {
+      id.cleared = true;
+    },
+  });
+  const scope = createActivityScope(true);
+  const uRuns = store.observe('p1', 'runs', scope, () => {});
+  const uCat = store.observe('p1', 'catalog', scope, () => {});
+
+  // Resolve initial HTTP load and establish WS + metrics baseline.
+  assert.equal(pendingRuns.length, 1);
+  pendingRuns.shift()([{ id: 'r1' }]);
+  await flushMicrotasks();
+
+  store.applyWsEvent('p1', {
+    type: 'workspace.changed',
+    sections: { runs: 'r1', groups: 'g1' },
+  });
+  store.applyWsEvent('p1', { type: 'metrics.changed', revisions: { r1: 1 } });
+  // Initial handshake reconciles immediately (delay 0) because baseline was not yet proven.
+  assert.equal(pendingRuns.length, 1);
+  pendingRuns.shift()([{ id: 'r1', rev: 1 }]);
+  await flushMicrotasks();
+  const afterBaselineRuns = calls.filter(c => c.key === 'runs').length;
+  const afterBaselineCat = calls.filter(c => c.key === 'catalog').length;
+
+  // High-frequency metrics.changed + workspace.changed(runs) within cooldown must coalesce!
+  fakeNow += 500;
+  store.applyWsEvent('p1', { type: 'metrics.changed', revisions: { r1: 2 } });
+  store.applyWsEvent('p1', {
+    type: 'workspace.changed',
+    sections: { runs: 'r2', groups: 'g1' },
+  });
+  store.applyWsEvent('p1', { type: 'metrics.changed', revisions: { r1: 3 } });
+  await flushMicrotasks();
+  assert.equal(calls.filter(c => c.key === 'runs').length, afterBaselineRuns);
+  assert.equal(calls.filter(c => c.key === 'catalog').length, afterBaselineCat);
+  assert.ok(scheduled.some(t => !t.cleared && t.ms === 4000));
+
+  // Fire coalesced timer -> starts 1 runs + 1 catalog fetch.
+  fakeNow += 4000;
+  const wave1 = scheduled.splice(0);
+  for (const t of wave1) {
+    if (!t.cleared) t.fn();
+  }
+  assert.equal(calls.filter(c => c.key === 'runs').length, afterBaselineRuns + 1);
+  assert.equal(calls.filter(c => c.key === 'catalog').length, afterBaselineCat + 1);
+
+  // While runs is in flight, newer WS events arrive -> completion schedules coalesced catch-up (NOT 0ms tight loop).
+  store.applyWsEvent('p1', { type: 'metrics.changed', revisions: { r1: 4 } });
+  store.applyWsEvent('p1', {
+    type: 'workspace.changed',
+    sections: { runs: 'r4', groups: 'g1' },
+  });
+  pendingRuns.shift()([{ id: 'r1', rev: 3 }]);
+  await flushMicrotasks();
+  assert.equal(calls.filter(c => c.key === 'runs').length, afterBaselineRuns + 1);
+  assert.ok(scheduled.some(t => !t.cleared && t.ms === 4000));
+
+  // Explicit user invalidate still fires immediately (0ms).
+  store.invalidate('p1', 'runs');
+  assert.equal(calls.filter(c => c.key === 'runs').length, afterBaselineRuns + 2);
+  pendingRuns.shift()([{ id: 'r1', rev: 4 }]);
+  await flushMicrotasks();
+  scheduled.splice(0);
+
+  // After project is idle (> 4000ms since last settle), external workspace.changed(runs) fires IMMEDIATELY (0ms)!
+  fakeNow += 5000;
+  store.applyWsEvent('p1', {
+    type: 'workspace.changed',
+    sections: { runs: 'r5-created-externally', groups: 'g1' },
+  });
+  assert.equal(calls.filter(c => c.key === 'runs').length, afterBaselineRuns + 3);
+  assert.equal(calls.filter(c => c.key === 'catalog').length, afterBaselineCat + 2);
+  pendingRuns.shift()([{ id: 'r1', rev: 5 }]);
+  await flushMicrotasks();
+
+  uRuns();
+  uCat();
+  store.dispose();
+});

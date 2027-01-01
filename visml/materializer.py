@@ -136,11 +136,12 @@ def materialize_project_step(
     busy_timeout_ms: int = 250,
     report_progress: bool = True,
     keep_active_on_partial: bool = False,
+    min_active_tail_rows: int = 0,
 ) -> dict[str, Any]:
     """Materialize up to `max_batches` columnar slices across pending legacy runs.
 
     Returns a summary dict with `rows_materialized`, `batches_committed`,
-    `runs_completed`, `pending_runs`, `yielded`, and `busy`.
+    `runs_completed`, `pending_runs`, `deferred_runs`, `yielded`, and `busy`.
     """
     if batch_rows < 1:
         raise ValueError("batch_rows must be >= 1")
@@ -157,6 +158,7 @@ def materialize_project_step(
             "batches_committed": 0,
             "runs_completed": 0,
             "pending_runs": None,
+            "deferred_runs": 0,
             "yielded": True,
             "busy": False,
         }
@@ -165,6 +167,7 @@ def materialize_project_step(
         run_ids = _list_metric_runs(conn)
         plans: list[tuple[str, dict[str, Any]]] = []
         complete_runs = 0
+        deferred_runs = 0
         for rid in run_ids:
             if _must_yield():
                 return {
@@ -173,14 +176,19 @@ def materialize_project_step(
                     "batches_committed": 0,
                     "runs_completed": 0,
                     "pending_runs": None,
+                    "deferred_runs": deferred_runs,
                     "yielded": True,
                     "busy": False,
                 }
-            plan = columnar.plan_run_materialization(conn, rid)
+            plan = columnar.plan_run_materialization(
+                conn, rid, min_active_tail_rows=min_active_tail_rows
+            )
             if plan is None:
                 continue
             if plan["status"] == "complete":
                 complete_runs += 1
+            elif plan["status"] == "deferred":
+                deferred_runs += 1
             else:
                 plans.append((rid, plan))
 
@@ -194,6 +202,7 @@ def materialize_project_step(
             "batches_committed": 0,
             "runs_completed": 0,
             "pending_runs": 0,
+            "deferred_runs": deferred_runs,
             "yielded": False,
             "busy": False,
         }
@@ -322,6 +331,7 @@ def materialize_project_step(
         "batches_committed": batches_done,
         "runs_completed": runs_completed,
         "pending_runs": max(0, len(plans) - runs_completed),
+        "deferred_runs": deferred_runs,
         "yielded": yielded,
         "busy": busy,
     }
@@ -411,6 +421,7 @@ class BackgroundMaterializer:
                         busy_timeout_ms=200,
                         report_progress=True,
                         keep_active_on_partial=True,
+                        min_active_tail_rows=columnar.COALESCE_TAIL_ROWS,
                     )
                 except Exception:
                     continue

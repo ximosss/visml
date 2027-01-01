@@ -82,6 +82,7 @@ export interface ProjectResourceStoreOptions {
   metricsMetadataCoalesceMs?: number;
   setTimer?: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
   clearTimer?: (handle: ReturnType<typeof setTimeout>) => void;
+  now?: () => number;
 }
 
 /** Domain data resources tracked for WS reconnect & `pendingUpdates` indicator. */
@@ -146,6 +147,7 @@ interface InternalSlot<T> {
   controller: AbortController | null;
   inFlightTarget: string | null;
   coalesceTimer: ReturnType<typeof setTimeout> | null;
+  lastSettledAt: number | null;
   activeConsumers: number;
   listeners: Set<() => void>;
 }
@@ -251,6 +253,7 @@ function createEmptySlot<T>(): InternalSlot<T> {
     controller: null,
     inFlightTarget: null,
     coalesceTimer: null,
+    lastSettledAt: null,
     activeConsumers: 0,
     listeners: new Set(),
   };
@@ -278,6 +281,7 @@ export class ProjectResourceStore {
   private readonly metricsMetadataCoalesceMs: number;
   private readonly setTimerFn: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>;
   private readonly clearTimerFn: (handle: ReturnType<typeof setTimeout>) => void;
+  private readonly nowFn: () => number;
   private readonly buckets = new Map<string, ProjectBucket>();
   private autoRefresh = true;
 
@@ -285,9 +289,23 @@ export class ProjectResourceStore {
     this.fetchers = options.fetchers;
     this.resourceKeys = Object.keys(options.fetchers) as ProjectResourceKey[];
     this.maxProjects = Math.max(1, options.maxProjects ?? 6);
-    this.metricsMetadataCoalesceMs = Math.max(0, options.metricsMetadataCoalesceMs ?? 1500);
+    this.metricsMetadataCoalesceMs = Math.max(0, options.metricsMetadataCoalesceMs ?? 4000);
     this.setTimerFn = options.setTimer ?? ((fn, ms) => setTimeout(fn, ms));
     this.clearTimerFn = options.clearTimer ?? (h => clearTimeout(h));
+    this.nowFn = options.now ?? (() => Date.now());
+  }
+
+  private remainingMetadataCooldownMs(slot: InternalSlot<unknown>): number {
+    if (
+      this.metricsMetadataCoalesceMs <= 0 ||
+      slot.loadedVersion === null ||
+      slot.loadedVersion === INITIAL_VERSION ||
+      slot.lastSettledAt === null
+    ) {
+      return 0;
+    }
+    const elapsed = Math.max(0, this.nowFn() - slot.lastSettledAt);
+    return Math.max(0, this.metricsMetadataCoalesceMs - elapsed);
   }
 
   getAutoRefresh(): boolean {
@@ -559,13 +577,18 @@ export class ProjectResourceStore {
           slot.data = data;
         }
         slot.loadedVersion = resolvedVersion;
+        slot.lastSettledAt = this.nowFn();
         slot.status = 'ready';
         slot.error = null;
         this.emitSlot(slot);
         this.emitSync(bucket);
         // Reconcile once if a newer authoritative version arrived while this fetch was in flight.
+        // Heavy live-metadata slots (`runs`, `catalog`) honor `metricsMetadataCoalesceMs`
+        // so high-frequency metric appends cannot spin them into a back-to-back refetch loop.
         if (this.isSlotStale(slot) && this.autoRefresh) {
-          this.maybeSchedule(bucket, key, 0);
+          const catchUpDelayMs =
+            key === 'runs' || key === 'catalog' ? this.metricsMetadataCoalesceMs : 0;
+          this.maybeSchedule(bucket, key, catchUpDelayMs);
         }
       })
       .catch(err => {
@@ -712,8 +735,14 @@ export class ProjectResourceStore {
       if (runsSec !== undefined) {
         const mSig = bucket.metricsRevSig ?? '';
         const runsVer = `r:${runsSec}|m:${mSig}`;
-        this.advanceResourceVersion(bucket, 'runs', runsVer);
-        this.advanceResourceVersion(bucket, 'catalog', runsVer);
+        const runsDelayMs = bucket.metricsBaselineEstablished
+          ? this.remainingMetadataCooldownMs(bucket.slots.runs)
+          : 0;
+        const catalogDelayMs = bucket.metricsBaselineEstablished
+          ? this.remainingMetadataCooldownMs(bucket.slots.catalog)
+          : 0;
+        this.advanceResourceVersion(bucket, 'runs', runsVer, { delayMs: runsDelayMs });
+        this.advanceResourceVersion(bucket, 'catalog', runsVer, { delayMs: catalogDelayMs });
       }
 
       if (groupsSec !== undefined) {

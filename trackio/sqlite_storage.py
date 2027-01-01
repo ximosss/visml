@@ -6,6 +6,7 @@ import shutil
 import sqlite3
 import time
 import uuid
+import zlib
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -1371,13 +1372,35 @@ class SQLiteStorage:
         except Exception:
             return []
 
+    _ZLIB_JSON_MAGIC = b"Z1"
+    _ZLIB_JSON_THRESHOLD = 256
+
+    @staticmethod
+    def _encode_system_metrics_blob(raw_json: bytes) -> bytes:
+        if len(raw_json) >= SQLiteStorage._ZLIB_JSON_THRESHOLD:
+            compressed = zlib.compress(raw_json, level=6)
+            if len(compressed) + 2 < len(raw_json):
+                return SQLiteStorage._ZLIB_JSON_MAGIC + compressed
+        return raw_json
+
+    @staticmethod
+    def _decode_maybe_zlib_json(value: Any) -> bytes | str:
+        if isinstance(value, memoryview):
+            value = value.tobytes()
+        if (
+            isinstance(value, (bytes, bytearray))
+            and value[:2] == SQLiteStorage._ZLIB_JSON_MAGIC
+        ):
+            return zlib.decompress(value[2:])
+        return value
+
     @staticmethod
     def _decode_json_blob(value: object) -> dict[str, object]:
         if value is None:
             return {}
-        if isinstance(value, memoryview):
-            value = value.tobytes()
-        return deserialize_values(orjson.loads(value))
+        return deserialize_values(
+            orjson.loads(SQLiteStorage._decode_maybe_zlib_json(value))
+        )
 
     @staticmethod
     def _flatten_json_rows(
@@ -2324,13 +2347,16 @@ class SQLiteStorage:
                 data = []
                 for i, metrics in enumerate(metrics_list):
                     lid = log_ids[i] if log_ids else None
+                    encoded_metrics = SQLiteStorage._encode_system_metrics_blob(
+                        orjson.dumps(serialize_values(metrics))
+                    )
                     if supports_run_ids:
                         data.append(
                             (
                                 timestamps[i],
                                 resolved_run_id,
                                 run,
-                                orjson.dumps(serialize_values(metrics)),
+                                encoded_metrics,
                                 lid,
                                 space_id,
                             )
@@ -2340,7 +2366,7 @@ class SQLiteStorage:
                             (
                                 timestamps[i],
                                 run,
-                                orjson.dumps(serialize_values(metrics)),
+                                encoded_metrics,
                                 lid,
                                 space_id,
                             )
@@ -2534,7 +2560,7 @@ class SQLiteStorage:
         rows = SQLiteStorage._subsample_metric_rows(rows, max_points)
         results = []
         for row in rows:
-            metrics = orjson.loads(row["metrics"])
+            metrics = orjson.loads(SQLiteStorage._decode_maybe_zlib_json(row["metrics"]))
             metrics = deserialize_values(metrics)
             metrics["timestamp"] = row["timestamp"]
             results.append(metrics)
@@ -4971,7 +4997,9 @@ class SQLiteStorage:
                 rows = cursor.fetchall()
                 all_metrics = set()
                 for row in rows:
-                    metrics = orjson.loads(row["metrics"])
+                    metrics = orjson.loads(
+                        SQLiteStorage._decode_maybe_zlib_json(row["metrics"])
+                    )
                     metrics = deserialize_values(metrics)
                     for key in metrics.keys():
                         if key not in exclude_keys:
@@ -5114,7 +5142,9 @@ class SQLiteStorage:
             logs = []
             ids = []
             for row in rows:
-                metrics = deserialize_values(orjson.loads(row["metrics"]))
+                metrics = deserialize_values(
+                    orjson.loads(SQLiteStorage._decode_maybe_zlib_json(row["metrics"]))
+                )
                 entry = {
                     "project": project,
                     "run": row["run_name"],
@@ -6761,7 +6791,9 @@ class SQLiteStorage:
             rows = cursor.fetchall()
             results = []
             for row in rows:
-                metrics = deserialize_values(orjson.loads(row["metrics"]))
+                metrics = deserialize_values(
+                    orjson.loads(SQLiteStorage._decode_maybe_zlib_json(row["metrics"]))
+                )
                 entry = {
                     "project": project,
                     "run": row["run_name"],

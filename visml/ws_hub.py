@@ -58,6 +58,7 @@ class ProjectChannel:
         self.initial_metrics_sent = asyncio.Event()
         self.failed: BaseException | None = None
         self.tasks: list[asyncio.Task[None]] = []
+        self._metrics_burst_until = 0.0
 
     def start(self) -> None:
         self.tasks = [
@@ -127,6 +128,8 @@ class ProjectChannel:
                 lock_retries = 0
                 backoff = 0.25
                 if current is not None:
+                    if self.initial_metrics_sent.is_set():
+                        self._metrics_burst_until = time.monotonic() + 5.0
                     msg: dict[str, object] = {
                         "type": "metrics.changed",
                         "project": self.project,
@@ -182,7 +185,10 @@ class ProjectChannel:
                         sub.deliver_workspace(ws_payload)
                     workspace_revision = workspace["revision"]
                     last_degraded = cur_degraded
-                await asyncio.sleep(1)
+                poll_delay = (
+                    2.0 if time.monotonic() < self._metrics_burst_until else 1.0
+                )
+                await asyncio.sleep(poll_delay)
         except asyncio.CancelledError:
             raise
         except Exception as exc:

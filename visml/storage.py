@@ -19,6 +19,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+import orjson
+
 from visml.admission import (
     Conflict,
     admission,
@@ -42,6 +44,7 @@ __all__ = [
     "digest",
     "dumps",
     "ensure_db_instance",
+    "fast_digest",
     "maybe_checkpoint_wal",
     "migrate",
     "project_path",
@@ -740,6 +743,15 @@ def dumps(value) -> str:
 
 def digest(value) -> str:
     return hashlib.sha256(dumps(value).encode()).hexdigest()
+
+
+def fast_digest(value) -> str:
+    """Fast SHA-256 content digest for transient in-memory revision tokens (not persisted)."""
+    try:
+        raw = orjson.dumps(value, option=orjson.OPT_SORT_KEYS)
+    except TypeError:
+        raw = dumps(value).encode()
+    return hashlib.sha256(raw).hexdigest()
 
 
 def uid(prefix: str) -> str:

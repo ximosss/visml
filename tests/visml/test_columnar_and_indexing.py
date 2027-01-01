@@ -820,3 +820,177 @@ def test_metric_query_deduplicates_keys_and_runs_without_corrupting_points(
     assert len(nc_dup) == 1
     assert nc_dup[0]["original_count"] == 10
     assert nc_dup[0]["statistics"] == nc_single[0]["statistics"]
+
+
+def test_background_materializer_defers_small_active_tail_until_coalesce_or_finish(
+    isolated_storage,
+):
+    """BackgroundMaterializer must not slice <256-row tails on running runs into 1-point chunks."""
+    proj = "active-tail-defer"
+    run = trackio.init(
+        project=proj,
+        id="r-active",
+        name="r-active",
+        auto_log_cpu=False,
+        auto_log_gpu=False,
+    )
+    try:
+        # Reach chunk_batches == 256 via small 1-row flushes.
+        for step in range(256):
+            with storage.db(proj) as c:
+                c.execute("BEGIN IMMEDIATE")
+                SQLiteStorage._insert_metric_rows(
+                    c,
+                    project=proj,
+                    run="r-active",
+                    run_id="r-active",
+                    metrics_list=[{"train/loss": round(1.0 / (step + 1), 6)}],
+                    steps=[step],
+                )
+
+        # Append 10 more 1-row flushes while run is still active (`running`).
+        for step in range(256, 266):
+            with storage.db(proj) as c:
+                c.execute("BEGIN IMMEDIATE")
+                SQLiteStorage._insert_metric_rows(
+                    c,
+                    project=proj,
+                    run="r-active",
+                    run_id="r-active",
+                    metrics_list=[{"train/loss": round(1.0 / (step + 1), 6)}],
+                    steps=[step],
+                )
+
+        # Background materializer mode defers the small active tail (< 256 rows).
+        deferred = materializer.materialize_project_step(
+            proj,
+            min_active_tail_rows=columnar.COALESCE_TAIL_ROWS,
+        )
+        assert deferred["batches_committed"] == 0
+        assert deferred["rows_materialized"] == 0
+        assert deferred["pending_runs"] == 0
+        assert deferred["deferred_runs"] == 1
+
+        # Metric queries seamlessly merge chunks + unchunked tail.
+        series = tracking.metric_query(
+            proj, ["r-active"], ["train/loss"], max_points=512
+        )["series"][0]
+        assert series["original_count"] == 266
+        assert series["statistics"]["count"] == 266
+
+        # Explicit materialization (min_active_tail_rows=0) still works if requested,
+        # while finishing the run lets background mode flush the final tail cleanly in 1 chunk.
+    finally:
+        run.finish()
+
+    flushed = materializer.materialize_project_step(
+        proj,
+        min_active_tail_rows=columnar.COALESCE_TAIL_ROWS,
+    )
+    assert flushed["batches_committed"] == 1
+    assert flushed["rows_materialized"] == 10
+    assert flushed["deferred_runs"] == 0
+    assert flushed["pending_runs"] == 0
+
+    with storage.db(proj, readonly=True) as conn:
+        last_chunk = conn.execute(
+            "SELECT point_count FROM vis_metric_chunks "
+            "WHERE run_id='r-active' AND metric_key='train/loss' "
+            "ORDER BY first_id DESC LIMIT 1"
+        ).fetchone()
+    assert last_chunk is not None and last_chunk[0] == 10
+
+
+def test_system_metrics_zlib_compression_roundtrip_and_backward_compat(
+    isolated_storage,
+):
+    """Large system_metrics payloads compress transparently while staying compatible with raw JSON."""
+    from visml import media_refs
+
+    proj = "sys-metrics-zlib"
+    run = trackio.init(
+        project=proj,
+        id="r-sys",
+        name="r-sys",
+        auto_log_cpu=False,
+        auto_log_gpu=False,
+    )
+    run.log({"loss": 0.5})
+    run.finish()
+
+    wide_cpu = {f"cpu/{i}/utilization": round((i * 7.3) % 100.0, 1) for i in range(64)}
+    wide_cpu["memory/used"] = 32.5
+    wide_cpu["gpu/0/utilization"] = 99
+    SQLiteStorage.bulk_log_system(
+        proj,
+        "r-sys",
+        [wide_cpu],
+        timestamps=["2026-12-31T00:00:01+00:00"],
+        space_id="owner/space",
+        run_id="r-sys",
+    )
+
+    # Also insert a legacy uncompressed JSON row directly to verify mixed-format compatibility.
+    legacy_payload = {"gpu/0/temp": 72, "gpu/0/utilization": 50}
+    with storage.db(proj) as conn:
+        conn.execute(
+            "INSERT INTO system_metrics(run_id, timestamp, run_name, metrics) "
+            "VALUES('r-sys', '2026-12-31T00:00:02+00:00', 'r-sys', ?)",
+            (json.dumps(legacy_payload),),
+        )
+        raw_rows = conn.execute(
+            "SELECT metrics FROM system_metrics WHERE run_id='r-sys' ORDER BY id"
+        ).fetchall()
+
+    compressed_blob = bytes(raw_rows[0][0])
+    assert compressed_blob.startswith(b"Z1")
+    raw_json_len = len(json.dumps(wide_cpu).encode("utf-8"))
+    assert len(compressed_blob) < raw_json_len / 2
+
+    # All Trackio & Vis-ML read paths decode both compressed and legacy rows seamlessly.
+    sys_logs = SQLiteStorage.get_system_logs(proj, run_id="r-sys")
+    assert len(sys_logs) == 2
+    assert sys_logs[0]["cpu/0/utilization"] == wide_cpu["cpu/0/utilization"]
+    assert sys_logs[0]["gpu/0/utilization"] == 99
+    assert sys_logs[1]["gpu/0/temp"] == 72
+
+    metric_names = SQLiteStorage.get_all_system_metrics_for_run(proj, run_id="r-sys")
+    assert "cpu/63/utilization" in metric_names
+    assert "gpu/0/temp" in metric_names
+
+    pending = SQLiteStorage.get_pending_system_logs(proj, space_id="owner/space")
+    assert pending is not None and len(pending["logs"]) == 1
+    assert pending["logs"][0]["metrics"]["memory/used"] == 32.5
+
+    vis_logs = tracking.logs(proj, "r-sys")["items"]
+    assert len(vis_logs) == 2
+    assert vis_logs[0]["data"]["cpu/10/utilization"] == wide_cpu["cpu/10/utilization"]
+    assert vis_logs[1]["data"]["gpu/0/temp"] == 72
+
+    # media_refs decodes Z1 blobs without failing on non-UTF-8 compressed bytes.
+    assert (
+        list(media_refs.media_paths("system_metrics", "metrics", compressed_blob)) == []
+    )
+
+
+def test_storage_digest_preserves_legacy_float_serialization_and_nan_rejection():
+    """Persisted storage.digest() stays bit-identical to stdlib json.dumps for ML floats like 1e-5."""
+    import hashlib
+
+    import pytest
+
+    payload = {"lr": 1e-5, "backbone_lr": 3e-6, "name": "cm-ssl"}
+    expected = hashlib.sha256(
+        json.dumps(
+            payload,
+            ensure_ascii=False,
+            allow_nan=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode()
+    ).hexdigest()
+    assert storage.digest(payload) == expected
+    with pytest.raises(ValueError):
+        storage.digest({"bad": float("nan")})
+    # fast_digest is deterministic for transient revision tokens.
+    assert storage.fast_digest(payload) == storage.fast_digest(dict(payload))

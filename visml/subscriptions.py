@@ -25,9 +25,11 @@ from visml import facts, ideas, notes
 from visml.sidecar import file_sig as _stat_sig
 from visml.storage import (
     db,
-    digest,
     project_path,
     register_commit_hook,
+)
+from visml.storage import (
+    fast_digest as digest,
 )
 
 _STATE_LOCK = threading.Lock()

@@ -21,7 +21,8 @@ import orjson
 
 TS_KEY = "\x00_vis_ts"
 CHUNK_MAX_ROWS = 2048
-_COALESCE_TAIL_ROWS = 256
+COALESCE_TAIL_ROWS = 256
+_COALESCE_TAIL_ROWS = COALESCE_TAIL_ROWS
 COLUMNAR_FORMAT_VERSION = 2
 _MAX_SAFE_INT = 1 << 53
 _NONFINITE_STRS = frozenset(("NaN", "Infinity", "-Infinity"))
@@ -658,10 +659,34 @@ def append_batch(
     )
 
 
+def _run_is_active(cursor: sqlite3.Cursor, run_id: str) -> bool:
+    """Return True when `vis_run_state` exists and currently marks `run_id` as running."""
+    if (
+        cursor.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='vis_run_state'"
+        ).fetchone()
+        is None
+    ):
+        return False
+    row = cursor.execute(
+        "SELECT status FROM vis_run_state WHERE run_id=?", (run_id,)
+    ).fetchone()
+    return row is not None and row[0] == "running"
+
+
 def plan_run_materialization(
-    conn: sqlite3.Connection, run_id: str
+    conn: sqlite3.Connection,
+    run_id: str,
+    *,
+    min_active_tail_rows: int = 0,
 ) -> dict[str, Any] | None:
-    """Inspect a run read-only and decide whether background columnar materialization is needed."""
+    """Inspect a run read-only and decide whether background columnar materialization is needed.
+
+    When `min_active_tail_rows > 0`, already-columnar runs that are still `running`
+    defer small unchunked tails (`< min_active_tail_rows`) with `status="deferred"`
+    so background materialization does not defeat write-time tail coalescing by
+    slicing live 1-2 row appends into single-point chunks.
+    """
     cursor = conn.cursor()
     mut_seq = _current_mutation_seq(cursor, run_id)
     if mut_seq is None:
@@ -714,6 +739,23 @@ def plan_run_materialization(
                 "target_max_id": actual_max_id,
                 "reset": False,
             }
+        if min_active_tail_rows > 0 and _run_is_active(cursor, run_id):
+            has_enough = (
+                actual_max_id - chunk_last_id
+            ) >= min_active_tail_rows and cursor.execute(
+                "SELECT 1 FROM metrics WHERE run_id=? AND id>? "
+                "ORDER BY id LIMIT 1 OFFSET ?",
+                (run_id, chunk_last_id, min_active_tail_rows - 1),
+            ).fetchone() is not None
+            if not has_enough:
+                return {
+                    "status": "deferred",
+                    "after_id": chunk_last_id,
+                    "keys_covered_id": last_id,
+                    "mut_seq": mut_seq,
+                    "target_max_id": actual_max_id,
+                    "reset": False,
+                }
         # Resume directly from chunk_last_id (even when chunk_last_id < last_metric_id
         # after wide single-row appends) without rebuilding already-chunked history.
         return {

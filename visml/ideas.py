@@ -24,7 +24,7 @@ import yaml
 from visml import notes, tracking
 from visml import uri as address
 from visml.admission import follow_run_redirects
-from visml.storage import digest, project_path, uid
+from visml.storage import digest, fast_digest, project_path, uid
 
 STATUSES = ("idea", "doing", "done", "dropped")
 FIELDS = {
@@ -988,4 +988,4 @@ def snapshot(project):
         "lineage": _lineage(project, values),
         "files": _file_tree_from_snapshot(project, inv_snap),
     }
-    return {**result, "revision": digest(result)}
+    return {**result, "revision": fast_digest(result)}
