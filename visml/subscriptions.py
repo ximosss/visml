@@ -21,7 +21,7 @@ from pathlib import Path
 from time import monotonic
 from typing import Any
 
-from visml import facts, ideas, notes
+from visml import facts, ideas, notes, read_guard
 from visml.sidecar import file_sig as _stat_sig
 from visml.storage import (
     db,
@@ -33,7 +33,9 @@ from visml.storage import (
 )
 
 _STATE_LOCK = threading.Lock()
+_IDEAS_COMPUTE_GATE = read_guard.KeyedGate()
 _STATE_CACHE_MAX = 64
+_IDEAS_SNAP_CACHE_MAX = 4
 _DB_STATE_CACHE: OrderedDict[str, tuple[tuple[Any, ...], dict[str, str]]] = (
     OrderedDict()
 )
@@ -48,6 +50,8 @@ _IDEAS_STATE_CACHE: OrderedDict[
         str,
     ],
 ] = OrderedDict()
+_IDEAS_SNAP_CACHE: OrderedDict[str, tuple[str, dict[str, Any]]] = OrderedDict()
+_DEFAULT_IDEAS_SNAPSHOT = ideas.snapshot
 
 
 class MetricWatch:
@@ -119,16 +123,20 @@ def invalidate_cache(project: str | None = None, *, section: str | None = None) 
             _DB_STATE_CACHE.clear()
             _NOTES_ONLY_CACHE.clear()
             _IDEAS_STATE_CACHE.clear()
+            _IDEAS_SNAP_CACHE.clear()
             return
         _DB_STATE_CACHE.pop(project, None)
         if section is None:
             _NOTES_ONLY_CACHE.pop(project, None)
             _IDEAS_STATE_CACHE.pop(project, None)
+            _IDEAS_SNAP_CACHE.pop(project, None)
         elif section == "notes":
             _NOTES_ONLY_CACHE.pop(project, None)
             _IDEAS_STATE_CACHE.pop(project, None)
+            _IDEAS_SNAP_CACHE.pop(project, None)
         elif section == "ideas":
             _IDEAS_STATE_CACHE.pop(project, None)
+            _IDEAS_SNAP_CACHE.pop(project, None)
         # Note: for `section="layouts"` or general DB writes, `ideas` is keyed by
         # `(notes_sig, db_sections["runs"], db_sections["groups"], ...)` so it
         # automatically recomputes if and only if runs/groups actually changed!
@@ -565,121 +573,196 @@ def _project_runs_groups_digest(
         return None
 
 
+def _lookup_ideas_cache(
+    project: str,
+    notes_sig: tuple[Any, ...],
+    db_sections: dict[str, str],
+) -> str | None:
+    with _STATE_LOCK:
+        cached = _IDEAS_STATE_CACHE.get(project)
+    if cached is None:
+        return None
+    (
+        cached_key,
+        ext_projects,
+        cached_ext_deps,
+        cached_ext_facts,
+        cached_rev,
+    ) = cached
+    ext_sigs = tuple(_optional_db_file_sig(p) for p in ext_projects)
+    cur_key = (notes_sig, db_sections["runs"], db_sections["groups"], ext_sigs)
+    if cur_key == cached_key:
+        with _STATE_LOCK:
+            if _IDEAS_STATE_CACHE.get(project) is cached:
+                _IDEAS_STATE_CACHE.move_to_end(project)
+        return cached_rev
+    # Secondary factual check: if only external DB file signatures changed
+    # (e.g. an unrelated layout save or unreferenced run append in a referenced
+    # project), verify only the referenced runs/groups before recomputing.
+    if cur_key[:3] == cached_key[:3]:
+        cached_sigs = cached_key[3]
+        facts_unchanged = True
+        for ext_p, old_sig, new_sig, old_fact in zip(
+            ext_projects, cached_sigs, ext_sigs, cached_ext_facts
+        ):
+            if new_sig != old_sig:
+                dep_runs, dep_groups = cached_ext_deps.get(ext_p, ((), ()))
+                if (
+                    _project_runs_groups_digest(
+                        ext_p, run_ids=dep_runs, group_ids=dep_groups
+                    )
+                    != old_fact
+                ):
+                    facts_unchanged = False
+                    break
+        if facts_unchanged:
+            with _STATE_LOCK:
+                if _IDEAS_STATE_CACHE.get(project) is cached:
+                    _IDEAS_STATE_CACHE[project] = (
+                        cur_key,
+                        ext_projects,
+                        cached_ext_deps,
+                        cached_ext_facts,
+                        cached_rev,
+                    )
+                    _IDEAS_STATE_CACHE.move_to_end(project)
+            return cached_rev
+    return None
+
+
+def _compute_ideas_digest_and_snapshot(
+    project: str,
+    notes_sig: tuple[Any, ...],
+    db_sig: tuple[Any, ...],
+    db_sections: dict[str, str],
+) -> tuple[str, dict[str, Any] | None]:
+    hit = _lookup_ideas_cache(project, notes_sig, db_sections)
+    if hit is not None:
+        with _STATE_LOCK:
+            snap_hit = _IDEAS_SNAP_CACHE.get(project)
+            if snap_hit is not None and snap_hit[0] == hit:
+                _IDEAS_SNAP_CACHE.move_to_end(project)
+                return hit, snap_hit[1]
+        return hit, None
+
+    with _IDEAS_COMPUTE_GATE.acquire(project) as waited:
+        if waited:
+            hit = _lookup_ideas_cache(project, notes_sig, db_sections)
+            if hit is not None:
+                with _STATE_LOCK:
+                    snap_hit = _IDEAS_SNAP_CACHE.get(project)
+                    if snap_hit is not None and snap_hit[0] == hit:
+                        _IDEAS_SNAP_CACHE.move_to_end(project)
+                        return hit, snap_hit[1]
+                return hit, None
+
+        # Double-check local & cross-project factual inputs BEFORE and AFTER computing
+        # `ideas.snapshot(project)`: if any external DB or Markdown file changed
+        # factually mid-flight, return uncached so the very next stable poll catches up.
+        before_deps = ideas.external_dependencies(project)
+        before_ext = tuple(before_deps.keys())
+        before_ext_sigs = tuple(_optional_db_file_sig(p) for p in before_ext)
+        before_ext_facts = {
+            p: _project_runs_groups_digest(
+                p, run_ids=before_deps[p][0], group_ids=before_deps[p][1]
+            )
+            for p in before_ext
+        }
+
+        snap = ideas.snapshot(project)
+        val = snap["revision"]
+
+        after_deps = _snapshot_external_deps(project, snap, before_deps)
+        after_ext = tuple(after_deps.keys())
+        after_notes = _notes_dir_sig(project)
+        after_db = _db_file_sig(project)
+        after_ext_sigs = tuple(_optional_db_file_sig(p) for p in after_ext)
+
+        local_facts_stable = after_db == db_sig or _project_runs_groups_digest(
+            project
+        ) == (
+            db_sections["runs"],
+            db_sections["groups"],
+        )
+        # Note: cross-project group cards expand their member run IDs into `after_deps`,
+        # whereas `before_deps` only listed the group ID (which `_filtered_runs_digest`
+        # already expands). Compare factual digests rather than raw tuple equality so
+        # cross-project group snapshots cache cleanly when external facts didn't change.
+        ext_facts_stable = after_ext == before_ext
+        if ext_facts_stable:
+            for ext_p, b_sig, a_sig in zip(after_ext, before_ext_sigs, after_ext_sigs):
+                if b_sig != a_sig or after_deps[ext_p] != before_deps[ext_p]:
+                    dep_runs, dep_groups = after_deps[ext_p]
+                    if _project_runs_groups_digest(
+                        ext_p, run_ids=dep_runs, group_ids=dep_groups
+                    ) != before_ext_facts.get(ext_p):
+                        ext_facts_stable = False
+                        break
+
+        stable = after_notes == notes_sig and local_facts_stable and ext_facts_stable
+        with _STATE_LOCK:
+            if stable:
+                full_key = (
+                    notes_sig,
+                    db_sections["runs"],
+                    db_sections["groups"],
+                    after_ext_sigs,
+                )
+                stable_ext_facts = tuple(before_ext_facts.get(p) for p in after_ext)
+                _IDEAS_STATE_CACHE[project] = (
+                    full_key,
+                    after_ext,
+                    after_deps,
+                    stable_ext_facts,
+                    val,
+                )
+                _IDEAS_STATE_CACHE.move_to_end(project)
+                while len(_IDEAS_STATE_CACHE) > _STATE_CACHE_MAX:
+                    _IDEAS_STATE_CACHE.popitem(last=False)
+                _IDEAS_SNAP_CACHE[project] = (val, snap)
+                _IDEAS_SNAP_CACHE.move_to_end(project)
+                while len(_IDEAS_SNAP_CACHE) > _IDEAS_SNAP_CACHE_MAX:
+                    _IDEAS_SNAP_CACHE.popitem(last=False)
+            else:
+                _IDEAS_STATE_CACHE.pop(project, None)
+                _IDEAS_SNAP_CACHE.pop(project, None)
+        return val, snap
+
+
 def _compute_ideas_digest(
     project: str,
     notes_sig: tuple[Any, ...],
     db_sig: tuple[Any, ...],
     db_sections: dict[str, str],
 ) -> str:
-    with _STATE_LOCK:
-        cached = _IDEAS_STATE_CACHE.get(project)
-    if cached is not None:
-        (
-            cached_key,
-            ext_projects,
-            cached_ext_deps,
-            cached_ext_facts,
-            cached_rev,
-        ) = cached
-        ext_sigs = tuple(_optional_db_file_sig(p) for p in ext_projects)
-        cur_key = (notes_sig, db_sections["runs"], db_sections["groups"], ext_sigs)
-        if cur_key == cached_key:
-            with _STATE_LOCK:
-                if _IDEAS_STATE_CACHE.get(project) is cached:
-                    _IDEAS_STATE_CACHE.move_to_end(project)
-            return cached_rev
-        # Secondary factual check: if only external DB file signatures changed
-        # (e.g. an unrelated layout save or unreferenced run append in a referenced
-        # project), verify only the referenced runs/groups before recomputing.
-        if cur_key[:3] == cached_key[:3]:
-            cached_sigs = cached_key[3]
-            facts_unchanged = True
-            for ext_p, old_sig, new_sig, old_fact in zip(
-                ext_projects, cached_sigs, ext_sigs, cached_ext_facts
-            ):
-                if new_sig != old_sig:
-                    dep_runs, dep_groups = cached_ext_deps.get(ext_p, ((), ()))
-                    if (
-                        _project_runs_groups_digest(
-                            ext_p, run_ids=dep_runs, group_ids=dep_groups
-                        )
-                        != old_fact
-                    ):
-                        facts_unchanged = False
-                        break
-            if facts_unchanged:
-                with _STATE_LOCK:
-                    if _IDEAS_STATE_CACHE.get(project) is cached:
-                        _IDEAS_STATE_CACHE[project] = (
-                            cur_key,
-                            ext_projects,
-                            cached_ext_deps,
-                            cached_ext_facts,
-                            cached_rev,
-                        )
-                        _IDEAS_STATE_CACHE.move_to_end(project)
-                return cached_rev
-
-    # Double-check local & cross-project factual inputs BEFORE and AFTER computing
-    # `ideas.snapshot(project)`: if any external DB or Markdown file changed
-    # factually mid-flight, return uncached so the very next stable poll catches up.
-    before_deps = ideas.external_dependencies(project)
-    before_ext = tuple(before_deps.keys())
-    before_ext_sigs = tuple(_optional_db_file_sig(p) for p in before_ext)
-    before_ext_facts = {
-        p: _project_runs_groups_digest(
-            p, run_ids=before_deps[p][0], group_ids=before_deps[p][1]
-        )
-        for p in before_ext
-    }
-
-    snap = ideas.snapshot(project)
-    val = snap["revision"]
-
-    after_deps = _snapshot_external_deps(project, snap, before_deps)
-    after_ext = tuple(after_deps.keys())
-    after_notes = _notes_dir_sig(project)
-    after_db = _db_file_sig(project)
-    after_ext_sigs = tuple(_optional_db_file_sig(p) for p in after_ext)
-
-    local_facts_stable = after_db == db_sig or _project_runs_groups_digest(project) == (
-        db_sections["runs"],
-        db_sections["groups"],
-    )
-    ext_facts_stable = after_deps == before_deps
-    if ext_facts_stable:
-        for ext_p, b_sig, a_sig in zip(after_ext, before_ext_sigs, after_ext_sigs):
-            if b_sig != a_sig:
-                dep_runs, dep_groups = after_deps[ext_p]
-                if _project_runs_groups_digest(
-                    ext_p, run_ids=dep_runs, group_ids=dep_groups
-                ) != before_ext_facts.get(ext_p):
-                    ext_facts_stable = False
-                    break
-
-    stable = after_notes == notes_sig and local_facts_stable and ext_facts_stable
-    with _STATE_LOCK:
-        if stable:
-            full_key = (
-                notes_sig,
-                db_sections["runs"],
-                db_sections["groups"],
-                after_ext_sigs,
-            )
-            stable_ext_facts = tuple(before_ext_facts.get(p) for p in after_ext)
-            _IDEAS_STATE_CACHE[project] = (
-                full_key,
-                after_ext,
-                after_deps,
-                stable_ext_facts,
-                val,
-            )
-            _IDEAS_STATE_CACHE.move_to_end(project)
-            while len(_IDEAS_STATE_CACHE) > _STATE_CACHE_MAX:
-                _IDEAS_STATE_CACHE.popitem(last=False)
-        else:
-            _IDEAS_STATE_CACHE.pop(project, None)
+    val, _ = _compute_ideas_digest_and_snapshot(project, notes_sig, db_sig, db_sections)
     return val
+
+
+def cached_ideas_snapshot(project: str) -> dict[str, Any]:
+    """Return the verified `ideas.snapshot(project)`, reusing WS-computed snapshots on cache hit."""
+    if ideas.snapshot is not _DEFAULT_IDEAS_SNAPSHOT:
+        return ideas.snapshot(project)
+    db_sig = _db_file_sig(project)
+    notes_sig = _notes_dir_sig(project)
+    db_sections = _compute_db_sections(project, db_sig)
+    _rev, snap = _compute_ideas_digest_and_snapshot(
+        project, notes_sig, db_sig, db_sections
+    )
+    if snap is not None:
+        return snap
+    # Only reached if `_IDEAS_STATE_CACHE` hit after `_IDEAS_SNAP_CACHE` evicted this project.
+    snap = ideas.snapshot(project)
+    with _STATE_LOCK:
+        if (
+            project in _IDEAS_STATE_CACHE
+            and _IDEAS_STATE_CACHE[project][4] == snap["revision"]
+        ):
+            _IDEAS_SNAP_CACHE[project] = (snap["revision"], snap)
+            _IDEAS_SNAP_CACHE.move_to_end(project)
+            while len(_IDEAS_SNAP_CACHE) > _IDEAS_SNAP_CACHE_MAX:
+                _IDEAS_SNAP_CACHE.popitem(last=False)
+    return snap
 
 
 def state(

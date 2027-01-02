@@ -776,6 +776,181 @@ def plan_run_materialization(
     }
 
 
+def plan_project_materialization(
+    conn: sqlite3.Connection,
+    *,
+    min_active_tail_rows: int = 0,
+    should_yield: Any = None,
+) -> tuple[list[tuple[str, dict[str, Any]]], bool]:
+    """Batch-plan columnar materialization for every metric run in O(1) SQL queries.
+
+    Returns ``(run_plans, yielded)`` where ``run_plans`` is a sorted list of
+    ``(run_id, plan)`` pairs matching ``plan_run_materialization`` semantics without
+    issuing per-run SQLite queries across hundreds/thousands of runs.
+    """
+    cursor = conn.cursor()
+    schema = {str(r[0]) for r in cursor.execute("SELECT name FROM sqlite_master")}
+    required_mut = {
+        "vis_metrics_mutations",
+        "vis_metrics_mut_update",
+        "vis_metrics_mut_delete",
+        "vis_metrics_mut_backfill",
+    }
+    if not (required_mut <= schema):
+        return [], False
+
+    if should_yield is not None and should_yield():
+        return [], True
+
+    max_rows = [
+        (str(r[0]), int(r[1] or 0))
+        for r in cursor.execute(
+            "SELECT run_id, MAX(id) FROM metrics GROUP BY run_id ORDER BY run_id"
+        )
+    ]
+    if not max_rows:
+        return [], False
+    if should_yield is not None and should_yield():
+        return [], True
+
+    mut_seqs = {
+        str(r[0]): int(r[1])
+        for r in cursor.execute(
+            "SELECT run_id, mutation_seq FROM vis_metrics_mutations"
+        )
+    }
+    has_col = has_columnar_tables(conn)
+    meta_by_run: dict[str, tuple[int, int, int, int]] = {}
+    if has_col:
+        meta_by_run = {
+            str(r[0]): (int(r[1]), int(r[2]), int(r[3]), int(r[4]))
+            for r in cursor.execute(
+                "SELECT run_id, last_metric_id, chunk_last_id, mutation_seq, format_version "
+                "FROM vis_run_columnar_meta"
+            )
+        }
+    active_runs: set[str] = set()
+    if min_active_tail_rows > 0 and "vis_run_state" in schema:
+        active_runs = {
+            str(r[0])
+            for r in cursor.execute(
+                "SELECT run_id FROM vis_run_state WHERE status='running'"
+            )
+        }
+
+    plans: list[tuple[str, dict[str, Any]]] = []
+    for rid, actual_max_id in max_rows:
+        if should_yield is not None and should_yield():
+            return [], True
+        if actual_max_id <= 0:
+            continue
+        mut_seq = mut_seqs.get(rid, 0)
+        if not has_col:
+            plans.append(
+                (
+                    rid,
+                    {
+                        "status": "rebuild",
+                        "after_id": 0,
+                        "keys_covered_id": 0,
+                        "mut_seq": mut_seq,
+                        "target_max_id": actual_max_id,
+                        "reset": False,
+                    },
+                )
+            )
+            continue
+        meta = meta_by_run.get(rid)
+        if meta is None:
+            plans.append(
+                (
+                    rid,
+                    {
+                        "status": "rebuild",
+                        "after_id": 0,
+                        "keys_covered_id": 0,
+                        "mut_seq": mut_seq,
+                        "target_max_id": actual_max_id,
+                        "reset": False,
+                    },
+                )
+            )
+            continue
+        last_id, chunk_last_id, meta_mut, meta_ver = meta
+        if (
+            meta_mut == mut_seq
+            and meta_ver == COLUMNAR_FORMAT_VERSION
+            and chunk_last_id > 0
+            and chunk_last_id <= last_id
+        ):
+            if chunk_last_id >= actual_max_id and last_id >= actual_max_id:
+                plans.append(
+                    (
+                        rid,
+                        {
+                            "status": "complete",
+                            "after_id": chunk_last_id,
+                            "keys_covered_id": last_id,
+                            "mut_seq": mut_seq,
+                            "target_max_id": actual_max_id,
+                            "reset": False,
+                        },
+                    )
+                )
+                continue
+            if min_active_tail_rows > 0 and rid in active_runs:
+                has_enough = (
+                    actual_max_id - chunk_last_id
+                ) >= min_active_tail_rows and cursor.execute(
+                    "SELECT 1 FROM metrics WHERE run_id=? AND id>? "
+                    "ORDER BY id LIMIT 1 OFFSET ?",
+                    (rid, chunk_last_id, min_active_tail_rows - 1),
+                ).fetchone() is not None
+                if not has_enough:
+                    plans.append(
+                        (
+                            rid,
+                            {
+                                "status": "deferred",
+                                "after_id": chunk_last_id,
+                                "keys_covered_id": last_id,
+                                "mut_seq": mut_seq,
+                                "target_max_id": actual_max_id,
+                                "reset": False,
+                            },
+                        )
+                    )
+                    continue
+            plans.append(
+                (
+                    rid,
+                    {
+                        "status": "resume",
+                        "after_id": chunk_last_id,
+                        "keys_covered_id": last_id,
+                        "mut_seq": mut_seq,
+                        "target_max_id": actual_max_id,
+                        "reset": False,
+                    },
+                )
+            )
+            continue
+        plans.append(
+            (
+                rid,
+                {
+                    "status": "rebuild",
+                    "after_id": 0,
+                    "keys_covered_id": 0,
+                    "mut_seq": mut_seq,
+                    "target_max_id": actual_max_id,
+                    "reset": True,
+                },
+            )
+        )
+    return plans, False
+
+
 def commit_materialized_batch(
     cursor: sqlite3.Cursor,
     run_id: str,

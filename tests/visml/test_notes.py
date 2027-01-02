@@ -104,3 +104,22 @@ def test_idea_markdown_status():
     changed = notes.card_status(card["path"], "doing", card["hash"])
     assert changed["frontmatter"]["status"] == "doing"
     assert changed["frontmatter"]["id"] == card["frontmatter"]["id"]
+
+
+def test_read_note_preserves_crlf_without_py313_read_text_newline(monkeypatch):
+    """Reading notes must stay Python 3.11+ compatible (no Path.read_text(newline=...))."""
+    from pathlib import Path
+
+    raw_crlf = "---\ntitle: CRLF\n---\r\nLine 1\r\nLine 2\r\n"
+    target = notes.safe_path("notes/crlf.md")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(raw_crlf.encode("utf-8"))
+
+    orig_read_text = Path.read_text
+
+    def strict_py311_read_text(self, encoding=None, errors=None):
+        return orig_read_text(self, encoding=encoding, errors=errors)
+
+    monkeypatch.setattr(Path, "read_text", strict_py311_read_text)
+    loaded = notes.read_note("notes/crlf.md")
+    assert loaded["text"] == raw_crlf

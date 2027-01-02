@@ -176,10 +176,17 @@ def test_wal_checkpoint_cooldown_disable_and_poll_inbox_hook(experiment, monkeyp
     app_runtime.poll_inbox_once(idle_sigs)
     assert not wal_path.exists() or wal_path.stat().st_size == 0
 
-    # Cooldown prevents immediate re-checkpointing on back-to-back calls
+    # Cooldown prevents immediate re-checkpointing after poll_inbox_once's checkpoint
     _seed_wal_growth(project, target_wal_bytes=200_000)
+    assert (
+        storage.maybe_checkpoint_wal(
+            project, threshold_bytes=64 * 1024, cooldown_s=60.0
+        )
+        is None
+    )
+    # Bypassing cooldown with cooldown_s=0.0 checkpoints and arms cooldown for subsequent calls
     first = storage.maybe_checkpoint_wal(
-        project, threshold_bytes=64 * 1024, cooldown_s=60.0
+        project, threshold_bytes=64 * 1024, cooldown_s=0.0
     )
     assert first is not None and first["checkpointed"] is True
     _seed_wal_growth(project, target_wal_bytes=200_000)

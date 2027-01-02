@@ -389,6 +389,79 @@ def read_runs_bundle(
     return out
 
 
+def read_single_run_meta(
+    root: Path,
+    project: str,
+    prov: Provenance,
+    run_id: str,
+) -> dict[str, Any]:
+    """Read sidecar agg meta, byte count, summary & legacy checkpoint for one run in O(1)."""
+    out: dict[str, Any] = {
+        "agg_meta": None,
+        "run_bytes": None,
+        "summary_checkpoint": None,
+        "legacy_latest": None,
+    }
+    with open_read(root, project, prov) as conn:
+        if conn is None:
+            return out
+        try:
+            r = conn.execute(
+                "SELECT generation, revision, row_count, last_step, min_id, max_id, "
+                "run_name, last_timestamp, mutation_seq FROM run_agg_meta WHERE run_id=?",
+                (run_id,),
+            ).fetchone()
+            if r is not None:
+                out["agg_meta"] = {
+                    "generation": int(r["generation"]),
+                    "revision": int(r["revision"]),
+                    "row_count": int(r["row_count"]),
+                    "last_step": r["last_step"],
+                    "min_id": r["min_id"],
+                    "max_id": r["max_id"],
+                    "run_name": r["run_name"],
+                    "last_timestamp": r["last_timestamp"],
+                    "mutation_seq": int(r["mutation_seq"]),
+                }
+            rb = conn.execute(
+                "SELECT generation, total_bytes FROM run_catalog_meta WHERE run_id=?",
+                (run_id,),
+            ).fetchone()
+            if rb is not None:
+                out["run_bytes"] = (int(rb["generation"]), int(rb["total_bytes"]))
+            sc = conn.execute(
+                "SELECT generation, revision, last_rowid, defs_hash, "
+                "mutation_seq, auto_summary, stats FROM summary_checkpoints WHERE run_id=?",
+                (run_id,),
+            ).fetchone()
+            if sc is not None:
+                out["summary_checkpoint"] = {
+                    "generation": int(sc["generation"]),
+                    "revision": int(sc["revision"]),
+                    "last_rowid": int(sc["last_rowid"]),
+                    "defs_hash": str(sc["defs_hash"]),
+                    "mutation_seq": int(sc["mutation_seq"]),
+                    "auto_summary": orjson.loads(sc["auto_summary"]),
+                    "stats": orjson.loads(sc["stats"]),
+                }
+            lg = conn.execute(
+                "SELECT generation, revision, last_rowid, mutation_seq, payload "
+                "FROM legacy_latest_summaries WHERE run_id=?",
+                (run_id,),
+            ).fetchone()
+            if lg is not None:
+                out["legacy_latest"] = {
+                    "generation": int(lg["generation"]),
+                    "revision": int(lg["revision"]),
+                    "last_rowid": int(lg["last_rowid"]),
+                    "mutation_seq": int(lg["mutation_seq"]),
+                    "payload": orjson.loads(lg["payload"]),
+                }
+        except (sqlite3.Error, orjson.JSONDecodeError, ValueError):
+            pass
+    return out
+
+
 def publish_runs_bundle(
     root: Path,
     project: str,

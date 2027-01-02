@@ -37,20 +37,17 @@ def _list_metric_runs(conn: sqlite3.Connection) -> list[str]:
 
 
 def project_columnar_status(project: str) -> dict[str, Any]:
-    """Return O(runs) read-only summary of columnar coverage for `project`."""
+    """Return O(1)-SQL read-only summary of columnar coverage for `project`."""
     with db(project, readonly=True) as conn:
-        run_ids = _list_metric_runs(conn)
-        total = len(run_ids)
-        complete = 0
-        pending = 0
-        for rid in run_ids:
-            plan = columnar.plan_run_materialization(conn, rid)
-            if plan is None:
-                continue
-            if plan["status"] == "complete":
-                complete += 1
-            else:
-                pending += 1
+        run_plans, _ = columnar.plan_project_materialization(conn)
+        if run_plans:
+            total = len(run_plans)
+            complete = sum(1 for _, plan in run_plans if plan["status"] == "complete")
+            pending = total - complete
+        else:
+            total = len(_list_metric_runs(conn))
+            complete = 0
+            pending = 0
     return {
         "project": project,
         "total_runs": total,
@@ -164,27 +161,26 @@ def materialize_project_step(
         }
 
     with db(project, readonly=True) as conn:
-        run_ids = _list_metric_runs(conn)
+        run_plans, plan_yielded = columnar.plan_project_materialization(
+            conn,
+            min_active_tail_rows=min_active_tail_rows,
+            should_yield=_must_yield,
+        )
+        if plan_yielded:
+            return {
+                "project": project,
+                "rows_materialized": 0,
+                "batches_committed": 0,
+                "runs_completed": 0,
+                "pending_runs": None,
+                "deferred_runs": 0,
+                "yielded": True,
+                "busy": False,
+            }
         plans: list[tuple[str, dict[str, Any]]] = []
         complete_runs = 0
         deferred_runs = 0
-        for rid in run_ids:
-            if _must_yield():
-                return {
-                    "project": project,
-                    "rows_materialized": 0,
-                    "batches_committed": 0,
-                    "runs_completed": 0,
-                    "pending_runs": None,
-                    "deferred_runs": deferred_runs,
-                    "yielded": True,
-                    "busy": False,
-                }
-            plan = columnar.plan_run_materialization(
-                conn, rid, min_active_tail_rows=min_active_tail_rows
-            )
-            if plan is None:
-                continue
+        for rid, plan in run_plans:
             if plan["status"] == "complete":
                 complete_runs += 1
             elif plan["status"] == "deferred":

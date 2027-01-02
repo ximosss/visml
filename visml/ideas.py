@@ -78,20 +78,130 @@ def _reference(value, kind=None):
     return target
 
 
-def _reference_projects(value, kind=None) -> tuple[str, str]:
+class _ResolutionCache:
+    """Per-operation cache eliminating O(K * N) scans across card & lineage resolution."""
+
+    def __init__(self, *, primary_project: str | None = None) -> None:
+        self.primary_project = primary_project
+        self._primary_runs_list: list[dict[str, Any]] | None = None
+        self._primary_runs_by_id: dict[str, dict[str, Any]] | None = None
+        self._primary_extras: dict[str, dict[str, Any]] = {}
+        self._groups_by_project: dict[str, dict[str, dict[str, Any]] | None] = {}
+        self._run_details: dict[tuple[str, str], dict[str, Any] | None] = {}
+        self._redirects: dict[
+            tuple[str, str],
+            tuple[str, str, list[dict[str, Any]]] | FileNotFoundError,
+        ] = {}
+
+    def follow_redirects(
+        self, project: str, rid: str
+    ) -> tuple[str, str, list[dict[str, Any]]]:
+        key = (project, rid)
+        cached = self._redirects.get(key)
+        if cached is None:
+            try:
+                cached = follow_run_redirects(project, rid)
+            except FileNotFoundError as exc:
+                cached = exc
+            self._redirects[key] = cached
+        if isinstance(cached, FileNotFoundError):
+            raise cached
+        return cached
+
+    def get_primary_runs(self) -> list[dict[str, Any]]:
+        assert self.primary_project is not None
+        if self._primary_runs_list is None:
+            self._primary_runs_list = tracking.runs(self.primary_project)
+            self._primary_runs_by_id = {r["id"]: r for r in self._primary_runs_list}
+        return self._primary_runs_list
+
+    def preload_primary_extras(self, run_ids: list[str]) -> None:
+        if self.primary_project is None or not run_ids:
+            return
+        self.get_primary_runs()
+        assert self._primary_runs_by_id is not None
+        missing = [
+            rid
+            for rid in dict.fromkeys(run_ids)
+            if rid in self._primary_runs_by_id and rid not in self._primary_extras
+        ]
+        if not missing:
+            return
+        shared_ids = [
+            rid
+            for rid in missing
+            if self._primary_runs_by_id[rid].get("source") == "sdk-shared"
+        ]
+        self._primary_extras.update(
+            tracking.batch_run_detail_extras(
+                self.primary_project, missing, shared_run_ids=shared_ids
+            )
+        )
+
+    def get_group(self, project: str, gid: str) -> dict[str, Any] | None:
+        if project not in self._groups_by_project:
+            try:
+                _project(project)
+                self._groups_by_project[project] = {
+                    g["id"]: g for g in tracking.groups(project)
+                }
+            except FileNotFoundError:
+                self._groups_by_project[project] = None
+        by_id = self._groups_by_project[project]
+        if by_id is None:
+            raise FileNotFoundError(f"Project not found: {project}")
+        return by_id.get(gid)
+
+    def get_run_detail(self, project: str, rid: str) -> dict[str, Any]:
+        if project == self.primary_project:
+            self.get_primary_runs()
+            assert self._primary_runs_by_id is not None
+            base = self._primary_runs_by_id.get(rid)
+            if base is None:
+                raise FileNotFoundError(f"Run not found: {rid}")
+            if rid not in self._primary_extras:
+                self.preload_primary_extras([rid])
+            extra = self._primary_extras.get(rid, {"origins": [], "attempts": []})
+            row = {
+                **base,
+                "origins": list(extra.get("origins", ())),
+                "attempts": list(extra.get("attempts", ())),
+            }
+            if "shared" in extra:
+                row["shared"] = extra["shared"]
+            return row
+        key = (project, rid)
+        if key not in self._run_details:
+            try:
+                _project(project)
+                self._run_details[key] = tracking.run_detail(project, rid)
+            except FileNotFoundError:
+                self._run_details[key] = None
+        cached = self._run_details[key]
+        if cached is None:
+            raise FileNotFoundError(f"Run not found: {rid}")
+        return copy.deepcopy(cached)
+
+
+def _reference_projects(
+    value, kind=None, *, rcache: _ResolutionCache | None = None
+) -> tuple[str, str]:
     """Return `(requested_project, final_project)` for a canonical group/run URI."""
     target = _reference(value, kind)
     req_proj = target["project"]
     if target["kind"] == "run":
         try:
-            final_proj, _, _ = follow_run_redirects(req_proj, target["id"])
+            if rcache is not None:
+                final_proj, _, _ = rcache.follow_redirects(req_proj, target["id"])
+            else:
+                final_proj, _, _ = follow_run_redirects(req_proj, target["id"])
             return req_proj, final_proj
         except (FileNotFoundError, ValueError):
             return req_proj, req_proj
     return req_proj, req_proj
 
 
-def resolve_reference(value, kind=None):
+def resolve_reference(value, kind=None, *, _cache: _ResolutionCache | None = None):
     """Return {address, project, kind, id, status, data/error}; missing != invalid.
 
     Invalid syntax raises ValueError. Valid but deleted objects return missing.
@@ -100,11 +210,17 @@ def resolve_reference(value, kind=None):
     target = _reference(value, kind)
     try:
         if target["kind"] == "run":
-            final_proj, final_id, redirects = follow_run_redirects(
-                target["project"], target["id"]
-            )
-            _project(final_proj)
-            data = tracking.run_detail(final_proj, final_id)
+            if _cache is not None:
+                final_proj, final_id, redirects = _cache.follow_redirects(
+                    target["project"], target["id"]
+                )
+                data = _cache.get_run_detail(final_proj, final_id)
+            else:
+                final_proj, final_id, redirects = follow_run_redirects(
+                    target["project"], target["id"]
+                )
+                _project(final_proj)
+                data = tracking.run_detail(final_proj, final_id)
             canonical_addr = f"vis://{final_proj}/run/{quote(final_id, safe='')}"
             resolved = {
                 **target,
@@ -118,14 +234,22 @@ def resolve_reference(value, kind=None):
                 resolved["requested_address"] = value
                 resolved["redirects"] = redirects
             return resolved
-        _project(target["project"])
-        data = next(
-            (g for g in tracking.groups(target["project"]) if g["id"] == target["id"]),
-            None,
-        )
-        if data is None:
+        group_data: dict[str, Any] | None
+        if _cache is not None:
+            group_data = _cache.get_group(target["project"], target["id"])
+        else:
+            _project(target["project"])
+            group_data = next(
+                (
+                    g
+                    for g in tracking.groups(target["project"])
+                    if g["id"] == target["id"]
+                ),
+                None,
+            )
+        if group_data is None:
             raise FileNotFoundError("Group not found")
-        return {**target, "status": "resolved", "data": data}
+        return {**target, "status": "resolved", "data": group_data}
     except FileNotFoundError as exc:
         return {**target, "status": "missing", "data": None, "error": str(exc)}
 
@@ -568,7 +692,13 @@ def _progress(rows, target_steps=None):
     }
 
 
-def _card(note, *, inventory=None, inventory_by_path=None):
+def _card(
+    note,
+    *,
+    inventory=None,
+    inventory_by_path=None,
+    rcache: _ResolutionCache | None = None,
+):
     fm = note["frontmatter"]
     issues, refs, rows = [], [], {}
     if inventory is None:
@@ -593,7 +723,7 @@ def _card(note, *, inventory=None, inventory_by_path=None):
             continue
         for value in values:
             try:
-                ref = resolve_reference(value, kind)
+                ref = resolve_reference(value, kind, _cache=rcache)
                 if ref["status"] == "resolved":
                     if kind == "run":
                         run_refs = [ref]
@@ -602,6 +732,7 @@ def _card(note, *, inventory=None, inventory_by_path=None):
                             resolve_reference(
                                 f"vis://{ref['project']}/run/{quote(rid, safe='')}",
                                 "run",
+                                _cache=rcache,
                             )
                             for rid in ref["data"]["runs"]
                         ]
@@ -814,9 +945,14 @@ def referenced_projects(project) -> tuple[str, ...]:
 
 
 def _cards_from_snapshot(
-    project: str, inv_snap: _InventorySnapshot
+    project: str,
+    inv_snap: _InventorySnapshot,
+    *,
+    rcache: _ResolutionCache | None = None,
 ) -> list[dict[str, Any]]:
-    result = []
+    cache = rcache if rcache is not None else _ResolutionCache()
+    visible_notes: list[dict[str, Any]] = []
+    primary_run_ids: list[str] = []
     for note in inv_snap.cards:
         fm = note["frontmatter"]
         visible = fm.get("project") == project
@@ -824,21 +960,61 @@ def _cards_from_snapshot(
             values = fm.get(field, [])
             for value in values if isinstance(values, list) else []:
                 try:
-                    req_p, final_p = _reference_projects(value, kind)
+                    req_p, final_p = _reference_projects(value, kind, rcache=cache)
                     visible |= project in (req_p, final_p)
                 except (ValueError, TypeError):
                     pass
         if visible:
-            result.append(
-                {
-                    **_card(
-                        note,
-                        inventory=inv_snap.cards,
-                        inventory_by_path=inv_snap.by_path,
-                    ),
-                    "cross_project": fm.get("project") != project,
-                }
-            )
+            visible_notes.append(note)
+            if cache.primary_project is not None:
+                for value in (
+                    fm.get("runs", []) if isinstance(fm.get("runs"), list) else []
+                ):
+                    try:
+                        target = _reference(value, "run")
+                        fp, fid, _ = cache.follow_redirects(
+                            target["project"], target["id"]
+                        )
+                        if fp == cache.primary_project:
+                            primary_run_ids.append(fid)
+                    except (ValueError, TypeError, FileNotFoundError):
+                        pass
+                for value in (
+                    fm.get("groups", []) if isinstance(fm.get("groups"), list) else []
+                ):
+                    try:
+                        target = _reference(value, "group")
+                        grp = cache.get_group(target["project"], target["id"])
+                        if grp is not None:
+                            for rid in grp.get("runs", ()):
+                                try:
+                                    fp, fid, _ = cache.follow_redirects(
+                                        target["project"], rid
+                                    )
+                                    if fp == cache.primary_project:
+                                        primary_run_ids.append(fid)
+                                except (ValueError, TypeError, FileNotFoundError):
+                                    pass
+                    except (ValueError, TypeError, FileNotFoundError):
+                        pass
+
+    if cache.primary_project is not None and primary_run_ids:
+        cache.preload_primary_extras(primary_run_ids)
+
+    result = []
+    for note in visible_notes:
+        fm = note["frontmatter"]
+        result.append(
+            {
+                **_card(
+                    note,
+                    inventory=inv_snap.cards,
+                    inventory_by_path=inv_snap.by_path,
+                    rcache=cache,
+                ),
+                "cross_project": fm.get("project") != project,
+            }
+        )
     # Validate externally edited parent relationships without hiding broken cards.
     for card in result:
         try:
@@ -859,7 +1035,7 @@ def cards(project):
     return _cards_from_snapshot(project, _inventory_snapshot())
 
 
-def _lineage(project, values):
+def _lineage(project, values, *, project_runs: list[dict[str, Any]] | None = None):
     owned = [c for c in values if c["source_project"] == project]
     ids = {c["id"] for c in owned if isinstance(c["id"], str)}
     edges = [
@@ -880,18 +1056,22 @@ def _lineage(project, values):
         for r in c["runs"]
         if r["address"].startswith(f"vis://{project}/run/")
     }
+    all_runs = tracking.runs(project) if project_runs is None else project_runs
     return {
         "nodes": [
             {"id": c["id"], "path": c["path"], "issues": c["issues"]} for c in owned
         ],
         "edges": edges,
-        "orphan_runs": [r for r in tracking.runs(project) if r["id"] not in linked],
+        "orphan_runs": [r for r in all_runs if r["id"] not in linked],
     }
 
 
 def lineage(project):
     """Parent edges (including missing parents/cycle issues) and unlinked local runs."""
-    return _lineage(project, cards(project))
+    _project(project)
+    rcache = _ResolutionCache(primary_project=project)
+    values = _cards_from_snapshot(project, _inventory_snapshot(), rcache=rcache)
+    return _lineage(project, values, project_runs=rcache.get_primary_runs())
 
 
 def _project_notes(project: str, inv_snap: _InventorySnapshot):
@@ -981,11 +1161,12 @@ def snapshot(project):
     """
     _project(project)
     inv_snap = _inventory_snapshot()
-    values = _cards_from_snapshot(project, inv_snap)
+    rcache = _ResolutionCache(primary_project=project)
+    values = _cards_from_snapshot(project, inv_snap, rcache=rcache)
     result = {
         "project": project,
         "cards": values,
-        "lineage": _lineage(project, values),
+        "lineage": _lineage(project, values, project_runs=rcache.get_primary_runs()),
         "files": _file_tree_from_snapshot(project, inv_snap),
     }
     return {**result, "revision": fast_digest(result)}

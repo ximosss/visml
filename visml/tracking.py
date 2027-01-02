@@ -173,6 +173,22 @@ def _scan_single_run_agg(conn, rid: str) -> dict[str, Any] | None:
     }
 
 
+def _has_warm_agg_meta(sidecar: dict[str, Any], revisions: dict[str, int]) -> bool:
+    """Return True when sidecar `run_agg_meta` covers enough runs for incremental updates.
+
+    Single-run `run_detail` queries seed individual entries into `run_agg_meta` so
+    repeated detail reads stay O(1); if many runs are still missing, `runs()` should
+    still prefer the two covering-index `GROUP BY` cold scans over per-run scans.
+    """
+    if not sidecar.get("has_agg_meta"):
+        return False
+    meta_by_run: dict[str, Any] = sidecar.get("agg_meta", {})
+    if not revisions:
+        return True
+    missing = sum(1 for rid in revisions if rid not in meta_by_run)
+    return missing <= 16
+
+
 def _load_runs_agg(
     conn,
     db_id: tuple[str, int],
@@ -200,7 +216,7 @@ def _load_runs_agg(
     if mem_hit is not None:
         return mem_hit, False, [], []
 
-    has_agg_meta = bool(sidecar.get("has_agg_meta")) and tracker_ready
+    has_agg_meta = _has_warm_agg_meta(sidecar, revisions) and tracker_ready
     cached_agg = sidecar.get("agg_blob") if tracker_ready else None
 
     def _meta_row(rid: str, rev: int, rec: dict[str, Any] | None) -> tuple[Any, ...]:
@@ -473,7 +489,7 @@ def runs(project):
                 attempt == 0
                 and _query_mem_get(mem_key) is None
                 and sidecar.get("agg_blob") is None
-                and not sidecar.get("has_agg_meta")
+                and not _has_warm_agg_meta(sidecar, revisions)
             ):
                 need_cold_warm = True
                 cold_instance = prov.db_instance
@@ -505,22 +521,20 @@ def runs(project):
                 if computed and tracker_ready:
                     records_to_cache = (watermark, orjson.dumps(records))
                 from visml.committed_summary import (
-                    summary_at_snapshot_with_checkpoint,
+                    summaries_at_snapshot_with_checkpoints,
                 )
 
                 ext_summary_cps = sidecar.get("summary_checkpoints", {})
-                summaries: dict[str, dict[str, Any]] = {}
-                for rid, state in states.items():
-                    merged_summary, cp = summary_at_snapshot_with_checkpoint(
-                        conn,
-                        state,
-                        external_checkpoint=ext_summary_cps.get(rid),
-                        run_revision=revisions.get(rid, 0),
-                        run_generation=generations.get(rid, 0),
-                    )
-                    summaries[rid] = merged_summary
-                    if cp is not None:
-                        summary_checkpoints.append(cp)
+                summaries, summary_checkpoints = summaries_at_snapshot_with_checkpoints(
+                    conn,
+                    states,
+                    external_checkpoints=ext_summary_cps,
+                    revisions=revisions,
+                    generations=generations,
+                    records=records,
+                    tracker_ready=tracker_ready,
+                    mut_seqs=mut_seqs,
+                )
                 memberships: dict[str, list[str]] = {}
                 for row in conn.execute("SELECT run_id,group_id FROM vis_group_runs"):
                     memberships.setdefault(row[0], []).append(row[1])
@@ -603,44 +617,298 @@ def runs(project):
             **latest.get(rid, {}),
             **summaries.get(rid, {}),
         }
-        if state.get("source") == "sdk-shared":
-            from visml.shared import summary_values
-
-            summary = summary_values(summary)
         result.append(
-            {
-                "id": rid,
-                "name": cfg.get("run_name", raw.get("run_name", rid)),
-                "config": orjson.loads(cfg.get("config", "{}")),
-                "status": "stale"
-                if state.get("status") == "running"
-                and shared.get(rid)
-                and not shared[rid]["active_count"]
-                and not shared[rid]["finish_requested"]
-                else state.get("status", "unknown"),
-                "shared": shared.get(rid),
-                "exit_code": state.get("exit_code"),
-                "last_step": raw.get("last_step"),
-                "last_timestamp": raw.get("last_timestamp"),
-                "row_count": raw.get("n", 0),
-                "total_bytes": run_bytes.get(rid, 0),
-                "revision": revisions.get(rid, 0),
-                "summary": clean(summary),
-                "tags": orjson.loads(state.get("tags", "[]")),
-                "notes": state.get("notes", ""),
-                "groups": memberships.get(rid, []),
-                "source": state.get("source", "trackio"),
-                "provenance": orjson.loads(state.get("provenance", "{}")),
-            }
+            _build_run_row(
+                rid=rid,
+                raw=raw,
+                cfg=cfg,
+                state=state,
+                summary=summary,
+                shared_info=shared.get(rid),
+                total_bytes=run_bytes.get(rid, 0),
+                revision=revisions.get(rid, 0),
+                group_ids=memberships.get(rid, []),
+            )
         )
     return result
 
 
-def run_detail(project, rid):
-    row = next((r for r in runs(project) if r["id"] == rid), None)
-    if row is None:
-        raise FileNotFoundError(f"Run not found: {rid}")
+def _compact_summary(summary: dict[str, Any]) -> dict[str, Any]:
+    """Replace multi-KB inline `trackio.table` row payloads with compact row-count stubs."""
+    if not summary:
+        return summary
+    changed = False
+    out: dict[str, Any] | None = None
+    for key, value in summary.items():
+        if isinstance(value, dict) and value.get("_type") == "trackio.table":
+            rows = value.get("_value")
+            if isinstance(rows, list):
+                if out is None:
+                    out = dict(summary)
+                out[key] = {"_type": "trackio.table", "_row_count": len(rows)}
+                changed = True
+    return out if changed and out is not None else summary
+
+
+def _build_run_row(
+    *,
+    rid: str,
+    raw: dict[str, Any],
+    cfg: dict[str, Any],
+    state: dict[str, Any],
+    summary: dict[str, Any],
+    shared_info: dict[str, Any] | None,
+    total_bytes: int,
+    revision: int,
+    group_ids: list[str],
+) -> dict[str, Any]:
+    source = state.get("source")
+    if source == "sdk-shared":
+        from visml.shared import summary_values
+
+        summary = summary_values(summary)
+    elif source != "sdk":
+        summary = _compact_summary(summary)
+    return {
+        "id": rid,
+        "name": cfg.get("run_name", raw.get("run_name", rid)),
+        "config": orjson.loads(cfg.get("config", "{}")),
+        "status": "stale"
+        if state.get("status") == "running"
+        and shared_info
+        and not shared_info["active_count"]
+        and not shared_info["finish_requested"]
+        else state.get("status", "unknown"),
+        "shared": shared_info,
+        "exit_code": state.get("exit_code"),
+        "last_step": raw.get("last_step"),
+        "last_timestamp": raw.get("last_timestamp"),
+        "row_count": raw.get("n", 0),
+        "total_bytes": total_bytes,
+        "revision": revision,
+        "summary": clean(summary),
+        "tags": orjson.loads(state.get("tags", "[]")),
+        "notes": state.get("notes", ""),
+        "groups": group_ids,
+        "source": state.get("source", "trackio"),
+        "provenance": orjson.loads(state.get("provenance", "{}")),
+    }
+
+
+def batch_run_detail_extras(
+    project: str,
+    run_ids: list[str],
+    *,
+    shared_run_ids: list[str] = [],
+) -> dict[str, dict[str, Any]]:
+    """Batch-fetch `origins`, `attempts`, and full `shared` metadata for specific runs."""
+    if not run_ids:
+        return {}
+    unique_ids = list(dict.fromkeys(run_ids))
+    out: dict[str, dict[str, Any]] = {
+        rid: {"origins": [], "attempts": []} for rid in unique_ids
+    }
     with db(project, readonly=True) as conn:
+        for i in range(0, len(unique_ids), 500):
+            chunk = unique_ids[i : i + 500]
+            marks = ",".join("?" for _ in chunk)
+            for r in conn.execute(
+                f"SELECT run_id,metric_key,file,line FROM vis_metric_origins WHERE run_id IN ({marks})",
+                chunk,
+            ):
+                out[r["run_id"]]["origins"].append(
+                    {
+                        "metric_key": r["metric_key"],
+                        "file": r["file"],
+                        "line": r["line"],
+                    }
+                )
+            for r in conn.execute(
+                f"SELECT * FROM vis_run_attempts WHERE run_id IN ({marks}) ORDER BY id",
+                chunk,
+            ):
+                out[r["run_id"]]["attempts"].append(
+                    {
+                        "id": r["id"],
+                        "started_at": r["started_at"],
+                        "provenance": orjson.loads(r["provenance"]),
+                    }
+                )
+        if shared_run_ids:
+            from visml.shared import describe
+
+            for rid in dict.fromkeys(shared_run_ids):
+                if rid in out:
+                    out[rid]["shared"] = describe(conn, rid)
+    return out
+
+
+def run_detail(project, rid):
+    db_id = _db_identity(project)
+    root = Path(db_id[0]).parent
+    summary_checkpoints: list[dict[str, Any]] = []
+    legacy_latest_updates: list[tuple[str, int, int, int, int, bytes]] = []
+    agg_meta_updates: list[tuple[Any, ...]] = []
+    prov = query_cache.Provenance("", 0, "")
+    tracker_ready = False
+    with db(project, readonly=True) as conn:
+        conn.execute("BEGIN")
+        prov = _source_provenance(conn, db_id)
+        cfg_row = conn.execute(
+            "SELECT * FROM configs WHERE run_id=?", (rid,)
+        ).fetchone()
+        state_row = conn.execute(
+            "SELECT * FROM vis_run_state WHERE run_id=?", (rid,)
+        ).fetchone()
+        rev_row = conn.execute(
+            "SELECT revision FROM vis_data_revisions WHERE run_id=?", (rid,)
+        ).fetchone()
+        run_rev = int(rev_row[0]) if rev_row else 0
+        run_gen = read_run_instance_generations(conn, [rid]).get(rid, 0)
+        tracker_ready = bool(facts.tracked_schema(conn))
+        mut_row = (
+            conn.execute(
+                "SELECT mutation_seq FROM vis_metrics_mutations WHERE run_id=?",
+                (rid,),
+            ).fetchone()
+            if tracker_ready
+            else None
+        )
+        run_mut = int(mut_row[0]) if mut_row else 0
+
+        sc = (
+            query_cache.read_single_run_meta(root, project, prov, rid)
+            if prov.valid and tracker_ready
+            else {}
+        )
+        raw: dict[str, Any] | None = None
+        sc_agg = sc.get("agg_meta")
+        if (
+            tracker_ready
+            and sc_agg is not None
+            and run_rev > 0
+            and sc_agg["generation"] == run_gen
+            and sc_agg["revision"] == run_rev
+            and sc_agg["mutation_seq"] == run_mut
+        ):
+            if sc_agg["row_count"] > 0:
+                raw = {
+                    "run_id": rid,
+                    "n": sc_agg["row_count"],
+                    "last_step": sc_agg["last_step"],
+                    "min_id": sc_agg["min_id"],
+                    "max_id": sc_agg["max_id"],
+                    "run_name": sc_agg["run_name"],
+                    "last_timestamp": sc_agg["last_timestamp"],
+                }
+        else:
+            raw = _scan_single_run_agg(conn, rid)
+            if tracker_ready and (raw is not None or run_rev > 0):
+                agg_meta_updates.append(
+                    (
+                        rid,
+                        run_gen,
+                        run_rev,
+                        int(raw["n"]) if raw else 0,
+                        raw.get("last_step") if raw else None,
+                        raw.get("min_id") if raw else None,
+                        raw.get("max_id") if raw else None,
+                        raw.get("run_name") if raw else None,
+                        raw.get("last_timestamp") if raw else None,
+                        run_mut,
+                    )
+                )
+
+        if cfg_row is None and state_row is None and raw is None:
+            raise FileNotFoundError(f"Run not found: {rid}")
+
+        cfg = dict(cfg_row) if cfg_row is not None else {}
+        state = dict(state_row) if state_row is not None else {}
+        summary: dict[str, Any] = {}
+        if state_row is not None:
+            from visml.committed_summary import summary_at_snapshot_with_checkpoint
+
+            merged_summary, cp = summary_at_snapshot_with_checkpoint(
+                conn,
+                state,
+                external_checkpoint=sc.get("summary_checkpoint"),
+                run_revision=run_rev,
+                run_generation=run_gen,
+                tracker_ready=tracker_ready,
+                mutation_seq=run_mut,
+                max_metric_id=raw.get("max_id") if raw else None,
+            )
+            summary = merged_summary
+            if cp is not None:
+                summary_checkpoints.append(cp)
+        elif raw is not None:
+            saved = sc.get("legacy_latest")
+            start_id = 0
+            acc: dict[str, Any] = {}
+            reused_legacy = False
+            if (
+                tracker_ready
+                and saved is not None
+                and saved["generation"] == run_gen
+                and saved["mutation_seq"] == run_mut
+                and saved["revision"] <= run_rev
+            ):
+                start_id = int(saved["last_rowid"])
+                acc = dict(saved["payload"])
+                reused_legacy = True
+            last_id = start_id
+            folded = 0
+            exact_legacy = (
+                reused_legacy
+                and saved is not None
+                and run_rev > 0
+                and saved["revision"] == run_rev
+            )
+            if not exact_legacy:
+                for row_id, raw_metrics in conn.execute(
+                    "SELECT id, metrics FROM metrics WHERE run_id=? AND id>? ORDER BY id",
+                    (rid, start_id),
+                ):
+                    read_guard.check_cancelled()
+                    last_id = int(row_id)
+                    folded += 1
+                    acc.update(orjson.loads(raw_metrics))
+            summary = acc
+            if tracker_ready and (folded > 0 or not reused_legacy):
+                legacy_latest_updates.append(
+                    (rid, run_gen, run_rev, last_id, run_mut, orjson.dumps(acc))
+                )
+
+        group_ids = [
+            r[0]
+            for r in conn.execute(
+                "SELECT group_id FROM vis_group_runs WHERE run_id=?", (rid,)
+            )
+        ]
+        sc_bytes = sc.get("run_bytes")
+        total_bytes = (
+            sc_bytes[1] if sc_bytes is not None and sc_bytes[0] == run_gen else 0
+        )
+
+        shared_brief = None
+        shared_full = None
+        if state.get("source") == "sdk-shared":
+            from visml.shared import describe
+
+            shared_brief = describe(conn, rid, full=False)
+            shared_full = describe(conn, rid)
+
+        row = _build_run_row(
+            rid=rid,
+            raw=raw or {},
+            cfg=cfg,
+            state=state,
+            summary=summary,
+            shared_info=shared_brief,
+            total_bytes=total_bytes,
+            revision=run_rev,
+            group_ids=group_ids,
+        )
         row["origins"] = [
             dict(r)
             for r in conn.execute(
@@ -648,20 +916,31 @@ def run_detail(project, rid):
                 (rid,),
             )
         ]
-        if row["source"] == "sdk-shared":
-            from visml.shared import describe
-
-            row["shared"] = describe(conn, rid)
+        if shared_full is not None:
+            row["shared"] = shared_full
         row["attempts"] = [
             {
                 "id": r["id"],
                 "started_at": r["started_at"],
-                "provenance": json.loads(r["provenance"]),
+                "provenance": orjson.loads(r["provenance"]),
             }
             for r in conn.execute(
                 "SELECT * FROM vis_run_attempts WHERE run_id=? ORDER BY id", (rid,)
             )
         ]
+    if (
+        tracker_ready
+        and prov.valid
+        and (agg_meta_updates or summary_checkpoints or legacy_latest_updates)
+    ):
+        query_cache.publish_runs_bundle(
+            root,
+            project,
+            prov,
+            agg_meta_updates=agg_meta_updates,
+            summary_checkpoints=summary_checkpoints,
+            legacy_latest_updates=legacy_latest_updates,
+        )
     return row
 
 

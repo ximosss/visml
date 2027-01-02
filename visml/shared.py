@@ -461,16 +461,25 @@ def reconcile_local_runs(project: str) -> int:
 
 def reconcile(project):
     reconcile_local_runs(project)
+    with db(project, readonly=True) as conn:
+        has_active_shared = (
+            conn.execute(
+                "SELECT 1 FROM vis_shared_state s "
+                "JOIN vis_run_state r ON r.run_id=s.run_id "
+                "WHERE r.status='running' LIMIT 1"
+            ).fetchone()
+            is not None
+        )
+    if not has_active_shared:
+        return
     with db(project) as conn:
+        conn.execute("BEGIN IMMEDIATE")
         ids = [
             r[0]
             for r in conn.execute(
                 "SELECT s.run_id FROM vis_shared_state s JOIN vis_run_state r ON r.run_id=s.run_id WHERE r.status='running'"
             )
         ]
-        if not ids:
-            return
-        conn.execute("BEGIN IMMEDIATE")
         for rid in ids:
             _reap(conn, rid)
             _finalize(conn, rid)

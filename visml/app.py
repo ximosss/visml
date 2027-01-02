@@ -604,7 +604,11 @@ def _build_api_routes(
         lambda req, p, **kw: ideas.create_card(p, **kw),
         c.IdeaCreate,
     )
-    route("/projects/{p}/ideas", "GET", lambda req, p: ideas.snapshot(p))
+    route(
+        "/projects/{p}/ideas",
+        "GET",
+        lambda req, p: subscriptions.cached_ideas_snapshot(p),
+    )
     route("/projects/{p}/ideas/lineage", "GET", lambda req, p: ideas.lineage(p))
     route("/projects/{p}/notes/tree", "GET", lambda req, p: ideas.file_tree(p))
     route(

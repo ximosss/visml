@@ -693,3 +693,298 @@ def test_lru_caches_evict_oldest_without_stampede_clear(isolated_storage, monkey
     with subscriptions._STATE_LOCK:
         cached_ideas = list(subscriptions._IDEAS_STATE_CACHE.keys())
     assert cached_ideas == ["ideas-lru-1", "ideas-lru-3"]
+
+
+def test_run_detail_o1_ideas_no_n_plus_1_and_compact_table_summary(
+    isolated_storage, monkeypatch
+):
+    """run_detail stays O(1), ideas.snapshot avoids O(K*N) runs() scans, and table summaries compact."""
+    from concurrent.futures import ThreadPoolExecutor
+    from unittest.mock import patch
+
+    import trackio
+    from visml import ideas, subscriptions
+
+    project = "perf-o1-ideas"
+    tracking.create_project(project)
+    rids = []
+    for i in range(6):
+        with trackio.init(
+            project=project,
+            id=f"r-{i}",
+            name=f"run-{i}",
+            auto_log_cpu=False,
+            auto_log_gpu=False,
+        ) as run:
+            tbl = trackio.Table(
+                columns=["idx", "pred", "target"],
+                data=[[j, float(j), float(j) + 0.1] for j in range(25)],
+            )
+            run.log({"loss": 1.0 / (i + 1), "eval/samples": tbl}, step=0)
+            rids.append(run.id)
+
+    grp = tracking.save_group(project, "g-all")
+    tracking.update_group_runs(project, grp["id"], add=rids[:4])
+
+    for i in range(3):
+        ideas.create_card(
+            project,
+            f"Card {i}",
+            groups=[f"vis://{project}/group/{grp['id']}"],
+            runs=[f"vis://{project}/run/{rids[4]}", f"vis://{project}/run/{rids[5]}"],
+        )
+
+    # 1. Compact table summaries replace inline row arrays with _row_count stubs.
+    all_runs = tracking.runs(project)
+    assert len(all_runs) == 6
+    sample_summary = all_runs[0]["summary"]
+    assert sample_summary["loss"] == pytest.approx(1.0)
+    assert sample_summary["eval/samples"] == {
+        "_type": "trackio.table",
+        "_row_count": 25,
+    }
+
+    # 2. tracking.run_detail() is strictly O(1) and NEVER scans tracking.runs().
+    with patch.object(tracking, "runs", side_effect=AssertionError("must not scan")):
+        detail = tracking.run_detail(project, rids[0])
+    assert detail["id"] == rids[0]
+    assert detail["row_count"] == 1
+    assert detail["summary"]["eval/samples"] == {
+        "_type": "trackio.table",
+        "_row_count": 25,
+    }
+    assert isinstance(detail["origins"], list)
+    assert isinstance(detail["attempts"], list)
+
+    # 3. ideas.snapshot() calls tracking.runs(project) at most ONCE across all cards + lineage.
+    with patch.object(tracking, "runs", wraps=tracking.runs) as runs_spy:
+        snap = ideas.snapshot(project)
+    assert len(snap["cards"]) == 3
+    assert runs_spy.call_count == 1
+    assert snap["lineage"]["orphan_runs"] == []
+    # Every resolved run reference retains full run_detail shape.
+    first_run_ref = snap["cards"][0]["runs"][0]
+    assert "origins" in first_run_ref and "attempts" in first_run_ref
+
+    # 4. Concurrent subscriptions.state() calls coalesce under _IDEAS_COMPUTE_GATE singleflight.
+    subscriptions.invalidate_cache(project)
+    snap_calls = 0
+    orig_snapshot = ideas.snapshot
+
+    def slow_snapshot(p):
+        nonlocal snap_calls
+        snap_calls += 1
+        time.sleep(0.05)
+        return orig_snapshot(p)
+
+    monkeypatch.setattr(ideas, "snapshot", slow_snapshot)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(lambda _: subscriptions.state(project), range(4)))
+    assert len({r["sections"]["ideas"] for r in results}) == 1
+    assert snap_calls == 1
+
+
+def test_audit_batch_materializer_readonly_reconcile_write_compact_and_ideas_reuse(
+    isolated_storage, monkeypatch
+):
+    """Verify the 5 audited hot-path fixes: batch materializer, readonly reconcile, write-time table compaction, ideas snapshot reuse, and O(1) capture check."""
+    import json
+    from unittest.mock import patch
+
+    import trackio
+    from visml import capture, columnar, materializer, shared, subscriptions
+    from visml.storage import db
+
+    project = "audit-5-fixes"
+    tracking.create_project(project)
+    with trackio.init(
+        project=project,
+        id="run-compact",
+        name="run-compact",
+        settings=trackio.Settings(disable_git=True, x_disable_stats=True),
+    ) as run:
+        tbl = trackio.Table(
+            columns=["idx", "val"],
+            data=[[i, float(i)] for i in range(40)],
+        )
+        run.log({"loss": 0.25, "eval/tbl": tbl}, step=0)
+
+    # 1. Write-time compaction: SQLite summary ledgers store compact stub (no raw _value rows).
+    with db(project, readonly=True) as conn:
+        state_sum = json.loads(
+            conn.execute(
+                "SELECT summary FROM vis_run_state WHERE run_id='run-compact'"
+            ).fetchone()[0]
+        )
+        auto_sum = json.loads(
+            conn.execute(
+                "SELECT auto_summary FROM vis_committed_summaries WHERE run_id='run-compact'"
+            ).fetchone()[0]
+        )
+        raw_metrics = json.loads(
+            conn.execute(
+                "SELECT metrics FROM metrics WHERE run_id='run-compact' LIMIT 1"
+            ).fetchone()[0]
+        )
+    assert state_sum["eval/tbl"] == {"_type": "trackio.table", "_row_count": 40}
+    assert auto_sum["eval/tbl"] == {"_type": "trackio.table", "_row_count": 40}
+    assert len(raw_metrics["eval/tbl"]["_value"]) == 40
+
+    # 2. Batch columnar planning: neither project_columnar_status nor materialize_project_step calls per-run plan_run_materialization.
+    with patch.object(
+        columnar,
+        "plan_run_materialization",
+        side_effect=AssertionError("must use batched plan_project_materialization"),
+    ):
+        status = materializer.project_columnar_status(project)
+        step_res = materializer.materialize_project_step(
+            project, min_active_tail_rows=16, report_progress=False
+        )
+    assert status["total_runs"] == 1
+    assert step_res["pending_runs"] == 0
+
+    # 3. shared.reconcile() opens ONLY readonly connections when no active sdk-shared runs exist.
+    orig_shared_db = shared.db
+    write_opens = 0
+
+    def spy_db(p, readonly=False, **kw):
+        nonlocal write_opens
+        if not readonly:
+            write_opens += 1
+        return orig_shared_db(p, readonly=readonly, **kw)
+
+    monkeypatch.setattr(shared, "db", spy_db)
+    shared.reconcile(project)
+    assert write_opens == 0
+
+    # 4. subscriptions.cached_ideas_snapshot() reuses snapshot computed by subscriptions.state() without recomputing.
+    subscriptions.invalidate_cache(project)
+    st = subscriptions.state(project)
+    with subscriptions._STATE_LOCK:
+        cached_entry = subscriptions._IDEAS_SNAP_CACHE.get(project)
+    assert cached_entry is not None
+    assert cached_entry[0] == st["sections"]["ideas"]
+    reused = subscriptions.cached_ideas_snapshot(project)
+    assert reused is cached_entry[1]
+    assert reused["revision"] == st["sections"]["ideas"]
+
+    # 5. capture.run_command checks run ID uniqueness in O(1) without calling tracking.runs().
+    with patch.object(tracking, "runs", side_effect=AssertionError("must not scan")):
+        with pytest.raises(ValueError, match="already exists"):
+            capture.run_command(project, ["true"], run_id="run-compact")
+
+
+def test_review_regressions_manual_table_legacy_columnar_cold_detail_and_xproj_ideas(
+    isolated_storage,
+):
+    """Regression coverage for manual summary tables, legacy v1 columnar meta, cold run_detail caching, and cross-project group ideas."""
+    from unittest.mock import patch
+
+    import trackio
+    from visml import columnar, ideas, materializer, subscriptions
+    from visml.storage import db
+
+    settings = trackio.Settings(disable_git=True, x_disable_stats=True)
+
+    # 1. P1: Manual summary tables must survive storage, reads, and resume without data loss,
+    #    while auto-logged tables in metrics are still compacted in auto_summary.
+    p1 = "manual-table-preserve"
+    tracking.create_project(p1)
+    manual_tbl = {
+        "_type": "trackio.table",
+        "_value": [{"k": "a", "v": 1}, {"k": "b", "v": 2}],
+    }
+    with trackio.init(project=p1, id="r-man", name="r-man", settings=settings) as run:
+        auto_tbl = trackio.Table(columns=["i"], data=[[0], [1], [2]])
+        run.log({"loss": 0.5, "auto_tbl": auto_tbl}, step=0)
+        run.summary["manual_tbl"] = manual_tbl
+
+    detail = tracking.run_detail(p1, "r-man")
+    assert detail["summary"]["auto_tbl"] == {"_type": "trackio.table", "_row_count": 3}
+    assert detail["summary"]["manual_tbl"] == manual_tbl
+    all_runs = tracking.runs(p1)
+    assert all_runs[0]["summary"]["manual_tbl"] == manual_tbl
+
+    with trackio.init(
+        project=p1, id="r-man", name="r-man", resume="must", settings=settings
+    ) as resumed:
+        assert resumed.summary["manual_tbl"] == manual_tbl
+
+    # 1b. Legacy DB migration: manual table overriding an auto-logged table with SAME key & SAME row count
+    #     but different cell content must NOT be dropped during first-time resume_summary migration.
+    import json
+
+    from visml.committed_summary import resume_summary
+
+    same_len_override = {
+        "_type": "trackio.table",
+        "_value": [{"i": 100}, {"i": 200}, {"i": 300}],
+    }
+    with db(p1) as conn:
+        conn.execute("DELETE FROM vis_committed_summaries WHERE run_id='r-man'")
+        prev_row = dict(
+            conn.execute("SELECT * FROM vis_run_state WHERE run_id='r-man'").fetchone()
+        )
+        prev_row["summary"] = json.dumps({"loss": 0.5, "auto_tbl": same_len_override})
+        migrated, _, manual_keys, _ = resume_summary(conn, prev_row)
+    assert "auto_tbl" in manual_keys
+    assert migrated["auto_tbl"] == same_len_override
+
+    # 2. P2: Legacy v1 vis_run_columnar_meta (lacking format_version) plans as rebuild instead of crashing.
+    p2 = "legacy-v1-col"
+    tracking.create_project(p2)
+    with trackio.init(project=p2, id="r-leg", name="r-leg", settings=settings) as run:
+        run.log({"loss": 1.0}, step=0)
+    with db(p2) as conn:
+        conn.execute("DROP TABLE IF EXISTS vis_run_columnar_meta")
+        conn.execute(
+            "CREATE TABLE vis_run_columnar_meta("
+            "run_id TEXT PRIMARY KEY, last_metric_id INTEGER, chunk_last_id INTEGER, mutation_seq INTEGER)"
+        )
+    with db(p2, readonly=True) as conn:
+        plans, yielded = columnar.plan_project_materialization(conn)
+    assert yielded is False
+    assert len(plans) == 1 and plans[0][1]["status"] == "rebuild"
+
+    # 3. P2: Cold run_detail caches run_agg_meta so repeated detail calls do not re-scan metrics.
+    p3 = "cold-detail-cache"
+    tracking.create_project(p3)
+    with trackio.init(project=p3, id="r-cold", name="r-cold", settings=settings) as run:
+        for s in range(5):
+            run.log({"loss": float(s)}, step=s)
+    first_detail = tracking.run_detail(p3, "r-cold")
+    assert first_detail["row_count"] == 5
+    with patch.object(
+        tracking,
+        "_scan_single_run_agg",
+        side_effect=AssertionError("2nd cold run_detail must hit run_agg_meta sidecar"),
+    ):
+        second_detail = tracking.run_detail(p3, "r-cold")
+    assert second_detail["row_count"] == 5
+
+    # 4. P2: Cross-project group card computes snapshot ONCE (3 run_detail calls, not 6) and caches cleanly.
+    ext_p = "xproj-src"
+    obs_p = "xproj-obs"
+    tracking.create_project(ext_p)
+    tracking.create_project(obs_p)
+    ext_rids = []
+    for i in range(3):
+        rid = f"ext-r{i}"
+        with trackio.init(project=ext_p, id=rid, name=rid, settings=settings) as run:
+            run.log({"loss": 0.1 * (i + 1)}, step=0)
+        ext_rids.append(rid)
+    grp = tracking.save_group(ext_p, "ext-grp")
+    tracking.update_group_runs(ext_p, grp["id"], add=ext_rids)
+    ideas.create_card(
+        obs_p, "Cross-project group", groups=[f"vis://{ext_p}/group/{grp['id']}"]
+    )
+    subscriptions.invalidate_cache(obs_p)
+    with patch.object(tracking, "run_detail", wraps=tracking.run_detail) as detail_spy:
+        snap1 = subscriptions.cached_ideas_snapshot(obs_p)
+        assert detail_spy.call_count == 3
+        snap2 = subscriptions.cached_ideas_snapshot(obs_p)
+        assert detail_spy.call_count == 3
+    assert snap2["revision"] == snap1["revision"]
+    # Also verify status matches without error on legacy DB
+    status = materializer.project_columnar_status(p2)
+    assert status["total_runs"] == 1 and status["pending_runs"] == 1

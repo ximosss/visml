@@ -259,7 +259,8 @@ def read_note(name):
             _NOTE_CACHE.move_to_end(cache_key)
     if hit is not None and hit[0] == sig:
         return _clone_note(hit[1])
-    text = path.read_text(encoding="utf-8", newline="")
+    with path.open("r", encoding="utf-8", newline="") as handle:
+        text = handle.read()
     try:
         fm, body = parse(text)
         error = None

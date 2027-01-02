@@ -22,13 +22,31 @@ from visml.facts import ensure_mutation_tracker, tracked_schema
 from visml.storage import digest, dumps
 
 __all__ = [
+    "compact_summary_value",
     "summary_at_snapshot",
     "summary_at_snapshot_with_checkpoint",
+    "summaries_at_snapshot_with_checkpoints",
     "resume_summary",
     "ensure_committed_summary_table",
     "filter_summary_values",
     "sync_committed_summary",
 ]
+
+_UNSET: Any = object()
+
+
+def compact_summary_value(value: Any) -> Any:
+    """Replace multi-KB inline `trackio.table` row arrays with compact row-count stubs.
+
+    Raw tables remain intact in the `metrics` fact table and Samples/Tables views;
+    only scalar/summary ledgers (`vis_committed_summaries` / `vis_run_state`) store
+    the lightweight row-count stub so summary reads and `_runs_digest` stay fast.
+    """
+    if isinstance(value, dict) and value.get("_type") == "trackio.table":
+        rows = value.get("_value")
+        if isinstance(rows, list):
+            return {"_type": "trackio.table", "_row_count": len(rows)}
+    return value
 
 
 def filter_summary_values(values: dict[str, Any]) -> dict[str, Any]:
@@ -70,6 +88,7 @@ def _fold_payload(
     is_shared: bool,
     auto_summary: dict[str, Any],
     stats: dict[str, dict[str, Any]],
+    raw_auto_tables: dict[str, Any] | None = None,
 ) -> None:
     filtered = filter_summary_values(payload) if is_shared else payload
     for key, value in filtered.items():
@@ -80,6 +99,8 @@ def _fold_payload(
         )
         if reducer == "none":
             auto_summary.pop(key, None)
+            if raw_auto_tables is not None:
+                raw_auto_tables.pop(key, None)
             continue
         if reducer in ("min", "max", "mean"):
             if (
@@ -101,7 +122,13 @@ def _fold_payload(
                     else entry[reducer]
                 )
         else:
-            auto_summary[key] = value
+            compacted = compact_summary_value(value)
+            auto_summary[key] = compacted
+            if raw_auto_tables is not None:
+                if compacted is not value:
+                    raw_auto_tables[key] = value
+                else:
+                    raw_auto_tables.pop(key, None)
 
 
 def _project_reducer_state(
@@ -122,7 +149,11 @@ def _merge_summary(
     *,
     is_shared: bool,
 ) -> dict[str, Any]:
-    merged = {k: v for k, v in auto_summary.items() if k not in deleted_keys}
+    merged = {
+        k: compact_summary_value(v)
+        for k, v in auto_summary.items()
+        if k not in deleted_keys
+    }
     merged.update(manual_summary)
     if is_shared:
         merged = filter_summary_values(merged)
@@ -143,6 +174,11 @@ def _load_or_advance(
     external_checkpoint: dict[str, Any] | None = None,
     run_revision: int = 0,
     run_generation: int = 0,
+    existing_row: Any = _UNSET,
+    tracker_ok_hint: bool | None = None,
+    mutation_seq_hint: int | None = None,
+    defs_hash_hint: str | None = None,
+    max_metric_id: Any = _UNSET,
 ):
     """Fold one snapshot. The cursor and accumulator are a single checkpoint.
 
@@ -151,24 +187,36 @@ def _load_or_advance(
     """
     if persist:
         ensure_committed_summary_table(conn)
-    defs_hash = digest(metric_defs)
-    existing = conn.execute(
-        "SELECT * FROM vis_committed_summaries WHERE run_id=?", (run_id,)
-    ).fetchone()
-    tracker_ok = persist or bool(tracked_schema(conn))
-    mutation = (
+    defs_hash = defs_hash_hint if defs_hash_hint is not None else digest(metric_defs)
+    existing = (
         conn.execute(
-            "SELECT mutation_seq FROM vis_metrics_mutations WHERE run_id=?", (run_id,)
+            "SELECT * FROM vis_committed_summaries WHERE run_id=?", (run_id,)
         ).fetchone()
-        if tracker_ok
-        else None
+        if existing_row is _UNSET
+        else existing_row
     )
-    seq = int(mutation[0]) if mutation else 0
-    manual_summary = json.loads(existing["manual_summary"]) if existing else {}
-    deleted_keys = set(json.loads(existing["deleted_keys"])) if existing else set()
+    tracker_ok = (
+        (persist or bool(tracked_schema(conn)))
+        if tracker_ok_hint is None
+        else (persist or tracker_ok_hint)
+    )
+    if mutation_seq_hint is not None:
+        seq = mutation_seq_hint if tracker_ok else 0
+    else:
+        mutation = (
+            conn.execute(
+                "SELECT mutation_seq FROM vis_metrics_mutations WHERE run_id=?",
+                (run_id,),
+            ).fetchone()
+            if tracker_ok
+            else None
+        )
+        seq = int(mutation[0]) if mutation else 0
+    manual_summary = orjson.loads(existing["manual_summary"]) if existing else {}
+    deleted_keys = set(orjson.loads(existing["deleted_keys"])) if existing else set()
     last_rowid = 0
     auto_summary: dict[str, Any] = {}
-    stats: dict[str, dict[str, Any]] = {}
+    stats: dict[str, dict[str, Any]] | None = None
     reused_checkpoint = False
     used_external = False
     if (
@@ -177,9 +225,8 @@ def _load_or_advance(
         and existing["mutation_seq"] == seq
         and existing["defs_hash"] == defs_hash
     ):
-        last_rowid = existing["last_rowid"]
-        auto_summary = json.loads(existing["auto_summary"])
-        stats = json.loads(existing["stats"])
+        last_rowid = int(existing["last_rowid"])
+        auto_summary = orjson.loads(existing["auto_summary"])
         reused_checkpoint = True
     exact_external = False
     if (
@@ -204,9 +251,25 @@ def _load_or_advance(
             run_revision > 0
             and int(external_checkpoint.get("revision", -1)) == run_revision
         )
-    compiled_defs = compile_definitions(metric_defs)
+    no_tail_rows = (
+        not persist
+        and tracker_ok
+        and reused_checkpoint
+        and max_metric_id is not _UNSET
+        and (max_metric_id is None or last_rowid >= int(max_metric_id))
+    )
     rows_folded = 0
-    if not exact_external:
+    raw_auto_tables: dict[str, Any] | None = (
+        {} if (existing is None and legacy) else None
+    )
+    if not exact_external and not no_tail_rows:
+        if stats is None:
+            stats = (
+                orjson.loads(existing["stats"])
+                if reused_checkpoint and existing
+                else {}
+            )
+        compiled_defs = compile_definitions(metric_defs)
         for row_id, raw in conn.execute(
             "SELECT id,metrics FROM metrics WHERE run_id=? AND id>? ORDER BY id",
             (run_id, last_rowid),
@@ -224,15 +287,23 @@ def _load_or_advance(
                     is_shared=is_shared,
                     auto_summary=auto_summary,
                     stats=stats,
+                    raw_auto_tables=raw_auto_tables,
                 )
+    if persist and stats is None:
+        stats = (
+            orjson.loads(existing["stats"]) if reused_checkpoint and existing else {}
+        )
     if existing is None and legacy:
-        # Old databases lack key provenance. Preserve custom values, including
-        # overrides distinct from their reconstructed automatic values.
-        manual_summary = {
-            k: v
-            for k, v in legacy.items()
-            if k not in auto_summary or auto_summary[k] != v
-        }
+        # Old databases lack key provenance. Preserve custom values verbatim,
+        # comparing same-key tables against the raw logged table so a manual override
+        # with the same row count but different cell content is never dropped.
+        manual_summary = {}
+        for k, v in legacy.items():
+            if raw_auto_tables is not None and k in raw_auto_tables:
+                if v != raw_auto_tables[k] and v != auto_summary.get(k):
+                    manual_summary[k] = v
+            elif k not in auto_summary or auto_summary[k] != v:
+                manual_summary[k] = v
     if manual_override is not None:
         if merge_manual:
             manual_summary = {**manual_summary, **manual_override}
@@ -273,7 +344,14 @@ def _load_or_advance(
     merged_summary = _merge_summary(
         auto_summary, manual_summary, deleted_keys, is_shared=is_shared
     )
-    projected_stats = _project_reducer_state(stats, is_shared=is_shared)
+    # Only load `stats` when needed by callers (persist or checkpoint emission).
+    if stats is None and persist:
+        stats = (
+            orjson.loads(existing["stats"]) if reused_checkpoint and existing else {}
+        )
+    projected_stats = (
+        _project_reducer_state(stats or {}, is_shared=is_shared) if persist else {}
+    )
     checkpoint: dict[str, Any] | None = None
     if (
         not persist
@@ -282,6 +360,8 @@ def _load_or_advance(
         and (rows_folded > 0 or not reused_checkpoint)
         and (rows_folded > 0 or not used_external)
     ):
+        if stats is None:
+            stats = orjson.loads(existing["stats"]) if reused_checkpoint else {}
         checkpoint = {
             "run_id": run_id,
             "generation": run_generation,
@@ -322,18 +402,29 @@ def summary_at_snapshot_with_checkpoint(
     external_checkpoint: dict[str, Any] | None = None,
     run_revision: int = 0,
     run_generation: int = 0,
+    has_committed_table: bool | None = None,
+    existing_row: Any = _UNSET,
+    tracker_ready: bool | None = None,
+    mutation_seq: int | None = None,
+    defs_hash: str | None = None,
+    max_metric_id: Any = _UNSET,
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
     """Read summary at the caller's pinned snapshot and return an optional sidecar checkpoint."""
-    if (
-        state.get("source") not in ("sdk", "sdk-shared")
-        or not conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='vis_committed_summaries'"
-        ).fetchone()
-    ):
+    if state.get("source") not in ("sdk", "sdk-shared"):
         return orjson.loads(state.get("summary", "{}")), None
-    if not conn.execute(
-        "SELECT 1 FROM vis_committed_summaries WHERE run_id=?", (state["run_id"],)
-    ).fetchone():
+    if has_committed_table is None:
+        has_committed_table = bool(
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='vis_committed_summaries'"
+            ).fetchone()
+        )
+    if not has_committed_table:
+        return orjson.loads(state.get("summary", "{}")), None
+    if existing_row is _UNSET:
+        existing_row = conn.execute(
+            "SELECT * FROM vis_committed_summaries WHERE run_id=?", (state["run_id"],)
+        ).fetchone()
+    if existing_row is None:
         return orjson.loads(state["summary"]), None
     raw_defs = state["metric_defs"]
     merged, _, _, _, checkpoint = _load_or_advance(
@@ -345,10 +436,82 @@ def summary_at_snapshot_with_checkpoint(
         external_checkpoint=external_checkpoint,
         run_revision=run_revision,
         run_generation=run_generation,
+        existing_row=existing_row,
+        tracker_ok_hint=tracker_ready,
+        mutation_seq_hint=mutation_seq,
+        defs_hash_hint=defs_hash,
+        max_metric_id=max_metric_id,
     )
     if checkpoint is not None:
         checkpoint["raw_metric_defs"] = raw_defs
     return merged, checkpoint
+
+
+def summaries_at_snapshot_with_checkpoints(
+    conn: sqlite3.Connection,
+    states: dict[str, dict[str, Any]],
+    *,
+    external_checkpoints: dict[str, dict[str, Any]],
+    revisions: dict[str, int],
+    generations: dict[str, int],
+    records: dict[str, dict[str, Any]],
+    tracker_ready: bool,
+    mut_seqs: dict[str, int],
+) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
+    """Batch-read summaries for all runs in a snapshot without per-run SQLite N+1 queries."""
+    if not states:
+        return {}, []
+    has_committed_table = bool(
+        conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='vis_committed_summaries'"
+        ).fetchone()
+    )
+    committed_by_run: dict[str, Any] = {}
+    if has_committed_table:
+        for row in conn.execute("SELECT * FROM vis_committed_summaries"):
+            committed_by_run[row["run_id"]] = row
+
+    defs_cache: dict[str, tuple[str, dict[str, Any]]] = {}
+    summaries: dict[str, dict[str, Any]] = {}
+    checkpoints: list[dict[str, Any]] = []
+    for rid, state in states.items():
+        source = state.get("source")
+        if source not in ("sdk", "sdk-shared") or not has_committed_table:
+            summaries[rid] = orjson.loads(state.get("summary", "{}"))
+            continue
+        existing = committed_by_run.get(rid)
+        if existing is None:
+            summaries[rid] = orjson.loads(state["summary"])
+            continue
+        raw_defs = state["metric_defs"]
+        cached_defs = defs_cache.get(raw_defs)
+        if cached_defs is None:
+            parsed_defs = orjson.loads(raw_defs)
+            cached_defs = (digest(parsed_defs), parsed_defs)
+            defs_cache[raw_defs] = cached_defs
+        defs_hash, parsed_defs = cached_defs
+        rec = records.get(rid)
+        max_id: Any = (rec.get("max_id") if rec else None) if tracker_ready else _UNSET
+        merged, _, _, _, cp = _load_or_advance(
+            conn,
+            rid,
+            metric_defs=parsed_defs,
+            is_shared=source == "sdk-shared",
+            persist=False,
+            external_checkpoint=external_checkpoints.get(rid),
+            run_revision=revisions.get(rid, 0),
+            run_generation=generations.get(rid, 0),
+            existing_row=existing,
+            tracker_ok_hint=tracker_ready,
+            mutation_seq_hint=mut_seqs.get(rid, 0),
+            defs_hash_hint=defs_hash,
+            max_metric_id=max_id,
+        )
+        summaries[rid] = merged
+        if cp is not None:
+            cp["raw_metric_defs"] = raw_defs
+            checkpoints.append(cp)
+    return summaries, checkpoints
 
 
 def summary_at_snapshot(conn, state):

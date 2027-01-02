@@ -9,7 +9,7 @@ import sys
 import threading
 import time
 
-from visml import tracking
+from visml import groups, tracking
 from visml.sdk import provenance
 from visml.storage import data_root, db, dumps, uid
 
@@ -25,8 +25,9 @@ def run_command(project, argv, run_id=None, name=None):
         raise ValueError(
             "Capture run ID must contain only ASCII letters, digits, _ or -"
         )
-    if any(r["id"] == rid for r in tracking.runs(project)):
-        raise ValueError("Capture run ID already exists")
+    with db(project, readonly=True) as conn:
+        if groups.run_exists(conn, rid):
+            raise ValueError("Capture run ID already exists")
     directory = data_root() / "runs" / project / rid
     directory.mkdir(parents=True, exist_ok=False)
     source = provenance()
