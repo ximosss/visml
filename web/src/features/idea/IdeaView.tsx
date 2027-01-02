@@ -90,7 +90,7 @@ export function IdeaView({
   onOpenGroupInRuns,
   onVisLink,
 }: IdeaViewProps) {
-  const { t } = useI18n();
+  const { locale, t } = useI18n();
   const [section, setSection] = useState<'blocks' | 'notes'>('blocks');
   const [blockLayout, setBlockLayout] = useState<'board' | 'list' | 'lineage'>('board');
   const [selectedCardKey, setSelectedCardKey] = useState<string | null>(null);
@@ -119,6 +119,22 @@ export function IdeaView({
   const [newTitle, setNewTitle] = useState('');
   const [newRunAddress, setNewRunAddress] = useState('');
   const [createError, setCreateError] = useState<string | null>(null);
+  const [orphanRunQuery, setOrphanRunQuery] = useState('');
+  const [orphanVisibleCount, setOrphanVisibleCount] = useState(25);
+
+  useEffect(() => {
+    setOrphanRunQuery('');
+    setOrphanVisibleCount(25);
+  }, [projectId]);
+
+  const filteredOrphanRuns = useMemo(() => {
+    const all = snapshot?.lineage.orphan_runs ?? [];
+    const q = orphanRunQuery.trim().toLowerCase();
+    if (!q) return all;
+    return all.filter(
+      r => (r.name || '').toLowerCase().includes(q) || r.id.toLowerCase().includes(q),
+    );
+  }, [snapshot, orphanRunQuery]);
 
   // Notes sidebar, global navigation, preview/split reader & copy-to-project state
   const DEFAULT_NOTES_SIDEBAR_WIDTH = 288;
@@ -1570,16 +1586,29 @@ export function IdeaView({
                 </section>
 
                 <section className="space-y-3">
-                  <h2 className="text-xs font-medium text-[var(--ink-muted)]">
-                    {t('idea.orphanRuns', { n: snapshot?.lineage.orphan_runs.length ?? 0 })}
-                  </h2>
-                  {(snapshot?.lineage.orphan_runs.length ?? 0) === 0 ? (
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h2 className="text-xs font-medium text-[var(--ink-muted)]">
+                      {t('idea.orphanRuns', { n: snapshot?.lineage.orphan_runs.length ?? 0 })}
+                    </h2>
+                    {(snapshot?.lineage.orphan_runs.length ?? 0) > 20 && (
+                      <Input
+                        value={orphanRunQuery}
+                        onChange={e => {
+                          setOrphanRunQuery(e.target.value);
+                          setOrphanVisibleCount(25);
+                        }}
+                        placeholder={locale === 'zh-CN' ? '筛选未关联实验...' : 'Filter unlinked runs...'}
+                        className="h-7 w-56 text-xs"
+                      />
+                    )}
+                  </div>
+                  {filteredOrphanRuns.length === 0 ? (
                     <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-6 text-center text-xs text-[var(--ink-muted)]">
                       {t('idea.noOrphanRuns')}
                     </div>
                   ) : (
                     <div className="divide-y divide-[var(--border-subtle)] rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]" style={{ boxShadow: 'var(--shadow-card)' }}>
-                      {(snapshot?.lineage.orphan_runs ?? []).map((run, idx) => (
+                      {filteredOrphanRuns.slice(0, orphanVisibleCount).map((run, idx) => (
                         <div key={run.id} className="flex items-center justify-between gap-4 px-4 py-3">
                           <div className="flex min-w-0 items-center gap-2.5">
                             <span className="h-2 w-2 shrink-0 rounded-full" style={{ background: runColorMap?.get(run.id) ?? runColor(run.id, idx) }} />
@@ -1600,6 +1629,33 @@ export function IdeaView({
                           </Button>
                         </div>
                       ))}
+                      {filteredOrphanRuns.length > orphanVisibleCount && (
+                        <div className="flex items-center justify-between px-4 py-2.5 text-xs text-[var(--ink-muted)]">
+                          <span className="font-mono-num">
+                            {locale === 'zh-CN'
+                              ? `已显示 ${orphanVisibleCount} / ${filteredOrphanRuns.length}`
+                              : `Showing ${orphanVisibleCount} of ${filteredOrphanRuns.length}`}
+                          </span>
+                          <div className="flex items-center gap-2">
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              onClick={() => setOrphanVisibleCount(c => c + 50)}
+                            >
+                              {locale === 'zh-CN' ? '加载更多 (+50)' : 'Show 50 more'}
+                            </Button>
+                            {filteredOrphanRuns.length - orphanVisibleCount <= 200 && (
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                onClick={() => setOrphanVisibleCount(filteredOrphanRuns.length)}
+                              >
+                                {locale === 'zh-CN' ? '显示全部' : 'Show all'}
+                              </Button>
+                            )}
+                          </div>
+                        </div>
+                      )}
                     </div>
                   )}
                 </section>

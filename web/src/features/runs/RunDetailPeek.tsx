@@ -1059,7 +1059,9 @@ function formatStructuredKvValue(value: unknown, zh: boolean): string {
     const obj = value as Record<string, unknown>;
     const typeTag = typeof obj._type === 'string' ? obj._type : '';
     if (typeTag === 'trackio.table') {
-      const rows = Array.isArray(obj._value) ? obj._value.length : null;
+      const rows = typeof obj._row_count === 'number'
+        ? obj._row_count
+        : (Array.isArray(obj._value) ? obj._value.length : null);
       return rows !== null
         ? (zh ? `表格 (${rows} 行)` : `Table (${rows} rows)`)
         : (zh ? '表格' : 'Table');

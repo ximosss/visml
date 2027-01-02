@@ -75,15 +75,50 @@ export class Api {
   }
 
   async runs(project: string, signal?: AbortSignal): Promise<Run[]> {
-    const runs: Run[] = [];
-    let offset = 0;
-    while (true) {
-      const query: RunPageQuery = { offset, limit: 500, sort_by: 'id' };
-      const page = await this.request<RunQueryResult>(`${projectPath(project)}/runs/query`, signal, query);
+    const PAGE_LIMIT = 500;
+    const MAX_PARALLEL_PAGES = 4;
+    const firstQuery: RunPageQuery = { offset: 0, limit: PAGE_LIMIT, sort_by: 'id' };
+    const first = await this.request<RunQueryResult>(`${projectPath(project)}/runs/query`, signal, firstQuery);
+    const runs: Run[] = [...first.items];
+    if (runs.length >= first.total || first.items.length === 0) return runs;
+
+    const remainingOffsets: number[] = [];
+    for (let off = runs.length; off < first.total; off += PAGE_LIMIT) {
+      remainingOffsets.push(off);
+    }
+
+    let lastTotal = first.total;
+    for (let i = 0; i < remainingOffsets.length; i += MAX_PARALLEL_PAGES) {
+      const batch = remainingOffsets.slice(i, i + MAX_PARALLEL_PAGES);
+      const pages = await Promise.all(
+        batch.map(offset =>
+          this.request<RunQueryResult>(
+            `${projectPath(project)}/runs/query`,
+            signal,
+            { offset, limit: PAGE_LIMIT, sort_by: 'id' } satisfies RunPageQuery,
+          ),
+        ),
+      );
+      for (const page of pages) {
+        runs.push(...page.items);
+        if (page.total > lastTotal) lastTotal = page.total;
+      }
+    }
+
+    // Handle rare case where new runs were created while paginated fetches were in flight.
+    let offset = runs.length;
+    while (offset < lastTotal) {
+      const page = await this.request<RunQueryResult>(
+        `${projectPath(project)}/runs/query`,
+        signal,
+        { offset, limit: PAGE_LIMIT, sort_by: 'id' } satisfies RunPageQuery,
+      );
+      if (page.items.length === 0) break;
       runs.push(...page.items);
       offset += page.items.length;
-      if (offset >= page.total || page.items.length === 0) return runs;
+      if (page.total > lastTotal) lastTotal = page.total;
     }
+    return runs;
   }
 
   run(project: string, rid: string, signal?: AbortSignal): Promise<RunDetail> {

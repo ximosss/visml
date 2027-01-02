@@ -86,12 +86,28 @@ export function OverviewView({
   const [groupGoal, setGroupGoal] = useState<'max' | 'min' | ''>('max');
   const [groupReplicateKey, setGroupReplicateKey] = useState('');
   const [groupSelectedRuns, setGroupSelectedRuns] = useState<Set<string>>(new Set());
+  const [groupRunFilter, setGroupRunFilter] = useState('');
+  const [groupRunLimit, setGroupRunLimit] = useState(50);
+  const [memberSearch, setMemberSearch] = useState('');
+  const [memberLimit, setMemberLimit] = useState(50);
   const [groupSaving, setGroupSaving] = useState(false);
   const [groupError, setGroupError] = useState<string | null>(null);
 
   useEffect(() => {
     setShowAllGroups(false);
+    setGroupRunFilter('');
+    setGroupRunLimit(50);
+    setMemberSearch('');
+    setMemberLimit(50);
   }, [project.id]);
+
+  const filteredGroupDialogRuns = useMemo(() => {
+    const q = groupRunFilter.trim().toLowerCase();
+    if (!q) return runs;
+    return runs.filter(
+      r => (r.name || '').toLowerCase().includes(q) || r.id.toLowerCase().includes(q),
+    );
+  }, [runs, groupRunFilter]);
 
   const stats = useMemo(() => {
     const running = runs.filter(r => r.status === 'running').length;
@@ -447,7 +463,7 @@ export function OverviewView({
                               +{hiddenMemberCount}
                             </span>
                           )}
-                          <Popover>
+                          <Popover onOpenChange={open => { if (open) { setMemberSearch(''); setMemberLimit(50); } }}>
                             <PopoverTrigger asChild>
                               <button
                                 type="button"
@@ -462,26 +478,57 @@ export function OverviewView({
                               <div className="px-1 font-medium text-[var(--ink-secondary)]">
                                 {locale === 'zh-CN' ? `分组「${group.name}」成员 (${group.runs.length})` : `${group.name} members (${group.runs.length})`}
                               </div>
-                              <div className="max-h-52 space-y-0.5 overflow-y-auto">
-                                {runs.map(r => {
-                                  const inGroup = memberSet.has(r.id);
-                                  return (
-                                    <button
-                                      key={r.id}
-                                      type="button"
-                                      onClick={() => void handleToggleGroupMember(group, r.id)}
-                                      className={`flex w-full items-center gap-1.5 rounded-md px-2 py-1 text-left font-mono-num text-xs transition-colors cursor-pointer ${
-                                        inGroup
-                                          ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
-                                          : 'text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]'
-                                      }`}
-                                    >
-                                      {inGroup ? <Check className="h-3 w-3 shrink-0" /> : <Plus className="h-3 w-3 shrink-0 opacity-60" />}
-                                      <span className="truncate">{r.name || r.id}</span>
-                                    </button>
-                                  );
-                                })}
-                              </div>
+                              {runs.length > 20 && (
+                                <Input
+                                  value={memberSearch}
+                                  onChange={e => {
+                                    setMemberSearch(e.target.value);
+                                    setMemberLimit(50);
+                                  }}
+                                  placeholder={locale === 'zh-CN' ? '搜索实验...' : 'Filter runs...'}
+                                  className="h-7 text-xs"
+                                />
+                              )}
+                              {(() => {
+                                const q = memberSearch.trim().toLowerCase();
+                                const matched = q
+                                  ? runs.filter(r => (r.name || '').toLowerCase().includes(q) || r.id.toLowerCase().includes(q))
+                                  : [...runs].sort((a, b) => Number(memberSet.has(b.id)) - Number(memberSet.has(a.id)));
+                                const visible = matched.slice(0, memberLimit);
+                                return (
+                                  <div className="max-h-52 space-y-0.5 overflow-y-auto">
+                                    {visible.map(r => {
+                                      const inGroup = memberSet.has(r.id);
+                                      return (
+                                        <button
+                                          key={r.id}
+                                          type="button"
+                                          onClick={() => void handleToggleGroupMember(group, r.id)}
+                                          className={`flex w-full items-center gap-1.5 rounded-md px-2 py-1 text-left font-mono-num text-xs transition-colors cursor-pointer ${
+                                            inGroup
+                                              ? 'bg-[var(--accent-soft)] text-[var(--accent)]'
+                                              : 'text-[var(--ink-secondary)] hover:bg-[var(--bg-hover)]'
+                                          }`}
+                                        >
+                                          {inGroup ? <Check className="h-3 w-3 shrink-0" /> : <Plus className="h-3 w-3 shrink-0 opacity-60" />}
+                                          <span className="truncate">{r.name || r.id}</span>
+                                        </button>
+                                      );
+                                    })}
+                                    {matched.length > memberLimit && (
+                                      <button
+                                        type="button"
+                                        onClick={() => setMemberLimit(n => n + 100)}
+                                        className="w-full rounded-md px-2 py-1 text-center text-xs text-[var(--accent)] hover:bg-[var(--bg-hover)] cursor-pointer"
+                                      >
+                                        {locale === 'zh-CN'
+                                          ? `显示更多 (${memberLimit}/${matched.length})`
+                                          : `Show more (${memberLimit}/${matched.length})`}
+                                      </button>
+                                    )}
+                                  </div>
+                                );
+                              })()}
                             </PopoverContent>
                           </Popover>
                         </div>
@@ -766,9 +813,22 @@ export function OverviewView({
               </div>
               {runs.length > 0 && (
                 <div className="space-y-1.5">
-                  <label className="text-xs font-medium text-[var(--ink-secondary)]">{t('overview.groupInitialRuns', { n: groupSelectedRuns.size })}</label>
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="text-xs font-medium text-[var(--ink-secondary)]">{t('overview.groupInitialRuns', { n: groupSelectedRuns.size })}</label>
+                    {runs.length > 20 && (
+                      <Input
+                        value={groupRunFilter}
+                        onChange={e => {
+                          setGroupRunFilter(e.target.value);
+                          setGroupRunLimit(50);
+                        }}
+                        placeholder={locale === 'zh-CN' ? '筛选实验...' : 'Filter runs...'}
+                        className="h-7 w-44 text-xs"
+                      />
+                    )}
+                  </div>
                   <div className="max-h-36 space-y-1 overflow-y-auto rounded-xl border border-[var(--border-subtle)] p-2 text-xs">
-                    {runs.map(r => (
+                    {filteredGroupDialogRuns.slice(0, groupRunLimit).map(r => (
                       <label key={r.id} className="flex items-center gap-2 rounded px-1.5 py-1 hover:bg-[var(--bg-hover)] cursor-pointer">
                         <input
                           type="checkbox"
@@ -785,6 +845,17 @@ export function OverviewView({
                         <span className="truncate font-mono-num">{r.name || r.id}</span>
                       </label>
                     ))}
+                    {filteredGroupDialogRuns.length > groupRunLimit && (
+                      <button
+                        type="button"
+                        onClick={() => setGroupRunLimit(n => n + 100)}
+                        className="w-full rounded px-1.5 py-1 text-center text-xs text-[var(--accent)] hover:bg-[var(--bg-hover)] cursor-pointer"
+                      >
+                        {locale === 'zh-CN'
+                          ? `显示更多 (${groupRunLimit}/${filteredGroupDialogRuns.length})`
+                          : `Show more (${groupRunLimit}/${filteredGroupDialogRuns.length})`}
+                      </button>
+                    )}
                   </div>
                 </div>
               )}

@@ -1091,3 +1091,72 @@ test('Interleaved workspace.changed and in-flight catch-up honor metricsMetadata
   uCat();
   store.dispose();
 });
+
+test('Ideas coalesces metrics-driven workspace.changed ticks while Markdown notes edits fire immediately', async () => {
+  let fakeNow = 20_000;
+  const scheduled = [];
+  const pendingIdeas = [];
+  const { calls, fetchers } = makeFakeFetchers({
+    ideas: () => new Promise(resolve => {
+      pendingIdeas.push(resolve);
+    }),
+  });
+  const store = new ProjectResourceStore({
+    fetchers,
+    metricsMetadataCoalesceMs: 4000,
+    now: () => fakeNow,
+    setTimer: (fn, ms) => {
+      const id = { fn, ms, cleared: false };
+      scheduled.push(id);
+      return id;
+    },
+    clearTimer: id => {
+      id.cleared = true;
+    },
+  });
+  const scope = createActivityScope(true);
+  const uIdeas = store.observe('p1', 'ideas', scope, () => {});
+
+  // Initial fetch + WS baseline
+  assert.equal(pendingIdeas.length, 1);
+  pendingIdeas.shift()({ revision: 'i0', cards: [] });
+  await flushMicrotasks();
+
+  store.applyWsEvent('p1', { type: 'metrics.changed', revisions: { r1: 1 } });
+  store.applyWsEvent('p1', {
+    type: 'workspace.changed',
+    sections: { runs: 'r1', ideas: 'i1', notes: 'n1' },
+  });
+  assert.equal(pendingIdeas.length, 1);
+  pendingIdeas.shift()({ revision: 'i1', cards: [] });
+  await flushMicrotasks();
+  const afterBaseline = calls.filter(c => c.key === 'ideas').length;
+
+  // Rapid metrics-driven ideas digest changes (notes unchanged) MUST coalesce under cooldown!
+  fakeNow += 500;
+  store.applyWsEvent('p1', {
+    type: 'workspace.changed',
+    sections: { runs: 'r2', ideas: 'i2', notes: 'n1' },
+  });
+  store.applyWsEvent('p1', {
+    type: 'workspace.changed',
+    sections: { runs: 'r3', ideas: 'i3', notes: 'n1' },
+  });
+  await flushMicrotasks();
+  assert.equal(calls.filter(c => c.key === 'ideas').length, afterBaseline);
+  assert.ok(scheduled.some(t => !t.cleared && t.ms === 3500));
+
+  // A Markdown note edit (notes digest changed) MUST preempt cooldown and fire immediately (0ms)!
+  store.applyWsEvent('p1', {
+    type: 'workspace.changed',
+    sections: { runs: 'r3', ideas: 'i4', notes: 'n2' },
+  });
+  await flushMicrotasks();
+  assert.equal(calls.filter(c => c.key === 'ideas').length, afterBaseline + 1);
+  assert.equal(pendingIdeas.length, 1);
+  pendingIdeas.shift()({ revision: 'i4', cards: [] });
+  await flushMicrotasks();
+
+  uIdeas();
+  store.dispose();
+});

@@ -583,11 +583,25 @@ export class ProjectResourceStore {
         this.emitSlot(slot);
         this.emitSync(bucket);
         // Reconcile once if a newer authoritative version arrived while this fetch was in flight.
-        // Heavy live-metadata slots (`runs`, `catalog`) honor `metricsMetadataCoalesceMs`
-        // so high-frequency metric appends cannot spin them into a back-to-back refetch loop.
+        // Heavy live-metadata slots (`runs`, `catalog`, and metrics-driven `ideas` ticks)
+        // honor `metricsMetadataCoalesceMs` so high-frequency metric appends cannot spin them
+        // into a back-to-back refetch loop; Markdown note edits still catch up immediately.
         if (this.isSlotStale(slot) && this.autoRefresh) {
-          const catchUpDelayMs =
-            key === 'runs' || key === 'catalog' ? this.metricsMetadataCoalesceMs : 0;
+          let catchUpDelayMs = 0;
+          if (key === 'runs' || key === 'catalog') {
+            catchUpDelayMs = this.metricsMetadataCoalesceMs;
+          } else if (key === 'ideas') {
+            const notesPart = (v: string | null) => {
+              if (!v) return '';
+              const idx = v.indexOf('|n:');
+              return idx >= 0 ? v.slice(idx) : '';
+            };
+            const notesChangedInFlight =
+              notesPart(resolvedVersion) !== notesPart(slot.observedVersion);
+            if (!notesChangedInFlight) {
+              catchUpDelayMs = this.metricsMetadataCoalesceMs;
+            }
+          }
           this.maybeSchedule(bucket, key, catchUpDelayMs);
         }
       })
@@ -720,6 +734,7 @@ export class ProjectResourceStore {
 
     if (event.type === 'workspace.changed') {
       const sections = event.sections ?? {};
+      const prevNotesSec = bucket.wsSections.notes;
       bucket.wsBaselineEstablished = true;
       bucket.wsSections = { ...bucket.wsSections, ...sections };
 
@@ -750,8 +765,13 @@ export class ProjectResourceStore {
       }
 
       if (ideasSec !== undefined || notesSec !== undefined) {
+        const notesChanged = notesSec !== undefined && notesSec !== prevNotesSec;
         const ideasVer = `i:${bucket.wsSections.ideas ?? ''}|n:${bucket.wsSections.notes ?? ''}`;
-        this.advanceResourceVersion(bucket, 'ideas', ideasVer);
+        const ideasDelayMs =
+          !notesChanged && bucket.metricsBaselineEstablished
+            ? this.remainingMetadataCooldownMs(bucket.slots.ideas)
+            : 0;
+        this.advanceResourceVersion(bucket, 'ideas', ideasVer, { delayMs: ideasDelayMs });
       }
 
       if (samplesSec !== undefined) {

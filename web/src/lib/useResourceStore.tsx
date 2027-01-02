@@ -26,7 +26,15 @@ export function createApiResourceStore(api: Api): ProjectResourceStore {
       groups: (projectId, signal) => api.groups(projectId, signal),
       catalog: (projectId, signal) => api.catalog(projectId, signal),
       ideas: (projectId, signal) => api.ideas(projectId, signal),
-      runsLayout: (projectId, signal) => api.getLayout(projectId, 'runs', signal),
+      runsLayout: async (projectId, signal) => {
+        if (typeof api.getSavedLayout === 'function') {
+          const saved = await api.getSavedLayout(projectId, 'runs', signal);
+          if (saved.payload) {
+            return { ...saved, payload: saved.payload, missing_metrics: [], new_metrics: [] };
+          }
+        }
+        return api.getLayout(projectId, 'runs', signal);
+      },
       explorerPrefs: (projectId, signal) => api.getExplorerPrefs(projectId, signal),
       tableCatalog: (projectId, signal) => api.tableCatalog(projectId, signal, true),
       artifactsCatalog: (projectId, signal) => api.artifacts(projectId, signal),
